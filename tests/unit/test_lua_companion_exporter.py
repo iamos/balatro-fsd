@@ -1364,9 +1364,15 @@ class CompanionStreamReceiverTest(unittest.TestCase):
         view_b = copy.deepcopy(view_a)
         view_b["game"]["dollars"] = 123
         # Two lines split across TCP writes, reconnect second client afterwards.
+        # Pending snapshots coalesce to the latest-only queue (bounded backlog).
         got = self._send_and_wait(receiver, [view_a, view_b], chunks=True)
-        self.assertEqual([v["game"]["dollars"] for v in got], [9, 123])
+        self.assertEqual([v["game"]["dollars"] for v in got], [123])
         self.assertEqual(receiver.latest()["game"]["dollars"], 123)
+        # Sequential polls still observe each frame in order.
+        got_first = self._send_and_wait(receiver, [view_a])
+        self.assertEqual([v["game"]["dollars"] for v in got_first], [9])
+        got_second = self._send_and_wait(receiver, [view_b])
+        self.assertEqual([v["game"]["dollars"] for v in got_second], [123])
         self.assertEqual(receiver.last_source, "tcp")
         stats = receiver.stats
         self.assertGreaterEqual(stats["connections_accepted"], 1)

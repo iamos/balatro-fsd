@@ -394,7 +394,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--device {auto,cpu,cuda,mps}` | `auto` | `auto`는 CUDA → MPS → CPU 순 |
 | `--use-ema` / `--no-use-ema` | `--use-ema` | EMA 가중치 우선(없으면 `state_dict`로 안전 폴백) |
 | `--mode {auto,step}` | `step` | `step`: Enter마다 1수 실행, `auto`: 연속 실행 |
-| `--delay-ms <ms>` | `300` | `auto` 모드 스텝 간격 |
+| `--delay-ms <ms>` | `300` | `auto` 모드 스텝 간격 (`auto`에서는 `gamestate` 폴링 최소 0.15s 하한 적용, `0`이어도 tight spin 없음; `step` 모드 보존) |
 | `--timeout-s <s>` | `30.0` | RPC 연결/읽기 타임아웃 (점수 애니메이션 대응) |
 | `--max-steps <n>` | `0` | 최대 스텝 수(0=무제한) |
 | `--auto-restart` / `--no-auto-restart` | 꺼짐 | `game_over`/승리 시 세션 W/L 갱신 후 `start` RPC로 새 런 자동 시작 |
@@ -497,7 +497,13 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 ```
 
 - 각 스텝은 `health`(시작 시 1회) → `gamestate` → 추론 → 액션 RPC → `delay-ms` 대기
-  순서로 진행됩니다.
+  순서로 진행됩니다. `auto` 모드에서는 disconnect 재시도·재시작 직후 `continue`를
+  포함해 `gamestate` 폴링 간격이 최소 0.15s 이상으로 유지됩니다. HUD/lock/control
+  파일 갱신은 ~1Hz heartbeat로 제한되고, control 파일은 `(mtime_ns, size)`가 같으면
+  재읽기를 생략하며, HUD payload가 변하지 않으면 불필요한 재기록(`updated_at` 제외
+  비교)을 건너뜁니다. exporter fallback 파일은 `(mtime_ns, size)` 캐시로 변경 시에만
+  읽고, 파일 fallback 신선도 검증 RPC는 최대 2초 캐시를 재사용합니다(fallback 폴링
+  기본 0.25s).
 - JSONL 레코드에는 `timestamp`, `step`, `state` 요약(`phase`, `ante`, `round`,
   `dollars`, `hands_left`, `discards_left`, 손/조커/소모품/상점/팩 수), `action`,
   `method`, `params`, `inference_ms`, `rpc_ms`(총 RPC), `gamestate_rpc_ms`,

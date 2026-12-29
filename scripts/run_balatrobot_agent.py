@@ -67,6 +67,8 @@ MAX_HUD_CONTROL_BYTES = 64 * 1024
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
 IDLE_BACKOFF_MIN_S = 0.05
+AUTO_MIN_POLL_INTERVAL_S = 0.15
+HUD_HEARTBEAT_INTERVAL_S = 1.0
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
 TRANSIENT_UI_RETRY_WAIT_MS = 200.0
 
@@ -575,6 +577,35 @@ def read_hud_control(path: Path | None) -> dict[str, Any] | None:
     return None
 
 
+def read_hud_control_cached(
+    path: Path | None, cache: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Read HUD control JSON, skipping reads when (mtime_ns, size) is unchanged."""
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+        sig = (int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        cache["sig"] = None
+        cache["data"] = None
+        cache["seq"] = None
+        return None
+    if cache.get("sig") == sig and "data" in cache:
+        cache["hits"] = int(cache.get("hits", 0)) + 1
+        cached = cache.get("data")
+        return dict(cached) if isinstance(cached, dict) else None
+    data = read_hud_control(path)
+    cache["sig"] = sig
+    cache["data"] = data
+    cache["seq"] = (
+        data.get("seq", data.get("updated_at"))
+        if isinstance(data, dict)
+        else None
+    )
+    return dict(data) if isinstance(data, dict) else None
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -762,6 +793,7 @@ class SingleInstanceLock:
         self.started_at = time.time()
         self.updated_at = self.started_at
         self._acquired = False
+        self._last_written_payload: bytes | None = None
 
     def _payload(self) -> bytes:
         return json.dumps(
@@ -787,6 +819,7 @@ class SingleInstanceLock:
         finally:
             os.close(fd)
         self._acquired = True
+        self._last_written_payload = payload
         return True
 
     def _read_owner(self) -> tuple[int, str | None]:
@@ -857,18 +890,34 @@ class SingleInstanceLock:
         except OSError:
             return False
 
-    def refresh(self) -> bool:
+    def refresh(
+        self, *, min_interval_s: float = 0.0, now: float | None = None
+    ) -> bool:
         """Refresh lock heartbeat while held; never overwrites another owner's lock."""
         if not self._acquired:
             return False
         try:
-            owner, _raw = self._read_owner()
+            owner, raw = self._read_owner()
             if owner != self.pid:
                 return False
+            current = time.monotonic() if now is None else float(now)
+            last_refresh = getattr(self, "_last_refresh_mono", None)
+            if (
+                min_interval_s > 0.0
+                and last_refresh is not None
+                and (current - last_refresh) < min_interval_s
+            ):
+                return True
             self.updated_at = time.time()
+            payload = self._payload()
+            if payload == self._last_written_payload and payload.decode("utf-8") == raw:
+                self._last_refresh_mono = current
+                return True
             tmp_path = self.path.with_name(f".{self.path.name}.tmp.{self.pid}")
-            tmp_path.write_text(self._payload().decode("utf-8"), encoding="utf-8")
+            tmp_path.write_text(payload.decode("utf-8"), encoding="utf-8")
             os.replace(tmp_path, self.path)
+            self._last_written_payload = payload
+            self._last_refresh_mono = current
             return True
         except OSError:
             return False
@@ -960,6 +1009,7 @@ def _restart_run(
     menu_poll_s: float = 0.2,
     menu_stable_polls: int = 2,
     menu_cooldown_s: float = 0.5,
+    min_poll_interval_s: float = 0.0,
     transition_state: TransitionState | None = None,
     abort_check: Callable[[], str | None] | None = None,
 ) -> bool:
@@ -1026,8 +1076,9 @@ def _restart_run(
             if now >= deadline:
                 break
             remaining = max(0.0, deadline - now)
-            if menu_poll_s > 0:
-                time.sleep(min(menu_poll_s, remaining))
+            poll_s = max(float(menu_poll_s), float(min_poll_interval_s))
+            if poll_s > 0:
+                time.sleep(min(poll_s, remaining))
             else:
                 time.sleep(min(0.01, remaining))
 
@@ -1856,8 +1907,15 @@ def _run_agent_locked(
     }
     last_reorder_state_fp: str | None = None
     reordered_this_state = False
+    control_cache: dict[str, Any] = {"sig": None, "data": None, "seq": None}
+    last_hud_compare_key: str | None = None
+    last_hud_write_at = 0.0
+    last_lock_refresh_at = 0.0
+    last_heartbeat_tick_at = 0.0
+    last_gamestate_poll_at = 0.0
 
     def _emit_hud(status: str) -> None:
+        nonlocal last_hud_compare_key, last_hud_write_at
         hud_payload = {
                 "status": status,
                 "step": hud_step,
@@ -1912,11 +1970,27 @@ def _run_agent_locked(
         if live_pimc_enabled:
             hud_payload["pimc_ms"] = round(float(last_pimc_ms), 2)
             hud_payload["pimc_status"] = str(last_pimc_status)
+        compare_payload = dict(hud_payload)
+        compare_payload.pop("updated_at", None)
+        compare_payload.pop("restart_backoff_s", None)
+        compare_key = json.dumps(
+            compare_payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        now_mono = time.monotonic()
+        if (
+            compare_key == last_hud_compare_key
+            and last_hud_write_at > 0.0
+            and (now_mono - last_hud_write_at) < HUD_HEARTBEAT_INTERVAL_S
+        ):
+            return
+        hud_payload["updated_at"] = time.time()
         write_hud_state(hud_state_path, hud_payload)
+        last_hud_compare_key = compare_key
+        last_hud_write_at = now_mono
 
     def _sync_hud_control() -> None:
         nonlocal paused, auto_restart, last_control_token
-        ctrl = read_hud_control(hud_control_path)
+        ctrl = read_hud_control_cached(hud_control_path, control_cache)
         if not ctrl:
             return
         token = ctrl.get("seq", ctrl.get("updated_at"))
@@ -1934,14 +2008,70 @@ def _run_agent_locked(
             return "AUTO:OFF"
         return "IDLE"
 
+    def _refresh_lock(now: float | None = None) -> None:
+        nonlocal last_lock_refresh_at
+        if lock is None:
+            return
+        now_mono = time.monotonic() if now is None else float(now)
+        if last_lock_refresh_at > 0.0 and (
+            now_mono - last_lock_refresh_at
+        ) < HUD_HEARTBEAT_INTERVAL_S:
+            return
+        last_lock_refresh_at = now_mono
+        lock.refresh(min_interval_s=HUD_HEARTBEAT_INTERVAL_S, now=now_mono)
+
+    def _heartbeat_tick(now: float | None = None, *, force: bool = False) -> None:
+        nonlocal last_heartbeat_tick_at
+        now_mono = time.monotonic() if now is None else float(now)
+        if not force and last_heartbeat_tick_at > 0.0 and (
+            now_mono - last_heartbeat_tick_at
+        ) < HUD_HEARTBEAT_INTERVAL_S:
+            return
+        last_heartbeat_tick_at = now_mono
+        _sync_hud_control()
+        _refresh_lock(now_mono)
+        _emit_hud(_wait_status())
+
+    def _auto_poll_interval(configured_s: float = 0.0) -> float:
+        value = max(0.0, float(configured_s))
+        if args.mode == "auto":
+            return max(AUTO_MIN_POLL_INTERVAL_S, value)
+        return value
+
+    def _auto_wait_s(min_s: float = IDLE_BACKOFF_MIN_S) -> float:
+        delay_s = args.delay_ms / 1000.0 if args.mode == "auto" else 0.0
+        wait = max(min_s, delay_s)
+        if args.mode == "auto":
+            wait = max(wait, AUTO_MIN_POLL_INTERVAL_S)
+        return wait
+
+    def _retry_delay_s() -> float:
+        if args.delay_ms > 0:
+            return _auto_poll_interval(min(1.0, max(0.05, args.delay_ms / 1000.0)))
+        if args.mode == "auto":
+            return AUTO_MIN_POLL_INTERVAL_S
+        return 0.0
+
+    def _pace_auto_state_poll() -> None:
+        nonlocal last_gamestate_poll_at
+        if args.mode != "auto":
+            return
+        now_mono = time.monotonic()
+        if last_gamestate_poll_at > 0.0:
+            remaining = AUTO_MIN_POLL_INTERVAL_S - (
+                now_mono - last_gamestate_poll_at
+            )
+            if remaining > 0.0:
+                time.sleep(remaining)
+        last_gamestate_poll_at = time.monotonic()
+
     def _sleep_with_heartbeat(seconds: float) -> None:
         deadline = time.monotonic() + max(0.0, float(seconds))
         while True:
+            now_mono = time.monotonic()
+            _heartbeat_tick(now_mono)
             _sync_hud_control()
-            if lock is not None:
-                lock.refresh()
-            _emit_hud(_wait_status())
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now_mono
             if remaining <= 0.0 or paused:
                 return
             time.sleep(min(0.2, remaining))
@@ -1949,10 +2079,9 @@ def _run_agent_locked(
     def _restart_abort_reason() -> str | None:
         nonlocal restart_heartbeat_at
         _sync_hud_control()
-        if lock is not None:
-            lock.refresh()
         now = time.monotonic()
-        if now - restart_heartbeat_at >= 0.5:
+        _heartbeat_tick(now)
+        if now - restart_heartbeat_at >= HUD_HEARTBEAT_INTERVAL_S:
             restart_heartbeat_at = now
             _emit_hud(_wait_status())
         if paused:
@@ -2104,6 +2233,9 @@ def _run_agent_locked(
                 menu_poll_s=float(args.menu_poll_s),
                 menu_stable_polls=int(getattr(args, "menu_stable_polls", 2)),
                 menu_cooldown_s=float(getattr(args, "menu_cooldown_s", 0.5)),
+                min_poll_interval_s=(
+                    AUTO_MIN_POLL_INTERVAL_S if args.mode == "auto" else 0.0
+                ),
                 transition_state=transition_state,
                 abort_check=_restart_abort_reason,
             )
@@ -2386,13 +2518,13 @@ def _run_agent_locked(
         while args.max_steps == 0 or step < args.max_steps:
             _sync_hud_control()
             while paused:
-                if lock is not None:
-                    lock.refresh()
+                now_loop = time.monotonic()
+                _heartbeat_tick(now_loop)
                 _emit_hud("PAUSED")
                 time.sleep(0.2)
                 _sync_hud_control()
-            if lock is not None:
-                lock.refresh()
+            now_loop = time.monotonic()
+            _refresh_lock(now_loop)
 
             step += 1
             state_sample = None
@@ -2400,6 +2532,7 @@ def _run_agent_locked(
             pre_snapshot: dict[str, Any] | None = None
             pre_mask: dict[str, Any] | None = None
             try:
+                _pace_auto_state_poll()
                 state_sample = live_state_source.fetch()
                 gamestate = state_sample.gamestate
                 pre_snapshot = state_sample.snapshot
@@ -2438,7 +2571,7 @@ def _run_agent_locked(
                         )
                         exit_code = 0
                         break
-                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    retry_s = _retry_delay_s()
                     if retry_s > 0:
                         time.sleep(retry_s)
                     continue
@@ -2450,12 +2583,7 @@ def _run_agent_locked(
                 _sync_hud_control()
                 in_cooldown = transition_state.in_post_start_cooldown()
                 now = time.monotonic()
-                wait_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0)
-                    if (args.mode == "auto" and args.delay_ms > 0)
-                    else 0.0,
-                )
+                wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 if in_cooldown:
                     rem_cd = transition_state.post_start_cooldown_remaining_s()
                     wait_s = max(
@@ -2489,6 +2617,8 @@ def _run_agent_locked(
                         )
                         if restart_status == "restarted":
                             _emit_hud("RUNNING")
+                            if args.mode == "auto":
+                                time.sleep(AUTO_MIN_POLL_INTERVAL_S)
                             continue
                         if restart_status == "cancelled_manual":
                             handled_terminal_fp = None
@@ -2668,10 +2798,7 @@ def _run_agent_locked(
                 )
                 if args.dry_run:
                     break
-                wait_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
-                )
+                wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 time.sleep(min(wait_s, 1.0))
                 continue
             except Exception as exc:
@@ -2711,10 +2838,19 @@ def _run_agent_locked(
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    time.sleep(min(pack_poll_s, remaining))
+                    if args.mode == "auto":
+                        time.sleep(
+                            min(
+                                max(pack_poll_s, AUTO_MIN_POLL_INTERVAL_S),
+                                remaining,
+                            )
+                        )
+                    else:
+                        time.sleep(min(pack_poll_s, remaining))
                     pack_pre_snapshot: dict[str, Any] | None = None
                     pack_pre_mask: dict[str, Any] | None = None
                     try:
+                        _pace_auto_state_poll()
                         pack_sample = live_state_source.fetch()
                         state_sample = pack_sample
                         gamestate = pack_sample.gamestate
@@ -2782,8 +2918,13 @@ def _run_agent_locked(
                     )
                     if args.dry_run:
                         break
-                    if args.mode == "auto" and args.delay_ms > 0:
-                        time.sleep(args.delay_ms / 1000.0)
+                    if args.mode == "auto":
+                        base_s = (
+                            args.delay_ms / 1000.0
+                            if args.delay_ms > 0
+                            else pack_poll_s
+                        )
+                        time.sleep(min(_auto_poll_interval(base_s), 1.0))
                     elif pack_poll_s > 0:
                         time.sleep(min(pack_poll_s, 1.0))
                     continue
@@ -2833,8 +2974,14 @@ def _run_agent_locked(
                 )
                 if args.dry_run:
                     break
-                if args.mode == "auto" and args.delay_ms > 0:
-                    time.sleep(args.delay_ms / 1000.0)
+                if args.mode == "auto":
+                    rem_cd = transition_state.post_start_cooldown_remaining_s()
+                    base_s = (
+                        args.delay_ms / 1000.0
+                        if args.delay_ms > 0
+                        else min(0.2, max(0.05, rem_cd))
+                    )
+                    time.sleep(_auto_poll_interval(base_s))
                 else:
                     time.sleep(
                         min(
@@ -2861,8 +3008,8 @@ def _run_agent_locked(
                 )
                 if args.dry_run:
                     break
-                if args.mode == "auto" and args.delay_ms > 0:
-                    time.sleep(args.delay_ms / 1000.0)
+                if args.mode == "auto":
+                    time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
                 continue
 
             if terminal_outcome is not None:
@@ -2954,12 +3101,7 @@ def _run_agent_locked(
                             },
                         )
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 target_deck = (
@@ -2992,12 +3134,7 @@ def _run_agent_locked(
                             },
                         )
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 if not restart_pending:
@@ -3019,12 +3156,7 @@ def _run_agent_locked(
                             },
                         )
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 restart_status = _attempt_restart_transition(
@@ -3038,42 +3170,29 @@ def _run_agent_locked(
                     startup_transition_attempted = True
                     last_state_fp = None
                     rejected_actions.clear()
+                    if args.mode == "auto":
+                        time.sleep(AUTO_MIN_POLL_INTERVAL_S)
                     continue
                 if restart_status == "cancelled_manual":
                     handled_terminal_fp = None
                     terminal_wait_logged_fp = None
                     last_state_fp = None
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 if restart_status == "cancelled_control":
                     _emit_hud(_wait_status())
                     if paused:
                         continue
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 _emit_hud(_wait_status())
                 backoff_rem = max(
                     0.0, restart_backoff_until - time.monotonic()
                 )
-                wait_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0)
-                    if (args.mode == "auto" and args.delay_ms > 0)
-                    else 0.0,
-                )
+                wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 if restart_status in ("failed", "backoff") and backoff_rem > 0.0:
                     wait_s = max(wait_s, backoff_rem)
                 _sleep_with_heartbeat(wait_s)
@@ -3857,7 +3976,7 @@ def _run_agent_locked(
                         )
                         exit_code = 0
                         break
-                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    retry_s = _retry_delay_s()
                     if retry_s > 0:
                         time.sleep(retry_s)
                     continue
@@ -3866,14 +3985,13 @@ def _run_agent_locked(
             if not action_succeeded:
                 # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
                 rejected_actions.clear()
-                pacing_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
-                )
+                pacing_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 time.sleep(min(pacing_s, 1.0))
                 continue
-            if args.mode == "auto" and args.delay_ms > 0:
-                time.sleep(args.delay_ms / 1000.0)
+            if args.mode == "auto":
+                will_poll_again = args.max_steps == 0 or step < args.max_steps
+                if will_poll_again or args.delay_ms > 0:
+                    time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
     except KeyboardInterrupt:
         print("\n[balatrobot] interrupted; exiting safely.")
         exit_code = 130

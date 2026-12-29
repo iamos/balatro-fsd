@@ -79,7 +79,7 @@ class CompanionStreamConfig:
     accept_timeout_s: float = 0.1
     backoff_initial_s: float = 0.05
     backoff_max_s: float = 1.0
-    fallback_poll_interval_s: float = 0.1
+    fallback_poll_interval_s: float = 0.25
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
     require_player_view_format: bool = True
     allow_non_loopback: bool = False
@@ -221,6 +221,14 @@ class AtomicJsonFallbackReader:
         self.require_player_view_format = bool(require_player_view_format)
         self.last_error: str | None = None
         self.last_mtime_ns: int | None = None
+        self._cached_sig: tuple[int, int] | None = None
+        self._cached_payload: dict[str, Any] | None = None
+        self.cache_hits = 0
+        self.parsed_reads = 0
+
+    def _clear_cache(self) -> None:
+        self._cached_sig = None
+        self._cached_payload = None
 
     def read(self) -> dict[str, Any] | None:
         """Return the latest complete PlayerView or None on missing/partial/invalid."""
@@ -228,33 +236,54 @@ class AtomicJsonFallbackReader:
         try:
             stat = self.path.stat()
             if stat.st_size <= 0 or stat.st_size > self.max_bytes:
+                self._clear_cache()
                 self.last_error = f"invalid fallback size {stat.st_size}"
                 return None
-            raw = self.path.read_bytes()
         except FileNotFoundError:
+            self._clear_cache()
             self.last_error = None
             return None
         except OSError as exc:
+            self._clear_cache()
+            self.last_error = f"fallback read error: {exc}"
+            return None
+        sig = (int(stat.st_mtime_ns), int(stat.st_size))
+        if self._cached_payload is not None and self._cached_sig == sig:
+            self.last_error = None
+            self.last_mtime_ns = sig[0]
+            self.cache_hits += 1
+            return copy.deepcopy(self._cached_payload)
+        try:
+            raw = self.path.read_bytes()
+        except OSError as exc:
+            self._clear_cache()
             self.last_error = f"fallback read error: {exc}"
             return None
         try:
             text = raw.decode("utf-8")
             payload = json.loads(text, parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            self._clear_cache()
             self.last_error = f"fallback JSON error: {exc}"
             return None
         if not isinstance(payload, Mapping):
+            self._clear_cache()
             self.last_error = "fallback JSON root must be an object"
             return None
         if (
             self.require_player_view_format
             and payload.get("format") != PLAYER_VIEW_FORMAT
         ):
+            self._clear_cache()
             self.last_error = f"fallback format {payload.get('format')!r} mismatch"
             return None
         self.last_error = None
-        self.last_mtime_ns = int(stat.st_mtime_ns)
-        return dict(payload)
+        self.last_mtime_ns = sig[0]
+        cached = dict(payload)
+        self._cached_sig = sig
+        self._cached_payload = cached
+        self.parsed_reads += 1
+        return copy.deepcopy(cached)
 
     def read_with_retry(
         self,
@@ -313,7 +342,9 @@ class PlayerViewStreamReceiver:
         self.config = base
         self._listener: socket.socket | None = None
         self._clients: dict[socket.socket, bytearray] = {}
-        self._pending: deque[dict[str, Any]] = deque()
+        # Latest-only coalescing queue: a slow consumer can never build an
+        # unbounded backlog; intermediate states collapse into the newest one.
+        self._pending: deque[dict[str, Any]] = deque(maxlen=1)
         self._latest: dict[str, Any] | None = None
         self._latest_source: str | None = None
         self._last_signature: bytes | None = None

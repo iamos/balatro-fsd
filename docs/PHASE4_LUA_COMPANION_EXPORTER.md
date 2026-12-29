@@ -68,8 +68,11 @@ Global `BalatroFSD_Exporter` (also returned by the module):
 ```lua
 E = BalatroFSD_Exporter
 E.configure({ host = "127.0.0.1", port = 47830, fallback_path = "...",
-              min_push_interval_s = 0.10, tcp_timeout_s = 0.0,
+              min_push_interval_s = 0.25, tcp_timeout_s = 0.0,
               reconnect_backoff_s = 1.0, enabled = true,
+              fallback_write_interval_s = 0.5,
+              fallback_retry_backoff_s = 0.25,
+              connect_timeout_s = 2.0,
               always_write_file = false })
 E.serialize_player_view(g)  -- PlayerView Lua table (g defaults to global G)
 E.export_json(g)            -- compact JSON string
@@ -82,10 +85,12 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
 - **Primary transport**: persistent loopback TCP (`127.0.0.1:47830` by default).
   Each public-state change sends one compact JSON line terminated by `\n`
   (NDJSON). Identical consecutive payloads are suppressed; `min_push_interval_s`
-  throttles polling of `G`, but phase/state transitions bypass the throttle so
-  they are pushed immediately. Socket connect/send calls are non-blocking
-  (`settimeout(0)`), and a pending non-blocking connect is drained on later
-  ticks without blocking Balatro's main thread.
+  (default 0.25s) throttles polling of `G`, and a cheap dirty fingerprint skips
+  the full serialize/JSON encode when public state is unchanged. Phase/state
+  transitions bypass the regular throttle but still honor a >=0.1s urgent-cap.
+  Socket connect/send calls are non-blocking (`settimeout(0)`), pending connects
+  have a wall-clock timeout (`connect_timeout_s`, default 2.0s), and the send
+  queue keeps only the latest complete NDJSON line with a 256KB hard byte cap.
 - **Loopback-only host policy**: `E.configure({host=...})` accepts only
   `127.0.0.1` and `localhost` (case-insensitive). Any other host (for example
   `0.0.0.0`, LAN IPs, hostnames, or `::1`) is rejected with `E.last_error` and
@@ -96,12 +101,13 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
   retried on the next `tick()` once the throttle interval allows.
 - **Fallback transport**: when LuaSocket is unavailable, connect fails, or send
   fails, the exporter writes `fsd_player_view.json` (or configured
-  `fallback_path`) via a temp file `<path>.tmp` + `os.rename` (with a
-  remove-then-rename retry if the destination already exists). The JSON file
-  contains the same PlayerView object with no trailing newline. Once the
-  fallback file exists it is also refreshed on every subsequent state change
-  even while TCP is healthy, so it cannot remain stuck on an older phase such
-  as `blind_select`.
+  `fallback_path`) via a temp file `<path>.tmp` + `os.rename`. Rename retries
+  never delete the destination first (Windows-safe) and failed writes/renames
+  use exponential backoff; writes are throttled to >=0.5s and only occur when
+  the state-key/payload changes. The JSON file contains the same PlayerView
+  object with no trailing newline. Once the fallback file exists it is also
+  refreshed on subsequent changed state even while TCP is healthy, so it cannot
+  remain stuck on an older phase such as `blind_select`.
 - **Reconnect/backoff**: after a failed connect/send the socket is closed and
   reconnect is suppressed for `reconnect_backoff_s` (default 1.0s); state
   changes during the backoff still use the atomic file fallback.
@@ -120,12 +126,15 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
   clients, frames newline-delimited JSON across arbitrary TCP chunk splits
   (rejects invalid/oversized/non-PlayerView lines), tracks `latest()`,
   `last_source` (`"tcp"`/`"file"`), `stats`, and provides
-  `receive(timeout)`/`iter_views(...)`. When no TCP client is connected it polls
-  the atomic JSON fallback file; a fallback file older than the last TCP
-  snapshot is ignored so stale fallback data cannot resurrect.
+  `receive(timeout)`/`iter_views(...)`. Pending frames coalesce to the latest
+  view (`deque(maxlen=1)`) so a slow consumer cannot build an unbounded backlog.
+  When no TCP client is connected it polls the atomic JSON fallback file
+  (`fallback_poll_interval_s`, default 0.25s); a fallback file older than the
+  last TCP snapshot is ignored so stale fallback data cannot resurrect.
 - `AtomicJsonFallbackReader`: validates complete UTF-8 JSON, byte limits, and
   `jackdaw.player_view/1` format; returns `None` on missing/partial/invalid
-  files; `read_with_retry(timeout_s, poll_interval_s)` performs bounded polling.
+  files; skips file reads/parsing when `(mtime_ns, size)` is unchanged;
+  `read_with_retry(timeout_s, poll_interval_s)` performs bounded polling.
 - `write_atomic_json(path, payload)`: temp file in same directory + `fsync` +
   `os.replace`; used by tests/CLI.
 - `PlayerViewTcpClient`: consuming client for a TCP NDJSON stream with

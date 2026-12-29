@@ -288,6 +288,7 @@ class LiveStateSource:
         exporter_port: int = DEFAULT_PORT,
         exporter_fallback_path: Path | str | None = None,
         exporter_receive_timeout_s: float = 1.0,
+        exporter_fallback_poll_s: float | None = None,
         fallback_to_balatrobot: bool = True,
         log: Callable[[str], None] | None = None,
         adapter: PlayerViewAdapter | None = None,
@@ -308,6 +309,11 @@ class LiveStateSource:
             else default_exporter_fallback_path()
         )
         self.exporter_receive_timeout_s = float(exporter_receive_timeout_s)
+        self.exporter_fallback_poll_s = (
+            float(exporter_fallback_poll_s)
+            if exporter_fallback_poll_s is not None
+            else None
+        )
         self.fallback_to_balatrobot = bool(fallback_to_balatrobot)
         self.log = log
         self._adapter = adapter or PlayerViewAdapter()
@@ -329,11 +335,14 @@ class LiveStateSource:
 
     def _start_exporter_receiver(self) -> None:
         try:
-            config = CompanionStreamConfig(
-                host=self.exporter_host,
-                port=self.exporter_port,
-                fallback_path=self.exporter_fallback_path,
-            )
+            config_kwargs: dict[str, Any] = {
+                "host": self.exporter_host,
+                "port": self.exporter_port,
+                "fallback_path": self.exporter_fallback_path,
+            }
+            if self.exporter_fallback_poll_s is not None:
+                config_kwargs["fallback_poll_interval_s"] = self.exporter_fallback_poll_s
+            config = CompanionStreamConfig(**config_kwargs)
             receiver = self._receiver_factory(config)
             if hasattr(receiver, "start"):
                 receiver.start()
@@ -428,9 +437,16 @@ class LiveStateSource:
             return None, None
         reference: dict[str, Any] | None = None
         fetched: dict[str, Any] | None = None
-        if source_kind == "file" and self.client is not None:
+        recent_cached = (
+            self._last_rpc_gamestate is not None
+            and self._last_rpc_at is not None
+            and (time.monotonic() - self._last_rpc_at) <= EXPORTER_FRESHNESS_CACHE_S
+        )
+        if source_kind == "file" and self.client is not None and not recent_cached:
             # Fallback files can survive across runs/phases; actively compare
-            # against the current BalatroBot public state before trusting them.
+            # against a fresh BalatroBot public state before trusting them.
+            # Reuse a <=2s cached RPC reference so 4Hz file polling does not
+            # issue an extra gamestate RPC per file sample.
             try:
                 candidate = self.client.gamestate()
             except Exception:  # noqa: BLE001 - validation RPC failure is non-fatal
@@ -440,6 +456,8 @@ class LiveStateSource:
                 self._last_rpc_gamestate = fetched
                 self._last_rpc_at = time.monotonic()
                 reference = fetched
+        if reference is None and recent_cached:
+            reference = self._last_rpc_gamestate
         if reference is None and self._last_rpc_gamestate is not None:
             recent = (
                 self._last_rpc_at is not None

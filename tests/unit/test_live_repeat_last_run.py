@@ -402,6 +402,7 @@ class RepeatLastRunAgentTest(unittest.TestCase):
         observed_updated: list[float] = []
         lock_seen: list[bool] = []
         calls = {"gamestate": 0}
+        started_at = time.monotonic()
         temp_box: dict[str, Path] = {}
 
         def handler(method: str, params: dict[str, Any]) -> Any:
@@ -420,7 +421,11 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                         pass
                 if lock_path is not None:
                     lock_seen.append(lock_path.exists())
-                if calls["gamestate"] >= 5:
+                # Heartbeats are intentionally ~1Hz; observe for >1s before exit.
+                if (
+                    calls["gamestate"] >= 5
+                    and (time.monotonic() - started_at) >= 1.3
+                ):
                     raise _MockRPCError(-32000, "gone", "INTERNAL_ERROR")
                 return {"state": "MENU"}
             if method in ("menu", "start"):

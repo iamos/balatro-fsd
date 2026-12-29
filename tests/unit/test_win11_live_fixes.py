@@ -317,8 +317,10 @@ class LuaExporterTransportFixTest(unittest.TestCase):
         }
         hand_g = _make_g("selecting_hand", hand=[small], blind=blind_small, deck=[])
         lua.globals().G = _lua_table(lua, hand_g)
-        # Called well inside the 5s throttle window: phase transition must bypass.
-        self.assertTrue(exporter.tick(None, 1.05))
+        # Phase transitions bypass the 5s throttle, but still honor the >=0.1s
+        # minimum urgent cap so failures cannot spin every frame.
+        self.assertFalse(exporter.tick(None, 1.05))
+        self.assertTrue(exporter.tick(None, 1.15))
         sends = [c for c in _lua_calls(lua) if c[0] == "send"]
         self.assertEqual(len(sends), 1)
         wire = json.loads(sends[0][1][:-1])
