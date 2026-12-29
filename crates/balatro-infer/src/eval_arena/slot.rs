@@ -5,9 +5,6 @@ use std::sync::Mutex;
 
 use balatro_core::public_reseed::{DEFAULT_VIEW_KEY, PublicSnapshot, RecentAnteRing};
 
-#[cfg(test)]
-pub(super) static POSTMORTEM_CAPTURE_BRANCH_COUNT: AtomicUsize = AtomicUsize::new(0);
-
 /// Pure-physics best one-hand score from a public snapshot (read-only, postmortem only).
 fn snapshot_max_hand_score(snapshot: &StateSnapshot) -> Option<f64> {
     let mut work = snapshot.clone();
@@ -90,6 +87,9 @@ pub(super) struct EvalSlot {
     pub(super) metrics: ArenaMetrics,
     #[cfg(test)]
     pub(super) panic_seed_indices: Vec<usize>,
+    /// Test-only per-slot count of completed episodes that entered the postmortem capture branch.
+    #[cfg(test)]
+    pub(super) postmortem_capture_branch_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +171,8 @@ impl EvalSlot {
             metrics: ArenaMetrics::default(),
             #[cfg(test)]
             panic_seed_indices: Vec::new(),
+            #[cfg(test)]
+            postmortem_capture_branch_count: 0,
         }
     }
 
@@ -1340,7 +1342,9 @@ impl EvalSlot {
         let end_jokers = game.gs.areas.jokers().len();
         if self.capture_postmortem {
             #[cfg(test)]
-            POSTMORTEM_CAPTURE_BRANCH_COUNT.fetch_add(1, Ordering::Relaxed);
+            {
+                self.postmortem_capture_branch_count += 1;
+            }
             let snapshot = extract_snapshot(game);
             let final_blind_score_ratio = if blind_chips > 0.0 {
                 (final_score / blind_chips).clamp(0.0, 1.0)

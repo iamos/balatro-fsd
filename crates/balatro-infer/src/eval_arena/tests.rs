@@ -1404,7 +1404,6 @@ fn test_native_lookahead_bounds_and_checked_mul_reject_unbounded_inputs() {
 
 #[test]
 fn eval_arena_postmortem_default_off_zero_capture_work() {
-    POSTMORTEM_CAPTURE_BRANCH_COUNT.store(0, Ordering::Relaxed);
     let mut arena = NativeEvalArenaCore::new_with_order(
         2,
         0,
@@ -1447,7 +1446,12 @@ fn eval_arena_postmortem_default_off_zero_capture_work() {
     }
     assert!(batches > 0);
     assert_eq!(arena.take_postmortem_records_json(), "[]");
-    assert_eq!(POSTMORTEM_CAPTURE_BRANCH_COUNT.load(Ordering::Relaxed), 0);
+    assert!(
+        arena
+            .slots
+            .iter()
+            .all(|slot| slot.postmortem_capture_branch_count == 0)
+    );
     assert!(
         arena
             .slots
