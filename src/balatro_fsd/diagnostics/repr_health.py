@@ -814,6 +814,176 @@ class ReprHealthCollector:
 
 PWIN_CALIB_HIGH_ECE_THRESHOLD = 0.08
 
+# Canonical entity-token truncation group order (kept local so this diagnostics
+# module stays import-light for evaluation scripts).
+TRUNCATION_GROUP_ORDER: tuple[str, ...] = (
+    "hand",
+    "jokers",
+    "consumables",
+    "shop",
+    "pack",
+    "boss",
+    "hand_levels",
+    "deck_summary",
+    "vouchers",
+    "tags",
+)
+
+
+def token_truncation_counts(raw: Any) -> dict[str, int]:
+    """Normalize a token-truncation payload into ``{group: count, ..., "total": n}``.
+
+    Accepts either the collector/eval structured payload
+    (``{"counts": {...}, "total": n}``), a flat group mapping, or a raw sequence
+    in canonical :data:`TRUNCATION_GROUP_ORDER` order. Missing groups default to 0.
+    The ``total`` entry is always recomputed from the per-group counts so a
+    stale/mismatched total can never be double counted.
+    """
+    counts: dict[str, int] = {}
+    raw_counts: Any = None
+    if isinstance(raw, dict):
+        raw_counts = raw.get("counts", raw)
+    elif isinstance(raw, (list, tuple)):
+        raw_counts = {
+            name: raw[i] for i, name in enumerate(TRUNCATION_GROUP_ORDER) if i < len(raw)
+        }
+    if isinstance(raw_counts, dict):
+        keys = list(TRUNCATION_GROUP_ORDER)
+        for key in raw_counts:
+            if key == "total" or key in keys:
+                continue
+            keys.append(str(key))
+        for key in keys:
+            if key == "total":
+                continue
+            value = raw_counts.get(key, 0)
+            try:
+                counts[str(key)] = max(0, int(value))
+            except (TypeError, ValueError):
+                counts[str(key)] = 0
+    else:
+        counts = {name: 0 for name in TRUNCATION_GROUP_ORDER}
+    # Keep the canonical groups present even when only a subset was supplied.
+    for name in TRUNCATION_GROUP_ORDER:
+        counts.setdefault(name, 0)
+    ordered = {name: int(counts[name]) for name in TRUNCATION_GROUP_ORDER}
+    for name in sorted(counts):
+        if name not in ordered:
+            ordered[name] = int(counts[name])
+    ordered["total"] = int(sum(ordered.values()))
+    return ordered
+
+
+def token_truncation_snapshot(raw: Any) -> dict[str, Any]:
+    """Return a normalized cumulative snapshot with explicit ``counts``/``total``."""
+    flat = token_truncation_counts(raw)
+    counts = {k: int(v) for k, v in flat.items() if k != "total"}
+    return {"counts": counts, "total": int(flat["total"])}
+
+
+def token_truncation_delta(
+    current: Any, previous: Any | None = None
+) -> dict[str, Any]:
+    """Compute per-interval deltas from cumulative token-truncation counters.
+
+    ``current`` and ``previous`` are cumulative counter snapshots (dict/list/None).
+    Missing previous values are treated as zero for the first cycle. Negative
+    deltas (counter reset/restart) clamp to zero so the delta can never inflate
+    or double-count earlier events.
+    """
+    cur = token_truncation_snapshot(current)
+    prev = (
+        token_truncation_snapshot(previous)
+        if previous is not None
+        else {"counts": {}, "total": 0}
+    )
+    keys = list(TRUNCATION_GROUP_ORDER)
+    for source in (cur["counts"], prev["counts"]):
+        for key in source:
+            if key not in keys:
+                keys.append(str(key))
+    counts: dict[str, int] = {}
+    for key in keys:
+        c = int(cur["counts"].get(key, 0))
+        p = int(prev["counts"].get(key, 0))
+        counts[key] = max(0, c - p)
+    return {"counts": counts, "total": int(sum(counts.values()))}
+
+
+def format_token_truncation_warning(
+    delta: Any,
+    cumulative: Any,
+    *,
+    context: str = "",
+) -> str | None:
+    """Format a clear warning for newly observed truncation events; None on zero."""
+    d = token_truncation_snapshot(delta)
+    if int(d["total"]) <= 0:
+        return None
+    c = token_truncation_snapshot(cumulative)
+    d_nz = {k: int(v) for k, v in d["counts"].items() if int(v) > 0}
+    c_nz = {k: int(v) for k, v in c["counts"].items() if int(v) > 0}
+    prefix = f"[warn][token-truncation] {context}: " if context else "[warn][token-truncation] "
+    return (
+        f"{prefix}delta_total={int(d['total'])} delta={d_nz if d_nz else {}} "
+        f"cumulative_total={int(c['total'])} cumulative={c_nz if c_nz else {}}"
+    )
+
+
+def build_truncation_eval_telemetry(
+    raw_trunc: Any,
+    *,
+    context: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str | None]:
+    """Build cumulative vs per-run delta truncation telemetry for eval summaries.
+
+    Evaluation arenas are fresh per run, so the reported counter is cumulative for
+    the run and the delta from zero is the per-run truncation count. A warning is
+    emitted only when ``delta_total > 0`` (zero counts never spam logs).
+    """
+    cumulative = token_truncation_snapshot(raw_trunc)
+    delta = token_truncation_delta(cumulative, None)
+    warning = format_token_truncation_warning(delta, cumulative, context=context)
+    if warning:
+        print(warning, flush=True)
+    telemetry = {
+        "context": str(context),
+        "delta": delta,
+        "cumulative": cumulative,
+        "delta_total": int(delta["total"]),
+        "cumulative_total": int(cumulative["total"]),
+        "warning": warning,
+        "warning_emitted": warning is not None,
+    }
+    return cumulative, delta, telemetry, warning
+
+
+def select_pwin_calib_ece(metrics: dict[str, Any] | None) -> tuple[float | None, str | None]:
+    """Select the primary p_win calibration metric for gating.
+
+    Game-weighted ECE (``val_ece_pwin_g`` / ``val_ece_pwin_game_weighted``) is
+    primary because it weights every evaluated game equally and avoids
+    variable-length trajectory inflation. Older eval JSON that only carries the
+    legacy step-weighted ``val_ece_pwin`` remains supported as a fallback.
+    """
+    if not isinstance(metrics, dict):
+        return None, None
+    for key in (
+        "val_ece_pwin_g",
+        "val_ece_pwin_game_weighted",
+        "val_ece_pwin",
+    ):
+        raw = metrics.get(key)
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            return val, key
+    return None, None
+
 
 def binary_calibration_metrics(
     probs: Any,
@@ -953,7 +1123,7 @@ class ValueCalibrationTracker:
 
     def finalize_metrics(
         self, outcomes: list[dict[str, Any]]
-    ) -> dict[str, float | None]:
+    ) -> dict[str, Any]:
         games = self._observed_games(outcomes)
         if not games:
             return {
@@ -961,6 +1131,14 @@ class ValueCalibrationTracker:
                 "ece_game_weighted": None,
                 "brier": None,
                 "brier_game_weighted": None,
+                "mean_pred": None,
+                "mean_pred_game_weighted": None,
+                "mean_target": None,
+                "mean_target_game_weighted": None,
+                "reliability": [],
+                "reliability_game_weighted": [],
+                "n_valid": 0,
+                "n_games": 0,
             }
         # Legacy step-weighted 10-bin ECE (exact same computation as before).
         bin_cnt = [0] * self.num_bins
@@ -1015,11 +1193,66 @@ class ValueCalibrationTracker:
                     (bin_w_win[bi] / w) - (bin_w_pred[bi] / w)
                 )
         brier_game = brier_game_sum / n_games
+        mean_pred = sum(bin_pred_sum) / float(total)
+        mean_target = sum(bin_win_sum) / float(total)
+        mean_pred_game = sum(bin_w_pred) / float(total_w)
+        mean_target_game = sum(bin_w_win) / float(total_w)
+
+        def _reliability(
+            divisor_weights: list[float],
+            pred_sums: list[float],
+            win_sums: list[float],
+            reported_weights: list[float],
+        ) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            for bi in range(self.num_bins):
+                w = float(divisor_weights[bi])
+                if w > 0.0:
+                    p_mean = pred_sums[bi] / w
+                    y_mean = win_sums[bi] / w
+                    gap = abs(y_mean - p_mean)
+                else:
+                    p_mean = None
+                    y_mean = None
+                    gap = None
+                rows.append(
+                    {
+                        "bin": int(bi),
+                        "lo": round(float(bi) / float(self.num_bins), 6),
+                        "hi": round(float(bi + 1) / float(self.num_bins), 6),
+                        "count": int(bin_cnt[bi]),
+                        "weight": round(float(reported_weights[bi]), 6),
+                        "mean_pred": round(p_mean, 6) if p_mean is not None else None,
+                        "mean_target": round(y_mean, 6) if y_mean is not None else None,
+                        "abs_gap": round(gap, 6) if gap is not None else None,
+                    }
+                )
+            return rows
+
+        step_report_weights = [float(c) / float(total) for c in bin_cnt]
         return {
             "ece": round(ece, 4),
             "ece_game_weighted": round(ece_game, 4),
             "brier": round(brier_step, 4),
             "brier_game_weighted": round(brier_game, 4),
+            "mean_pred": round(mean_pred, 6),
+            "mean_pred_game_weighted": round(mean_pred_game, 6),
+            "mean_target": round(mean_target, 6),
+            "mean_target_game_weighted": round(mean_target_game, 6),
+            "reliability": _reliability(
+                [float(c) for c in bin_cnt],
+                bin_pred_sum,
+                bin_win_sum,
+                step_report_weights,
+            ),
+            "reliability_game_weighted": _reliability(
+                bin_w,
+                bin_w_pred,
+                bin_w_win,
+                bin_w,
+            ),
+            "n_valid": int(total),
+            "n_games": int(len(games)),
         }
 
     def finalize(self, outcomes: list[dict[str, Any]]) -> float | None:
@@ -1494,7 +1727,7 @@ def compute_eval_diagnostic_flags(
         dorm = repr_health.get("dormant_pct_mean")
         if dorm is not None and math.isfinite(float(dorm)) and float(dorm) >= 0.20:
             flags.append("DORMANT_HIGH")
-        pwin_ece = repr_health.get("val_ece_pwin")
+        pwin_ece, _pwin_source = select_pwin_calib_ece(repr_health)
         if (
             pwin_ece is not None
             and math.isfinite(float(pwin_ece))

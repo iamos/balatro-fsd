@@ -1563,6 +1563,12 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "dormant_pct_mean": None,
         "val_ece": None,
         "val_ece_pwin": None,
+        "val_ece_pwin_g": None,
+        "val_ece_pwin_game_weighted": None,
+        "val_pwin_mean_pred": None,
+        "val_pwin_mean_pred_game_weighted": None,
+        "val_pwin_reliability": None,
+        "val_pwin_reliability_game_weighted": None,
         "skip_l2_ratios": None,
     }
     if eval_gold_json is None:
@@ -1611,10 +1617,33 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
             out["val_ece"] = rh.get("val_ece")
         if rh.get("val_ece_pwin") is not None:
             out["val_ece_pwin"] = rh.get("val_ece_pwin")
+        pwin_g = rh.get("val_ece_pwin_g")
+        if pwin_g is None:
+            pwin_g = rh.get("val_ece_pwin_game_weighted")
+        if pwin_g is not None:
+            out["val_ece_pwin_g"] = pwin_g
+            out["val_ece_pwin_game_weighted"] = pwin_g
+        for key in (
+            "val_pwin_mean_pred",
+            "val_pwin_mean_pred_game_weighted",
+            "val_pwin_reliability",
+            "val_pwin_reliability_game_weighted",
+        ):
+            if rh.get(key) is not None:
+                out[key] = rh.get(key)
     if out["combat_sell_joker_count"] is None and student.get("combat_sell_joker_count") is not None:
         out["combat_sell_joker_count"] = student.get("combat_sell_joker_count")
     if out["val_ece"] is None and student.get("val_ece") is not None:
         out["val_ece"] = student.get("val_ece")
+    if out["val_ece_pwin_g"] is None:
+        pwin_g_student = student.get("val_ece_pwin_g")
+        if pwin_g_student is None:
+            pwin_g_student = student.get("val_ece_pwin_game_weighted")
+        if pwin_g_student is not None:
+            out["val_ece_pwin_g"] = pwin_g_student
+            out["val_ece_pwin_game_weighted"] = pwin_g_student
+    if out["val_ece_pwin"] is None and student.get("val_ece_pwin") is not None:
+        out["val_ece_pwin"] = student.get("val_ece_pwin")
     if isinstance(student.get("skip_l2_ratios"), dict):
         out["skip_l2_ratios"] = dict(student["skip_l2_ratios"])
     elif isinstance(rh.get("skip_l2_ratios"), dict):
@@ -1760,6 +1789,11 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             if h.get("dormant_pct_mean") is not None
             else None
         )
+        pwin_primary = h.get("val_ece_pwin_g")
+        if pwin_primary is None:
+            pwin_primary = h.get("val_ece_pwin_game_weighted")
+        if pwin_primary is None:
+            pwin_primary = h.get("val_ece_pwin")
         lines.append(
             f"{int(s.get('segment', 0)):>3d} |  {best_mark}   "
             f"| {_fmt_num(s.get('white_win_pct'), '5.1f')}% "
@@ -1788,7 +1822,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"{_fmt_num(h.get('pre_ev_blind'), '5.3f')} "
             f"{_fmt_num(h.get('pre_ev_shop'), '5.3f')} "
             f"{_fmt_num(h.get('val_ece'), '6.4f')} "
-            f"{_fmt_num(h.get('val_ece_pwin'), '6.4f')} "
+            f"{_fmt_num(pwin_primary, '6.4f')} "
             f"| {_fmt_num(h.get('fdr_ep_total'), '5.0f')} "
             f"{_fmt_num(h.get('fdr_win_rate_pct'), '5.1f')} "
             f"| {_fmt_num(h.get('kl_beta'), '6.4f')} "

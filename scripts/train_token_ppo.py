@@ -333,6 +333,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--pwin-calib-mask-fdr-replay",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in v41: exclude Failure-Driven Restart (FDR) replay episodes from "
+            "p_win_calib_head BCE via sampling-probability weights (replay rows=0, "
+            "non-replay rows=1/(1-fdr_mix_ratio)). Default OFF preserves legacy "
+            "training behavior; policy/value losses are unchanged."
+        ),
+    )
+    parser.add_argument(
         "--p-win-lr-mult",
         type=float,
         default=1.0,

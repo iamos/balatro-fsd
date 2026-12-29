@@ -1,12 +1,13 @@
 {
   "format": "zero_drop.public_field_allowlist/1",
   "schema_version": "1.0.0",
-  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). F1 (hidden RNG round-card leak), F2/F3/F8 (P1 public fields), F6/F10 (v11_zero_drop_p2 round/usage + last_tarot_planet one-hot) are sealed/mapped. EXPLICIT_EXCLUDE entries (F4, F9, F11, F13, F14, F15) are closed with intentional_omit/mapped statuses and rationale. Remaining known_gap_p2 entries are OPTIONAL_LOW (F5, F7, F12, F16, F17).",
+  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). F1 (hidden RNG round-card leak), F2/F3/F8 (P1 public fields), F6/F10 (v11_zero_drop_p2 round/usage + last_tarot_planet one-hot) are sealed/mapped. EXPLICIT_EXCLUDE entries (F4, F9, F11, F13, F14, F15) are closed with intentional_omit/mapped statuses and rationale. B-group strategic_missing fields (F4, F5, F7, F12, F16, F17, blind.dollars, blinds.*.chips) are marked with reason_class=strategic_missing for v41/v12 (no v11 layout change). round_cash_out (v11 GLOBAL[213]) is an intentionally preserved structural dead slot due to collector auto-CashOut (root cause documented in structural_dead_slot_notes).",
   "classification_rules": {
     "mapped": "PlayerView leaf is represented (exactly or via documented derivation/aggregation) in StateSnapshot/extraction.",
     "intentional_omit": "Public presentation/tracking metadata, non-applicable null placeholders, or face-down placeholders intentionally not part of the state/observation schema.",
     "known_gap_p1": "Public PlayerView leaf dropped, hidden-visibility-leaking, or lossy with P1 audit finding tag F4..F17; pinned current behavior.",
-    "known_gap_p2": "Pinned OPTIONAL_LOW public PlayerView leaf gradient/composition loss with P2 audit finding tag (F5, F7, F12, F16, F17); not a production omission."
+    "known_gap_p2": "Pinned OPTIONAL_LOW public PlayerView leaf gradient/composition loss with P2 audit finding tag (F5, F7, F12, F16, F17); not a production omission.",
+    "strategic_missing": "v41/v12 deliberate strategic-missing public state (B-group: F4, F5, F7, F12, F16, F17, blind.dollars, blinds.*.chips); tracked with reason_class=strategic_missing and strategic_missing_registry; no v11_zero_drop_p2 layout change."
   },
   "non_key_source_literals": [
     "jackdaw.player_view/1",
@@ -52,7 +53,8 @@
       "path": "blind.dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
+      "note": "v41/v12 strategic_missing: intentionally omitted from StateSnapshot/observation (not part of the decision contract). BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "blind.eye_hands[]",
@@ -76,7 +78,8 @@
       "path": "blind.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "blind.name",
@@ -88,13 +91,15 @@
       "path": "blinds.Big.chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "v41/v12 strategic_missing: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.chips exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "blinds.Big.key",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.key exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "blinds.Big.orbital_hand",
@@ -106,7 +111,8 @@
       "path": "blinds.Big.state",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.state exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "blinds.Big.tag",
@@ -118,7 +124,8 @@
       "path": "blinds.Boss.chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Boss.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "v41/v12 strategic_missing: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Boss.chips exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "blinds.Boss.key",
@@ -136,25 +143,29 @@
       "path": "blinds.Boss.state",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Boss.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Boss.state exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "blinds.Boss.tag",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "boss slot has no skip tag (null placeholder in PlayerView)"
+      "note": "boss slot has no skip tag (null placeholder in PlayerView)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "blinds.Small.chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "v41/v12 strategic_missing: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.chips exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "blinds.Small.key",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.key exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "blinds.Small.orbital_hand",
@@ -166,7 +177,8 @@
       "path": "blinds.Small.state",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.state exposed by PlayerView blinds() but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "blinds.Small.tag",
@@ -184,139 +196,162 @@
       "path": "consumables[].ability.bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.d_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.extra",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.extra_value",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.forced_selection",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.h_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.h_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.h_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.h_x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.hands_played_at_create",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.p_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.perma_bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.t_chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.t_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].ability.x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. consumable cost not stored in ConsumableView (sell_cost only)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. consumable cost not stored in ConsumableView (sell_cost only)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "consumables[].debuff",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].edition",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F4 explicit exclude: ConsumableView intentionally omits player-facing edition metadata; not part of state/observation contract."
+      "note": "v41/v12 strategic_missing: F4 explicit exclude: ConsumableView intentionally omits player-facing edition metadata; not part of state/observation contract.",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "consumables[].face_down",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].forced",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].front",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "consumables[].key",
@@ -328,13 +363,15 @@
       "path": "consumables[].rank",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].seal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].sell_cost",
@@ -346,55 +383,64 @@
       "path": "consumables[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "consumables[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "consumables[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "consumables[].stickers.eternal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].stickers.perish_tally",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].stickers.perishable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].stickers.rental",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "consumables[].suit",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "current_round.ancient_card.suit",
@@ -406,7 +452,7 @@
       "path": "current_round.cash_out",
       "status": "mapped",
       "f_tag": null,
-      "note": "StateSnapshot round_cash_out extracted from current_round.cash_out (F6 sealed in v11_zero_drop_p2; GLOBAL[213])"
+      "note": "StateSnapshot round_cash_out extracted from current_round.cash_out (F6 sealed in v11_zero_drop_p2; GLOBAL[213]); v11 GLOBAL[213] structural dead slot (root cause): collector/eval auto-CashOut advances round_eval immediately to shop before recorded decisions, so pending_cashout is ~0 at decision boundaries; slot preserved for v11 bit-exact prefix compatibility (no layout change)."
     },
     {
       "path": "current_round.castle_card.suit",
@@ -472,49 +518,57 @@
       "path": "deck[].edition",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+      "note": "v41/v12 strategic_missing: PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "deck[].front",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+      "note": "v41/v12 strategic_missing: PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "deck[].key",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+      "note": "v41/v12 strategic_missing: PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "deck[].perma_bonus",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+      "note": "v41/v12 strategic_missing: PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "deck[].rank",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+      "note": "v41/v12 strategic_missing: PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "deck[].remaining",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F15 explicit exclude: PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining while StateSnapshot deck_summary remaining_* counts only the draw pile; divergence intentionally excluded."
+      "note": "F15 explicit exclude: PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining while StateSnapshot deck_summary remaining_* counts only the draw pile; divergence intentionally excluded.",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "deck[].seal",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+      "note": "v41/v12 strategic_missing: PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "deck[].suit",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+      "note": "v41/v12 strategic_missing: PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "deck_size",
@@ -526,13 +580,15 @@
       "path": "discard_size",
       "status": "known_gap_p2",
       "f_tag": "F7",
-      "note": "discard pile size/composition exposed by PlayerView but not extracted"
+      "note": "v41/v12 strategic_missing: discard pile size/composition exposed by PlayerView but not extracted",
+      "reason_class": "strategic_missing"
     },
     {
       "path": "format",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView document format tag; metadata only, not gameplay state"
+      "note": "PlayerView document format tag; metadata only, not gameplay state",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "game.ante",
@@ -556,7 +612,8 @@
       "path": "game.boss_rerolled",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "game.chips",
@@ -574,7 +631,8 @@
       "path": "game.discount_percent",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "game.dollars",
@@ -598,7 +656,8 @@
       "path": "game.inflation",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "game.interest_amount",
@@ -622,7 +681,8 @@
       "path": "game.last_hand_played",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "game.last_tarot_planet",
@@ -640,7 +700,8 @@
       "path": "game.probabilities_normal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "game.rental_rate",
@@ -670,7 +731,8 @@
       "path": "hand[].ability",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "face-down hand card placeholder null; CardView zeroes visible fields instead"
+      "note": "face-down hand card placeholder null; CardView zeroes visible fields instead",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "hand[].ability.bonus",
@@ -682,19 +744,22 @@
       "path": "hand[].ability.d_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.extra",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.extra_value",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.forced_selection",
@@ -706,43 +771,50 @@
       "path": "hand[].ability.h_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.h_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.h_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.h_x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.hands_played_at_create",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.p_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.perma_bonus",
@@ -754,25 +826,29 @@
       "path": "hand[].ability.t_chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.t_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].ability.x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card cost/sell_cost not stored in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card cost/sell_cost not stored in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].debuff",
@@ -808,7 +884,8 @@
       "path": "hand[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "hand[].key",
@@ -832,61 +909,71 @@
       "path": "hand[].sell_cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card cost/sell_cost not stored in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card cost/sell_cost not stored in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "hand[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "hand[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "hand[].stickers",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "face-down hand card placeholder null; CardView zeroes visible fields instead"
+      "note": "face-down hand card placeholder null; CardView zeroes visible fields instead",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "hand[].stickers.eternal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].stickers.perish_tally",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].stickers.perishable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].stickers.rental",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "hand[].suit",
@@ -922,19 +1009,22 @@
       "path": "hands.*.played_this_round",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "hands.*.visible",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "jokers[].ability",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "face-down joker placeholder null; hidden joker key/name sentinel carries visibility"
+      "note": "face-down joker placeholder null; hidden joker key/name sentinel carries visibility",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "jokers[].ability.bonus",
@@ -1102,7 +1192,8 @@
       "path": "jokers[].cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. joker card metadata (cost/pinned) missing from JokerView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "jokers[].debuff",
@@ -1126,19 +1217,22 @@
       "path": "jokers[].forced",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "jokers[].front",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "jokers[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "jokers[].key",
@@ -1150,13 +1244,15 @@
       "path": "jokers[].rank",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "jokers[].seal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "jokers[].sell_cost",
@@ -1168,25 +1264,29 @@
       "path": "jokers[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "jokers[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "jokers[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "jokers[].stickers",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "face-down joker placeholder null; hidden joker key/name sentinel carries visibility"
+      "note": "face-down joker placeholder null; hidden joker key/name sentinel carries visibility",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "jokers[].stickers.eternal",
@@ -1210,7 +1310,8 @@
       "path": "jokers[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. joker card metadata (cost/pinned) missing from JokerView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "jokers[].stickers.rental",
@@ -1222,181 +1323,211 @@
       "path": "jokers[].suit",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "last_play",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.debuffed",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].card",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].hand_chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].hand_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].kind",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].level",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].shattered",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].swap",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].target",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.events[].x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.hand",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.level",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.played[]",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.scoring[]",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_play.total",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_score",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_score.chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_score.debuffed",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_score.dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_score.hand_type",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_score.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "last_score.total",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "pack",
@@ -1516,7 +1647,8 @@
       "path": "pack.cards[].debuff",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "pack.cards[].edition",
@@ -1528,25 +1660,29 @@
       "path": "pack.cards[].face_down",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "face-down presentation flag; current pack offers are face-up"
+      "note": "face-down presentation flag; current pack offers are face-up",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "pack.cards[].forced",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "Cerulean Bell forcing applies only to hand cards; placeholder false"
+      "note": "Cerulean Bell forcing applies only to hand cards; placeholder false",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "pack.cards[].front",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "pack.cards[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "pack.cards[].key",
@@ -1570,25 +1706,29 @@
       "path": "pack.cards[].sell_cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "pack.cards[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "pack.cards[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "pack.cards[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "pack.cards[].stickers.eternal",
@@ -1612,7 +1752,8 @@
       "path": "pack.cards[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "pack.cards[].stickers.rental",
@@ -1636,7 +1777,8 @@
       "path": "pack.kind",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView pack.kind not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView pack.kind not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "phase",
@@ -1648,217 +1790,253 @@
       "path": "play[].ability.bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.d_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.extra",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.extra_value",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.forced_selection",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.h_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.h_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.h_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.h_x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.hands_played_at_create",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.p_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.perma_bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.t_chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.t_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].ability.x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].debuff",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].edition",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].face_down",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].forced",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].front",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].key",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].rank",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].seal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].sell_cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].stickers.eternal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].stickers.perish_tally",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].stickers.perishable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].stickers.rental",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "play[].suit",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "run.back",
@@ -1870,7 +2048,8 @@
       "path": "run.challenge",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView run field not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView run field not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "run.stake",
@@ -1882,7 +2061,8 @@
       "path": "run.win_ante",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView run field not extracted into StateSnapshot"
+      "note": "Intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView run field not extracted into StateSnapshot",
+      "reason_class": "non_contract_telemetry"
     },
     {
       "path": "run.won",
@@ -1900,97 +2080,113 @@
       "path": "shop.boosters[].ability.bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.d_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.extra",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.extra_value",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.forced_selection",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.h_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.h_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.h_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.h_x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.hands_played_at_create",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.p_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.perma_bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.t_chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.t_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].ability.x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].cost",
@@ -2002,7 +2198,8 @@
       "path": "shop.boosters[].debuff",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.boosters[].edition",
@@ -2014,25 +2211,29 @@
       "path": "shop.boosters[].face_down",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.boosters[].forced",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.boosters[].front",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.boosters[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].key",
@@ -2044,37 +2245,43 @@
       "path": "shop.boosters[].rank",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.boosters[].seal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.boosters[].sell_cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.boosters[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.boosters[].stickers.eternal",
@@ -2098,7 +2305,8 @@
       "path": "shop.boosters[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.boosters[].stickers.rental",
@@ -2110,7 +2318,8 @@
       "path": "shop.boosters[].suit",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.jokers[].ability.bonus",
@@ -2230,7 +2439,8 @@
       "path": "shop.jokers[].debuff",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.jokers[].edition",
@@ -2242,25 +2452,29 @@
       "path": "shop.jokers[].face_down",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.jokers[].forced",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.jokers[].front",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.jokers[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.jokers[].key",
@@ -2272,37 +2486,43 @@
       "path": "shop.jokers[].rank",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.jokers[].seal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.jokers[].sell_cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.jokers[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.jokers[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.jokers[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.jokers[].stickers.eternal",
@@ -2326,7 +2546,8 @@
       "path": "shop.jokers[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.jokers[].stickers.rental",
@@ -2338,103 +2559,120 @@
       "path": "shop.jokers[].suit",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.vouchers[].ability.bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.d_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.extra",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.extra_value",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.forced_selection",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.h_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.h_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.h_size",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.h_x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.hands_played_at_create",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.p_dollars",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.perma_bonus",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.t_chips",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.t_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].ability.x_mult",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].cost",
@@ -2446,7 +2684,8 @@
       "path": "shop.vouchers[].debuff",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.vouchers[].edition",
@@ -2458,25 +2697,29 @@
       "path": "shop.vouchers[].face_down",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.vouchers[].forced",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.vouchers[].front",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.vouchers[].id",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].key",
@@ -2488,37 +2731,43 @@
       "path": "shop.vouchers[].rank",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.vouchers[].seal",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "shop.vouchers[].sell_cost",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.vouchers[].sellable",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].shaking",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].shape",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)",
+      "reason_class": "presentation_metadata"
     },
     {
       "path": "shop.vouchers[].stickers.eternal",
@@ -2542,7 +2791,8 @@
       "path": "shop.vouchers[].stickers.pinned",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "path": "shop.vouchers[].stickers.rental",
@@ -2554,7 +2804,8 @@
       "path": "shop.vouchers[].suit",
       "status": "intentional_omit",
       "f_tag": null,
-      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers",
+      "reason_class": "placeholder_not_applicable"
     },
     {
       "path": "tags[]",
@@ -4255,7 +4506,7 @@
       "field": "round_cash_out",
       "status": "mapped",
       "f_tag": null,
-      "note": "StateSnapshot current_round.cash_out pending Cash Out payout (F6 sealed in v11_zero_drop_p2)"
+      "note": "StateSnapshot current_round.cash_out pending Cash Out payout (F6 sealed in v11_zero_drop_p2); v11 GLOBAL[213] structural dead slot (root cause): collector/eval auto-CashOut advances round_eval immediately to shop before recorded decisions, so pending_cashout is ~0 at decision boundaries; slot preserved for v11 bit-exact prefix compatibility (no layout change)."
     },
     {
       "struct": "StateSnapshot",
@@ -4295,7 +4546,9 @@
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f5_slot_cap_truncation_known_gap"
       ],
-      "priority": "OPTIONAL_LOW"
+      "priority": "OPTIONAL_LOW",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
     },
     {
       "id": "F7",
@@ -4306,7 +4559,9 @@
         "crates/balatro-core/tests/public_field_contract.rs",
         "tests/unit/test_zero_drop_sensitivity.py"
       ],
-      "priority": "OPTIONAL_LOW"
+      "priority": "OPTIONAL_LOW",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
     },
     {
       "id": "F12",
@@ -4316,7 +4571,9 @@
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f12_numeric_clamp_known_gap"
       ],
-      "priority": "OPTIONAL_LOW"
+      "priority": "OPTIONAL_LOW",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
     },
     {
       "id": "F16",
@@ -4326,7 +4583,9 @@
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f16_tag_slot_duplicates_known_gap"
       ],
-      "priority": "OPTIONAL_LOW"
+      "priority": "OPTIONAL_LOW",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
     },
     {
       "id": "F17",
@@ -4336,39 +4595,120 @@
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f17_scaling_joker_counter_mixing_known_gap"
       ],
-      "priority": "OPTIONAL_LOW"
+      "priority": "OPTIONAL_LOW",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
     }
   ],
   "explicit_exclude_registry": [
     {
       "id": "F4",
       "status": "intentional_omit",
-      "rationale": "ConsumableView intentionally omits player-facing edition metadata; edition is not part of the state/decision observation contract."
+      "rationale": "ConsumableView intentionally omits player-facing edition metadata; edition is not part of the state/decision observation contract.",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
     },
     {
       "id": "F9",
       "status": "intentional_omit",
-      "rationale": "Card display/meta fields (cost/sell_cost/front/stickers/pinned and hand-card ability payloads) are intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are exposed through token features."
+      "rationale": "Card display/meta fields (cost/sell_cost/front/stickers/pinned and hand-card ability payloads) are intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are exposed through token features.",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "id": "F11",
       "status": "mapped",
-      "rationale": "Deck/economy rule scalars are mapped in v9_all_deck/v10_zero_drop/v11_zero_drop_p2 GLOBAL[205..210]; v7/v8 remain frozen legacy prefixes by contract and native physics_summary H3 slots are active in the current native build."
+      "rationale": "Deck/economy rule scalars are mapped in v9_all_deck/v10_zero_drop/v11_zero_drop_p2 GLOBAL[205..210]; v7/v8 remain frozen legacy prefixes by contract and native physics_summary H3 slots are active in the current native build.",
+      "reason_class": "mapped"
     },
     {
       "id": "F13",
       "status": "intentional_omit",
-      "rationale": "Legacy dead/padding feature slots are intentionally preserved in frozen v7..v11 prefixes for bit-exact prefix compatibility; dead-slot scan allowlists them."
+      "rationale": "Legacy dead/padding feature slots are intentionally preserved in frozen v7..v11 prefixes for bit-exact prefix compatibility; dead-slot scan allowlists them.",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "id": "F14",
       "status": "intentional_omit",
-      "rationale": "The legacy Steamodded Lua bridge intentionally emits only the REQUIRED snapshot subset; optional serde-default fields are not required for live parity."
+      "rationale": "The legacy Steamodded Lua bridge intentionally emits only the REQUIRED snapshot subset; optional serde-default fields are not required for live parity.",
+      "reason_class": "closed_explicit_exclude"
     },
     {
       "id": "F15",
       "status": "intentional_omit",
-      "rationale": "PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining while StateSnapshot deck_summary remaining_* counts only the draw pile; the divergence is intentionally excluded."
+      "rationale": "PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining while StateSnapshot deck_summary remaining_* counts only the draw pile; the divergence is intentionally excluded.",
+      "reason_class": "closed_explicit_exclude"
     }
-  ]
+  ],
+  "reason_classes": {
+    "strategic_missing": "B-group v41/v12 strategic-missing public state; intentionally deferred, not a layout change.",
+    "presentation_metadata": "PlayerView presentation/tracking metadata or opaque UI fields not part of the state/decision contract.",
+    "placeholder_not_applicable": "Null/placeholder/non-applicable card payload fields that carry no decision-relevant signal for this state.",
+    "closed_explicit_exclude": "Closed EXPLICIT_EXCLUDE metadata contract (F9/F15/F13/F14) intentionally not mirrored 1:1.",
+    "non_contract_telemetry": "PlayerView trace/history fields outside the StateSnapshot decision contract."
+  },
+  "strategic_missing_registry": [
+    {
+      "kind": "tag",
+      "id": "F4",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "tag",
+      "id": "F5",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "tag",
+      "id": "F7",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "tag",
+      "id": "F12",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "tag",
+      "id": "F16",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "tag",
+      "id": "F17",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "leaf",
+      "id": "blind.dollars",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "leaf",
+      "id": "blinds.Small.chips",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "leaf",
+      "id": "blinds.Big.chips",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    },
+    {
+      "kind": "leaf",
+      "id": "blinds.Boss.chips",
+      "reason_class": "strategic_missing",
+      "milestone": "v41/v12"
+    }
+  ],
+  "structural_dead_slot_notes": {
+    "v11_global_213_round_cash_out": "Structural dead slot (no v11 layout change): StateSnapshot.round_cash_out is extracted from current_round.cash_out / gs.sim.pending_cashout (F6 GLOBAL[213]), but the native collector/eval arena auto-CashOut advances round_eval immediately, so pending_cashout is ~0 at recorded decision boundaries; slot retained for v11 bit-exact prefix compatibility."
+  }
 }
