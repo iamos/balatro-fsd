@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import math
 import os
@@ -67,6 +68,11 @@ MAX_HUD_CONTROL_BYTES = 64 * 1024
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
 IDLE_BACKOFF_MIN_S = 0.05
+AUTO_MIN_POLL_INTERVAL_S = 0.15
+HUD_HEARTBEAT_INTERVAL_S = 1.0
+PACK_SKIP_CALL_TIMEOUT_S = 5.0
+ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS = 3
+ACTION_TRANSPORT_RECOVERY_INTERVAL_S = 0.5
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
 TRANSIENT_UI_RETRY_WAIT_MS = 200.0
 
@@ -575,6 +581,35 @@ def read_hud_control(path: Path | None) -> dict[str, Any] | None:
     return None
 
 
+def read_hud_control_cached(
+    path: Path | None, cache: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Read HUD control JSON, skipping reads when (mtime_ns, size) is unchanged."""
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+        sig = (int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        cache["sig"] = None
+        cache["data"] = None
+        cache["seq"] = None
+        return None
+    if cache.get("sig") == sig and "data" in cache:
+        cache["hits"] = int(cache.get("hits", 0)) + 1
+        cached = cache.get("data")
+        return dict(cached) if isinstance(cached, dict) else None
+    data = read_hud_control(path)
+    cache["sig"] = sig
+    cache["data"] = data
+    cache["seq"] = (
+        data.get("seq", data.get("updated_at"))
+        if isinstance(data, dict)
+        else None
+    )
+    return dict(data) if isinstance(data, dict) else None
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -732,16 +767,25 @@ def _is_pid_alive(pid: int) -> bool:
             kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
             handle = kernel32.OpenProcess(0x1000, False, int(pid))
             if not handle:
-                return False
+                last_error = int(kernel32.GetLastError())
+                # 5=ERROR_ACCESS_DENIED: process exists but requires privilege.
+                if last_error == 5:
+                    return True
+                # 87=ERROR_INVALID_PARAMETER / 1168=ERROR_NOT_FOUND: clearly dead.
+                if last_error in (87, 1168):
+                    return False
+                # Be conservative: unknown OpenProcess errors are not proof of death.
+                return True
             try:
                 exit_code = ctypes.c_ulong(0)
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return int(exit_code.value) == 259  # STILL_ACTIVE
-                return False
+                return True
             finally:
                 kernel32.CloseHandle(handle)
         except Exception:
-            return False
+            # Fall through to os.kill fallback when ctypes is unavailable.
+            pass
     try:
         os.kill(int(pid), 0)
         return True
@@ -749,8 +793,12 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err == errno.ESRCH:
+            return False
+        # EPERM / unknown errors: treat as alive unless clearly absent.
+        return True
 
 
 class SingleInstanceLock:
@@ -762,6 +810,7 @@ class SingleInstanceLock:
         self.started_at = time.time()
         self.updated_at = self.started_at
         self._acquired = False
+        self._last_written_payload: bytes | None = None
 
     def _payload(self) -> bytes:
         return json.dumps(
@@ -787,6 +836,7 @@ class SingleInstanceLock:
         finally:
             os.close(fd)
         self._acquired = True
+        self._last_written_payload = payload
         return True
 
     def _read_owner(self) -> tuple[int, str | None]:
@@ -801,6 +851,17 @@ class SingleInstanceLock:
             old_pid = 0
         return old_pid, raw
 
+    def _read_owner_stable(self) -> tuple[int, str | None]:
+        # A concurrent creator can briefly expose an empty/partial file between
+        # O_CREAT|O_EXCL and write; retry briefly before treating it as stale.
+        old_pid, raw = self._read_owner()
+        for _ in range(3):
+            if raw is None or old_pid > 0:
+                return old_pid, raw
+            time.sleep(0.01)
+            old_pid, raw = self._read_owner()
+        return old_pid, raw
+
     def acquire(self) -> bool:
         try:
             if self.path.parent and not self.path.parent.exists():
@@ -811,7 +872,7 @@ class SingleInstanceLock:
             except FileExistsError:
                 pass
             for _ in range(3):
-                old_pid, raw_before = self._read_owner()
+                old_pid, raw_before = self._read_owner_stable()
                 if raw_before is None:
                     # Owner released between attempts; retry exclusive create.
                     try:
@@ -834,11 +895,18 @@ class SingleInstanceLock:
                 except OSError:
                     return False
                 try:
-                    current_pid, raw_after = self._read_owner()
+                    current_pid, raw_after = self._read_owner_stable()
                     if raw_after is not None and raw_after != raw_before:
                         continue
                     if current_pid and _is_pid_alive(current_pid):
                         return False
+                    print(
+                        f"[balatrobot] reclaiming stale lock {self.path} "
+                        f"(recorded pid={current_pid if current_pid > 0 else 'missing/invalid'} "
+                        "is not alive)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     try:
                         self.path.unlink()
                     except FileNotFoundError:
@@ -857,18 +925,34 @@ class SingleInstanceLock:
         except OSError:
             return False
 
-    def refresh(self) -> bool:
+    def refresh(
+        self, *, min_interval_s: float = 0.0, now: float | None = None
+    ) -> bool:
         """Refresh lock heartbeat while held; never overwrites another owner's lock."""
         if not self._acquired:
             return False
         try:
-            owner, _raw = self._read_owner()
+            owner, raw = self._read_owner()
             if owner != self.pid:
                 return False
+            current = time.monotonic() if now is None else float(now)
+            last_refresh = getattr(self, "_last_refresh_mono", None)
+            if (
+                min_interval_s > 0.0
+                and last_refresh is not None
+                and (current - last_refresh) < min_interval_s
+            ):
+                return True
             self.updated_at = time.time()
+            payload = self._payload()
+            if payload == self._last_written_payload and payload.decode("utf-8") == raw:
+                self._last_refresh_mono = current
+                return True
             tmp_path = self.path.with_name(f".{self.path.name}.tmp.{self.pid}")
-            tmp_path.write_text(self._payload().decode("utf-8"), encoding="utf-8")
+            tmp_path.write_text(payload.decode("utf-8"), encoding="utf-8")
             os.replace(tmp_path, self.path)
+            self._last_written_payload = payload
+            self._last_refresh_mono = current
             return True
         except OSError:
             return False
@@ -960,6 +1044,7 @@ def _restart_run(
     menu_poll_s: float = 0.2,
     menu_stable_polls: int = 2,
     menu_cooldown_s: float = 0.5,
+    min_poll_interval_s: float = 0.0,
     transition_state: TransitionState | None = None,
     abort_check: Callable[[], str | None] | None = None,
 ) -> bool:
@@ -1026,8 +1111,9 @@ def _restart_run(
             if now >= deadline:
                 break
             remaining = max(0.0, deadline - now)
-            if menu_poll_s > 0:
-                time.sleep(min(menu_poll_s, remaining))
+            poll_s = max(float(menu_poll_s), float(min_poll_interval_s))
+            if poll_s > 0:
+                time.sleep(min(poll_s, remaining))
             else:
                 time.sleep(min(0.01, remaining))
 
@@ -1553,6 +1639,28 @@ def _format_commands(commands: list[RPCCommand]) -> str:
     )
 
 
+def _pack_skip_call_timeout_s(
+    client: Any,
+    method: str,
+    params: Any,
+    *,
+    default_timeout_s: float | None = None,
+) -> float | None:
+    """Use a shorter dedicated timeout only for pack(skip=true) on long timeouts."""
+    if method != "pack" or not isinstance(params, Mapping):
+        return None
+    if params.get("skip") is not True:
+        return None
+    existing = getattr(client, "timeout", default_timeout_s)
+    if existing is None:
+        existing = default_timeout_s
+    if isinstance(existing, bool) or not isinstance(existing, (int, float)):
+        return None
+    if not math.isfinite(float(existing)) or float(existing) <= PACK_SKIP_CALL_TIMEOUT_S:
+        return None
+    return PACK_SKIP_CALL_TIMEOUT_S
+
+
 def _dump_gamestate(client: BalatroBotRPCClient, out_path: str) -> int:
     try:
         gamestate = client.gamestate()
@@ -1825,6 +1933,8 @@ def _run_agent_locked(
     last_ante = 1
     last_round = 0
     run_active = False
+    run_win_logged = False
+    consecutive_action_recovery_failures = 0
     startup_transition_attempted = False
     repeat_last_run = bool(getattr(args, "repeat_last_run", False))
     cli_deck = normalize_deck_for_start(args.deck)
@@ -1856,8 +1966,15 @@ def _run_agent_locked(
     }
     last_reorder_state_fp: str | None = None
     reordered_this_state = False
+    control_cache: dict[str, Any] = {"sig": None, "data": None, "seq": None}
+    last_hud_compare_key: str | None = None
+    last_hud_write_at = 0.0
+    last_lock_refresh_at = 0.0
+    last_heartbeat_tick_at = 0.0
+    last_gamestate_poll_at = 0.0
 
     def _emit_hud(status: str) -> None:
+        nonlocal last_hud_compare_key, last_hud_write_at
         hud_payload = {
                 "status": status,
                 "step": hud_step,
@@ -1912,11 +2029,27 @@ def _run_agent_locked(
         if live_pimc_enabled:
             hud_payload["pimc_ms"] = round(float(last_pimc_ms), 2)
             hud_payload["pimc_status"] = str(last_pimc_status)
+        compare_payload = dict(hud_payload)
+        compare_payload.pop("updated_at", None)
+        compare_payload.pop("restart_backoff_s", None)
+        compare_key = json.dumps(
+            compare_payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        now_mono = time.monotonic()
+        if (
+            compare_key == last_hud_compare_key
+            and last_hud_write_at > 0.0
+            and (now_mono - last_hud_write_at) < HUD_HEARTBEAT_INTERVAL_S
+        ):
+            return
+        hud_payload["updated_at"] = time.time()
         write_hud_state(hud_state_path, hud_payload)
+        last_hud_compare_key = compare_key
+        last_hud_write_at = now_mono
 
     def _sync_hud_control() -> None:
         nonlocal paused, auto_restart, last_control_token
-        ctrl = read_hud_control(hud_control_path)
+        ctrl = read_hud_control_cached(hud_control_path, control_cache)
         if not ctrl:
             return
         token = ctrl.get("seq", ctrl.get("updated_at"))
@@ -1934,14 +2067,70 @@ def _run_agent_locked(
             return "AUTO:OFF"
         return "IDLE"
 
+    def _refresh_lock(now: float | None = None) -> None:
+        nonlocal last_lock_refresh_at
+        if lock is None:
+            return
+        now_mono = time.monotonic() if now is None else float(now)
+        if last_lock_refresh_at > 0.0 and (
+            now_mono - last_lock_refresh_at
+        ) < HUD_HEARTBEAT_INTERVAL_S:
+            return
+        last_lock_refresh_at = now_mono
+        lock.refresh(min_interval_s=HUD_HEARTBEAT_INTERVAL_S, now=now_mono)
+
+    def _heartbeat_tick(now: float | None = None, *, force: bool = False) -> None:
+        nonlocal last_heartbeat_tick_at
+        now_mono = time.monotonic() if now is None else float(now)
+        if not force and last_heartbeat_tick_at > 0.0 and (
+            now_mono - last_heartbeat_tick_at
+        ) < HUD_HEARTBEAT_INTERVAL_S:
+            return
+        last_heartbeat_tick_at = now_mono
+        _sync_hud_control()
+        _refresh_lock(now_mono)
+        _emit_hud(_wait_status())
+
+    def _auto_poll_interval(configured_s: float = 0.0) -> float:
+        value = max(0.0, float(configured_s))
+        if args.mode == "auto":
+            return max(AUTO_MIN_POLL_INTERVAL_S, value)
+        return value
+
+    def _auto_wait_s(min_s: float = IDLE_BACKOFF_MIN_S) -> float:
+        delay_s = args.delay_ms / 1000.0 if args.mode == "auto" else 0.0
+        wait = max(min_s, delay_s)
+        if args.mode == "auto":
+            wait = max(wait, AUTO_MIN_POLL_INTERVAL_S)
+        return wait
+
+    def _retry_delay_s() -> float:
+        if args.delay_ms > 0:
+            return _auto_poll_interval(min(1.0, max(0.05, args.delay_ms / 1000.0)))
+        if args.mode == "auto":
+            return AUTO_MIN_POLL_INTERVAL_S
+        return 0.0
+
+    def _pace_auto_state_poll() -> None:
+        nonlocal last_gamestate_poll_at
+        if args.mode != "auto":
+            return
+        now_mono = time.monotonic()
+        if last_gamestate_poll_at > 0.0:
+            remaining = AUTO_MIN_POLL_INTERVAL_S - (
+                now_mono - last_gamestate_poll_at
+            )
+            if remaining > 0.0:
+                time.sleep(remaining)
+        last_gamestate_poll_at = time.monotonic()
+
     def _sleep_with_heartbeat(seconds: float) -> None:
         deadline = time.monotonic() + max(0.0, float(seconds))
         while True:
+            now_mono = time.monotonic()
+            _heartbeat_tick(now_mono)
             _sync_hud_control()
-            if lock is not None:
-                lock.refresh()
-            _emit_hud(_wait_status())
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now_mono
             if remaining <= 0.0 or paused:
                 return
             time.sleep(min(0.2, remaining))
@@ -1949,10 +2138,9 @@ def _run_agent_locked(
     def _restart_abort_reason() -> str | None:
         nonlocal restart_heartbeat_at
         _sync_hud_control()
-        if lock is not None:
-            lock.refresh()
         now = time.monotonic()
-        if now - restart_heartbeat_at >= 0.5:
+        _heartbeat_tick(now)
+        if now - restart_heartbeat_at >= HUD_HEARTBEAT_INTERVAL_S:
             restart_heartbeat_at = now
             _emit_hud(_wait_status())
         if paused:
@@ -2104,6 +2292,9 @@ def _run_agent_locked(
                 menu_poll_s=float(args.menu_poll_s),
                 menu_stable_polls=int(getattr(args, "menu_stable_polls", 2)),
                 menu_cooldown_s=float(getattr(args, "menu_cooldown_s", 0.5)),
+                min_poll_interval_s=(
+                    AUTO_MIN_POLL_INTERVAL_S if args.mode == "auto" else 0.0
+                ),
                 transition_state=transition_state,
                 abort_check=_restart_abort_reason,
             )
@@ -2386,13 +2577,13 @@ def _run_agent_locked(
         while args.max_steps == 0 or step < args.max_steps:
             _sync_hud_control()
             while paused:
-                if lock is not None:
-                    lock.refresh()
+                now_loop = time.monotonic()
+                _heartbeat_tick(now_loop)
                 _emit_hud("PAUSED")
                 time.sleep(0.2)
                 _sync_hud_control()
-            if lock is not None:
-                lock.refresh()
+            now_loop = time.monotonic()
+            _refresh_lock(now_loop)
 
             step += 1
             state_sample = None
@@ -2400,6 +2591,7 @@ def _run_agent_locked(
             pre_snapshot: dict[str, Any] | None = None
             pre_mask: dict[str, Any] | None = None
             try:
+                _pace_auto_state_poll()
                 state_sample = live_state_source.fetch()
                 gamestate = state_sample.gamestate
                 pre_snapshot = state_sample.snapshot
@@ -2438,7 +2630,7 @@ def _run_agent_locked(
                         )
                         exit_code = 0
                         break
-                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    retry_s = _retry_delay_s()
                     if retry_s > 0:
                         time.sleep(retry_s)
                     continue
@@ -2450,12 +2642,7 @@ def _run_agent_locked(
                 _sync_hud_control()
                 in_cooldown = transition_state.in_post_start_cooldown()
                 now = time.monotonic()
-                wait_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0)
-                    if (args.mode == "auto" and args.delay_ms > 0)
-                    else 0.0,
-                )
+                wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 if in_cooldown:
                     rem_cd = transition_state.post_start_cooldown_remaining_s()
                     wait_s = max(
@@ -2489,6 +2676,8 @@ def _run_agent_locked(
                         )
                         if restart_status == "restarted":
                             _emit_hud("RUNNING")
+                            if args.mode == "auto":
+                                time.sleep(AUTO_MIN_POLL_INTERVAL_S)
                             continue
                         if restart_status == "cancelled_manual":
                             handled_terminal_fp = None
@@ -2668,10 +2857,7 @@ def _run_agent_locked(
                 )
                 if args.dry_run:
                     break
-                wait_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
-                )
+                wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 time.sleep(min(wait_s, 1.0))
                 continue
             except Exception as exc:
@@ -2711,10 +2897,19 @@ def _run_agent_locked(
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    time.sleep(min(pack_poll_s, remaining))
+                    if args.mode == "auto":
+                        time.sleep(
+                            min(
+                                max(pack_poll_s, AUTO_MIN_POLL_INTERVAL_S),
+                                remaining,
+                            )
+                        )
+                    else:
+                        time.sleep(min(pack_poll_s, remaining))
                     pack_pre_snapshot: dict[str, Any] | None = None
                     pack_pre_mask: dict[str, Any] | None = None
                     try:
+                        _pace_auto_state_poll()
                         pack_sample = live_state_source.fetch()
                         state_sample = pack_sample
                         gamestate = pack_sample.gamestate
@@ -2782,8 +2977,13 @@ def _run_agent_locked(
                     )
                     if args.dry_run:
                         break
-                    if args.mode == "auto" and args.delay_ms > 0:
-                        time.sleep(args.delay_ms / 1000.0)
+                    if args.mode == "auto":
+                        base_s = (
+                            args.delay_ms / 1000.0
+                            if args.delay_ms > 0
+                            else pack_poll_s
+                        )
+                        time.sleep(min(_auto_poll_interval(base_s), 1.0))
                     elif pack_poll_s > 0:
                         time.sleep(min(pack_poll_s, 1.0))
                     continue
@@ -2833,8 +3033,14 @@ def _run_agent_locked(
                 )
                 if args.dry_run:
                     break
-                if args.mode == "auto" and args.delay_ms > 0:
-                    time.sleep(args.delay_ms / 1000.0)
+                if args.mode == "auto":
+                    rem_cd = transition_state.post_start_cooldown_remaining_s()
+                    base_s = (
+                        args.delay_ms / 1000.0
+                        if args.delay_ms > 0
+                        else min(0.2, max(0.05, rem_cd))
+                    )
+                    time.sleep(_auto_poll_interval(base_s))
                 else:
                     time.sleep(
                         min(
@@ -2861,8 +3067,8 @@ def _run_agent_locked(
                 )
                 if args.dry_run:
                     break
-                if args.mode == "auto" and args.delay_ms > 0:
-                    time.sleep(args.delay_ms / 1000.0)
+                if args.mode == "auto":
+                    time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
                 continue
 
             if terminal_outcome is not None:
@@ -2874,59 +3080,70 @@ def _run_agent_locked(
                     handled_terminal_fp = terminal_fp
                     terminal_wait_logged_fp = None
                     restart_pending = True
-                    if terminal_outcome == "win":
-                        wins += 1
-                    else:
-                        losses += 1
+                    suppress_duplicate_win = (
+                        terminal_outcome == "win" and run_win_logged
+                    )
                     run_outcome = terminal_outcome
                     last_action = f"RUN_{run_outcome.upper()}"
-                    print(
-                        f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
-                        f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
-                        flush=True,
-                    )
-                    _append_jsonl(
-                        args.log_jsonl,
-                        {
-                            "timestamp": _utc_now(),
-                            "step": step,
-                            "state": summary,
-                            "action": None,
-                            "inference_ms": 0.0,
-                            "probe_ms": 0.0,
-                            "subset_ms": 0.0,
-                            "model_ms": 0.0,
-                            "rpc_ms": round(gamestate_rpc_ms, 3),
-                            "dry_run": bool(args.dry_run),
-                            "terminal": True,
-                            "outcome": run_outcome,
-                            "wins": wins,
-                            "losses": losses,
-                            "last_deck": last_deck,
-                            "last_stake": last_stake,
-                            "repeat_last_run": repeat_last_run,
-                            "auto_restart": auto_restart,
-                            "paused": paused,
-                            "auto_restart_off": not auto_restart,
-                        },
-                    )
-                    if live_log is not None:
-                        live_log.write_outcome(
-                            run_outcome,
-                            wins=wins,
-                            losses=losses,
-                            preceding_state=last_live_state,
-                            **_live_log_step_fields(
-                                step=step,
-                                snapshot=snapshot,
-                                summary=summary,
-                                p_win=last_p_win,
-                                action=last_action,
-                                est_score=last_est_score,
-                                pimc_ms=last_pimc_ms,
-                                pimc_status=last_pimc_status,
-                            ),
+                    if suppress_duplicate_win:
+                        print(
+                            "[balatrobot] duplicate win terminal suppressed; "
+                            "WIN already logged at Ante 8 -> Endless transition.",
+                            flush=True,
                         )
+                    else:
+                        if terminal_outcome == "win":
+                            wins += 1
+                            run_win_logged = True
+                        else:
+                            losses += 1
+                        print(
+                            f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
+                            f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
+                            flush=True,
+                        )
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "state": summary,
+                                "action": None,
+                                "inference_ms": 0.0,
+                                "probe_ms": 0.0,
+                                "subset_ms": 0.0,
+                                "model_ms": 0.0,
+                                "rpc_ms": round(gamestate_rpc_ms, 3),
+                                "dry_run": bool(args.dry_run),
+                                "terminal": True,
+                                "outcome": run_outcome,
+                                "wins": wins,
+                                "losses": losses,
+                                "last_deck": last_deck,
+                                "last_stake": last_stake,
+                                "repeat_last_run": repeat_last_run,
+                                "auto_restart": auto_restart,
+                                "paused": paused,
+                                "auto_restart_off": not auto_restart,
+                            },
+                        )
+                        if live_log is not None:
+                            live_log.write_outcome(
+                                run_outcome,
+                                wins=wins,
+                                losses=losses,
+                                preceding_state=last_live_state,
+                                **_live_log_step_fields(
+                                    step=step,
+                                    snapshot=snapshot,
+                                    summary=summary,
+                                    p_win=last_p_win,
+                                    action=last_action,
+                                    est_score=last_est_score,
+                                    pimc_ms=last_pimc_ms,
+                                    pimc_status=last_pimc_status,
+                                ),
+                            )
                 run_active = False
                 _sync_hud_control()
                 if args.dry_run:
@@ -2954,12 +3171,7 @@ def _run_agent_locked(
                             },
                         )
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 target_deck = (
@@ -2992,12 +3204,7 @@ def _run_agent_locked(
                             },
                         )
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 if not restart_pending:
@@ -3019,12 +3226,7 @@ def _run_agent_locked(
                             },
                         )
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 restart_status = _attempt_restart_transition(
@@ -3038,46 +3240,96 @@ def _run_agent_locked(
                     startup_transition_attempted = True
                     last_state_fp = None
                     rejected_actions.clear()
+                    if args.mode == "auto":
+                        time.sleep(AUTO_MIN_POLL_INTERVAL_S)
                     continue
                 if restart_status == "cancelled_manual":
                     handled_terminal_fp = None
                     terminal_wait_logged_fp = None
                     last_state_fp = None
                     _emit_hud(_wait_status())
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 if restart_status == "cancelled_control":
                     _emit_hud(_wait_status())
                     if paused:
                         continue
-                    wait_s = max(
-                        IDLE_BACKOFF_MIN_S,
-                        (args.delay_ms / 1000.0)
-                        if (args.mode == "auto" and args.delay_ms > 0)
-                        else 0.0,
-                    )
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
                 _emit_hud(_wait_status())
                 backoff_rem = max(
                     0.0, restart_backoff_until - time.monotonic()
                 )
-                wait_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0)
-                    if (args.mode == "auto" and args.delay_ms > 0)
-                    else 0.0,
-                )
+                wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 if restart_status in ("failed", "backoff") and backoff_rem > 0.0:
                     wait_s = max(wait_s, backoff_rem)
                 _sleep_with_heartbeat(wait_s)
                 continue
+
+            if not run_active:
+                run_win_logged = False
+            # Ante 8 Boss cleared -> Endless (Ante 9+) instead of GAME_WON:
+            # record exactly one WIN outcome for this run, preserving normal
+            # GAME_WON handling when Endless is not entered.
+            if (
+                not run_win_logged
+                and terminal_outcome is None
+                and snapshot.get("phase") != "game_over"
+                and last_ante >= 9
+            ):
+                run_win_logged = True
+                wins += 1
+                last_action = "RUN_WIN"
+                print(
+                    "[balatrobot] win detected (Ante 8 cleared -> Endless "
+                    f"ante={last_ante} phase={last_phase} step={step} "
+                    f"W={wins}/L={losses}).",
+                    flush=True,
+                )
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "state": summary,
+                        "action": None,
+                        "inference_ms": round(float(last_inference_ms), 3),
+                        "probe_ms": round(float(last_probe_ms), 3),
+                        "subset_ms": round(float(last_subset_ms), 3),
+                        "model_ms": round(float(last_model_ms), 3),
+                        "rpc_ms": round(gamestate_rpc_ms, 3),
+                        "dry_run": bool(args.dry_run),
+                        "terminal": False,
+                        "endless_win": True,
+                        "outcome": "win",
+                        "wins": wins,
+                        "losses": losses,
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                        "repeat_last_run": repeat_last_run,
+                        "auto_restart": auto_restart,
+                        "paused": paused,
+                    },
+                )
+                if live_log is not None:
+                    live_log.write_outcome(
+                        "win",
+                        wins=wins,
+                        losses=losses,
+                        preceding_state=last_live_state,
+                        **_live_log_step_fields(
+                            step=step,
+                            snapshot=snapshot,
+                            summary=summary,
+                            p_win=last_p_win,
+                            action=last_action,
+                            est_score=last_est_score,
+                            pimc_ms=last_pimc_ms,
+                            pimc_status=last_pimc_status,
+                        ),
+                    )
 
             run_active = True
             state_fp = _gamestate_fingerprint(snapshot)
@@ -3494,6 +3746,7 @@ def _run_agent_locked(
                 t_act0 = time.perf_counter()
                 refusal_error: str | None = None
                 transport_error: str | None = None
+                transport_recoverable = False
                 ui_retry_retries_used = 0
                 ui_retry_events: list[dict[str, Any]] = []
                 ui_retry_error_class: str | None = None
@@ -3514,7 +3767,18 @@ def _run_agent_locked(
                     while True:
                         call_attempt = ui_retry_retries_used + 1
                         try:
-                            client.call(cmd.method, cmd.params)
+                            pack_skip_timeout = _pack_skip_call_timeout_s(
+                                client,
+                                cmd.method,
+                                cmd.params,
+                                default_timeout_s=float(args.timeout_s),
+                            )
+                            if pack_skip_timeout is not None:
+                                client.call(
+                                    cmd.method, cmd.params, timeout=pack_skip_timeout
+                                )
+                            else:
+                                client.call(cmd.method, cmd.params)
                         except BalatroBotRPCError as exc:
                             ui_class = classify_transient_ui_error(exc)
                             if ui_class is not None:
@@ -3595,6 +3859,9 @@ def _run_agent_locked(
                                     flush=True,
                                 )
                                 break
+                            transport_recoverable = isinstance(
+                                exc, BalatroBotTransportError
+                            )
                             transport_error = (
                                 f"{type(exc).__name__}: {exc} "
                                 f"(error_class={transport_class})"
@@ -3840,12 +4107,124 @@ def _run_agent_locked(
                 last_rpc_ms = total_rpc_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 _emit_hud("PAUSED" if paused else "RUNNING")
+                consecutive_action_recovery_failures = 0
                 action_succeeded = True
                 break
 
             if args.dry_run and action_succeeded:
                 break
             if transport_failed:
+                if transport_recoverable:
+                    old_phase = str(snapshot.get("phase") or "")
+                    old_state_fp = state_fp
+                    recovered = False
+                    recovery_detail = ""
+                    for recovery_attempt in range(
+                        1, ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS + 1
+                    ):
+                        time.sleep(ACTION_TRANSPORT_RECOVERY_INTERVAL_S)
+                        _sync_hud_control()
+                        _heartbeat_tick()
+                        try:
+                            recovery_gs = client.gamestate()
+                        except (
+                            BalatroBotRPCError,
+                            BalatroBotTransportError,
+                            BalatroBotProtocolError,
+                        ) as recovery_exc:
+                            recovery_detail = (
+                                f"gamestate failed: {type(recovery_exc).__name__}: "
+                                f"{recovery_exc}"
+                            )
+                            print(
+                                f"[balatrobot] action transport recovery "
+                                f"{recovery_attempt}/"
+                                f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} "
+                                f"failed: {recovery_detail}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
+                        try:
+                            recovery_snapshot, _recovery_mask = (
+                                state_translator.translate(recovery_gs)
+                            )
+                        except Exception as recovery_exc:  # noqa: BLE001
+                            recovery_detail = (
+                                "state translation failed: "
+                                f"{type(recovery_exc).__name__}: {recovery_exc}"
+                            )
+                            print(
+                                f"[balatrobot] action transport recovery "
+                                f"{recovery_attempt}/"
+                                f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} "
+                                f"failed: {recovery_detail}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
+                        recovery_phase = str(
+                            recovery_snapshot.get("phase") or ""
+                        )
+                        recovery_fp = _gamestate_fingerprint(recovery_snapshot)
+                        phase_changed = recovery_phase != old_phase
+                        state_advanced = recovery_fp != old_state_fp
+                        pack_left = (
+                            old_phase == "pack_opening"
+                            and recovery_phase != "pack_opening"
+                        )
+                        if state_advanced or phase_changed or pack_left:
+                            recovered = True
+                            print(
+                                f"[balatrobot] action transport timeout "
+                                f"auto-recovered on attempt {recovery_attempt}/"
+                                f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS}: "
+                                f"{transport_error} -> phase={recovery_phase} "
+                                f"raw_state={raw_gamestate_state(recovery_gs) or 'UNKNOWN'}; "
+                                "continuing",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            break
+                        recovery_detail = (
+                            f"state unchanged (phase={recovery_phase})"
+                        )
+                        print(
+                            f"[balatrobot] action transport recovery "
+                            f"{recovery_attempt}/"
+                            f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} "
+                            f"inconclusive: {recovery_detail}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    if recovered:
+                        consecutive_action_recovery_failures = 0
+                        consecutive_disconnects = 0
+                        last_state_fp = None
+                        rejected_actions.clear()
+                        _emit_hud("PAUSED" if paused else "RUNNING")
+                        continue
+                    consecutive_action_recovery_failures += 1
+                    print(
+                        "[balatrobot] action transport recovery failed after "
+                        f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} attempt(s) "
+                        f"(consecutive_recovery_failures="
+                        f"{consecutive_action_recovery_failures}): {recovery_detail}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if (
+                        consecutive_action_recovery_failures
+                        > ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS
+                    ):
+                        print(
+                            "[balatrobot] consecutive action transport recovery "
+                            "failures exceeded limit; exiting safely.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        exit_code = 1
+                        break
                 if exit_on_disconnect:
                     consecutive_disconnects += 1
                     _emit_hud("DISCONNECTED")
@@ -3857,7 +4236,7 @@ def _run_agent_locked(
                         )
                         exit_code = 0
                         break
-                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    retry_s = _retry_delay_s()
                     if retry_s > 0:
                         time.sleep(retry_s)
                     continue
@@ -3866,14 +4245,13 @@ def _run_agent_locked(
             if not action_succeeded:
                 # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
                 rejected_actions.clear()
-                pacing_s = max(
-                    IDLE_BACKOFF_MIN_S,
-                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
-                )
+                pacing_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 time.sleep(min(pacing_s, 1.0))
                 continue
-            if args.mode == "auto" and args.delay_ms > 0:
-                time.sleep(args.delay_ms / 1000.0)
+            if args.mode == "auto":
+                will_poll_again = args.max_steps == 0 or step < args.max_steps
+                if will_poll_again or args.delay_ms > 0:
+                    time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
     except KeyboardInterrupt:
         print("\n[balatrobot] interrupted; exiting safely.")
         exit_code = 130

@@ -88,6 +88,8 @@ HUD._auto_sync_handled = false
 HUD._launching_until_t = 0
 HUD._last_seen_step = -1
 HUD._mod_dir = nil
+HUD._state_file_sig = nil
+HUD._state_parsed_cache = nil
 
 local function resolve_mod_dir()
     if HUD._mod_dir then
@@ -254,20 +256,20 @@ local function parse_candidates_array(text)
     return out
 end
 
+local function is_ws_byte(b)
+    return b == 32 or b == 9 or b == 13 or b == 10
+end
+
 local function is_complete_json_object(text)
     if type(text) ~= "string" or #text == 0 then
         return false
     end
     local n = #text
     local i = 1
-    while i <= n do
-        local ch = text:sub(i, i)
-        if ch ~= " " and ch ~= "\t" and ch ~= "\r" and ch ~= "\n" then
-            break
-        end
+    while i <= n and is_ws_byte(string.byte(text, i)) do
         i = i + 1
     end
-    if i > n or text:sub(i, i) ~= "{" then
+    if i > n or string.byte(text, i) ~= 123 then
         return false
     end
     local stack = {}
@@ -275,54 +277,54 @@ local function is_complete_json_object(text)
     local escaped = false
     local ended = false
     while i <= n do
-        local ch = text:sub(i, i)
+        local b = string.byte(text, i)
         if in_str then
             if escaped then
                 escaped = false
-            elseif ch == "\\" then
+            elseif b == 92 then
                 escaped = true
-            elseif ch == '"' then
+            elseif b == 34 then
                 in_str = false
-            elseif ch == "\n" or ch == "\r" then
+            elseif b == 10 or b == 13 then
                 return false
             end
         else
             if ended then
-                if ch ~= " " and ch ~= "\t" and ch ~= "\r" and ch ~= "\n" then
+                if not is_ws_byte(b) then
                     return false
                 end
-            elseif ch == '"' then
+            elseif b == 34 then
                 in_str = true
-            elseif ch == "," then
+            elseif b == 44 then
                 local j = i + 1
-                while j <= n and text:sub(j, j):match("%s") do
+                while j <= n and is_ws_byte(string.byte(text, j)) do
                     j = j + 1
                 end
                 if j <= n then
-                    local nxt = text:sub(j, j)
-                    if nxt == "}" or nxt == "]" then
+                    local nxt = string.byte(text, j)
+                    if nxt == 125 or nxt == 93 then
                         return false
                     end
                 end
-            elseif ch == ":" then
+            elseif b == 58 then
                 local j = i + 1
-                while j <= n and text:sub(j, j):match("%s") do
+                while j <= n and is_ws_byte(string.byte(text, j)) do
                     j = j + 1
                 end
                 if j > n then
                     return false
                 end
-                local nxt = text:sub(j, j)
-                if nxt == "}" or nxt == "]" or nxt == "," then
+                local nxt = string.byte(text, j)
+                if nxt == 125 or nxt == 93 or nxt == 44 then
                     return false
                 end
-            elseif ch == "{" then
-                stack[#stack + 1] = "}"
-            elseif ch == "[" then
-                stack[#stack + 1] = "]"
-            elseif ch == "}" or ch == "]" then
+            elseif b == 123 then
+                stack[#stack + 1] = 125
+            elseif b == 91 then
+                stack[#stack + 1] = 93
+            elseif b == 125 or b == 93 then
                 local want = stack[#stack]
-                if want == nil or want ~= ch then
+                if want == nil or want ~= b then
                     return false
                 end
                 stack[#stack] = nil
@@ -344,15 +346,20 @@ local function parse_json_flat(text)
     if type(text) ~= "string" or #text == 0 then
         return nil
     end
-    if not is_complete_json_object(text) then
-        return nil
-    end
     local ok_mod, mod = pcall(function() return json end)
     if ok_mod and mod and type(mod.decode) == "function" then
+        local trimmed = text:match("^%s*(.)")
+        if trimmed ~= "{" then
+            return nil
+        end
         local ok_dec, decoded = pcall(mod.decode, text)
-        if ok_dec and type(decoded) == "table" then
+        if ok_dec and type(decoded) == "table" and next(decoded) ~= nil then
             return decoded
         end
+        return nil
+    end
+    if not is_complete_json_object(text) then
+        return nil
     end
     local out = {}
     local i = 1
@@ -397,6 +404,49 @@ local function parse_json_flat(text)
     out.recent_actions = parse_string_array(text, "recent_actions")
     out.top_candidates = parse_candidates_array(text)
     return out
+end
+
+local function file_signature(path, name)
+    local mtime = nil
+    local size = nil
+    pcall(function()
+        local lf = love and love.filesystem
+        if lf and type(lf.getInfo) == "function" then
+            local candidates = { path }
+            if type(name) == "string" and name ~= "" then
+                candidates[#candidates + 1] = "Mods/BalatroFSD_HUD/" .. name
+                candidates[#candidates + 1] = "BalatroFSD_HUD/" .. name
+            end
+            for i = 1, #candidates do
+                local info = lf.getInfo(candidates[i])
+                if type(info) == "table" then
+                    local mt = info.modtime or info.mtime
+                    local sz = info.size
+                    if mt ~= nil or sz ~= nil then
+                        mtime = mt
+                        size = sz
+                        break
+                    end
+                end
+            end
+        end
+    end)
+    if mtime == nil and size == nil then
+        pcall(function()
+            local ok_lfs, lfs = pcall(require, "lfs")
+            if ok_lfs and type(lfs) == "table" and type(lfs.attributes) == "function" then
+                local attr = lfs.attributes(path)
+                if type(attr) == "table" then
+                    mtime = attr.modification or attr.mtime
+                    size = attr.size
+                end
+            end
+        end)
+    end
+    if mtime == nil and size == nil then
+        return nil
+    end
+    return tostring(mtime or "") .. ":" .. tostring(size or "")
 end
 
 local function read_json_file(name)
@@ -649,6 +699,26 @@ local function resolve_repo_root(cfg)
     return nil
 end
 
+local function configured_state_source(cfg)
+    local raw = "exporter"
+    if type(cfg) == "table" and type(cfg.state_source) == "string" then
+        raw = cfg.state_source
+    end
+    raw = raw:lower()
+    if raw ~= "balatrobot" and raw ~= "exporter" then
+        raw = "exporter"
+    end
+    return raw
+end
+
+local function configured_exporter_port(cfg)
+    local port = 47830
+    if type(cfg) == "table" then
+        port = math.floor(finite_number(cfg.exporter_port, 47830, 1, 65535))
+    end
+    return port
+end
+
 local function maybe_launch_auto_sync()
     if HUD._auto_sync_launched then
         return
@@ -696,6 +766,8 @@ local function maybe_launch_auto_sync()
             append_launch_log("auto_sync skip: unsafe command characters in HudDir path")
             return
         end
+        local state_source = configured_state_source(cfg)
+        local exporter_port = configured_exporter_port(cfg)
         local cmd = string.format(
             'start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s -RepoRoot %s',
             win_quote(script_path),
@@ -703,6 +775,10 @@ local function maybe_launch_auto_sync()
         )
         if #mod_win > 0 then
             cmd = cmd .. " -HudDir " .. win_quote(mod_win)
+        end
+        cmd = cmd .. " -StateSource " .. win_quote(state_source)
+        if state_source == "exporter" then
+            cmd = cmd .. " -ExporterPort " .. tostring(exporter_port)
         end
         append_launch_log("auto_sync launch: " .. cmd)
         if os.execute then
@@ -803,7 +879,12 @@ local function launch_agent(manual)
             end
         end
 
-        local extra = ""
+        local state_source = configured_state_source(cfg)
+        local exporter_port = configured_exporter_port(cfg)
+        local extra = " --state-source " .. state_source
+        if state_source == "exporter" then
+            extra = extra .. " --exporter-port " .. tostring(exporter_port)
+        end
         if cfg.auto_restart ~= false then
             extra = extra .. " --auto-restart --repeat-last-run"
         end
@@ -846,6 +927,67 @@ end
 HUD.launch_agent = launch_agent
 HUD._read_json_file = read_json_file
 
+local function safe_rename(src, dst)
+    local ok, result, err = pcall(os.rename, src, dst)
+    if ok and result then
+        return true, nil
+    end
+    if ok then
+        return false, err or "rename failed"
+    end
+    return false, result or "rename failed"
+end
+
+-- Windows-safe atomic replace without unlinking destination first.
+local function replace_file_atomic(tmp, target)
+    local backup = target .. ".bak"
+    local max_attempts = 3
+    local last_err = nil
+    for _ = 1, max_attempts do
+        if not file_exists(target) and file_exists(backup) then
+            local recovered, rerr = safe_rename(backup, target)
+            if not recovered then
+                last_err = rerr
+            end
+        end
+        local direct_ok, derr = safe_rename(tmp, target)
+        if direct_ok then
+            if file_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            return true, nil
+        end
+        last_err = derr
+        if file_exists(target) then
+            if file_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            if not file_exists(backup) then
+                local moved, merr = safe_rename(target, backup)
+                if moved then
+                    local placed, perr = safe_rename(tmp, target)
+                    if placed then
+                        pcall(os.remove, backup)
+                        return true, nil
+                    end
+                    last_err = perr or last_err
+                    local restored, rerr = safe_rename(backup, target)
+                    if not restored then
+                        last_err = rerr or last_err
+                    end
+                else
+                    last_err = merr or last_err
+                end
+            end
+        end
+    end
+    if file_exists(target) then
+        pcall(os.remove, tmp)
+    end
+    return false, "rename: " .. tostring(last_err)
+end
+HUD._replace_file_atomic = replace_file_atomic
+
 local function write_control_file()
     local ok = pcall(function()
         local next_seq = finite_number((HUD.control.seq or 0) + 1, 1, 0, 1000000000)
@@ -872,11 +1014,7 @@ local function write_control_file()
             fh:write(payload)
             fh:close()
             if os.rename then
-                local renamed = os.rename(tmp, target)
-                if not renamed then
-                    pcall(os.remove, target)
-                    os.rename(tmp, target)
-                end
+                replace_file_atomic(tmp, target)
             end
         else
             local direct = io.open(target, "wb")
@@ -888,6 +1026,7 @@ local function write_control_file()
     end)
     return ok
 end
+HUD._write_control_file = write_control_file
 
 -- Diegetic in-world card feedback (fully pcall-protected)
 local function action_style(kind)
@@ -976,7 +1115,24 @@ local function poll_state_file()
     HUD._last_poll_t = now
 
     local ok = pcall(function()
-        local parsed = read_json_file(HUD.STATE_FILE)
+        local state_path = file_path(HUD.STATE_FILE)
+        local sig = file_signature(state_path, HUD.STATE_FILE)
+        local parsed = nil
+        if sig ~= nil
+            and HUD._state_file_sig == sig
+            and type(HUD._state_parsed_cache) == "table"
+        then
+            parsed = HUD._state_parsed_cache
+        else
+            parsed = read_json_file(HUD.STATE_FILE)
+            if type(parsed) == "table" then
+                HUD._state_file_sig = sig
+                HUD._state_parsed_cache = parsed
+            else
+                HUD._state_file_sig = nil
+                HUD._state_parsed_cache = nil
+            end
+        end
         if type(parsed) ~= "table" then
             if now < (HUD._launching_until_t or 0) then
                 HUD.state.status = "LAUNCHING..."
@@ -1142,7 +1298,6 @@ local function draw_hud()
             return
         end
         load_ui_prefs()
-        poll_state_file()
 
         local lg = love.graphics
         local sw, sh = lg.getDimensions()
@@ -1415,6 +1570,7 @@ local function install_hooks()
         end
         local prev_update = love.update
         love.update = function(dt, ...)
+            poll_state_file()
             maybe_auto_launch(dt)
             if prev_update then
                 return prev_update(dt, ...)

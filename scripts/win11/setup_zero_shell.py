@@ -75,9 +75,17 @@ def build_hud_config(
     start_paused: bool = False,
     auto_restart: bool = True,
     auto_log_rotate: bool = True,
+    state_source: str = "exporter",
+    exporter_port: int = 47830,
 ) -> dict[str, Any]:
     """Build the canonical ``fsd_hud_config.json`` dictionary."""
     repo = Path(repo_dir).resolve()
+    normalized_state_source = str(state_source).strip().lower()
+    if normalized_state_source not in ("balatrobot", "exporter"):
+        normalized_state_source = "exporter"
+    port = int(exporter_port)
+    if port < 1 or port > 65535:
+        port = 47830
     return {
         "repo_dir": str(repo),
         "pythonw_exe": str(pythonw_exe) if pythonw_exe else _detect_pythonw(repo),
@@ -92,6 +100,8 @@ def build_hud_config(
         "start_paused": bool(start_paused),
         "auto_restart": bool(auto_restart),
         "auto_log_rotate": bool(auto_log_rotate),
+        "state_source": normalized_state_source,
+        "exporter_port": port,
     }
 
 
@@ -126,6 +136,12 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
     delay_ms = int(config.get("delay_ms", 400))
     deck = str(config.get("deck", "RED"))
     stake = str(config.get("stake", "WHITE"))
+    state_source = str(config.get("state_source", "exporter")).strip().lower()
+    if state_source not in ("balatrobot", "exporter"):
+        state_source = "exporter"
+    exporter_port = int(config.get("exporter_port", 47830))
+    if exporter_port < 1 or exporter_port > 65535:
+        exporter_port = 47830
 
     args = [
         f'"{pythonw_win}"',
@@ -153,7 +169,11 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
         "--exit-on-disconnect",
         "--single-instance-lock",
         f'"{lock_win}"',
+        "--state-source",
+        state_source,
     ]
+    if state_source == "exporter":
+        args.extend(["--exporter-port", str(exporter_port)])
     if config.get("auto_restart", True):
         args.append("--auto-restart")
         args.append("--repeat-last-run")
@@ -271,6 +291,22 @@ def build_parser() -> argparse.ArgumentParser:
             "launched agent (default: true; use --no-auto-log-rotate to disable)."
         ),
     )
+    parser.add_argument(
+        "--state-source",
+        choices=["balatrobot", "exporter"],
+        default="exporter",
+        help=(
+            "Live agent public-state source passed by HUD/Zero-Shell auto-launch "
+            "(default: exporter; exporter failures fall back to balatrobot RPC "
+            "by default)."
+        ),
+    )
+    parser.add_argument(
+        "--exporter-port",
+        type=int,
+        default=47830,
+        help="Loopback TCP port for the exporter receiver when state-source=exporter.",
+    )
     return parser
 
 
@@ -292,6 +328,8 @@ def main(argv: list[str] | None = None) -> int:
         start_paused=args.start_paused,
         auto_restart=args.auto_restart,
         auto_log_rotate=args.auto_log_rotate,
+        state_source=args.state_source,
+        exporter_port=args.exporter_port,
     )
     config_path = install_zero_shell(repo_dir, target_dir, config)
     print(f"[zero-shell] Installed BalatroFSD_HUD to {target_dir}")

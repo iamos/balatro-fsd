@@ -402,6 +402,7 @@ class RepeatLastRunAgentTest(unittest.TestCase):
         observed_updated: list[float] = []
         lock_seen: list[bool] = []
         calls = {"gamestate": 0}
+        started_at = time.monotonic()
         temp_box: dict[str, Path] = {}
 
         def handler(method: str, params: dict[str, Any]) -> Any:
@@ -420,7 +421,11 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                         pass
                 if lock_path is not None:
                     lock_seen.append(lock_path.exists())
-                if calls["gamestate"] >= 5:
+                # Heartbeats are intentionally ~1Hz; observe for >1s before exit.
+                if (
+                    calls["gamestate"] >= 5
+                    and (time.monotonic() - started_at) >= 1.3
+                ):
                     raise _MockRPCError(-32000, "gone", "INTERNAL_ERROR")
                 return {"state": "MENU"}
             if method in ("menu", "start"):
@@ -955,7 +960,7 @@ class RepeatLastRunAgentTest(unittest.TestCase):
 
 
 class Phase5LauncherDefaultsTest(unittest.TestCase):
-    def test_ps1_launchers_default_repeat_last_run_and_preserve_opt_out(self) -> None:
+    def test_ps1_launchers_default_single_run_and_preserve_opt_out(self) -> None:
         from tests.unit.test_win11_live_autolaunch import (
             _assert_ps_delimiters_balanced,
             _extract_ps_function,
@@ -966,13 +971,20 @@ class Phase5LauncherDefaultsTest(unittest.TestCase):
         _assert_ps_delimiters_balanced(start_text)
         self.assertIn("[switch]$NoAutoRestart", start_text)
         self.assertIn("[switch]$NoRepeatLastRun", start_text)
-        self.assertIn("$AutoRestartEnabled = -not $NoAutoRestart", start_text)
-        self.assertIn("$RepeatLastRunEnabled = (-not $NoRepeatLastRun) -and $AutoRestartEnabled", start_text)
+        # Default is single-run; auto-restart only with explicit -AutoRestart.
+        self.assertIn("$AutoRestartEnabled = $false", start_text)
+        self.assertIn(
+            'if ($PSBoundParameters.ContainsKey("AutoRestart") -and $AutoRestart)', start_text
+        )
+        self.assertIn("if ($NoAutoRestart)", start_text)
+        self.assertNotIn("$AutoRestartEnabled = -not $NoAutoRestart", start_text)
+        self.assertIn(
+            "$RepeatLastRunEnabled = (-not $NoRepeatLastRun) -and $AutoRestartEnabled",
+            start_text,
+        )
         self.assertIn('$AgentArgs += "--auto-restart"', start_text)
         self.assertIn('$AgentArgs += "--repeat-last-run"', start_text)
-        # Old opt-in switch remains accepted, defaults now ON.
         self.assertIn("[switch]$AutoRestart", start_text)
-        self.assertIn('$PSBoundParameters.ContainsKey("AutoRestart")', start_text)
 
         sync_path = REPO / "scripts" / "win11" / "sync_and_launch_live.ps1"
         sync_text = sync_path.read_text(encoding="utf-8")

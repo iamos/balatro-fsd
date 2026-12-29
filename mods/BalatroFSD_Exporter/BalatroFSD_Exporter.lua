@@ -24,10 +24,18 @@ E.SCHEMA_VERSION = "1.0.0"
 E.DEFAULT_HOST = "127.0.0.1"
 E.DEFAULT_PORT = 47830
 E.DEFAULT_FALLBACK_FILE = "fsd_player_view.json"
-E.DEFAULT_MIN_PUSH_INTERVAL_S = 0.10
+E.DEFAULT_MIN_PUSH_INTERVAL_S = 0.25
+E.MIN_PHASE_URGENT_INTERVAL_S = 0.1
+E.DEFAULT_FALLBACK_WRITE_INTERVAL_S = 0.5
+E.MIN_FALLBACK_WRITE_INTERVAL_S = 0.5
+E.DEFAULT_FALLBACK_RETRY_BACKOFF_S = 0.25
+E.MAX_FALLBACK_RETRY_BACKOFF_S = 2.0
+E.DEFAULT_CONNECT_TIMEOUT_S = 2.0
+E.RENAME_MAX_ATTEMPTS = 3
 E.DEFAULT_TCP_TIMEOUT_S = 0.0
 E.DEFAULT_RECONNECT_BACKOFF_S = 1.0
-E.MAX_PAYLOAD_BYTES = 1048576
+E.MAX_PAYLOAD_BYTES = 262144
+E.MAX_SEND_BUFFER_BYTES = 262144
 E.ALLOWED_LOOPBACK_HOSTS = {
     ["127.0.0.1"] = true,
     ["localhost"] = true,
@@ -52,6 +60,9 @@ E.config = E.config or {
     min_push_interval_s = E.DEFAULT_MIN_PUSH_INTERVAL_S,
     tcp_timeout_s = E.DEFAULT_TCP_TIMEOUT_S,
     reconnect_backoff_s = E.DEFAULT_RECONNECT_BACKOFF_S,
+    fallback_write_interval_s = E.DEFAULT_FALLBACK_WRITE_INTERVAL_S,
+    fallback_retry_backoff_s = E.DEFAULT_FALLBACK_RETRY_BACKOFF_S,
+    connect_timeout_s = E.DEFAULT_CONNECT_TIMEOUT_S,
     always_write_file = false,
 }
 
@@ -69,13 +80,38 @@ E._socket_module = nil
 E._socket_checked = false
 E._socket_connecting = false
 E._send_buffer = ""
+E._send_pending_line = nil
+E._send_buffer_started = false
 E._last_buffered_payload = nil
 E._next_connect_at = 0
+E._connect_deadline = nil
 E._last_payload = nil
 E._last_pushed_phase = nil
 E._last_fallback_state_key = nil
 E._last_fallback_payload = nil
+E._last_fallback_write_at = nil
+E._pending_fallback_payload = nil
+E._pending_fallback_state_key = nil
+E._fallback_failure_count = 0
+E._fallback_next_retry_at = 0
 E._last_tick_t = nil
+E._cached_fp = nil
+E._cached_payload = nil
+E._cached_state_key = nil
+E._cached_phase = nil
+E._phase_cache_states = nil
+E._phase_cache_state = nil
+E._phase_cache_phase = nil
+E._phase_cache_valid = false
+E._deck_cache_key = nil
+E._deck_cache_value = nil
+E._hands_cache_key = nil
+E._hands_cache_value = nil
+E._run_cache_key = nil
+E._run_cache_value = nil
+E._blinds_cache_key = nil
+E._blinds_cache_value = nil
+E._cache_run_ref = nil
 E._card_ids = setmetatable({}, { __mode = "k" })
 E._card_id_next = nil
 E._run_ref = nil
@@ -557,12 +593,25 @@ local function card_view_id(card)
     return E._card_id_next
 end
 
+local function clear_section_caches()
+    E._deck_cache_key = nil
+    E._deck_cache_value = nil
+    E._hands_cache_key = nil
+    E._hands_cache_value = nil
+    E._run_cache_key = nil
+    E._run_cache_value = nil
+    E._blinds_cache_key = nil
+    E._blinds_cache_value = nil
+    E._cache_run_ref = nil
+end
+
 local function reset_card_ids(g)
     local game = is_table(g) and g.GAME or nil
     if game ~= E._run_ref then
         E._run_ref = game
         E._card_ids = setmetatable({}, { __mode = "k" })
         E._card_id_next = nil
+        clear_section_caches()
     end
 end
 
@@ -1368,6 +1417,13 @@ local function current_phase(g)
     if not is_table(g) then
         return "game_over"
     end
+    if E._phase_cache_valid
+        and E._phase_cache_states == g.STATES
+        and E._phase_cache_state == g.STATE
+        and type(E._phase_cache_phase) == "string"
+    then
+        return E._phase_cache_phase
+    end
     local state_name = nil
     if is_table(g.STATES) then
         for name, value in pairs(g.STATES) do
@@ -1380,13 +1436,18 @@ local function current_phase(g)
     if state_name == nil and type(g.STATE) == "string" then
         state_name = g.STATE
     end
-    if type(state_name) ~= "string" then
-        return "game_over"
+    local phase = "game_over"
+    if type(state_name) == "string" then
+        phase = PHASE_BY_STATE[state_name]
+            or PHASE_BY_STATE[state_name:upper()]
+            or PHASE_BY_STATE[state_name:lower()]
+            or "game_over"
     end
-    return PHASE_BY_STATE[state_name]
-        or PHASE_BY_STATE[state_name:upper()]
-        or PHASE_BY_STATE[state_name:lower()]
-        or "game_over"
+    E._phase_cache_states = g.STATES
+    E._phase_cache_state = g.STATE
+    E._phase_cache_phase = phase
+    E._phase_cache_valid = true
+    return phase
 end
 
 local DECK_NAME_TO_KEY = {
@@ -1700,6 +1761,532 @@ local function build_last_play(g)
 end
 
 -- ---------------------------------------------------------------------------
+-- Dirty fingerprint + section caches
+-- ---------------------------------------------------------------------------
+
+local function fp_scalar(v)
+    if v == nil then
+        return "~"
+    end
+    local t = type(v)
+    if t == "number" then
+        if v ~= v then
+            return "nan"
+        end
+        if v == math.huge then
+            return "inf"
+        end
+        if v == -math.huge then
+            return "-inf"
+        end
+        return tostring(v)
+    end
+    if t == "string" or t == "boolean" then
+        return tostring(v)
+    end
+    return "?"
+end
+
+local function flat_fp(v, depth)
+    local t = type(v)
+    if t ~= "table" then
+        return fp_scalar(v)
+    end
+    depth = depth or 0
+    if depth >= 3 then
+        return "{...}"
+    end
+    local parts = {}
+    for k, item in pairs(v) do
+        local kt = type(k)
+        if kt == "string" or kt == "number" then
+            local it = type(item)
+            if it ~= "function" and it ~= "userdata" and it ~= "thread" then
+                if it == "table" then
+                    parts[#parts + 1] = tostring(k) .. ":" .. flat_fp(item, depth + 1)
+                else
+                    parts[#parts + 1] = tostring(k) .. "=" .. fp_scalar(item)
+                end
+            end
+        end
+    end
+    table.sort(parts)
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function ability_fp(card)
+    local ab = ability_of(card)
+    local parts = {}
+    for i = 1, #ABILITY_NUM_FIELDS do
+        local k = ABILITY_NUM_FIELDS[i]
+        parts[#parts + 1] = k .. "=" .. fp_scalar(ab[k])
+    end
+    local extra = ab.extra
+    if type(extra) == "table" then
+        parts[#parts + 1] = "extra=" .. flat_fp(extra, 0)
+    else
+        parts[#parts + 1] = "extra=" .. fp_scalar(extra)
+    end
+    parts[#parts + 1] = "fs=" .. fp_scalar(ab.forced_selection)
+    for i = 1, #ABILITY_OPTIONAL_NUM_FIELDS do
+        local k = ABILITY_OPTIONAL_NUM_FIELDS[i]
+        if ab[k] ~= nil then
+            parts[#parts + 1] = k .. "=" .. fp_scalar(ab[k])
+        end
+    end
+    for i = 1, #ABILITY_OPTIONAL_BOOL_FIELDS do
+        local k = ABILITY_OPTIONAL_BOOL_FIELDS[i]
+        if ab[k] ~= nil then
+            parts[#parts + 1] = k .. "=" .. fp_scalar(ab[k])
+        end
+    end
+    if ab.to_do_poker_hand ~= nil then
+        parts[#parts + 1] = "todo=" .. flat_fp(ab.to_do_poker_hand, 1)
+    end
+    parts[#parts + 1] = "eternal=" .. fp_scalar(ab.eternal)
+    parts[#parts + 1] = "perishable=" .. fp_scalar(ab.perishable)
+    parts[#parts + 1] = "perish_tally=" .. fp_scalar(ab.perish_tally)
+    parts[#parts + 1] = "rental=" .. fp_scalar(ab.rental)
+    parts[#parts + 1] = "pinned_ab=" .. fp_scalar(ab.pinned)
+    parts[#parts + 1] = "name=" .. fp_scalar(ab.name)
+    parts[#parts + 1] = "set=" .. fp_scalar(ab.set)
+    return table.concat(parts, ",")
+end
+
+local function card_fp(card)
+    if not is_table(card) then
+        return "nil"
+    end
+    local parts = { tostring(card), center_key(card) }
+    local base = card_base(card)
+    if is_table(card.config) then
+        parts[#parts + 1] = "ck=" .. fp_scalar(card.config.card_key)
+        parts[#parts + 1] = "ckey=" .. fp_scalar(card.config.center_key)
+        parts[#parts + 1] = "label=" .. fp_scalar(card.label)
+        if is_table(card.config.center) then
+            parts[#parts + 1] = "cck=" .. fp_scalar(card.config.center.key)
+            parts[#parts + 1] = "ccn=" .. fp_scalar(card.config.center.name)
+        end
+        if is_table(card.config.card) then
+            parts[#parts + 1] = "cc="
+                .. fp_scalar(card.config.card.suit)
+                .. ":"
+                .. fp_scalar(card.config.card.value)
+        end
+    end
+    if is_table(base) then
+        parts[#parts + 1] = "b=" .. fp_scalar(base.suit) .. ":" .. fp_scalar(base.value)
+        if is_table(base.front) then
+            parts[#parts + 1] = "bf=" .. fp_scalar(base.front.key)
+        else
+            parts[#parts + 1] = "bf=" .. fp_scalar(base.front)
+        end
+    end
+    parts[#parts + 1] = "f=" .. fp_scalar(card.facing)
+    parts[#parts + 1] = "ed=" .. fp_scalar(card_edition(card))
+    parts[#parts + 1] = "seal=" .. fp_scalar(card_seal(card))
+    local ab = ability_of(card)
+    parts[#parts + 1] = "ed2=" .. flat_fp(card.edition, 1)
+    parts[#parts + 1] = "deb=" .. (card.debuff == true and "1" or "0")
+    parts[#parts + 1] = "cost=" .. fp_scalar(card.cost) .. ":" .. fp_scalar(card.sell_cost)
+    parts[#parts + 1] = "pin=" .. (card_pinned(card) and "1" or "0")
+    parts[#parts + 1] = "spin=" .. ((card.pinned == true or ab.pinned == true) and "1" or "0")
+    parts[#parts + 1] = "wf=" .. (wheel_flipped(card) and "1" or "0")
+    parts[#parts + 1] = "juice=" .. (card_shaking(card) and "1" or "0")
+    parts[#parts + 1] = "hl=" .. ((card.highlighted == true or card.is_selected == true) and "1" or "0")
+    parts[#parts + 1] = "ab=" .. ability_fp(card)
+    return table.concat(parts, "|")
+end
+
+local function cards_list_fp(area)
+    local cards = area_cards(area)
+    local parts = { tostring(#cards) }
+    for i = 1, #cards do
+        parts[#parts + 1] = card_fp(cards[i])
+    end
+    return table.concat(parts, "\1")
+end
+
+local function highlighted_fp(raw)
+    if not is_table(raw) then
+        return "~"
+    end
+    local parts = {}
+    local n = #raw
+    if n > 0 then
+        for i = 1, n do
+            local card = raw[i]
+            if is_table(card) then
+                parts[#parts + 1] = center_key(card) .. ":" .. tostring(card.id or "")
+            else
+                parts[#parts + 1] = fp_scalar(card)
+            end
+        end
+        return "L" .. table.concat(parts, ",")
+    end
+    for k, v in pairs(raw) do
+        if type(k) == "string" or type(k) == "number" then
+            if type(v) == "table" then
+                parts[#parts + 1] = tostring(k) .. ":" .. center_key(v)
+            else
+                parts[#parts + 1] = tostring(k) .. "=" .. fp_scalar(v)
+            end
+        end
+    end
+    table.sort(parts)
+    return "M" .. table.concat(parts, ",")
+end
+
+local AREA_FP_NAMES = {
+    "hand",
+    "play",
+    "jokers",
+    "consumeables",
+    "shop_jokers",
+    "shop_vouchers",
+    "shop_booster",
+    "pack_cards",
+    "deck",
+    "discard",
+}
+
+local function fingerprint_state(g)
+    if not is_table(g) then
+        return "nil"
+    end
+    local parts = {}
+    local function add(key, value)
+        if type(value) == "table" then
+            parts[#parts + 1] = key .. "=" .. flat_fp(value, 0)
+        else
+            parts[#parts + 1] = key .. "=" .. fp_scalar(value)
+        end
+    end
+    add("state", g.STATE)
+    add("phase", current_phase(g))
+    add("states", tostring(g.STATES))
+    add("states_map", g.STATES)
+    local game = is_table(g.GAME) and g.GAME or {}
+    local cr = is_table(game.current_round) and game.current_round or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local game_scalars = {
+        "ante",
+        "round",
+        "dollars",
+        "stake",
+        "won",
+        "chips",
+        "skips",
+        "hands_played",
+        "unused_discards",
+        "hand_size",
+        "joker_slots",
+        "consumable_slots",
+        "interest_cap",
+        "interest_amount",
+        "discount_percent",
+        "inflation",
+        "rental_rate",
+        "bankrupt_at",
+        "last_tarot_planet",
+        "last_hand_played",
+        "blind_on_deck",
+        "pack_choices",
+        "pack_kind",
+        "current_pack_kind",
+        "booster_kind",
+        "win_ante",
+        "back",
+        "back_key",
+        "deck_key",
+    }
+    for i = 1, #game_scalars do
+        local k = game_scalars[i]
+        add("g." .. k, game[k])
+    end
+    if is_table(game.modifiers) then
+        add("g.modifiers", game.modifiers)
+    end
+    if is_table(game.starting_params) then
+        add("g.ante_scaling", game.starting_params.ante_scaling)
+    end
+    if is_table(g.hand) and is_table(g.hand.config) then
+        add("g.hand_limit", g.hand.config.card_limit)
+    end
+    if is_table(g.jokers) and is_table(g.jokers.config) then
+        add("g.joker_limit", g.jokers.config.card_limit)
+    end
+    if is_table(g.consumeables) and is_table(g.consumeables.config) then
+        add("g.consumable_limit", g.consumeables.config.card_limit)
+    end
+    add("shop_exists", is_table(g.shop) and "1" or "0")
+    add("g.probabilities", game.probabilities or game.probabilities_normal)
+    add("g.selected_back", game.selected_back)
+    add("g.challenge", game.challenge)
+    add("g.used_vouchers", game.used_vouchers)
+    add("g.tags", game.tags)
+    add("g.consumeable_usage_total", game.consumeable_usage_total)
+    add("g.consumeable_usage", game.consumeable_usage)
+    add("g.pack", game.pack)
+    add("g.booster", game.booster)
+    add("g.last_score", game.last_score)
+    add("g.last_play", game.last_play)
+    add("g.pack_cards_n", #area_cards(g.pack_cards))
+    add("p_blinds", tostring(g.P_BLINDS))
+    add("cr.hands_left", cr.hands_left)
+    add("cr.discards_left", cr.discards_left)
+    add("cr.hands_played", cr.hands_played)
+    add("cr.discards_used", cr.discards_used)
+    add("cr.reroll_cost", cr.reroll_cost)
+    add("cr.free_rerolls", cr.free_rerolls)
+    add("cr.dollars", cr.dollars)
+    add("cr.most_played_poker_hand", cr.most_played_poker_hand)
+    add("cr.idol_card", cr.idol_card)
+    add("cr.idol", cr.idol)
+    add("cr.idol_suit", cr.idol_suit)
+    add("cr.idol_rank", cr.idol_rank)
+    add("cr.mail_card", cr.mail_card)
+    add("cr.mail", cr.mail)
+    add("cr.mail_rank", cr.mail_rank)
+    add("cr.ancient_card", cr.ancient_card)
+    add("cr.ancient", cr.ancient)
+    add("cr.ancient_suit", cr.ancient_suit)
+    add("cr.castle_card", cr.castle_card)
+    add("cr.castle", cr.castle)
+    add("cr.castle_suit", cr.castle_suit)
+    add("cr.eye_hands", cr.eye_hands)
+    add("cr.mouth_hand", cr.mouth_hand)
+    add("rr.ante", rr.ante)
+    add("rr.blind_choices", rr.blind_choices)
+    add("rr.blind_states", rr.blind_states)
+    add("rr.blind_tags", rr.blind_tags)
+    add("rr.boss_rerolled", rr.boss_rerolled)
+    add("orbital", game.orbital_choices)
+    local function add_blind_cfg(prefix, key)
+        if type(key) ~= "string" or not is_table(g.P_BLINDS) then
+            return
+        end
+        local cfg = g.P_BLINDS[key]
+        if is_table(cfg) then
+            parts[#parts + 1] = prefix
+                .. "="
+                .. fp_scalar(cfg.key)
+                .. ":"
+                .. fp_scalar(cfg.name)
+                .. ":"
+                .. fp_scalar(cfg.mult)
+                .. ":"
+                .. fp_scalar(cfg.dollars)
+                .. ":"
+                .. (cfg.boss ~= nil and "1" or "0")
+        end
+    end
+    for _, slot in ipairs({ "Small", "Big", "Boss" }) do
+        local key = read_choice(rr.blind_choices, slot)
+        if key == nil and slot == "Small" then
+            key = "bl_small"
+        elseif key == nil and slot == "Big" then
+            key = "bl_big"
+        end
+        add_blind_cfg("pblind." .. slot, key)
+    end
+    local blind = game.blind
+    if is_table(blind) then
+        local blind_cfg_key = nil
+        if is_table(blind.config) and is_table(blind.config.blind) then
+            blind_cfg_key = blind.config.blind.key
+        end
+        if type(blind_cfg_key) ~= "string" or blind_cfg_key == "" then
+            blind_cfg_key = blind.key
+        end
+        add_blind_cfg("pblind.current", blind_cfg_key)
+        add("blind.key", blind.key)
+        add("blind.name", blind.name)
+        add("blind.chips", blind.chips)
+        add("blind.mult", blind.mult)
+        add("blind.dollars", blind.dollars)
+        add("blind.boss", blind.boss)
+        add("blind.disabled", blind.disabled)
+        add("blind.eye", blind.eye_hands)
+        add("blind.triggered", blind.triggered_hands)
+        add("blind.mouth", blind.mouth_hand)
+        add("blind.only", blind.only_hand)
+        if is_table(blind.config) and is_table(blind.config.blind) then
+            add("blind.cfg", blind.config.blind)
+        end
+    else
+        add("blind", blind)
+    end
+    local hands = is_table(game.hands) and game.hands or {}
+    for i = 1, #HAND_NAMES do
+        local name = HAND_NAMES[i]
+        local row = hands[name]
+        if is_table(row) then
+            add(
+                "hand." .. name,
+                tostring(row.level)
+                    .. ","
+                    .. tostring(row.chips)
+                    .. ","
+                    .. tostring(row.mult)
+                    .. ","
+                    .. tostring(row.played)
+                    .. ","
+                    .. tostring(row.played_this_round)
+                    .. ","
+                    .. tostring(row.visible)
+            )
+        else
+            add("hand." .. name, "~")
+        end
+    end
+    for i = 1, #AREA_FP_NAMES do
+        local name = AREA_FP_NAMES[i]
+        local area = g[name]
+        if name == "consumeables" and area == nil then
+            area = g.consumables
+        end
+        parts[#parts + 1] = "area." .. name .. "=" .. cards_list_fp(area)
+    end
+    if is_table(g.hand) then
+        add("hand.highlighted", highlighted_fp(g.hand.highlighted))
+        add("hand.highlighted_count", g.hand.highlighted_count)
+    end
+    return table.concat(parts, "\2")
+end
+
+local function deck_cache_key(g)
+    local parts = {}
+    local areas = { "deck", "hand", "play", "discard" }
+    for i = 1, #areas do
+        local name = areas[i]
+        local area = is_table(g) and g[name] or nil
+        parts[#parts + 1] = name .. "=" .. cards_list_fp(area)
+    end
+    return table.concat(parts, "\1")
+end
+
+local function build_deck_cached(g)
+    local key = deck_cache_key(g)
+    if E._deck_cache_key == key and E._deck_cache_value ~= nil then
+        return E._deck_cache_value
+    end
+    local value = build_deck(g)
+    E._deck_cache_key = key
+    E._deck_cache_value = value
+    return value
+end
+
+local function hands_cache_key(g)
+    local game = is_table(g) and g.GAME or {}
+    local hands = is_table(game.hands) and game.hands or {}
+    local parts = {}
+    for i = 1, #HAND_NAMES do
+        local name = HAND_NAMES[i]
+        local row = hands[name]
+        if is_table(row) then
+            parts[#parts + 1] = name
+                .. ":"
+                .. fp_scalar(row.level)
+                .. ":"
+                .. fp_scalar(row.chips)
+                .. ":"
+                .. fp_scalar(row.mult)
+                .. ":"
+                .. fp_scalar(row.played)
+                .. ":"
+                .. fp_scalar(row.played_this_round)
+                .. ":"
+                .. fp_scalar(row.visible)
+        else
+            parts[#parts + 1] = name .. ":~"
+        end
+    end
+    return table.concat(parts, "\1")
+end
+
+local function build_hands_cached(g)
+    local key = hands_cache_key(g)
+    if E._hands_cache_key == key and E._hands_cache_value ~= nil then
+        return E._hands_cache_value
+    end
+    local value = build_hands(g)
+    E._hands_cache_key = key
+    E._hands_cache_value = value
+    return value
+end
+
+local function run_cache_key(g)
+    local game = is_table(g) and g.GAME or {}
+    local challenge = game.challenge
+    if is_table(challenge) then
+        challenge = challenge.id or challenge.key
+    end
+    return table.concat({
+        selected_back_key(g),
+        fp_scalar(stake_level(g)),
+        fp_scalar(challenge),
+        fp_scalar(game.win_ante),
+        fp_scalar(game.won),
+    }, "\1")
+end
+
+local function build_run_cached(g)
+    local key = run_cache_key(g)
+    if E._run_cache_key == key and E._run_cache_value ~= nil then
+        return E._run_cache_value
+    end
+    local value = build_run(g)
+    E._run_cache_key = key
+    E._run_cache_value = value
+    return value
+end
+
+local function blinds_cache_key(g)
+    local game = is_table(g) and g.GAME or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local scales = is_table(game.modifiers) and game.modifiers.scaling or 1
+    local ante_scale = is_table(game.starting_params) and game.starting_params.ante_scaling or 1
+    local orb = {}
+    if is_table(game.orbital_choices) then
+        for _, slot in ipairs({ "Small", "Big", "Boss" }) do
+            local entry = game.orbital_choices[tostring(rr.ante)] or game.orbital_choices[rr.ante]
+            if is_table(entry) then
+                local v = entry[slot] or entry[slot:lower()] or entry[slot:upper()]
+                if is_table(v) then
+                    v = v.name or v.key
+                end
+                orb[#orb + 1] = slot .. ":" .. fp_scalar(v)
+            else
+                orb[#orb + 1] = slot .. ":~"
+            end
+        end
+    end
+    return table.concat({
+        fp_scalar(rr.ante),
+        fp_scalar(scales),
+        fp_scalar(ante_scale),
+        flat_fp(rr.blind_choices, 0),
+        flat_fp(rr.blind_states, 0),
+        flat_fp(rr.blind_tags, 0),
+        fp_scalar(rr.boss_rerolled),
+        tostring(g.P_BLINDS),
+        table.concat(orb, ","),
+    }, "\1")
+end
+
+local function build_blinds_cached(g)
+    local key = blinds_cache_key(g)
+    if E._blinds_cache_key == key and E._blinds_cache_value ~= nil then
+        return E._blinds_cache_value
+    end
+    local value = build_blinds(g)
+    E._blinds_cache_key = key
+    E._blinds_cache_value = value
+    return value
+end
+
+-- ---------------------------------------------------------------------------
 -- PlayerView assembly
 -- ---------------------------------------------------------------------------
 
@@ -1708,16 +2295,15 @@ function E.serialize_player_view(g)
     reset_card_ids(g)
     local phase = current_phase(g)
     local game = is_table(g) and g.GAME or {}
-    local cr = is_table(game.current_round) and game.current_round or {}
     local out = new_object()
     out.format = E.PLAYER_VIEW_FORMAT
     out.phase = phase
-    out.run = build_run(g)
+    out.run = build_run_cached(g)
     out.game = build_game(g, phase)
     out.current_round = build_current_round(g, phase)
     out.blind = build_blind(g)
-    out.blinds = build_blinds(g)
-    out.hands = build_hands(g)
+    out.blinds = build_blinds_cached(g)
+    out.hands = build_hands_cached(g)
     out.vouchers = sorted_string_list(game.used_vouchers)
     out.tags = build_held_tags(g)
     out.consumable_usage = build_consumable_usage(g)
@@ -1727,7 +2313,7 @@ function E.serialize_player_view(g)
     out.consumables = build_cards(g and (g.consumeables or g.consumables), "consumables")
     out.shop = build_shop(g, phase)
     out.pack = build_pack(g, phase)
-    out.deck = build_deck(g)
+    out.deck = build_deck_cached(g)
     out.deck_size = #area_cards(g and g.deck)
     out.discard_size = #area_cards(g and g.discard)
     out.last_score = build_last_score(g)
@@ -1781,10 +2367,24 @@ function E.configure(opts)
             E.config.fallback_path = nil
         end
     end
-    for _, key in ipairs({ "min_push_interval_s", "tcp_timeout_s", "reconnect_backoff_s" }) do
+    for _, key in ipairs({
+        "min_push_interval_s",
+        "tcp_timeout_s",
+        "reconnect_backoff_s",
+        "fallback_write_interval_s",
+        "fallback_retry_backoff_s",
+        "connect_timeout_s",
+    }) do
         if opts[key] ~= nil then
             local v = number_or(opts[key], nil)
             if v ~= nil and v == v and v >= 0 then
+                if key == "fallback_write_interval_s" and v < E.MIN_FALLBACK_WRITE_INTERVAL_S then
+                    v = E.MIN_FALLBACK_WRITE_INTERVAL_S
+                elseif key == "fallback_retry_backoff_s" and v < 0.05 then
+                    v = 0.05
+                elseif key == "connect_timeout_s" and v < 0.1 then
+                    v = 0.1
+                end
                 E.config[key] = v
             end
         end
@@ -1811,13 +2411,27 @@ function E.reset_transport()
     E._socket_checked = false
     E._socket_connecting = false
     E._send_buffer = ""
+    E._send_pending_line = nil
+    E._send_buffer_started = false
     E._last_buffered_payload = nil
     E._next_connect_at = 0
+    E._connect_deadline = nil
     E._last_payload = nil
     E._last_pushed_phase = nil
     E._last_fallback_state_key = nil
     E._last_fallback_payload = nil
+    E._last_fallback_write_at = nil
+    E._pending_fallback_payload = nil
+    E._pending_fallback_state_key = nil
+    E._fallback_failure_count = 0
+    E._fallback_next_retry_at = 0
     E._last_tick_t = nil
+    E._cached_fp = nil
+    E._cached_payload = nil
+    E._cached_state_key = nil
+    E._cached_phase = nil
+    E._phase_cache_valid = false
+    clear_section_caches()
     E.last_error = nil
 end
 
@@ -1860,6 +2474,80 @@ function E.fallback_path()
     return E.config.fallback_file or E.DEFAULT_FALLBACK_FILE
 end
 
+local function path_exists(path)
+    local fh = io.open(path, "rb")
+    if fh then
+        pcall(function() fh:close() end)
+        return true
+    end
+    return false
+end
+
+local function safe_rename(src, dst)
+    local ok, result, err = pcall(os.rename, src, dst)
+    if ok and result then
+        return true, nil
+    end
+    if ok then
+        return false, err or "rename failed"
+    end
+    return false, result or "rename failed"
+end
+
+-- Windows-safe atomic replace without ever unlinking the destination first.
+-- Some Windows Lua builds cannot os.rename over an existing file, so after a
+-- direct rename fails we swap via a backup name: destination -> backup,
+-- temp -> destination, then remove backup best-effort. On install failure the
+-- old destination is restored from backup; temp/backup are preserved for a
+-- safe retry and the destination is never lost.
+function E.replace_file_atomic(tmp, path)
+    local backup = path .. ".bak"
+    local max_attempts = math.max(1, int_or(E.RENAME_MAX_ATTEMPTS, 3))
+    local last_err = nil
+    for _ = 1, max_attempts do
+        if not path_exists(path) and path_exists(backup) then
+            local recovered, rerr = safe_rename(backup, path)
+            if not recovered then
+                last_err = rerr
+            end
+        end
+        local direct_ok, derr = safe_rename(tmp, path)
+        if direct_ok then
+            if path_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            return true, nil
+        end
+        last_err = derr
+        if path_exists(path) then
+            if path_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            if not path_exists(backup) then
+                local moved, merr = safe_rename(path, backup)
+                if moved then
+                    local placed, perr = safe_rename(tmp, path)
+                    if placed then
+                        pcall(os.remove, backup)
+                        return true, nil
+                    end
+                    last_err = perr or last_err
+                    local restored, rerr = safe_rename(backup, path)
+                    if not restored then
+                        last_err = rerr or last_err
+                    end
+                else
+                    last_err = merr or last_err
+                end
+            end
+        end
+    end
+    if path_exists(path) then
+        pcall(os.remove, tmp)
+    end
+    return false, "rename: " .. tostring(last_err)
+end
+
 function E.write_atomic(payload)
     local path = E.fallback_path()
     if type(path) ~= "string" or path == "" then
@@ -1870,24 +2558,117 @@ function E.write_atomic(payload)
     if not fh then
         return false, "open: " .. tostring(err)
     end
-    local ok, werr = fh:write(payload)
-    if not ok then
-        fh:close()
+    local call_ok, write_res, werr = pcall(function()
+        return fh:write(payload)
+    end)
+    if not call_ok or not write_res then
+        pcall(function() fh:close() end)
         pcall(os.remove, tmp)
-        return false, "write: " .. tostring(werr)
+        return false, "write: " .. tostring(write_res or werr)
     end
     pcall(function() fh:flush() end)
-    fh:close()
-    local renamed, rerr = os.rename(tmp, path)
-    if not renamed then
-        pcall(os.remove, path)
-        renamed, rerr = os.rename(tmp, path)
+    pcall(function() fh:close() end)
+    return E.replace_file_atomic(tmp, path)
+end
+
+local function fallback_min_interval_s()
+    local configured = number_or(
+        E.config.fallback_write_interval_s,
+        E.DEFAULT_FALLBACK_WRITE_INTERVAL_S
+    )
+    if configured < E.MIN_FALLBACK_WRITE_INTERVAL_S then
+        configured = E.MIN_FALLBACK_WRITE_INTERVAL_S
     end
-    if not renamed then
-        pcall(os.remove, tmp)
-        return false, "rename: " .. tostring(rerr)
+    return configured
+end
+
+local function fallback_backoff_base_s()
+    local configured = number_or(
+        E.config.fallback_retry_backoff_s,
+        E.DEFAULT_FALLBACK_RETRY_BACKOFF_S
+    )
+    if configured < 0.05 then
+        configured = 0.05
     end
-    return true, nil
+    return configured
+end
+
+local function note_fallback_failure(now)
+    E._fallback_failure_count = (E._fallback_failure_count or 0) + 1
+    local base = fallback_backoff_base_s()
+    local exponent = math.min(math.max(E._fallback_failure_count - 1, 0), 8)
+    local delay = math.min(E.MAX_FALLBACK_RETRY_BACKOFF_S, base * (2 ^ exponent))
+    E._fallback_next_retry_at = now + delay
+end
+
+local function schedule_fallback_write(payload, state_key, now)
+    if E._last_fallback_payload ~= nil and payload == E._last_fallback_payload then
+        if E._pending_fallback_payload == payload then
+            E._pending_fallback_payload = nil
+            E._pending_fallback_state_key = nil
+        end
+        if state_key ~= nil then
+            E._last_fallback_state_key = state_key
+        end
+        return true, nil, "unchanged"
+    end
+    if now < (E._fallback_next_retry_at or 0) then
+        E._pending_fallback_payload = payload
+        E._pending_fallback_state_key = state_key
+        return false, E.last_error or "fallback backoff", "backoff"
+    end
+    local min_interval = fallback_min_interval_s()
+    if E._last_fallback_write_at ~= nil
+        and (now - E._last_fallback_write_at) < min_interval
+    then
+        E._pending_fallback_payload = payload
+        E._pending_fallback_state_key = state_key
+        return false, "fallback write throttled", "throttled"
+    end
+    local file_ok, file_err = E.write_atomic(payload)
+    if file_ok then
+        E.stats.fallback_writes = E.stats.fallback_writes + 1
+        E._last_fallback_payload = payload
+        E._last_fallback_write_at = now
+        if state_key ~= nil then
+            E._last_fallback_state_key = state_key
+        end
+        E._fallback_failure_count = 0
+        E._fallback_next_retry_at = 0
+        if E._pending_fallback_payload == payload then
+            E._pending_fallback_payload = nil
+            E._pending_fallback_state_key = nil
+        end
+        return true, nil, "written"
+    end
+    E.stats.fallback_errors = E.stats.fallback_errors + 1
+    note_fallback_failure(now)
+    E._pending_fallback_payload = payload
+    E._pending_fallback_state_key = state_key
+    E.last_error = file_err
+    return false, file_err, "error"
+end
+
+local function flush_pending_fallback(now)
+    local payload = E._pending_fallback_payload
+    if payload == nil then
+        return
+    end
+    if E._last_fallback_payload == payload then
+        E._pending_fallback_payload = nil
+        E._pending_fallback_state_key = nil
+        return
+    end
+    if now < (E._fallback_next_retry_at or 0) then
+        return
+    end
+    local min_interval = fallback_min_interval_s()
+    if E._last_fallback_write_at ~= nil
+        and (now - E._last_fallback_write_at) < min_interval
+    then
+        return
+    end
+    schedule_fallback_write(payload, E._pending_fallback_state_key, now)
 end
 
 local function fallback_file_exists()
@@ -1966,7 +2747,10 @@ local function close_socket(now)
     end
     E._socket = nil
     E._socket_connecting = false
+    E._connect_deadline = nil
     E._send_buffer = ""
+    E._send_pending_line = nil
+    E._send_buffer_started = false
     E._last_buffered_payload = nil
     E._next_connect_at = (now or 0) + E.config.reconnect_backoff_s
 end
@@ -2007,6 +2791,14 @@ local function ensure_socket(now)
         if is_pending_socket_error(err) and type(socket_mod.select) == "function" then
             E._socket = sock
             E._socket_connecting = true
+            local connect_timeout = number_or(
+                E.config.connect_timeout_s,
+                E.DEFAULT_CONNECT_TIMEOUT_S
+            )
+            if connect_timeout < 0.1 then
+                connect_timeout = 0.1
+            end
+            E._connect_deadline = now + connect_timeout
             E._next_connect_at = 0
             E.last_error = nil
             return sock
@@ -2020,6 +2812,7 @@ local function ensure_socket(now)
     end
     E._socket = sock
     E._socket_connecting = false
+    E._connect_deadline = nil
     E._next_connect_at = 0
     return sock
 end
@@ -2039,6 +2832,15 @@ local function flush_send_buffer(now)
     if sock == nil then
         return "no_socket", "socket unavailable"
     end
+    if E._socket_connecting then
+        local deadline = E._connect_deadline
+        if deadline ~= nil and now >= deadline then
+            E.stats.tcp_errors = E.stats.tcp_errors + 1
+            E.last_error = "connect timeout"
+            close_socket(now)
+            return "error", E.last_error
+        end
+    end
     local was_connecting = E._socket_connecting == true
     if was_connecting then
         local writable = socket_writable(sock)
@@ -2047,11 +2849,21 @@ local function flush_send_buffer(now)
         end
         if writable == true then
             E._socket_connecting = false
+            E._connect_deadline = nil
             was_connecting = false
         end
     end
     local guard = 0
-    while #E._send_buffer > 0 and guard < 8 do
+    while guard < 8 do
+        if #E._send_buffer == 0 then
+            if E._send_pending_line ~= nil then
+                E._send_buffer = E._send_pending_line
+                E._send_pending_line = nil
+                E._send_buffer_started = false
+            else
+                break
+            end
+        end
         guard = guard + 1
         local sent, err = sock:send(E._send_buffer)
         if type(sent) == "number" then
@@ -2062,11 +2874,17 @@ local function flush_send_buffer(now)
                 if lines > 0 then
                     E.stats.tcp_sends = E.stats.tcp_sends + lines
                 end
-                if #E._send_buffer == 0 then
+                if #E._send_buffer > 0 then
+                    E._send_buffer_started = true
+                else
+                    E._send_buffer_started = false
+                end
+                if #E._send_buffer == 0 and E._send_pending_line == nil then
                     E._last_buffered_payload = nil
                 end
                 if E._socket_connecting then
                     E._socket_connecting = false
+                    E._connect_deadline = nil
                 end
             else
                 return "pending", nil
@@ -2080,10 +2898,11 @@ local function flush_send_buffer(now)
             return "error", E.last_error
         end
     end
-    if #E._send_buffer > 0 then
+    if #E._send_buffer > 0 or E._send_pending_line ~= nil then
         return "pending", nil
     end
     E._socket_connecting = false
+    E._connect_deadline = nil
     E.last_error = nil
     return "sent", nil
 end
@@ -2091,7 +2910,7 @@ end
 function E.send_line(payload, now)
     now = now or 0
     local line = payload .. "\n"
-    if #line > E.MAX_PAYLOAD_BYTES then
+    if #line > E.MAX_PAYLOAD_BYTES or #line > E.MAX_SEND_BUFFER_BYTES then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload exceeds max bytes"
         return false, E.last_error, "error"
@@ -2100,8 +2919,23 @@ function E.send_line(payload, now)
     if sock == nil then
         return false, E.last_error or "socket unavailable", "error"
     end
-    if not (E._last_buffered_payload == payload and #E._send_buffer > 0) then
-        E._send_buffer = E._send_buffer .. line
+    local already_buffered = E._last_buffered_payload == payload
+        and (#E._send_buffer > 0 or E._send_pending_line ~= nil)
+    if not already_buffered then
+        if #E._send_buffer == 0 then
+            E._send_buffer = line
+            E._send_pending_line = nil
+            E._send_buffer_started = false
+        elseif E._send_buffer_started ~= true then
+            -- Coalesce unsent complete frames: keep only the latest line.
+            E._send_buffer = line
+            E._send_pending_line = nil
+            E._send_buffer_started = false
+        else
+            -- A partial frame is already on the wire; keep its remainder and
+            -- coalesce everything newer into a single pending latest line.
+            E._send_pending_line = line
+        end
         E._last_buffered_payload = payload
     end
     local status, err = flush_send_buffer(now)
@@ -2134,12 +2968,8 @@ function E.deliver(payload, now, state_key)
             need_file = false
         end
         if need_file then
-            local file_ok, file_err = E.write_atomic(payload)
-            if file_ok then
-                E.stats.fallback_writes = E.stats.fallback_writes + 1
-                E._last_fallback_payload = payload
-            else
-                E.stats.fallback_errors = E.stats.fallback_errors + 1
+            local file_ok, file_err, file_status = schedule_fallback_write(payload, state_key, now)
+            if not file_ok and file_status == "error" then
                 E.last_error = file_err
             end
         end
@@ -2151,18 +2981,16 @@ function E.deliver(payload, now, state_key)
     if tcp_status ~= "pending" then
         E.last_error = tcp_err or "tcp unavailable"
     end
-    local file_ok, file_err = E.write_atomic(payload)
+    local file_ok, file_err, file_status = schedule_fallback_write(payload, state_key, now)
     if file_ok then
-        E.stats.fallback_writes = E.stats.fallback_writes + 1
-        E._last_fallback_payload = payload
-        if state_key ~= nil then
-            E._last_fallback_state_key = state_key
-        end
         E.last_error = (tcp_status == "pending") and nil or tcp_err
         return true
     end
-    E.stats.fallback_errors = E.stats.fallback_errors + 1
-    E.last_error = file_err or tcp_err
+    if file_status ~= "throttled" and file_status ~= "backoff" then
+        E.last_error = file_err or tcp_err
+    elseif tcp_err ~= nil then
+        E.last_error = tcp_err
+    end
     return false
 end
 
@@ -2177,11 +3005,19 @@ local function export_document(root)
 end
 
 function E.push_once(g, now)
-    local ok_build, payload, state_key, phase = pcall(export_document, g or G)
+    local root = g or G
+    local ok_build, payload, state_key, phase = pcall(export_document, root)
     if not ok_build then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload: " .. tostring(payload)
         return false, nil
+    end
+    local ok_fp, fp = pcall(fingerprint_state, root)
+    if ok_fp and type(fp) == "string" then
+        E._cached_fp = fp
+        E._cached_payload = payload
+        E._cached_state_key = state_key
+        E._cached_phase = phase
     end
     local ok = E.deliver(payload, now or 0, state_key)
     if ok then
@@ -2213,26 +3049,72 @@ function E.tick(g, now)
         return false
     end
     now = now or now_seconds()
-    if E._socket ~= nil and #E._send_buffer > 0 then
+    if E._socket ~= nil and (#E._send_buffer > 0 or E._send_pending_line ~= nil) then
         flush_send_buffer(now)
     end
     E.stats.ticks = E.stats.ticks + 1
-    local phase_now = current_phase(root)
-    local phase_urgent = E._last_pushed_phase ~= nil and phase_now ~= E._last_pushed_phase
-    if not phase_urgent
-        and E._last_tick_t ~= nil
-        and (now - E._last_tick_t) < E.config.min_push_interval_s
-    then
-        return false
+    local elapsed = nil
+    if E._last_tick_t ~= nil then
+        elapsed = now - E._last_tick_t
+    end
+    if elapsed ~= nil then
+        local min_interval = E.config.min_push_interval_s
+        if elapsed < min_interval then
+            local phase_urgent = false
+            if E._last_pushed_phase ~= nil
+                and elapsed >= E.MIN_PHASE_URGENT_INTERVAL_S
+            then
+                phase_urgent = current_phase(root) ~= E._last_pushed_phase
+            end
+            if not phase_urgent then
+                return false
+            end
+        elseif E._last_pushed_phase ~= nil
+            and elapsed < E.MIN_PHASE_URGENT_INTERVAL_S
+        then
+            -- Even with a tiny configured min_push_interval_s, a phase change
+            -- never bypasses the urgent cap (prevents per-frame retry storms).
+            if current_phase(root) ~= E._last_pushed_phase then
+                return false
+            end
+        end
     end
     E._last_tick_t = now
-    local ok_build, payload, state_key, phase = pcall(export_document, root)
-    if not ok_build then
-        E.stats.payload_errors = E.stats.payload_errors + 1
-        E.last_error = "payload: " .. tostring(payload)
-        return false
+    local ok_fp, fp = pcall(fingerprint_state, root)
+    if not ok_fp then
+        fp = nil
+    end
+    local payload = nil
+    local state_key = nil
+    local phase = nil
+    if fp ~= nil
+        and E._cached_fp == fp
+        and E._cached_payload ~= nil
+    then
+        payload = E._cached_payload
+        state_key = E._cached_state_key
+        phase = E._cached_phase
+    else
+        local ok_build
+        local build_payload
+        ok_build, build_payload, state_key, phase = pcall(export_document, root)
+        if not ok_build then
+            E.stats.payload_errors = E.stats.payload_errors + 1
+            E.last_error = "payload: " .. tostring(build_payload)
+            return false
+        end
+        payload = build_payload
+        if fp ~= nil then
+            E._cached_fp = fp
+            E._cached_payload = payload
+            E._cached_state_key = state_key
+            E._cached_phase = phase
+        end
     end
     if payload == E._last_payload then
+        if E._pending_fallback_payload ~= nil then
+            flush_pending_fallback(now)
+        end
         return false
     end
     local ok = E.deliver(payload, now, state_key)
