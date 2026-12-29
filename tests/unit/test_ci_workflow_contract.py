@@ -56,7 +56,7 @@ class TestCiWorkflowContract(unittest.TestCase):
         for action in (
             "actions/checkout@v7",
             "actions/setup-python@v7",
-            "astral-sh/setup-uv@v10",
+            "astral-sh/setup-uv@v10.4.2",
             "Swatinem/rust-cache@v2",
             f"dtolnay/rust-toolchain@{RUST_VERSION}",
         ):
@@ -68,6 +68,24 @@ class TestCiWorkflowContract(unittest.TestCase):
             "dtolnay/rust-toolchain@stable",
         ):
             self.assertNotIn(retired, self.ci, retired)
+        # setup-uv has no floating v10 major tag; only the exact patch tag exists.
+        self.assertNotIn("uses: astral-sh/setup-uv@v10\n", self.ci)
+
+    def test_ci_builds_balatro_infer_cli_before_python_unit_suite(self) -> None:
+        native = _job_block(self.ci, "native")
+        self.assertIn(
+            "cargo build --locked --release -p balatro-py --features pyo3/extension-module",
+            native,
+        )
+        infer_build = (
+            "cargo build --locked --release -p balatro-infer --features legacy-heuristic "
+            "--bin balatro-infer"
+        )
+        self.assertIn(infer_build, native)
+        build_index = native.index("Build release balatro-infer CLI")
+        suite_index = native.index("Full Python unit suite")
+        self.assertLess(build_index, suite_index)
+        self.assertIn("target/release/balatro-infer", native)
 
     def test_ci_python_requirements_include_gymnasium_and_pins(self) -> None:
         self.assertIn("--requirement requirements-ci.txt", self.ci)

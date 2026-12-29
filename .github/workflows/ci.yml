@@ -35,7 +35,9 @@ jobs:
           python-version: "3.14"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10
+        # Exact patch tag (v10.4.2 -> commit 36300bab3f61b84e19f32b6bd26b7897f3c7e951);
+        # setup-uv does not publish a floating v10 major tag.
+        uses: astral-sh/setup-uv@v10.4.2
 
       # Full-repo hard failures only (syntax errors, undefined names, bad
       # comparisons). Full E/F/I/UP/B lint is ratcheted to newly added/modified
@@ -149,6 +151,11 @@ jobs:
           cargo build --locked --release -p balatro-py --features pyo3/extension-module
           cp target/release/lib_native.so src/balatro_fsd/_native.abi3.so
           ls -l src/balatro_fsd/_native.abi3.so
+
+      - name: Build release balatro-infer CLI (legacy-heuristic; required by Python tests)
+        run: |
+          cargo build --locked --release -p balatro-infer --features legacy-heuristic --bin balatro-infer
+          ls -l target/release/balatro-infer
 
       - name: Full Python unit suite (CPU-only, MPS/CUDA disabled)
         env:
