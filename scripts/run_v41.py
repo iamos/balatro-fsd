@@ -726,6 +726,7 @@ def _write_pilot_reports(
     *,
     max_segments: int,
     metrics: dict[str, Any],
+    strategic_diversity: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     summary_path = pilot_dir / "pilot_summary.json"
     report_path = pilot_dir / "pilot_report.md"
@@ -735,6 +736,8 @@ def _write_pilot_reports(
         "required_metrics": list(PILOT_11_METRIC_KEYS),
         "metrics": metrics,
     }
+    if strategic_diversity is not None:
+        payload["strategic_diversity"] = strategic_diversity
     _write_json(summary_path, payload)
     lines = [
         f"# V41 Pilot Summary (`seg{int(max_segments)}`)",
@@ -747,8 +750,49 @@ def _write_pilot_reports(
         rendered = "-" if val is None else str(val)
         lines.append(f"| {idx} | `{key}` | `{rendered}` |")
     lines.append("")
+    if strategic_diversity is not None:
+        from balatro_fsd.diagnostics.strategic_diversity import (
+            render_strategic_diversity_markdown,
+        )
+
+        lines.extend(render_strategic_diversity_markdown(strategic_diversity))
+        lines.append("")
     report_path.write_text("\n".join(lines), encoding="utf-8")
     return summary_path, report_path
+
+
+def _write_unseen_report(
+    unseen_dir: Path,
+    *,
+    summary: dict[str, Any],
+    scorecard: dict[str, Any],
+) -> Path:
+    from balatro_fsd.diagnostics.strategic_diversity import (
+        render_strategic_diversity_markdown,
+    )
+
+    unseen_dir.mkdir(parents=True, exist_ok=True)
+    report_path = unseen_dir / "unseen_v41_report.md"
+    metrics = summary.get("metrics") if isinstance(summary, dict) else {}
+    metrics = metrics if isinstance(metrics, dict) else {}
+    promotion = summary.get("promotion") if isinstance(summary, dict) else {}
+    promotion = promotion if isinstance(promotion, dict) else {}
+    lines = [
+        "# V41 Unseen Evaluation Report",
+        "",
+        f"- verdict: `{promotion.get('verdict', '-')}`",
+        f"- failed_gates: `{promotion.get('failed_gates', [])}`",
+        "",
+        "| Metric | Value |",
+        "|---|---:|",
+    ]
+    for key in sorted(metrics.keys()):
+        lines.append(f"| `{key}` | `{metrics[key]}` |")
+    lines.append("")
+    lines.extend(render_strategic_diversity_markdown(scorecard))
+    lines.append("")
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    return report_path
 
 
 def _run_subprocess(cmd: list[str], *, log_path: Path | None = None) -> int:
@@ -949,14 +993,23 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
         "sla_pass": _extract_sla_pass(d1) and _extract_sla_pass(d2),
     }
     verdict = evaluate_v41_promotion(combined_metrics)
+    from balatro_fsd.diagnostics.strategic_diversity import (
+        combine_strategic_diversity_payloads,
+    )
+
+    strategic_diversity = combine_strategic_diversity_payloads([d1, d2])
     out_summary = {
         "schema": "v41_unseen_eval_v1",
         "checkpoint": str(ckpt),
         "criteria": PROMOTION_CRITERIA,
         "metrics": combined_metrics,
         "promotion": verdict,
+        "strategic_diversity": strategic_diversity,
     }
     _write_json(unseen_dir / "unseen_v41_summary.json", out_summary)
+    _write_unseen_report(
+        unseen_dir, summary=out_summary, scorecard=strategic_diversity
+    )
     print(json.dumps(out_summary, indent=2, sort_keys=True))
     return 0 if verdict["verdict"] == "PROMOTE" else 3
 
@@ -1110,8 +1163,16 @@ def main(argv: list[str] | None = None) -> int:
         metrics = extract_pilot_11_metrics(
             eval_data, prog_data, seg_key=f"seg{pilot_segs}"
         )
+        from balatro_fsd.diagnostics.strategic_diversity import (
+            extract_strategic_diversity_scorecard,
+        )
+
+        strategic_diversity = extract_strategic_diversity_scorecard(eval_data)
         summary_p, report_p = _write_pilot_reports(
-            pilot_dir, max_segments=pilot_segs, metrics=metrics
+            pilot_dir,
+            max_segments=pilot_segs,
+            metrics=metrics,
+            strategic_diversity=strategic_diversity,
         )
         print(f"[v41 pilot] wrote {_rel_or_str(summary_p)} and {_rel_or_str(report_p)}")
         return 0
