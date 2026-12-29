@@ -440,8 +440,18 @@ class ExporterTransientPhaseFixTest(unittest.TestCase):
                         mod, "BalatroBotRPCClient", lambda *_a, **_k: fake_client
                     )
                 )
+                fake_clock = [100.0]
+
+                def _advance_sleep(secs: float = 0.0) -> None:
+                    fake_clock[0] += max(0.0, float(secs))
+
                 stack.enter_context(
-                    mock.patch.object(mod.time, "sleep", side_effect=lambda *_a: None)
+                    mock.patch.object(
+                        mod.time, "monotonic", side_effect=lambda: fake_clock[0]
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(mod.time, "sleep", side_effect=_advance_sleep)
                 )
                 stack.enter_context(
                     mock.patch.object(
@@ -645,8 +655,18 @@ class ExporterTransientPhaseFixTest(unittest.TestCase):
                         lambda *_a, **_k: fake_client,
                     )
                 )
+                fake_clock = [100.0]
+
+                def _advance_sleep(secs: float = 0.0) -> None:
+                    fake_clock[0] += max(0.0, float(secs))
+
                 stack.enter_context(
-                    mock.patch.object(mod.time, "sleep", side_effect=lambda *_a: None)
+                    mock.patch.object(
+                        mod.time, "monotonic", side_effect=lambda: fake_clock[0]
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(mod.time, "sleep", side_effect=_advance_sleep)
                 )
                 stack.enter_context(
                     mock.patch.object(
@@ -906,8 +926,18 @@ class AutoRestartMenusAndWatchdogTest(unittest.TestCase):
             handler = _make_state_rpc_handler(state, counts)
 
             def patch_cli(stack: contextlib.ExitStack, mod: Any) -> None:
+                fake_clock = [100.0]
+
+                def _advance_sleep(secs: float = 0.0) -> None:
+                    fake_clock[0] += max(0.0, float(secs))
+
                 stack.enter_context(
-                    mock.patch.object(mod.time, "sleep", side_effect=lambda *_a: None)
+                    mock.patch.object(
+                        mod.time, "monotonic", side_effect=lambda: fake_clock[0]
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(mod.time, "sleep", side_effect=_advance_sleep)
                 )
 
             code, combined, _ = _run_agent_with_cli(
