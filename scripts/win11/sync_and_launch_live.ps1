@@ -760,6 +760,143 @@ function Test-CheckpointFile {
     return $true
 }
 
+function Write-CheckpointSha256Sidecar {
+    param(
+        [string]$CheckpointPath,
+        [string]$AssetName,
+        [string]$Digest,
+        [string]$Root = ""
+    )
+    if (-not $CheckpointPath -or -not $AssetName -or -not $Digest) { return $false }
+    if (-not (Test-SafeAssetName -Name $AssetName)) { return $false }
+    $digestLower = ([string]$Digest).Trim().ToLowerInvariant()
+    if ($digestLower -notmatch '^[0-9a-f]{64}$') { return $false }
+    try {
+        $sidecarPath = [System.IO.Path]::GetFullPath($CheckpointPath + ".sha256")
+        if ($Root) {
+            $rootFull = [System.IO.Path]::GetFullPath($Root)
+            if (-not (Test-PathUnderRoot -Candidate $sidecarPath -Root $rootFull)) { return $false }
+        }
+        $sidecarDir = Split-Path -Parent $sidecarPath
+        if ($sidecarDir -and -not (Test-Path -LiteralPath $sidecarDir)) {
+            New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null
+        }
+        $payload = ($digestLower + "  " + $AssetName + "`n")
+        $tmpPath = $sidecarPath + ".tmp." + $PID
+        [System.IO.File]::WriteAllText($tmpPath, $payload, [System.Text.Encoding]::ASCII)
+        if (Test-Path -LiteralPath $sidecarPath) {
+            $backupPath = $sidecarPath + ".bak." + $PID
+            if (Test-Path -LiteralPath $backupPath) {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+            }
+            Move-Item -LiteralPath $sidecarPath -Destination $backupPath -Force
+            try {
+                [System.IO.File]::Move($tmpPath, $sidecarPath)
+            } catch {
+                if (Test-Path -LiteralPath $backupPath) {
+                    Move-Item -LiteralPath $backupPath -Destination $sidecarPath -Force -ErrorAction SilentlyContinue
+                }
+                throw
+            }
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        } else {
+            [System.IO.File]::Move($tmpPath, $sidecarPath)
+        }
+        return $true
+    } catch {
+        try {
+            $tmpCleanup = [System.IO.Path]::GetFullPath($CheckpointPath + ".sha256") + ".tmp." + $PID
+            if (Test-Path -LiteralPath $tmpCleanup) {
+                Remove-Item -LiteralPath $tmpCleanup -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            # Best-effort cleanup only.
+        }
+        return $false
+    }
+}
+
+function Install-VerifiedCheckpointAtomic {
+    param(
+        [string]$StagedPath,
+        [string]$FinalPath,
+        [string]$AssetName,
+        [string]$Digest,
+        [string]$Root
+    )
+    if (-not $StagedPath -or -not $FinalPath -or -not $AssetName -or -not $Digest -or -not $Root) {
+        return $false
+    }
+    $rootFull = [System.IO.Path]::GetFullPath($Root)
+    if (-not (Test-PathUnderRoot -Candidate $FinalPath -Root $rootFull)) { return $false }
+    $sidecarPath = $FinalPath + ".sha256"
+    if (-not (Test-PathUnderRoot -Candidate $sidecarPath -Root $rootFull)) { return $false }
+    if (-not (Test-Path -LiteralPath $StagedPath)) { return $false }
+    $backupPath = $FinalPath + ".bak." + $PID
+    $sidecarBackup = $sidecarPath + ".bak." + $PID
+    $hadFinal = $false
+    $hadSidecar = $false
+    $newFinalInstalled = $false
+    $sidecarPrepared = $false
+    try {
+        if (Test-Path -LiteralPath $backupPath) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $sidecarBackup) {
+            Remove-Item -LiteralPath $sidecarBackup -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $FinalPath) {
+            Move-Item -LiteralPath $FinalPath -Destination $backupPath -Force
+            $hadFinal = $true
+        }
+        if (Test-Path -LiteralPath $sidecarPath) {
+            Move-Item -LiteralPath $sidecarPath -Destination $sidecarBackup -Force
+            $hadSidecar = $true
+        }
+        $sidecarPrepared = $true
+        [System.IO.File]::Move($StagedPath, $FinalPath)
+        $newFinalInstalled = $true
+        if (-not (Write-CheckpointSha256Sidecar -CheckpointPath $FinalPath -AssetName $AssetName -Digest $Digest -Root $rootFull)) {
+            throw "failed to persist verified checkpoint SHA-256 sidecar"
+        }
+        if (Test-Path -LiteralPath $backupPath) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $sidecarBackup) {
+            Remove-Item -LiteralPath $sidecarBackup -Force -ErrorAction SilentlyContinue
+        }
+        return $true
+    } catch {
+        try {
+            if ($newFinalInstalled -and (Test-Path -LiteralPath $FinalPath)) {
+                Remove-Item -LiteralPath $FinalPath -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $backupPath) {
+                if ($hadFinal -or (Test-Path -LiteralPath $FinalPath)) {
+                    Move-Item -LiteralPath $backupPath -Destination $FinalPath -Force
+                } else {
+                    Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if ($sidecarPrepared) {
+                if (Test-Path -LiteralPath $sidecarPath) {
+                    Remove-Item -LiteralPath $sidecarPath -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path -LiteralPath $sidecarBackup) {
+                    if ($hadSidecar) {
+                        Move-Item -LiteralPath $sidecarBackup -Destination $sidecarPath -Force
+                    } else {
+                        Remove-Item -LiteralPath $sidecarBackup -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        } catch {
+            # Best-effort rollback only.
+        }
+        return $false
+    }
+}
+
 function Resolve-NewestLocalCheckpoint {
     if (-not (Test-Path -LiteralPath $script:ArtifactsDir)) {
         return $null
@@ -835,7 +972,7 @@ function Sync-ReleaseCheckpoint {
     }
     if ($script:DryRun) {
         if ($expectedDigest) {
-            Write-LiveLog "DRYRUN" ("would verify local " + $asset + " or download release checkpoint " + $tag + "/" + $asset + " via HTTPS REST asset URL into artifacts\.tmp, require SHA-256 " + $expectedDigest + ", then atomic rename to artifacts\" + $asset)
+            Write-LiveLog "DRYRUN" ("would verify local " + $asset + " or download release checkpoint " + $tag + "/" + $asset + " via HTTPS REST asset URL into artifacts\.tmp, require SHA-256 " + $expectedDigest + ", then atomic backup-swap to artifacts\" + $asset + " and persist verified " + $asset + ".sha256 sidecar")
         } elseif ($shaAsset) {
             Write-LiveLog "DRYRUN" ("would download checkpoint SHA-256 asset " + $shaAsset + " via HTTPS REST and require a verified digest before installing " + $asset + "; missing/invalid digest fails this checkpoint path")
         } else {
@@ -881,6 +1018,9 @@ function Sync-ReleaseCheckpoint {
         if (Test-Path -LiteralPath $final) {
             if (Test-CheckpointFile -Path $final -ExpectedSize $expectedSize -ExpectedDigest $expectedDigest) {
                 Write-LiveLog "INFO" ("checkpoint already present locally and SHA-256 verified: " + $asset)
+                if (-not (Write-CheckpointSha256Sidecar -CheckpointPath $final -AssetName $asset -Digest $expectedDigest -Root $artifactsRoot)) {
+                    Write-LiveLog "WARN" ("verified local checkpoint installed but SHA-256 sidecar persistence failed: " + $asset + ".sha256")
+                }
                 return $final
             }
             Write-LiveLog "WARN" ("existing local checkpoint failed verified size/SHA-256 validation; refusing unverified file and attempting release download: " + $asset)
@@ -898,12 +1038,13 @@ function Sync-ReleaseCheckpoint {
             Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
             return (Resolve-NewestLocalCheckpoint)
         }
-        # Atomic rename within artifacts\ (same volume): artifacts\.tmp\<asset> -> artifacts\<asset>
-        if (Test-Path -LiteralPath $final) {
-            Remove-Item -LiteralPath $final -Force -ErrorAction SilentlyContinue
+        # Backup/swap install within artifacts\ (same volume), preserving the old
+        # checkpoint until the new file and its verified SHA-256 sidecar are in place.
+        if (-not (Install-VerifiedCheckpointAtomic -StagedPath $stagedPath -FinalPath $final -AssetName $asset -Digest $expectedDigest -Root $artifactsRoot)) {
+            Write-LiveLog "WARN" ("atomic checkpoint install failed for " + $asset + "; previous local checkpoint preserved, falling back to verified local .pt under artifacts")
+            return (Resolve-NewestLocalCheckpoint)
         }
-        [System.IO.File]::Move($stagedPath, $final)
-        Write-LiveLog "INFO" ("downloaded verified checkpoint " + $asset + " from release " + $tag + " (SHA-256 " + $expectedDigest + "; atomic rename .tmp -> artifacts)")
+        Write-LiveLog "INFO" ("downloaded verified checkpoint " + $asset + " from release " + $tag + " (SHA-256 " + $expectedDigest + "; atomic backup swap .tmp -> artifacts + verified .sha256 sidecar)")
         return $final
     } catch {
         Write-LiveLog "WARN" ("checkpoint download failed safely; falling back to verified local .pt under artifacts: " + $_.Exception.Message)

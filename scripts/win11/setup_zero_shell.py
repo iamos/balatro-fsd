@@ -119,6 +119,113 @@ def _vbs_escape(value: str) -> str:
     return str(value).replace('"', '""')
 
 
+def _vbs_string(value: Any) -> str:
+    """Encode a Python string as a VBScript expression safe for non-ASCII paths."""
+    s = str(value)
+    parts: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if buf:
+            parts.append('"' + "".join(buf) + '"')
+            buf.clear()
+
+    for ch in s:
+        cp = ord(ch)
+        if cp == 34:  # double quote
+            buf.append('""')
+        elif 32 <= cp <= 126:
+            buf.append(ch)
+        elif cp <= 0xFFFF:
+            flush()
+            parts.append(f"ChrW(&H{cp:04X})")
+        else:
+            v = cp - 0x10000
+            hi = 0xD800 + (v // 1024)
+            lo = 0xDC00 + (v % 1024)
+            flush()
+            parts.append(f"ChrW(&H{hi:04X})")
+            parts.append(f"ChrW(&H{lo:04X})")
+    flush()
+    return " & ".join(parts) if parts else '""'
+
+
+_DETACHED_WMI_VBS_TEMPLATE = """Option Explicit
+Function BuildEnvVars(shell, srcPath)
+    Dim dict, item, pos, name, value, keys, outArr, i, essential, expanded, essentialNames, procEnv
+    Set dict = CreateObject("Scripting.Dictionary")
+    dict.CompareMode = 1
+    dict("PYTHONPATH") = srcPath
+    dict("PYTHONUTF8") = "1"
+    Set procEnv = shell.Environment("PROCESS")
+    On Error Resume Next
+    For Each item In procEnv
+        If InStr(item, "=") > 0 Then
+            pos = InStr(item, "=")
+            name = Left(item, pos - 1)
+            value = Mid(item, pos + 1)
+            If Len(name) > 0 Then dict(name) = value
+        Else
+            name = CStr(item)
+            expanded = shell.ExpandEnvironmentStrings("%" & name & "%")
+            If Len(name) > 0 And expanded <> "%" & name & "%" Then dict(name) = expanded
+        End If
+    Next
+    essentialNames = Array( _
+        "SystemRoot", "windir", "PATH", "PATHEXT", "TEMP", "TMP", _
+        "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", _
+        "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "COMPUTERNAME", _
+        "USERNAME", "HOMEDRIVE", "HOMEPATH", "OS", "COMSPEC", "SYSTEMDRIVE", _
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "CUDA_PATH", "CUDA_HOME", _
+        "VIRTUAL_ENV", "HF_HOME", "TORCH_HOME", "BALATRO_FSD_REPO", "BALATRO_FSD_HUD_DIR")
+    For Each essential In essentialNames
+        expanded = shell.ExpandEnvironmentStrings("%" & essential & "%")
+        If expanded <> "%" & essential & "%" Then
+            If Not dict.Exists(essential) Then dict(essential) = expanded
+        End If
+    Next
+    On Error GoTo 0
+    dict("PYTHONPATH") = srcPath
+    dict("PYTHONUTF8") = "1"
+    keys = dict.Keys
+    ReDim outArr(dict.Count - 1)
+    For i = 0 To dict.Count - 1
+        outArr(i) = keys(i) & "=" & dict(keys(i))
+    Next
+    BuildEnvVars = outArr
+End Function
+Dim envVars
+Dim shell, env, wmi, startup, processClass, inParams, outParams, cmd
+Set shell = CreateObject("WScript.Shell")
+shell.CurrentDirectory = __CWD__
+Set env = shell.Environment("PROCESS")
+env("PYTHONPATH") = __SRC__
+env("PYTHONUTF8") = "1"
+cmd = __CMD__
+envVars = BuildEnvVars(shell, __SRC__)
+Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")
+Set startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_()
+startup.ShowWindow = 0
+startup.CreateFlags = 1024
+startup.EnvironmentVariables = envVars
+Set processClass = wmi.Get("Win32_Process")
+Set inParams = processClass.Methods_("Create").InParameters.SpawnInstance_()
+inParams.CommandLine = cmd
+inParams.CurrentDirectory = __CWD__
+Set inParams.ProcessStartupInformation = startup
+Set outParams = processClass.ExecMethod_("Create", inParams)
+If outParams.ReturnValue <> 0 Then WScript.Quit 1
+"""
+
+
+def _render_detached_wmi_vbs(cmd_line: str, cwd: str, src_path: str) -> str:
+    rendered = _DETACHED_WMI_VBS_TEMPLATE
+    rendered = rendered.replace("__CWD__", _vbs_string(cwd))
+    rendered = rendered.replace("__SRC__", _vbs_string(src_path))
+    rendered = rendered.replace("__CMD__", _vbs_string(cmd_line))
+    return rendered.replace("\n", "\r\n")
+
+
 def _coerce_bool(value: Any, default: bool = False) -> bool:
     """Coerce JSON/PowerShell/CLI boolean-ish values without truthy-string bugs."""
     if isinstance(value, bool):
@@ -213,51 +320,8 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
     else:
         args.append("--no-auto-log-rotate")
 
-    cmd_line = _vbs_escape(" ".join(args))
-    lines = [
-        "Option Explicit",
-        "Dim envVars(20)",
-        "Dim shell, env, wmi, startup, processClass, inParams, outParams, cmd",
-        'Set shell = CreateObject("WScript.Shell")',
-        f'shell.CurrentDirectory = "{_vbs_escape(repo_win)}"',
-        'Set env = shell.Environment("PROCESS")',
-        f'env("PYTHONPATH") = "{_vbs_escape(src_win)}"',
-        'env("PYTHONUTF8") = "1"',
-        f'cmd = "{cmd_line}"',
-        'Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")',
-        'Set startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_()',
-        "startup.ShowWindow = 0",
-        'Set processClass = wmi.Get("Win32_Process")',
-        'Set inParams = processClass.Methods_("Create").InParameters.SpawnInstance_()',
-        "inParams.CommandLine = cmd",
-        f'inParams.CurrentDirectory = "{_vbs_escape(repo_win)}"',
-        'envVars(0) = "PYTHONPATH=" & env.Item("PYTHONPATH")',
-        'envVars(1) = "PYTHONUTF8=" & env.Item("PYTHONUTF8")',
-        'envVars(2) = "SystemRoot=" & env.Item("SystemRoot")',
-        'envVars(3) = "windir=" & env.Item("windir")',
-        'envVars(4) = "PATH=" & env.Item("PATH")',
-        'envVars(5) = "PATHEXT=" & env.Item("PATHEXT")',
-        'envVars(6) = "TEMP=" & env.Item("TEMP")',
-        'envVars(7) = "TMP=" & env.Item("TMP")',
-        'envVars(8) = "USERPROFILE=" & env.Item("USERPROFILE")',
-        'envVars(9) = "APPDATA=" & env.Item("APPDATA")',
-        'envVars(10) = "LOCALAPPDATA=" & env.Item("LOCALAPPDATA")',
-        'envVars(11) = "ProgramData=" & env.Item("ProgramData")',
-        'envVars(12) = "ProgramFiles=" & env.Item("ProgramFiles")',
-        'envVars(13) = "CommonProgramFiles=" & env.Item("CommonProgramFiles")',
-        'envVars(14) = "COMPUTERNAME=" & env.Item("COMPUTERNAME")',
-        'envVars(15) = "USERNAME=" & env.Item("USERNAME")',
-        'envVars(16) = "HOMEDRIVE=" & env.Item("HOMEDRIVE")',
-        'envVars(17) = "HOMEPATH=" & env.Item("HOMEPATH")',
-        'envVars(18) = "OS=" & env.Item("OS")',
-        'envVars(19) = "COMSPEC=" & env.Item("COMSPEC")',
-        'envVars(20) = "SYSTEMDRIVE=" & env.Item("SYSTEMDRIVE")',
-        "inParams.EnvironmentVariables = envVars",
-        "inParams.ProcessStartupInformation = startup",
-        'Set outParams = processClass.ExecMethod_("Create", inParams)',
-        "If outParams.ReturnValue <> 0 Then WScript.Quit 1",
-    ]
-    return "\r\n".join(lines) + "\r\n"
+    cmd_line = " ".join(args)
+    return _render_detached_wmi_vbs(cmd_line, repo_win, src_win)
 
 
 def install_zero_shell(

@@ -619,7 +619,7 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         self.assertNotIn("gh release", sync_fn)
         self.assertIn("Test-PathUnderRoot", sync_fn)
         self.assertIn("Test-CheckpointFile", sync_fn)
-        self.assertIn("[System.IO.File]::Move($stagedPath, $final)", sync_fn)
+        self.assertIn("Install-VerifiedCheckpointAtomic", sync_fn)
         self.assertIn("return (Resolve-NewestLocalCheckpoint)", sync_fn)
         self.assertGreaterEqual(sync_fn.count("Resolve-NewestLocalCheckpoint"), 5)
         self.assertNotIn("throw ", sync_fn)
@@ -627,7 +627,7 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
             sync_fn.index(
                 "Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $asset"
             ),
-            sync_fn.index("[System.IO.File]::Move($stagedPath, $final)"),
+            sync_fn.index("Install-VerifiedCheckpointAtomic"),
         )
         # Skip download when local verified file matches; mismatch/missing downloads.
         self.assertIn(
@@ -916,7 +916,10 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             'Set wmi = GetObject("winmgmts:',
             'wmi.Get("Win32_Process")',
             "startup.ShowWindow = 0",
-            'inParams.EnvironmentVariables = envVars',
+            "startup.CreateFlags = 1024",
+            "startup.EnvironmentVariables = envVars",
+            "Set inParams.ProcessStartupInformation = startup",
+            "Function BuildEnvVars(shell, srcPath)",
             'HUD._auto_sync_handled and cfg.auto_sync_launch ~= false',
             "auto_launch delegated to sync_and_launch_live.ps1",
             "pcall(maybe_launch_auto_sync)",
@@ -924,6 +927,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             self.assertIn(needle, source, needle)
         self.assertNotIn("start /b", source)
         self.assertNotIn("shell.Run", source)
+        self.assertNotIn("inParams.EnvironmentVariables", source)
         self.assertLess(source.index("install_hooks()"), source.rindex("pcall(maybe_launch_auto_sync)"))
         # Existing HUD fallback launcher path is preserved (now detached via WMI).
         self.assertIn("wscript.exe //B //Nologo", source)

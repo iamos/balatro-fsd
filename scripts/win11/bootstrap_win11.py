@@ -216,6 +216,38 @@ def persist_verified_native_sums(repo_dir: Path | str, expected_sha256: str) -> 
         return None
 
 
+def persist_checkpoint_sidecar(
+    repo_dir: Path | str, asset_name: str, expected_sha256: str
+) -> Path | None:
+    """Persist the verified ``<asset>.sha256`` companion next to ``artifacts/<asset>``."""
+    try:
+        asset = _validate_asset_name(asset_name)
+        sha = str(expected_sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            return None
+        repo = Path(repo_dir)
+        artifacts = repo / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        target = artifacts / f"{asset}.sha256"
+        payload = f"{sha}  {asset}\n".encode("ascii")
+        if target.is_file():
+            try:
+                if target.read_bytes() == payload:
+                    return target
+            except OSError:
+                pass
+        tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+        try:
+            tmp.write_bytes(payload)
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        return target
+    except (OSError, ValueError):
+        return None
+
+
 def validate_native_binary_bytes(data: bytes, *, asset_name: str = NATIVE_ASSET_NAME) -> None:
     """Validate the Windows x86_64 PyO3 extension header and policy markers."""
     if len(data) < 64:
@@ -519,7 +551,16 @@ def sync_checkpoint_from_release(
 
     if local_sha is not None and local_sha.lower() == expected.lower():
         log(f"[release] SHA-256 verified; skipping download: {checkpoint_path}")
-        return {**base_info, "verified": True}
+        sidecar: Path | None = None
+        if not dry_run and not check_only:
+            sidecar = persist_checkpoint_sidecar(repo, asset_name, expected)
+            if sidecar is None:
+                log(f"[release] WARN failed to persist verified sidecar {asset_name}.sha256")
+        return {
+            **base_info,
+            "verified": True,
+            "sidecar_path": str(sidecar) if sidecar is not None else "",
+        }
 
     if check_only:
         reason = "missing" if local_sha is None else "mismatch"
@@ -556,6 +597,9 @@ def sync_checkpoint_from_release(
         if temp_path.exists():
             temp_path.unlink()
 
+    sidecar = persist_checkpoint_sidecar(repo, asset_name, expected)
+    if sidecar is None:
+        log(f"[release] WARN failed to persist verified sidecar {asset_name}.sha256")
     log(
         f"[release] Downloaded and verified checkpoint: {checkpoint_path} "
         f"(SHA-256 {downloaded_sha})"
@@ -566,6 +610,7 @@ def sync_checkpoint_from_release(
         "verified": True,
         "downloaded": True,
         "skipped": False,
+        "sidecar_path": str(sidecar) if sidecar is not None else "",
     }
 
 

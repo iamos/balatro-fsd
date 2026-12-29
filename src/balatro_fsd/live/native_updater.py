@@ -308,7 +308,10 @@ def cleanup_stale_native_temp_files(
     repo = Path(repo_dir)
     native_dir = repo / "src" / "balatro_fsd"
     pid = os.getpid() if current_pid is None else int(current_pid)
-    skip_tokens = (f".{pid}.", f".tmp.{pid}", f".{pid}.tmp")
+    skip_names = {
+        f"_native.pyd.tmp.{pid}",
+        f"_native.pyd.download.{pid}.tmp",
+    }
     removed: list[str] = []
     try:
         if not native_dir.is_dir():
@@ -329,7 +332,7 @@ def cleanup_stale_native_temp_files(
                 )
             ):
                 continue
-            if any(token in name for token in skip_tokens):
+            if name in skip_names:
                 continue
             path.unlink()
             removed.append(name)

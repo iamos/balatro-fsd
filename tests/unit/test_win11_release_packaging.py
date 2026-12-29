@@ -890,12 +890,13 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         )
         self.assertNotIn("Test-CheckpointFile -Path $final)", sync_fn)
         self.assertNotIn("Test-CheckpointFile -Path $stagedPath)", sync_fn)
-        remove_final_index = sync_fn.index("Remove-Item -LiteralPath $final")
-        self.assertGreater(
-            remove_final_index,
-            sync_fn.index(download_call),
+        self.assertNotIn("Remove-Item -LiteralPath $final", sync_fn)
+        self.assertIn("Install-VerifiedCheckpointAtomic", sync_fn)
+        self.assertIn("Write-CheckpointSha256Sidecar", sync_fn)
+        self.assertIn(
+            "no release digest metadata and no valid companion .sha256 asset",
+            sync_fn,
         )
-        self.assertIn("no release digest metadata and no valid companion .sha256 asset", sync_fn)
         self.assertIn(
             "checkpoint download failed safely; falling back to verified local .pt", sync_fn
         )

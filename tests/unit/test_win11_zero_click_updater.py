@@ -87,6 +87,49 @@ def _pe_bytes(*, extra: bytes = b"") -> bytes:
     return bytes(data)
 
 
+def _assert_vbs_structure(test: unittest.TestCase, vbs: str) -> None:
+    lines = [line.rstrip() for line in vbs.replace("\r\n", "\n").split("\n")]
+    test.assertTrue(lines[0].startswith("Option Explicit"))
+    test.assertNotIn("inParams.EnvironmentVariables", vbs)
+    for raw_line in vbs.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("inParams.ProcessStartupInformation"):
+            test.fail(f"ProcessStartupInformation must be assigned with Set: {stripped}")
+    test.assertIn("startup.EnvironmentVariables = envVars", vbs)
+    test.assertIn("Set inParams.ProcessStartupInformation = startup", vbs)
+    test.assertIn("startup.CreateFlags = 1024", vbs)
+    func_depth = 0
+    if_depth = 0
+    for_depth = 0
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("'"):
+            continue
+        lower = line.lower()
+        if lower.startswith("function "):
+            func_depth += 1
+        elif lower == "end function":
+            func_depth -= 1
+        if lower.startswith("if ") and lower.endswith(" then"):
+            if_depth += 1
+        elif lower == "end if":
+            if_depth -= 1
+        if lower.startswith("for "):
+            for_depth += 1
+        elif lower == "next":
+            for_depth -= 1
+        test.assertGreaterEqual(func_depth, 0, line)
+        test.assertGreaterEqual(if_depth, 0, line)
+        test.assertGreaterEqual(for_depth, 0, line)
+    test.assertEqual(func_depth, 0)
+    test.assertEqual(if_depth, 0)
+    test.assertEqual(for_depth, 0)
+    test.assertIn("Function BuildEnvVars(shell, srcPath)", vbs)
+    test.assertIn('Set procEnv = shell.Environment("PROCESS")', vbs)
+    test.assertIn("For Each item In procEnv", vbs)
+    test.assertIn("envVars = BuildEnvVars(shell,", vbs)
+
+
 class DetachmentVbsTest(unittest.TestCase):
     def test_setup_zero_shell_vbs_uses_wmi_detached_hidden_create(self) -> None:
         mod = _load_setup_zero_shell()
@@ -105,25 +148,31 @@ class DetachmentVbsTest(unittest.TestCase):
             "auto_log_rotate": True,
         }
         vbs = mod.build_launch_vbs(cfg, r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD")
+        _assert_vbs_structure(self, vbs)
         for needle in (
+            "Function BuildEnvVars(shell, srcPath)",
             'Set shell = CreateObject("WScript.Shell")',
             'shell.CurrentDirectory = "C:\\Repo"',
             'Set env = shell.Environment("PROCESS")',
             'env("PYTHONPATH") = "C:\\Repo\\src"',
             'env("PYTHONUTF8") = "1"',
+            "envVars = BuildEnvVars(shell, \"C:\\Repo\\src\")",
             'Set wmi = GetObject("winmgmts:',
             'wmi.Get("Win32_Process")',
             "startup.ShowWindow = 0",
+            "startup.CreateFlags = 1024",
+            "startup.EnvironmentVariables = envVars",
             "inParams.CommandLine = cmd",
             'inParams.CurrentDirectory = "C:\\Repo"',
-            "inParams.EnvironmentVariables = envVars",
-            "inParams.ProcessStartupInformation = startup",
+            "Set inParams.ProcessStartupInformation = startup",
             'ExecMethod_("Create", inParams)',
             "--checkpoint",
             "--wait-for-server",
             "--exit-on-disconnect",
         ):
             self.assertIn(needle, vbs, needle)
+        self.assertNotIn("inParams.EnvironmentVariables", vbs)
+        self.assertNotIn("\ninParams.ProcessStartupInformation =", vbs)
         self.assertNotIn("shell.Run cmd", vbs)
         self.assertIn(
             '""C:\\Repo\\.venv\\Scripts\\pythonw.exe""',
@@ -151,18 +200,21 @@ class DetachmentVbsTest(unittest.TestCase):
         res["lua"].eval("function() return BalatroFSD_HUD.launch_agent(true) end")()
         entries = res["lua"].globals().MOCK_LOGS[vbs_path]
         lua_vbs = "".join(str(entries[i]) for i in range(1, len(entries) + 1))
+        _assert_vbs_structure(self, lua_vbs)
         for needle in (
-            "Dim envVars(20)",
+            "Function BuildEnvVars(shell, srcPath)",
             'Set shell = CreateObject("WScript.Shell")',
             'Set env = shell.Environment("PROCESS")',
             'env("PYTHONPATH") =',
             'env("PYTHONUTF8") = "1"',
+            "envVars = BuildEnvVars(shell,",
             'Set wmi = GetObject("winmgmts:',
             'wmi.Get("Win32_Process")',
             "startup.ShowWindow = 0",
+            "startup.CreateFlags = 1024",
+            "startup.EnvironmentVariables = envVars",
             "inParams.CommandLine = cmd",
-            "inParams.EnvironmentVariables = envVars",
-            "inParams.ProcessStartupInformation = startup",
+            "Set inParams.ProcessStartupInformation = startup",
             'ExecMethod_("Create", inParams)',
             "WScript.Quit 1",
         ):
@@ -175,17 +227,59 @@ class DetachmentVbsTest(unittest.TestCase):
             mod.build_hud_config(REPO, device="cpu"),
             r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD",
         )
+        _assert_vbs_structure(self, py_vbs)
         for shared in (
-            "Dim envVars(20)",
+            "Function BuildEnvVars(shell, srcPath)",
             "startup.ShowWindow = 0",
+            "startup.CreateFlags = 1024",
+            "startup.EnvironmentVariables = envVars",
             'Set wmi = GetObject("winmgmts:',
             'wmi.Get("Win32_Process")',
-            "inParams.EnvironmentVariables = envVars",
+            "Set inParams.ProcessStartupInformation = startup",
             "If outParams.ReturnValue <> 0 Then WScript.Quit 1",
-            'envVars(20) = "SYSTEMDRIVE=" & env.Item("SYSTEMDRIVE")',
+            "For Each essential In essentialNames",
         ):
             self.assertIn(shared, py_vbs, shared)
             self.assertIn(shared, lua_vbs, shared)
+        # Non-ASCII paths stay pure ASCII inside VBS via ChrW codepoints.
+        unicode_vbs = mod.build_launch_vbs(
+            {
+                **json.loads(cfg),
+                "repo_dir": "C:/Repo-한글",
+                "pythonw_exe": "C:/Repo-한글/.venv/Scripts/pythonw.exe",
+                "checkpoint": "C:/Repo-한글/artifacts/ckpt.pt",
+            },
+            r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD",
+        )
+        self.assertTrue(all(ord(ch) < 128 for ch in unicode_vbs))
+        self.assertIn("ChrW(&HD55C)", unicode_vbs)
+        _assert_vbs_structure(self, unicode_vbs)
+
+        lua_unicode_res = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files={
+                CONFIG_PATH: json.dumps(
+                    {
+                        "repo_dir": "C:/Repo-한글",
+                        "pythonw_exe": "pythonw.exe",
+                        "checkpoint": "ckpt.pt",
+                        "device": "cpu",
+                        "auto_launch": False,
+                        "auto_sync_launch": False,
+                    }
+                ),
+                vbs_path: "Option Explicit\r\n' stale\r\n",
+            },
+            windows=True,
+        )
+        lua_unicode_res["lua"].eval(
+            "function() return BalatroFSD_HUD.launch_agent(true) end"
+        )()
+        entries = lua_unicode_res["lua"].globals().MOCK_LOGS[vbs_path]
+        lua_unicode_vbs = "".join(str(entries[i]) for i in range(1, len(entries) + 1))
+        self.assertTrue(all(ord(ch) < 128 for ch in lua_unicode_vbs))
+        self.assertIn("ChrW(&HD55C)", lua_unicode_vbs)
+        _assert_vbs_structure(self, lua_unicode_vbs)
 
     def test_hud_auto_sync_launches_detached_wscript_helper_not_start_b(self) -> None:
         res = _run_hud_lua(
@@ -255,7 +349,8 @@ class DetachmentVbsTest(unittest.TestCase):
         helper = "".join(str(entries[i]) for i in range(1, len(entries) + 1))
         self.assertIn("Win32_Process", helper)
         self.assertIn("ShowWindow = 0", helper)
-        self.assertIn("PYTHONPATH=", helper)
+        self.assertIn('dict("PYTHONPATH") = srcPath', helper)
+        self.assertIn('env("PYTHONPATH") =', helper)
         self.assertNotIn("shell.Run", helper)
         self.assertNotIn("start /b", helper)
 
@@ -308,7 +403,7 @@ class LauncherRestReleaseStaticTest(unittest.TestCase):
         self.assertIn("Parse-CheckpointSha256File", sync_fn)
         self.assertIn("Test-PathUnderRoot", sync_fn)
         self.assertIn("Test-CheckpointFile", sync_fn)
-        self.assertIn("[System.IO.File]::Move($stagedPath, $final)", sync_fn)
+        self.assertIn("Install-VerifiedCheckpointAtomic", sync_fn)
         self.assertIn("refusing unverified checkpoint", sync_fn)
         self.assertIn("no valid release digest metadata or .sha256 asset", sync_fn)
         # Skip download when existing local model matches verified size+SHA-256.
@@ -388,6 +483,78 @@ class LauncherRestReleaseStaticTest(unittest.TestCase):
             main.index("Start-Process @startParams"),
         )
 
+    def test_model_sidecar_persisted_and_atomic_checkpoint_swap(self) -> None:
+        sidecar_fn = _extract_ps_function(self.text, "Write-CheckpointSha256Sidecar")
+        atomic_fn = _extract_ps_function(self.text, "Install-VerifiedCheckpointAtomic")
+        sync_fn = _extract_ps_function(self.text, "Sync-ReleaseCheckpoint")
+        local_fn = _extract_ps_function(self.text, "Resolve-NewestLocalCheckpoint")
+
+        self.assertIn(
+            '$sidecarPath = [System.IO.Path]::GetFullPath($CheckpointPath + ".sha256")',
+            sidecar_fn,
+        )
+        self.assertIn('$payload = ($digestLower + "  " + $AssetName + "`n")', sidecar_fn)
+        self.assertIn("[System.Text.Encoding]::ASCII", sidecar_fn)
+        self.assertIn("Test-PathUnderRoot -Candidate $sidecarPath -Root $rootFull", sidecar_fn)
+        self.assertIn('$tmpPath = $sidecarPath + ".tmp." + $PID', sidecar_fn)
+        self.assertIn("[System.IO.File]::Move($tmpPath, $sidecarPath)", sidecar_fn)
+
+        # Verified local checkpoint must also persist/repair its sidecar.
+        verified_branch = sync_fn[
+            sync_fn.index("checkpoint already present locally and SHA-256 verified") :
+        ]
+        self.assertIn(
+            "Write-CheckpointSha256Sidecar -CheckpointPath $final -AssetName $asset "
+            "-Digest $expectedDigest -Root $artifactsRoot",
+            verified_branch,
+        )
+        # Downloaded model installs via backup/swap helper + sidecar, no remove-before-move.
+        self.assertIn("Install-VerifiedCheckpointAtomic", sync_fn)
+        self.assertNotIn("Remove-Item -LiteralPath $final", sync_fn)
+        self.assertIn(
+            "Install-VerifiedCheckpointAtomic -StagedPath $stagedPath -FinalPath $final "
+            "-AssetName $asset -Digest $expectedDigest -Root $artifactsRoot",
+            sync_fn,
+        )
+        self.assertIn("Test-PathUnderRoot -Candidate $FinalPath -Root $rootFull", atomic_fn)
+        self.assertIn("Test-PathUnderRoot -Candidate $sidecarPath -Root $rootFull", atomic_fn)
+        backup_move = "Move-Item -LiteralPath $FinalPath -Destination $backupPath -Force"
+        staged_move = "[System.IO.File]::Move($StagedPath, $FinalPath)"
+        restore_move = "Move-Item -LiteralPath $backupPath -Destination $FinalPath -Force"
+        self.assertIn(backup_move, atomic_fn)
+        self.assertIn(staged_move, atomic_fn)
+        self.assertIn(restore_move, atomic_fn)
+        self.assertLess(atomic_fn.index(backup_move), atomic_fn.index(staged_move))
+        self.assertLess(atomic_fn.index(staged_move), atomic_fn.index(restore_move))
+        self.assertIn(
+            "Write-CheckpointSha256Sidecar -CheckpointPath $FinalPath "
+            "-AssetName $AssetName -Digest $Digest -Root $rootFull",
+            atomic_fn,
+        )
+        self.assertLess(
+            atomic_fn.index(staged_move),
+            atomic_fn.index("Write-CheckpointSha256Sidecar -CheckpointPath $FinalPath"),
+        )
+        self.assertIn("$newFinalInstalled = $false", atomic_fn)
+        self.assertIn("$newFinalInstalled = $true", atomic_fn)
+        self.assertIn("if ($newFinalInstalled -and (Test-Path -LiteralPath $FinalPath))", atomic_fn)
+        # Local offline resolution requires the same strict companion sidecar.
+        self.assertIn('$sidecarPath = $candidate + ".sha256"', local_fn)
+        self.assertIn(
+            "Parse-CheckpointSha256File -Path $sidecarPath -AssetName $candidateName",
+            local_fn,
+        )
+        self.assertIn(
+            "Test-CheckpointFile -Path $candidate -ExpectedDigest $sidecarDigest",
+            local_fn,
+        )
+        # Offline fallback path still continues to normal launch.
+        main = _ps_main(self.text)
+        self.assertLess(
+            main.index("Sync-ReleaseCheckpoint -ReleaseInfo"),
+            main.index("Start-Process @startParams"),
+        )
+
     def test_native_updater_offline_notice_runtime_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -433,6 +600,30 @@ class LauncherRestReleaseStaticTest(unittest.TestCase):
             self.assertEqual(saved["schema"], nu.STATUS_SCHEMA)
             self.assertEqual(saved["seq"], 2)
             self.assertEqual(saved["message"], nu.OFFLINE_FALLBACK_NOTICE)
+
+
+class InstallerOptionalGhTest(unittest.TestCase):
+    def test_install_ps1_does_not_require_or_install_gh_as_core(self) -> None:
+        install = (REPO / "scripts" / "win11" / "install.ps1").read_text(encoding="utf-8")
+        _assert_ps_delimiters_balanced(install)
+        self.assertIn("gh optional", install)
+        self.assertNotIn('Test-ToolAvailable "gh"', install)
+        self.assertNotIn('Install-WingetPackage -Id "GitHub.cli"', install)
+        self.assertNotIn(
+            'Install-WingetPackage -Id "GitHub.cli" -DisplayName "GitHub CLI (gh)"',
+            install,
+        )
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        adapter = (REPO / "docs" / "WINDOWS11_BALATROBOT_ADAPTER.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("gh`는 선택", readme)
+        self.assertIn("gh`는 선택", adapter)
+        self.assertNotIn("`gh` 누락 시 `winget install`", readme)
+        bootstrap = (REPO / "scripts" / "win11" / "bootstrap_win11.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn('"gh"', bootstrap.split("CORE_TOOLS =", 1)[1].splitlines()[0])
 
 
 class GitSyncGuardStaticTest(unittest.TestCase):
@@ -673,12 +864,16 @@ class NativeUpdaterRestAndCleanupTest(unittest.TestCase):
         stale_download = native_dir / "_native.pyd.download.999999.tmp"
         current_tmp = native_dir / f"_native.pyd.tmp.{os.getpid()}"
         current_download = native_dir / f"_native.pyd.download.{os.getpid()}.tmp"
+        pid_prefix_tmp = native_dir / f"_native.pyd.tmp.{os.getpid()}9"
+        pid_prefix_download = native_dir / f"_native.pyd.download.{os.getpid()}9.tmp"
         unrelated = native_dir / "_native.abi3.so"
         for path in (
             stale_tmp,
             stale_download,
             current_tmp,
             current_download,
+            pid_prefix_tmp,
+            pid_prefix_download,
             unrelated,
         ):
             path.write_bytes(b"temp")
@@ -700,6 +895,8 @@ class NativeUpdaterRestAndCleanupTest(unittest.TestCase):
             stale_download,
             current_tmp,
             current_download,
+            pid_prefix_tmp,
+            pid_prefix_download,
             unrelated,
         ):
             self.assertTrue(path.exists(), path.name)
@@ -726,6 +923,10 @@ class NativeUpdaterRestAndCleanupTest(unittest.TestCase):
         self.assertEqual(result["outcome"], "up_to_date")
         self.assertFalse(stale_tmp.exists())
         self.assertFalse(stale_download.exists())
+        self.assertFalse(pid_prefix_tmp.exists(), "pid-prefix stale temp must be cleaned")
+        self.assertFalse(
+            pid_prefix_download.exists(), "pid-prefix stale download temp must be cleaned"
+        )
         self.assertTrue(current_tmp.exists(), "active current-pid temp must not be deleted")
         self.assertTrue(current_download.exists(), "active current-pid temp must not be deleted")
         self.assertTrue(active_native.exists())
@@ -862,6 +1063,73 @@ class BootstrapRestFirstTest(unittest.TestCase):
             log=lambda _line: None,
         )
         self.assertEqual(missing, [])
+
+    def test_sync_checkpoint_persists_verified_sidecar_and_live_update_accepts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            payload = b"verified-model-payload"
+            digest = hashlib.sha256(payload).hexdigest()
+            release = {
+                "tagName": "v1",
+                "body": f"checkpoint checkpoint.pt: {digest}",
+                "assets": [{"name": "checkpoint.pt", "size": len(payload)}],
+            }
+            calls: list[Path] = []
+
+            def download(_asset: dict[str, Any], dest: Path) -> None:
+                calls.append(dest)
+                dest.write_bytes(payload)
+
+            info = self.mod.sync_checkpoint_from_release(
+                repo,
+                release,
+                download_asset=download,
+                log=lambda _line: None,
+            )
+            self.assertTrue(info["verified"])
+            self.assertTrue(info["downloaded"])
+            checkpoint = repo / "artifacts" / "checkpoint.pt"
+            sidecar = repo / "artifacts" / "checkpoint.pt.sha256"
+            self.assertEqual(checkpoint.read_bytes(), payload)
+            self.assertEqual(sidecar.read_bytes(), f"{digest}  checkpoint.pt\n".encode("ascii"))
+            self.assertEqual(info["sidecar_path"], str(sidecar))
+            self.assertEqual(len(calls), 1)
+
+            # Existing verified model (without sidecar) repairs/persists sidecar on normal sync.
+            sidecar.unlink()
+            info2 = self.mod.sync_checkpoint_from_release(
+                repo,
+                release,
+                download_asset=lambda _a, _d: (_ for _ in ()).throw(
+                    AssertionError("must not download")
+                ),
+                log=lambda _line: None,
+            )
+            self.assertTrue(info2["verified"])
+            self.assertFalse(info2["downloaded"])
+            self.assertEqual(sidecar.read_bytes(), f"{digest}  checkpoint.pt\n".encode("ascii"))
+
+            # Dry-run/check-only never mutate or create sidecars.
+            sidecar.unlink()
+            info3 = self.mod.sync_checkpoint_from_release(
+                repo,
+                release,
+                check_only=True,
+                download_asset=lambda _a, _d: None,
+                log=lambda _line: None,
+            )
+            self.assertTrue(info3["verified"])
+            self.assertFalse(sidecar.exists())
+            info4 = self.mod.sync_checkpoint_from_release(
+                repo,
+                release,
+                dry_run=True,
+                download_asset=lambda _a, _d: None,
+                log=lambda _line: None,
+            )
+            self.assertTrue(info4["verified"])
+            self.assertFalse(sidecar.exists())
+
 
 
 if __name__ == "__main__":

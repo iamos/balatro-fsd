@@ -74,7 +74,7 @@ pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전�
 
 | 확인/설치 항목 | 동작 |
 |---|---|
-| CLI 도구 | `git`, `uv`, `cargo`/`rustc`, `gh` 누락 시 `winget install` 실행 (`-DryRun`은 명령만 출력) |
+| CLI 도구 | `git`, `uv`, `cargo`/`rustc` 누락 시 `winget install` 실행 (`-DryRun`은 명령만 출력). `gh`는 선택 사항이며 없어도 Release API는 HTTPS REST로 동작 |
 | 저장소 | 체크아웃 내부면 clean 시 `git pull --ff-only`, 아니면 `-Repo`를 `-InstallDir`로 clone |
 | Balatro 경로 | `HKCU:\Software\Valve\Steam` + `libraryfolders.vdf` 스캔, fallback `C:\Program Files (x86)\Steam\steamapps\common\Balatro` |
 | Lovely Injector | `ethangreen-dev/lovely-injector` **v0.10.0** 고정 asset(`lovely-x86_64-pc-windows-msvc.zip`, SHA-256 `7f48…07ab`)과 `winmm.dll` SHA-256(`6f70…fea2`)을 검증 후 원자적 temp+replace로 설치(기존 파일 hash 불일치 시 pinned 재설치) |
@@ -83,7 +83,7 @@ pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전�
 | BalatroFSD Exporter/HUD | `mods/BalatroFSD_Exporter`, `mods/BalatroFSD_HUD`를 `%APPDATA%\Balatro\Mods\`에 설치하고 manifest id/version 일치 검증 |
 | Python / PyTorch | `bootstrap_win11.py`가 `uv venv --python 3.14` + pinned `torch==2.16.0`(nvidia-smi 감지 시 CUDA `cu132`, 아니면 CPU) + `numpy==2.5.4` 설치, 설치 후 버전 재검증(불일치 즉시 실패) |
 | `_native.pyd` | Release prebuilt `_native.pyd` + `SHA256SUMS.txt`를 우선 다운로드해 SHA-256/PE x86_64/`PyInit__native` 검증 후 temp+replace 원자적 설치. 로컬 `cargo build`는 `-RebuildNative`/`--native-source local` 명시 또는 검증 실패 로그 시에만 fallback |
-| Release `.pt` + `.sha256` | `gh release view --json tagName,body,assets`(API fallback)로 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 사용해 non-empty SHA-256 검증·temp+replace 원자적 설치(companion `.sha256` 우선); 누락/불일치 시 해당 경로 ERROR 거부, fallback은 companion `.pt.sha256`으로 검증된 로컬 `.pt`만 허용 |
+| Release `.pt` + `.sha256` | git `origin`에서 해석한 저장소의 GitHub REST API(`releases/latest`/`releases/tags/<tag>`)로 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 사용해 non-empty SHA-256 검증·temp+replace 원자적 설치(companion `.sha256` 우선, release asset digest 지원); 검증된 `.pt.sha256` sidecar를 함께 저장하며 누락/불일치 시 해당 경로 ERROR 거부, fallback은 companion `.pt.sha256`으로 검증된 로컬 `.pt`만 허용 |
 | Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행. 생성 `fsd_hud_config.json`/`launch_agent.vbs`는 `state_source`(기본 `exporter`)·`exporter_port`(기본 `47830`)를 포함해 `--state-source exporter --exporter-port 47830`을 전달하며 `--state-source balatrobot`으로 변경 가능 |
 
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개,
@@ -242,16 +242,17 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
 
 1. `artifacts\live_autolaunch.log`에 진행/오류를 기록하고 `artifacts\live_autolaunch.lock` PID 락으로
    Balatro 재시작/Lua 모드 리로드 시 중복 `run_balatrobot_agent.py` 실행을 방지합니다(죽은 PID는 경고 로그 후 안전하게 회수, 살아있는 PID는 거부).
-2. 작업 트리가 깨끗할 때만(`git status --porcelain` 비어 있음) `git pull --ff-only origin main`을 시도하고,
-   실패/오프라인은 경고 로그 후 계속 진행합니다.
-3. `gh release list --limit 1 --json tagName`으로 최신 비공개 Release 태그를 찾고 `<ckpt>.pt` +
-   `<ckpt>.pt.sha256`(또는 release asset digest) 자산으로 **비어 있지 않은 SHA-256을 반드시 확보**해
-   검증한 뒤 `artifacts\`에 없거나 불일치하면 `gh release download <tag> ... --dir artifacts\.tmp`
-   후 검증/atomic rename으로 배치합니다. digest 메타데이터와 `.sha256` 자산이 모두 없거나
-   다운로드/파싱/검증에 실패하면 해당 체크포인트 경로를 ERROR로 거부하고 unverified `.pt`를
-   설치·이동·수용하지 않습니다. fallback은 companion `<ckpt>.pt.sha256`으로 SHA-256이 검증된
-   로컬 `.pt`만 허용하며(검증 없는 로컬 파일은 경고 후 거부), 검증 실패/offline(오프라인)/gh
-   부재 시 경고 로그 후 그 검증된 로컬 `.pt`로만 fallback합니다.
+2. 추적 중인 변경 파일이 없을 때만(`git diff --quiet` + `git diff --cached --quiet`) `git pull --ff-only origin main`을 시도하고,
+   untracked 임시 파일은 허용하며 충돌하는 untracked 파일은 보존한 채 경고 후 계속 진행합니다.
+3. git `origin` 원격에서 `owner/repo`를 해석해 GitHub REST API(`/releases/latest` 또는 `/releases/tags/<tag>`)로
+   최신 Release 태그를 찾고 `<ckpt>.pt` + `<ckpt>.pt.sha256`(또는 release asset digest) 자산으로
+   **비어 있지 않은 SHA-256을 반드시 확보**해 검증한 뒤 `artifacts\`에 없거나 불일치하면 HTTPS로
+   `artifacts\.tmp`에 다운로드 후 검증된 `.pt.sha256` sidecar와 함께 atomic backup-swap으로 배치합니다.
+   `gh` CLI는 필요하지 않으며 `GH_TOKEN`/`GITHUB_TOKEN`이 있으면 Authorization 헤더로 사용합니다.
+   digest 메타데이터와 `.sha256` 자산이 모두 없거나 다운로드/파싱/검증에 실패하면 해당 체크포인트 경로를
+   ERROR로 거부하고 unverified `.pt`를 설치·이동·수용하지 않습니다. fallback은 companion
+   `<ckpt>.pt.sha256`으로 SHA-256이 검증된 로컬 `.pt`만 허용하며(검증 없는 로컬 파일은 경고 후 거부),
+   검증 실패/offline(오프라인)/rate-limit 시 경고 로그와 HUD 업데이트 안내를 남기고 그 검증된 로컬 `.pt`로 fallback합니다.
 4. Release에 `_native.pyd` + `SHA256SUMS.txt`가 있으면 먼저 다운로드해 SHA-256, PE x86_64,
    `PyInit__native`(금지 `heuristic-v3` 부재)를 검증하고 temp 파일 -> `src\balatro_fsd\_native.pyd`
    원자적 교체로 설치합니다. 검증 성공 시 로컬 빌드를 건너뜁니다.
@@ -278,7 +279,7 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
   `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\win11\sync_and_launch_live.ps1 -DryRun`
   -> repo root, 최신 Release/체크포인트 계획, resolved `.pt`, rebuild needed/skipped, lock status, agent command 출력 후 exit 0.
 - 로그: `artifacts\live_autolaunch.log`, 에이전트 로그 `artifacts\live_agent.log`, HUD 훅 로그 `fsd_hud_launch.log`.
-- 참고: `gh`는 로그인된 인증 컨텍스트를 사용하므로 저장소/계정 이름을 스크립트에 하드코딩하지 않습니다.
+- 참고: 저장소/계정 이름은 git `origin` 원격에서 해석하므로 스크립트에 하드코딩하지 않습니다(`gh`는 선택적 fallback일 뿐 필수가 아닙니다).
 
 ### 3. Python + PyTorch + 저장소/체크포인트
 
