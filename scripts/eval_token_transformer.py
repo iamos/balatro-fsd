@@ -28,6 +28,9 @@ from balatro_fsd._native import (
     estimate_boss_impact_json,
 )
 
+from balatro_fsd.diagnostics.repr_health import (
+    build_truncation_eval_telemetry,
+)
 from balatro_fsd.review.postmortem import (
     build_postmortem_record,
     validate_postmortem_seed,
@@ -538,7 +541,12 @@ def _run_student_native(
             )
 
     summary = json.loads(arena.summary_json())
-    trunc = summary.get("token_truncation") or {"total": 0, "counts": {}}
+    trunc, _trunc_delta, trunc_telemetry, _trunc_warning = (
+        build_truncation_eval_telemetry(
+            summary.get("token_truncation"),
+            context=f"eval_student games={int(summary.get('games', args.games))}",
+        )
+    )
     attempts = int(summary.get("card_mask_attempts", 0))
     fallbacks = int(summary.get("card_mask_fallbacks", 0))
     play_total = int(sum(play_slot_counts))
@@ -589,6 +597,7 @@ def _run_student_native(
         "elapsed_s": round(float(summary.get("elapsed_s", time.monotonic() - t0)), 2),
         "truncation": trunc,
         "token_truncation_total": int(trunc.get("total", 0)),
+        "token_truncation_telemetry": trunc_telemetry,
         "card_mask_attempts": attempts,
         "card_mask_fallbacks": fallbacks,
         "card_mask_fallback_rate_pct": (
@@ -1227,6 +1236,9 @@ def _run_student_pointer_native(
         else None
     )
     val_ece_pwin = pwin_metrics["ece"] if pwin_metrics is not None else None
+    val_ece_pwin_g = (
+        pwin_metrics["ece_game_weighted"] if pwin_metrics is not None else None
+    )
     skip_l2_ratios = compute_skip_l2_ratios(model)
     repr_health = repr_collector.finalize() if repr_collector is not None else None
     if repr_health is not None:
@@ -1237,13 +1249,24 @@ def _run_student_pointer_native(
         if val_ece_pwin is not None:
             assert pwin_metrics is not None
             repr_health["val_ece_pwin"] = val_ece_pwin
-            repr_health["val_ece_pwin_game_weighted"] = pwin_metrics[
-                "ece_game_weighted"
-            ]
+            repr_health["val_ece_pwin_g"] = val_ece_pwin_g
+            repr_health["val_ece_pwin_game_weighted"] = val_ece_pwin_g
             repr_health["val_brier_pwin"] = pwin_metrics["brier"]
             repr_health["val_brier_pwin_game_weighted"] = pwin_metrics[
                 "brier_game_weighted"
             ]
+            repr_health["val_pwin_mean_pred"] = pwin_metrics.get("mean_pred")
+            repr_health["val_pwin_mean_pred_game_weighted"] = pwin_metrics.get(
+                "mean_pred_game_weighted"
+            )
+            repr_health["val_pwin_mean_target"] = pwin_metrics.get("mean_target")
+            repr_health["val_pwin_mean_target_game_weighted"] = pwin_metrics.get(
+                "mean_target_game_weighted"
+            )
+            repr_health["val_pwin_reliability"] = pwin_metrics.get("reliability")
+            repr_health["val_pwin_reliability_game_weighted"] = pwin_metrics.get(
+                "reliability_game_weighted"
+            )
         if skip_l2_ratios:
             repr_health["skip_l2_ratios"] = skip_l2_ratios
     diagnostic_flags = compute_eval_diagnostic_flags(
@@ -1251,7 +1274,12 @@ def _run_student_pointer_native(
         missed_oneshot_audit=missed_oneshot_audit,
         repr_health=repr_health,
     )
-    trunc = summary.get("token_truncation") or {"total": 0, "counts": {}}
+    trunc, _trunc_delta, trunc_telemetry, _trunc_warning = (
+        build_truncation_eval_telemetry(
+            summary.get("token_truncation"),
+            context=f"eval_student_pointer games={int(summary.get('games', args.games))}",
+        )
+    )
     attempts = int(summary.get("card_mask_attempts", 0))
     fallbacks = int(summary.get("card_mask_fallbacks", 0))
     play_total = int(sum(play_slot_counts))
@@ -1303,6 +1331,7 @@ def _run_student_pointer_native(
         "elapsed_s": round(float(summary.get("elapsed_s", time.monotonic() - t0)), 2),
         "truncation": trunc,
         "token_truncation_total": int(trunc.get("total", 0)),
+        "token_truncation_telemetry": trunc_telemetry,
         "card_mask_attempts": attempts,
         "card_mask_fallbacks": fallbacks,
         "card_mask_fallback_rate_pct": (
@@ -1328,14 +1357,37 @@ def _run_student_pointer_native(
         "val_brier": val_metrics["brier"],
         "val_brier_game_weighted": val_metrics["brier_game_weighted"],
         "val_ece_pwin": val_ece_pwin,
-        "val_ece_pwin_game_weighted": (
-            pwin_metrics["ece_game_weighted"] if pwin_metrics is not None else None
-        ),
+        "val_ece_pwin_g": val_ece_pwin_g,
+        "val_ece_pwin_game_weighted": val_ece_pwin_g,
         "val_brier_pwin": (
             pwin_metrics["brier"] if pwin_metrics is not None else None
         ),
         "val_brier_pwin_game_weighted": (
             pwin_metrics["brier_game_weighted"] if pwin_metrics is not None else None
+        ),
+        "val_pwin_mean_pred": (
+            pwin_metrics.get("mean_pred") if pwin_metrics is not None else None
+        ),
+        "val_pwin_mean_pred_game_weighted": (
+            pwin_metrics.get("mean_pred_game_weighted")
+            if pwin_metrics is not None
+            else None
+        ),
+        "val_pwin_mean_target": (
+            pwin_metrics.get("mean_target") if pwin_metrics is not None else None
+        ),
+        "val_pwin_mean_target_game_weighted": (
+            pwin_metrics.get("mean_target_game_weighted")
+            if pwin_metrics is not None
+            else None
+        ),
+        "val_pwin_reliability": (
+            pwin_metrics.get("reliability") if pwin_metrics is not None else []
+        ),
+        "val_pwin_reliability_game_weighted": (
+            pwin_metrics.get("reliability_game_weighted")
+            if pwin_metrics is not None
+            else []
         ),
         "skip_l2_ratios": skip_l2_ratios or None,
         "repr_health": repr_health,

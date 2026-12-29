@@ -67,6 +67,7 @@ from balatro_fsd.training.exit_distill import (
 from balatro_fsd.training.policy_math import (
     PwinEpisodeTracker,
     PwinReplayCache,
+    _uniform_subsample_indices,
     compute_aux_survival_targets_2d,
     compute_undiscounted_win_targets_2d,
     finalize_rollout_gae_arrays,
@@ -78,7 +79,10 @@ from balatro_fsd.training.policy_math import (
 from balatro_fsd.diagnostics.repr_health import (
     PWIN_CALIB_HIGH_ECE_THRESHOLD,
     binary_calibration_metrics,
+    format_token_truncation_warning,
     pwin_advantage_gate_passed,
+    token_truncation_delta,
+    token_truncation_snapshot,
 )
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
@@ -1607,9 +1611,176 @@ def _extract_pwin_pending_blocks(
     return blocks
 
 
+def _pwin_fdr_done_flags_2d(
+    outcomes: Any,
+    dones: Any,
+    n_envs: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map per-episode collector ``is_fdr_restart`` flags onto the done grid.
+
+    Rollout buffer rows are env-major (``env * steps + t``) while
+    ``rollout_info["outcomes"]`` appends one outcome per done in step-major,
+    env-minor order (matching the native collector loop). Unknown/missing
+    outcomes are conservatively treated as non-FDR.
+    """
+    n_env_i = int(n_envs)
+    dones_arr = np.asarray(dones, dtype=bool).reshape(-1)
+    n = int(dones_arr.shape[0])
+    if n_env_i <= 0 or n <= 0 or n % n_env_i != 0:
+        empty = np.zeros((max(0, n_env_i), 0), dtype=bool)
+        return empty, empty.copy()
+    steps = n // n_env_i
+    dones_2d = dones_arr.reshape(n_env_i, steps)
+    done_fdr = np.zeros_like(dones_2d, dtype=bool)
+    outcome_list = list(outcomes) if isinstance(outcomes, (list, tuple)) else []
+    oi = 0
+    for t in range(steps):
+        for e in range(n_env_i):
+            if not bool(dones_2d[e, t]):
+                continue
+            if oi >= len(outcome_list):
+                continue
+            out = outcome_list[oi]
+            oi += 1
+            done_fdr[e, t] = bool(
+                out.get("is_fdr_restart", False) if isinstance(out, dict) else False
+            )
+    return dones_2d, done_fdr
+
+
+def derive_pwin_fdr_replay_mask_from_outcomes(
+    outcomes: Any,
+    dones: Any,
+    n_envs: int,
+) -> np.ndarray:
+    """Return a flat env-major bool mask marking rows of FDR replay episodes.
+
+    Rows before each done belong to the episode ending at that done (matching
+    ``compute_undiscounted_win_targets_2d``); rows after the last done in the
+    chunk are unresolved tails (invalid p_win labels) and stay False.
+    """
+    dones_2d, done_fdr = _pwin_fdr_done_flags_2d(outcomes, dones, n_envs)
+    if dones_2d.size == 0:
+        return np.zeros(0, dtype=bool)
+    n_env_i, steps = dones_2d.shape
+    mask = np.zeros_like(dones_2d, dtype=bool)
+    for e in range(n_env_i):
+        current = False
+        for t in range(steps - 1, -1, -1):
+            if bool(dones_2d[e, t]):
+                current = bool(done_fdr[e, t])
+            mask[e, t] = current
+    return mask.reshape(-1)
+
+
+def derive_pwin_fdr_first_done_by_env(
+    outcomes: Any,
+    dones: Any,
+    n_envs: int,
+) -> dict[int, bool]:
+    """Return ``{env: is_fdr_restart}`` for each env's first done in the chunk.
+
+    The first done in a chunk settles any pending prior-chunk rows replayed by
+    :class:`PwinReplayCache` for that env, so this flag labels those replay rows.
+    """
+    dones_2d, done_fdr = _pwin_fdr_done_flags_2d(outcomes, dones, n_envs)
+    if dones_2d.size == 0:
+        return {}
+    first: dict[int, bool] = {}
+    for e in range(dones_2d.shape[0]):
+        ts = np.nonzero(dones_2d[e])[0]
+        if ts.size > 0:
+            first[int(e)] = bool(done_fdr[e, int(ts[0])])
+    return first
+
+
+def pwin_calib_fdr_replay_weights(
+    fdr_replay_mask: Any,
+    *,
+    fdr_mix_ratio: float = 0.0,
+) -> np.ndarray:
+    """Sampling-probability weights for ``p_win_calib_head`` calibration BCE.
+
+    FDR restarts replace fresh resets with replay episodes with probability
+    ``q = fdr_mix_ratio``; non-replay episodes are sampled with ``1 - q``. To
+    recover the natural (non-replay) label distribution, replay rows receive
+    weight ``0`` and non-replay rows receive inverse sampling probability
+    ``1 / (1 - q)``. Because the BCE is a weighted mean, the constant
+    ``1 / (1 - q)`` cancels in normalization while documenting the exact
+    importance-weighting derivation; no heuristic labels are used.
+    """
+    mask = np.asarray(fdr_replay_mask, dtype=bool).reshape(-1)
+    q = float(fdr_mix_ratio) if fdr_mix_ratio is not None else 0.0
+    if not math.isfinite(q):
+        q = 0.0
+    q = min(max(q, 0.0), 1.0)
+    non_replay_w = 1.0 if q >= 1.0 - 1.0e-12 else 1.0 / (1.0 - q)
+    weights = np.where(mask, 0.0, non_replay_w)
+    return np.ascontiguousarray(weights, dtype=np.float32)
+
+
+def pwin_replay_emitted_weights(
+    pwin_replay_cache: Any,
+    settled_envs: Any,
+    first_done_fdr_by_env: dict[int, bool],
+    *,
+    fdr_mix_ratio: float = 0.0,
+) -> np.ndarray | None:
+    """Return per-row weights aligned with ``PwinReplayCache.consume_chunk`` output.
+
+    Must be called before ``consume_chunk`` clears the settled envs' pending
+    blocks. Mirrors the cache's uniform ``max_replay_rows`` subsampling so the
+    emitted row order/count matches exactly.
+    """
+    s_envs = np.asarray(settled_envs, dtype=np.int64).reshape(-1)
+    if s_envs.size == 0:
+        return None
+    pending = getattr(pwin_replay_cache, "_pending", None)
+    max_rows = int(getattr(pwin_replay_cache, "max_replay_rows", 0) or 0)
+    n_envs_cache = int(getattr(pwin_replay_cache, "n_envs", 0) or 0)
+    env_ids: list[int] = []
+    raw_counts: list[int] = []
+    if isinstance(pending, list):
+        for e_raw in s_envs:
+            e = int(e_raw)
+            blocks = (
+                pending[e] if 0 <= e < min(n_envs_cache, len(pending)) else []
+            )
+            n_rows = int(
+                sum(PwinReplayCache._row_count(block) for block in blocks)
+            )
+            if n_rows > 0:
+                env_ids.append(e)
+                raw_counts.append(n_rows)
+    total = int(sum(raw_counts))
+    if total <= 0:
+        return None
+    if max_rows > 0 and total > max_rows:
+        idx = _uniform_subsample_indices(total, max_rows)
+        emitted: list[int] = []
+        offset = 0
+        for n_rows in raw_counts:
+            next_offset = offset + n_rows
+            start = int(np.searchsorted(idx, offset, side="left"))
+            end = int(np.searchsorted(idx, next_offset, side="left"))
+            emitted.append(max(0, end - start))
+            offset = next_offset
+    else:
+        emitted = list(raw_counts)
+    mask = np.zeros(total, dtype=bool)
+    pos = 0
+    for e, count in zip(env_ids, emitted, strict=False):
+        if count > 0 and bool(first_done_fdr_by_env.get(int(e), False)):
+            mask[pos : pos + count] = True
+        pos += int(count)
+    return pwin_calib_fdr_replay_weights(mask, fdr_mix_ratio=fdr_mix_ratio)
+
+
 def _prepare_pwin_replay_batch_cpu(
     replay_np: dict[str, np.ndarray],
     model: Any,
+    *,
+    row_weights: Any | None = None,
 ) -> dict[str, Any]:
     """Convert cached public-state replay arrays into CPU tensors for PPO updates."""
     if "targets" not in replay_np:
@@ -1645,6 +1816,15 @@ def _prepare_pwin_replay_batch_cpu(
         "pad_mask": pad_t,
         "targets": torch.from_numpy(targets),
     }
+    if row_weights is not None:
+        weights = np.asarray(row_weights, dtype=np.float32).reshape(-1)
+        if weights.shape[0] != n:
+            raise ValueError(
+                f"pwin replay row_weights length {weights.shape[0]} != targets {n}"
+            )
+        if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
+            raise ValueError("pwin replay row_weights must be finite and >= 0")
+        out["weights"] = torch.from_numpy(np.ascontiguousarray(weights))
     if bool(getattr(model, "use_physics_skip", False)):
         phys = replay_np.get("physics_summary")
         if phys is None:
@@ -1670,6 +1850,10 @@ def _stage_pwin_replay_batch_to_device(
         "pad_mask": replay_batch["pad_mask"].to(device=device, dtype=torch.bool),
         "targets": replay_batch["targets"].to(device=device, dtype=torch.float32),
     }
+    if replay_batch.get("weights") is not None:
+        out["weights"] = replay_batch["weights"].to(
+            device=device, dtype=torch.float32
+        )
     if replay_batch.get("physics_summary") is not None:
         out["physics_summary"] = replay_batch["physics_summary"].to(
             device=device, dtype=torch.float32
@@ -1718,6 +1902,10 @@ def _slice_pwin_replay_batch(
             device=device, dtype=torch.float32
         ),
     }
+    if replay_batch.get("weights") is not None:
+        out["weights"] = replay_batch["weights"].index_select(0, idx).to(
+            device=device, dtype=torch.float32
+        )
     if replay_batch.get("physics_summary") is not None:
         out["physics_summary"] = replay_batch["physics_summary"].index_select(
             0, idx
@@ -1788,6 +1976,7 @@ def ppo_update(
     p_win_targets_override: torch.Tensor | None = None,
     p_win_valid_override: torch.Tensor | None = None,
     p_win_replay_batch: dict[str, Any] | None = None,
+    p_win_fdr_replay_mask: Any | None = None,
     exit_dataset: ExitDistillationDataset | None = None,
     exit_beta: float = 0.0,
     exit_rng: np.random.Generator | None = None,
@@ -2008,6 +2197,36 @@ def ppo_update(
             else:
                 p_win_active = False
                 use_mc_pwin_adv = False
+
+    pwin_fdr_mask_enabled = bool(
+        getattr(args, "pwin_calib_mask_fdr_replay", False)
+    )
+    pwin_fdr_weights_t: torch.Tensor | None = None
+    pwin_fdr_mask_rows = 0
+    pwin_fdr_valid_rows = 0
+    if pwin_fdr_mask_enabled:
+        if p_win_fdr_replay_mask is not None:
+            mask_np = np.asarray(p_win_fdr_replay_mask, dtype=bool).reshape(-1)
+            if int(mask_np.shape[0]) != int(n):
+                raise ValueError(
+                    "p_win_fdr_replay_mask length mismatch: "
+                    f"got {int(mask_np.shape[0])}, expected {int(n)}"
+                )
+        else:
+            mask_np = np.zeros(int(n), dtype=bool)
+        pwin_fdr_mask_rows = int(mask_np.sum())
+        if p_win_valid_t is not None:
+            valid_np = (
+                p_win_valid_t.detach().float().cpu().numpy().reshape(-1) > 0.5
+            )
+            pwin_fdr_valid_rows = int((mask_np & valid_np).sum())
+        weights_np = pwin_calib_fdr_replay_weights(
+            mask_np,
+            fdr_mix_ratio=float(getattr(args, "fdr_mix_ratio", 0.0) or 0.0),
+        )
+        pwin_fdr_weights_t = torch.from_numpy(weights_np).to(
+            device=device, dtype=torch.float32
+        )
 
     mc_adv_valid_t: torch.Tensor | None = None
     mc_pwin_adv_enabled = False
@@ -2614,6 +2833,8 @@ def ppo_update(
                         reduction="none",
                     )
                     pw_mask = p_win_valid_t[sub_idx]
+                    if pwin_fdr_weights_t is not None:
+                        pw_mask = pw_mask * pwin_fdr_weights_t[sub_idx]
                     pw_loss_sum = (pw_bce * pw_mask).sum()
                     pw_loss_weight = pw_mask.sum()
                     replay_total_n = (
@@ -2662,11 +2883,19 @@ def ppo_update(
                             rep_bce = F.binary_cross_entropy_with_logits(
                                 rep_logits,
                                 rep_micro["targets"],
-                                reduction="sum",
+                                reduction="none",
                             )
-                            rep_n = int(rep_micro["targets"].shape[0])
-                            pw_loss_sum = pw_loss_sum + rep_bce
-                            pw_loss_weight = pw_loss_weight + float(rep_n)
+                            rep_weights = rep_micro.get("weights")
+                            if rep_weights is not None:
+                                rep_loss_sum = (rep_bce * rep_weights).sum()
+                                rep_loss_weight = rep_weights.sum()
+                            else:
+                                rep_loss_sum = rep_bce.sum()
+                                rep_loss_weight = rep_bce.new_tensor(
+                                    float(rep_micro["targets"].shape[0])
+                                )
+                            pw_loss_sum = pw_loss_sum + rep_loss_sum
+                            pw_loss_weight = pw_loss_weight + rep_loss_weight
                     p_win_loss = pw_loss_sum / pw_loss_weight.clamp(min=1.0)
                     loss_raw = loss_raw + p_win_coef * p_win_loss
                 # Track finiteness on device and raise at epoch sync to avoid per-microbatch stalls.
@@ -2941,6 +3170,14 @@ def ppo_update(
             freeze_policy_encoder=freeze_policy_encoder,
         )
         critic_warmup_frozen_now = False
+    pwin_replay_zero_rows = 0
+    if p_win_replay_batch is not None and p_win_replay_batch.get("weights") is not None:
+        _rw = p_win_replay_batch["weights"]
+        if isinstance(_rw, torch.Tensor):
+            _rw_np = _rw.detach().float().cpu().numpy().reshape(-1)
+        else:
+            _rw_np = np.asarray(_rw, dtype=np.float32).reshape(-1)
+        pwin_replay_zero_rows = int((_rw_np <= 0.0).sum())
     result = {
         "epochs_run": epochs_run,
         "critic_warmup_updates_remaining": int(critic_warmup_remaining),
@@ -2985,6 +3222,10 @@ def ppo_update(
             if p_win_replay_batch is not None
             else 0
         ),
+        "pwin_calib_fdr_mask_enabled": bool(pwin_fdr_mask_enabled),
+        "pwin_calib_fdr_replay_rows": int(pwin_fdr_mask_rows),
+        "pwin_calib_fdr_replay_valid_rows": int(pwin_fdr_valid_rows),
+        "pwin_calib_fdr_replay_zero_weight_rows": int(pwin_replay_zero_rows),
     }
     if pointer_mode:
         result["type_entropy"] = _mean(macro_entropies)
@@ -5550,6 +5791,13 @@ def run_ppo(
     )
     steering_log_path.parent.mkdir(parents=True, exist_ok=True)
     prev_stake_totals = _empty_stake_bucket_totals()
+    prev_truncation_snapshot = token_truncation_snapshot(
+        {"counts": {}, "total": 0}
+    )
+    truncation_delta_total_sum = 0
+    truncation_delta_counts_sum: dict[str, int] = {}
+    truncation_cycles_with_events = 0
+    truncation_warning_count = 0
 
     if value_transition_pending:
         probe_batch = _collect_value_support_probe_batch(
@@ -6415,6 +6663,37 @@ def run_ppo(
             rollout_info = current_rollout["info"]
             rollout_info["pipeline_slot"] = pipeline_slot
             rollout_info["pipeline_policy_lag"] = pipeline_policy_lag
+            trunc_current = token_truncation_snapshot(
+                rollout_info.get("token_truncation")
+            )
+            trunc_delta = token_truncation_delta(
+                trunc_current, prev_truncation_snapshot
+            )
+            prev_truncation_snapshot = trunc_current
+            trunc_warning = format_token_truncation_warning(
+                trunc_delta,
+                trunc_current,
+                context=f"ppo cycle={cycle_global + 1}",
+            )
+            if trunc_warning:
+                print(trunc_warning, flush=True)
+                truncation_warning_count += 1
+            if int(trunc_delta["total"]) > 0:
+                truncation_cycles_with_events += 1
+                truncation_delta_total_sum += int(trunc_delta["total"])
+                for _tk, _tv in trunc_delta["counts"].items():
+                    if int(_tv) > 0:
+                        truncation_delta_counts_sum[str(_tk)] = (
+                            truncation_delta_counts_sum.get(str(_tk), 0)
+                            + int(_tv)
+                        )
+            cycle_token_truncation_telemetry = {
+                "delta": trunc_delta,
+                "cumulative": trunc_current,
+                "delta_total": int(trunc_delta["total"]),
+                "cumulative_total": int(trunc_current["total"]),
+                "warning_emitted": trunc_warning is not None,
+            }
             col_prof = rollout_info.get("collector_profile")
             if isinstance(col_prof, dict):
                 print(
@@ -6520,6 +6799,19 @@ def run_ppo(
             p_win_targets_override: torch.Tensor | None = None
             p_win_valid_override: torch.Tensor | None = None
             p_win_replay_batch: dict[str, Any] | None = None
+            pwin_fdr_mask_requested = bool(
+                getattr(args, "pwin_calib_mask_fdr_replay", False)
+            )
+            p_win_fdr_replay_mask_cycle: np.ndarray | None = None
+            if pwin_fdr_mask_requested:
+                _n_mask = int(buffer.size)
+                p_win_fdr_replay_mask_cycle = (
+                    derive_pwin_fdr_replay_mask_from_outcomes(
+                        rollout_info.get("outcomes"),
+                        np.asarray(buffer.dones[: _n_mask], dtype=bool),
+                        int(getattr(args, "n_envs", 0) or 0),
+                    )
+                )
             if (
                 pwin_replay_active
                 and pwin_tracker is not None
@@ -6545,6 +6837,21 @@ def run_ppo(
                     new_blocks = _extract_pwin_pending_blocks(
                         buffer, chunk.unresolved_mask
                     )
+                    replay_row_weights: np.ndarray | None = None
+                    if pwin_fdr_mask_requested:
+                        first_done_fdr = derive_pwin_fdr_first_done_by_env(
+                            rollout_info.get("outcomes"),
+                            np.asarray(buffer.dones[:n_pw], dtype=bool),
+                            n_envs_pw,
+                        )
+                        replay_row_weights = pwin_replay_emitted_weights(
+                            pwin_replay_cache,
+                            chunk.settled_envs,
+                            first_done_fdr,
+                            fdr_mix_ratio=float(
+                                getattr(args, "fdr_mix_ratio", 0.0) or 0.0
+                            ),
+                        )
                     replay_np = pwin_replay_cache.consume_chunk(
                         settled_envs=chunk.settled_envs,
                         settled_targets=chunk.settled_targets,
@@ -6553,7 +6860,9 @@ def run_ppo(
                     )
                     if replay_np is not None:
                         p_win_replay_batch = _prepare_pwin_replay_batch_cpu(
-                            replay_np, model
+                            replay_np,
+                            model,
+                            row_weights=replay_row_weights,
                         )
                     p_win_targets_override = torch.from_numpy(
                         chunk.targets.reshape(n_pw)
@@ -6620,6 +6929,7 @@ def run_ppo(
                 p_win_targets_override=p_win_targets_override,
                 p_win_valid_override=p_win_valid_override,
                 p_win_replay_batch=p_win_replay_batch,
+                p_win_fdr_replay_mask=p_win_fdr_replay_mask_cycle,
                 exit_dataset=exit_dataset,
                 exit_beta=exit_beta_now,
                 exit_rng=exit_rng,
@@ -6817,6 +7127,7 @@ def run_ppo(
                 ),
                 "stop_on_win": bool(args.stop_on_win),
                 "schedule": schedule.state_dict(),
+                "token_truncation": cycle_token_truncation_telemetry,
                 "rollout": rollout_info,
                 "ppo": ppo_stats,
                 "metrics_pre": metrics_pre,
@@ -6961,6 +7272,7 @@ def run_ppo(
                 "macro_entropy": float(ppo_stats.get("macro_entropy", 0.0)),
                 "subset_entropy": float(ppo_stats.get("subset_entropy", 0.0)),
                 "stake_telemetry": stake_telemetry,
+                "token_truncation": cycle_token_truncation_telemetry,
                 "steering": steering_now,
             }
             if async_active:
@@ -7355,6 +7667,16 @@ def run_ppo(
         "value_v_max": float(cfg.get("value_v_max", getattr(model, "critic_vmax", 1.0))),
         "detach_value_trunk": bool(getattr(model, "detach_value_trunk", False)),
         "steering_log": str(steering_log_path),
+        "token_truncation": {
+            "cumulative": prev_truncation_snapshot,
+            "cumulative_total": int(prev_truncation_snapshot["total"]),
+            "delta_total": int(truncation_delta_total_sum),
+            "delta_counts": {
+                k: int(v) for k, v in sorted(truncation_delta_counts_sum.items())
+            },
+            "cycles_with_events": int(truncation_cycles_with_events),
+            "warning_count": int(truncation_warning_count),
+        },
         "steering_final": (
             dict(last_steering_final)
             if async_active and last_steering_final is not None
