@@ -58,6 +58,7 @@ from balatro_fsd.strategy.physics_formulas import (
     TARGET_LESS_HAND_CONSUMABLES,
     blue_joker_chips_per_card as _blue_joker_chips_per_card,
     mystic_summit_extra as _mystic_summit_extra,
+    odd_todd_chips_per_card as _odd_todd_chips_per_card,
 )
 from balatro_fsd.strategy.physics_formulas import (
     EDITION_ARITHMETIC_BONUS as _EDITION_ARITHMETIC_BONUS,
@@ -1892,7 +1893,15 @@ def evaluate_joker_arithmetic(
         if hint_category == JOKER_ARITHMETIC_CATEGORY_CHIPS and chips_val <= 0.0:
             if key == "j_blue_joker" and isinstance(snapshot, Mapping):
                 deck_remaining = _to_int(snapshot.get("deck_remaining"), 0)
-                chips_val = max(1.0, 2.0 * float(max(0, deck_remaining)))
+                chips_val = max(
+                    1.0,
+                    _blue_joker_chips_per_card(card.get("extra"))
+                    * float(max(0, deck_remaining)),
+                )
+            elif key == "j_odd_todd":
+                chips_val = max(
+                    1.0, _odd_todd_chips_per_card(card.get("extra"))
+                )
             elif is_scaling and scaling_counter > 1.0:
                 chips_val = scaling_counter
             elif key == "j_banner" and isinstance(snapshot, Mapping):
@@ -2762,6 +2771,11 @@ class StateTranslator:
                     and max(0, _to_int(discards_left, 0)) == int(d_remaining)
                 ):
                     raw_mult += summit_mult
+            elif key in ("j_blue_joker", "j_odd_todd"):
+                # Blue Joker is evaluated per remaining deck card below; Odd Todd
+                # is per scored odd-rank card in combat_physics. Never also fold
+                # their mapping extra into flat chips_val (double counting).
+                pass
             else:
                 raw_chips += max(0.0, _to_float(extra.get("chips"), 0.0))
                 raw_mult += max(0.0, _to_float(extra.get("mult"), 0.0))

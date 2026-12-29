@@ -44,6 +44,7 @@ from balatro_fsd.strategy.physics_formulas import (
     joker_editionless as _joker_editionless,
     mystic_summit_extra as _mystic_summit_extra,
 )
+from balatro_fsd.util.json_safe import json_safe_public as _public_json_value
 
 TOP_LEVEL_KEYS = (
     "format",
@@ -153,6 +154,23 @@ ABILITY_REQUIRED_KEYS = (
     "hands_played_at_create",
     "extra",
     "forced_selection",
+)
+_ABILITY_NUMERIC_FIELDS: tuple[str, ...] = tuple(
+    key for key in ABILITY_REQUIRED_KEYS if key not in ("extra", "forced_selection")
+)
+_ABILITY_OPTIONAL_NUMERIC_FIELDS: tuple[str, ...] = (
+    "invis_rounds",
+    "caino_xmult",
+    "yorick_discards",
+    "burnt_hand",
+    "loyalty_remaining",
+)
+_ABILITY_BOOL_FIELDS: tuple[str, ...] = (
+    "forced_selection",
+    "couponed",
+    "played_this_ante",
+    "perma_debuff",
+    "queue_negative_removal",
 )
 DECK_ENTRY_KEYS = (
     "key",
@@ -724,6 +742,11 @@ def _joker_functional_stats(
                 and max(0, _to_int(discards_left, 0)) == int(d_remaining)
             ):
                 mult_val += summit_mult
+        elif key in ("j_blue_joker", "j_odd_todd"):
+            # Blue Joker is evaluated per remaining deck card below; Odd Todd is
+            # per scored odd-rank card in combat_physics. Never fold their
+            # mapping extra into flat chips_val (avoids double counting).
+            pass
         else:
             chips_val += _to_float(extra.get("chips"), 0.0)
             mult_val += _to_float(extra.get("mult"), 0.0)
@@ -833,6 +856,51 @@ def _translate_hand_card(card: Mapping[str, Any], index: int) -> dict[str, Any]:
     }
 
 
+def _joker_ability_fields(
+    card: Mapping[str, Any],
+    *,
+    hidden: bool = False,
+) -> dict[str, Any]:
+    """Preserve public PlayerView ability/extra fields matching StateSnapshot JokerView.
+
+    Keeps configurable ``ability.extra`` (mult/size/d_remaining/chips/...) and
+    public ability numbers available to combat scoring and arithmetic helpers in
+    the same shape as the BalatroBot path; hidden cards keep zeroed defaults.
+    """
+    if hidden:
+        return {
+            **{field: 0.0 for field in _ABILITY_NUMERIC_FIELDS},
+            "extra": None,
+            **{key: False for key in _ABILITY_BOOL_FIELDS},
+            **{key: None for key in _ABILITY_OPTIONAL_NUMERIC_FIELDS},
+            "to_do_poker_hand": None,
+        }
+    ability = _as_mapping(card.get("ability"))
+    fields: dict[str, Any] = {
+        field: _to_float(ability.get(field), 0.0)
+        for field in _ABILITY_NUMERIC_FIELDS
+    }
+    fields["extra"] = _public_json_value(ability.get("extra"))
+    for option_key in _ABILITY_OPTIONAL_NUMERIC_FIELDS:
+        raw = ability.get(option_key)
+        if raw is None or isinstance(raw, bool):
+            fields[option_key] = None
+        else:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                value = float("nan")
+            fields[option_key] = value if math.isfinite(value) else None
+    todo_raw = ability.get("to_do_poker_hand")
+    if isinstance(todo_raw, Mapping):
+        todo_raw = todo_raw.get("name") or todo_raw.get("key")
+    todo_text = _to_str(todo_raw).strip() if todo_raw is not None else ""
+    fields["to_do_poker_hand"] = todo_text or None
+    for flag_key in _ABILITY_BOOL_FIELDS:
+        fields[flag_key] = _to_bool(ability.get(flag_key), False)
+    return fields
+
+
 def _translate_joker(
     card: Mapping[str, Any],
     index: int,
@@ -860,6 +928,7 @@ def _translate_joker(
             "is_scaling": False,
             "scaling_counter": 0.0,
             "perish_tally": 0.0,
+            **_joker_ability_fields(card, hidden=True),
         }
     key = _to_str(card.get("key"), "")
     stickers = _sticker_fields(card)
@@ -889,6 +958,7 @@ def _translate_joker(
         "is_scaling": is_scaling,
         "scaling_counter": scaling_counter,
         "perish_tally": stickers["perish_tally"],
+        **_joker_ability_fields(card),
     }
 
 

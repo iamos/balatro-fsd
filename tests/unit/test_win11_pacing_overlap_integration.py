@@ -1632,7 +1632,8 @@ class RunnerPacingAndOverlapTest(unittest.TestCase):
             )
             self.assertEqual(code, 0, combined)
             payload = json.loads(hud_state.read_text(encoding="utf-8"))
-            self.assertEqual(payload["overlap_pimc_status"], "fallback_no_fsd_meta")
+            # Final exit payload marks the closed scheduler inactive (no stale on).
+            self.assertEqual(payload["overlap_pimc_status"], "closed")
             self.assertIs(payload["overlap_pimc_active"], False)
             self.assertIn("dwell_pad_ms", payload)
             self.assertIn("dwell_active", payload)
@@ -1678,10 +1679,12 @@ class RunnerPacingAndOverlapTest(unittest.TestCase):
             )
             self.assertEqual(code, 0, combined)
             payload = json.loads(hud_state.read_text(encoding="utf-8"))
-            self.assertIs(payload["overlap_pimc_active"], True)
-            self.assertEqual(payload["overlap_pimc_status"], "ready")
+            # Final disconnect payload marks the closed scheduler inactive while
+            # preserving the last dwell_pad_ms telemetry value.
+            self.assertIs(payload["overlap_pimc_active"], False)
+            self.assertEqual(payload["overlap_pimc_status"], "closed")
             self.assertGreaterEqual(payload["dwell_pad_ms"], 15.0)
-            self.assertIs(payload["dwell_active"], True)
+            self.assertIs(payload["dwell_active"], False)
 
 
 if __name__ == "__main__":

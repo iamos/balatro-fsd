@@ -40,6 +40,7 @@ from tests.unit.test_balatrobot_adapter import (
     _blinds,
     _hand_cards_from_fixture,
     _MockRPCError,
+    _standard_deck_cards,
 )
 from tests.unit.test_lua_companion_exporter import _load_player_view_fixture
 from tests.unit.test_win11_ante8_cashout_logging_fixes import (
@@ -273,6 +274,227 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         )
         self.assertAlmostEqual(
             evaluate_hand_subset(pv2, [0])[4], pv_base_mult, places=9
+        )
+
+    def _balatrobot_with_ability(
+        self,
+        key: str,
+        extra: Any,
+        *,
+        deck_count: int = 52,
+        discards_left: int = 0,
+        hand_ranks: tuple[str, ...] = ("5",),
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        joker = _joker(key)
+        joker["ability"] = {"extra": extra}
+        hand = [
+            _bcard(
+                f"H_{rank}",
+                sort_id=700 + idx,
+                set_name="DEFAULT",
+                label="Base Card",
+                suit_letter="H",
+                rank_letter=rank,
+                cost={"sell": 1, "buy": 1},
+            )
+            for idx, rank in enumerate(hand_ranks)
+        ]
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            deck_cards=_standard_deck_cards(set())[:deck_count],
+            jokers=[joker],
+            round_info={
+                "hands_left": 3,
+                "discards_left": discards_left,
+                "hands_played": 0,
+                "discards_used": 0,
+                "reroll_cost": 5,
+                "chips": 0,
+            },
+        )
+        return StateTranslator().translate(gs)
+
+    @staticmethod
+    def _combat_delta(
+        snapshot: dict[str, Any], indices: list[int]
+    ) -> tuple[float, float]:
+        base = copy.deepcopy(snapshot)
+        base["jokers"] = []
+        with_j = evaluate_hand_subset(snapshot, indices)
+        without = evaluate_hand_subset(base, indices)
+        return with_j[3] - without[3], with_j[4] - without[4]
+
+    def test_configured_extras_player_view_blue_half_mystic_odd(self) -> None:
+        # Blue Joker configured extra=1, deck_size=40 -> 40 chips (not 2*40).
+        pv_blue, _ = PlayerViewAdapter().translate(
+            _player_view_with_joker("j_blue_joker", ability_extra=1, deck_size=40)
+        )
+        self.assertEqual(pv_blue["jokers"][0]["extra"], 1)
+        self.assertEqual(pv_blue["jokers"][0]["chips_val"], 40.0)
+        self.assertAlmostEqual(evaluate_hand_subset(pv_blue, [0])[3], 50.0, places=9)
+
+        # Mapping-form extra {"chips": 2} is folded once, not twice.
+        pv_blue_map, _ = PlayerViewAdapter().translate(
+            _player_view_with_joker(
+                "j_blue_joker", ability_extra={"chips": 2}, deck_size=40
+            )
+        )
+        self.assertEqual(pv_blue_map["jokers"][0]["extra"], {"chips": 2})
+        self.assertEqual(pv_blue_map["jokers"][0]["chips_val"], 80.0)
+        self.assertEqual(
+            self._combat_delta(pv_blue_map, [0])[0], 80.0
+        )
+
+        # Half Joker configured {mult:30,size:4}: 4-card hand gets +30.
+        pv_half, _ = PlayerViewAdapter().translate(
+            _player_view_with_joker(
+                "j_half", ability_extra={"mult": 30, "size": 4}
+            )
+        )
+        self.assertEqual(pv_half["jokers"][0]["extra"], {"mult": 30, "size": 4})
+        self.assertEqual(pv_half["jokers"][0]["mult_val"], 0.0)
+        self.assertAlmostEqual(
+            self._combat_delta(pv_half, [0, 1, 2, 3])[1], 30.0, places=9
+        )
+
+        # Mystic Summit configured d_remaining=1/mult=20: inactive at discards 0.
+        pv_mys0, _ = PlayerViewAdapter().translate(
+            _player_view_with_joker(
+                "j_mystic_summit",
+                ability_extra={"d_remaining": 1, "mult": 20},
+                discards_left=0,
+            )
+        )
+        self.assertEqual(
+            pv_mys0["jokers"][0]["extra"], {"d_remaining": 1, "mult": 20}
+        )
+        self.assertEqual(pv_mys0["jokers"][0]["mult_val"], 0.0)
+        self.assertAlmostEqual(self._combat_delta(pv_mys0, [0])[1], 0.0, places=9)
+        pv_mys1, _ = PlayerViewAdapter().translate(
+            _player_view_with_joker(
+                "j_mystic_summit",
+                ability_extra={"d_remaining": 1, "mult": 20},
+                discards_left=1,
+            )
+        )
+        self.assertEqual(pv_mys1["jokers"][0]["mult_val"], 20.0)
+        self.assertAlmostEqual(self._combat_delta(pv_mys1, [0])[1], 20.0, places=9)
+
+        # Odd Todd configured extra=40 scalar and mapping form.
+        for extra in (40, {"chips": 40}):
+            pv_odd, _ = PlayerViewAdapter().translate(
+                _player_view_with_joker(
+                    "j_odd_todd",
+                    ability_extra=extra,
+                    discards_left=0,
+                )
+            )
+            self.assertEqual(pv_odd["jokers"][0]["extra"], extra)
+            self.assertEqual(pv_odd["jokers"][0]["chips_val"], 0.0)
+            self.assertAlmostEqual(
+                self._combat_delta(pv_odd, [0])[0], 40.0, places=9
+            )
+
+    def test_configured_extras_balatrobot_blue_half_mystic_odd_and_mapping(self) -> None:
+        # Blue scalar extra=1 over 40 deck cards -> 40.
+        snap_blue1, _ = self._balatrobot_with_ability(
+            "j_blue_joker", 1, deck_count=40
+        )
+        self.assertEqual(snap_blue1["deck_remaining"], 40)
+        self.assertEqual(snap_blue1["jokers"][0]["extra"], 1)
+        self.assertEqual(snap_blue1["jokers"][0]["chips_val"], 40.0)
+        self.assertAlmostEqual(
+            self._combat_delta(snap_blue1, [0])[0], 40.0, places=9
+        )
+
+        # Blue mapping extra {"chips": 2} over 52 -> 104 (was 106 double count).
+        snap_blue_map, _ = self._balatrobot_with_ability(
+            "j_blue_joker", {"chips": 2}, deck_count=52
+        )
+        self.assertEqual(snap_blue_map["deck_remaining"], 52)
+        self.assertEqual(snap_blue_map["jokers"][0]["chips_val"], 104.0)
+        self.assertAlmostEqual(
+            self._combat_delta(snap_blue_map, [0])[0], 104.0, places=9
+        )
+
+        # Half configured {mult:30,size:4} grants +30 on 4-card subset.
+        snap_half, _ = self._balatrobot_with_ability(
+            "j_half",
+            {"mult": 30, "size": 4},
+            hand_ranks=("5", "4", "3", "2"),
+        )
+        self.assertEqual(
+            snap_half["jokers"][0]["extra"], {"mult": 30, "size": 4}
+        )
+        self.assertEqual(snap_half["jokers"][0]["mult_val"], 0.0)
+        self.assertAlmostEqual(
+            self._combat_delta(snap_half, [0, 1, 2, 3])[1], 30.0, places=9
+        )
+
+        # Mystic configured d_remaining=1/mult=20 at discards 0 vs 1.
+        snap_mys0, _ = self._balatrobot_with_ability(
+            "j_mystic_summit",
+            {"d_remaining": 1, "mult": 20},
+            discards_left=0,
+        )
+        self.assertEqual(snap_mys0["jokers"][0]["mult_val"], 0.0)
+        self.assertAlmostEqual(self._combat_delta(snap_mys0, [0])[1], 0.0, places=9)
+        snap_mys1, _ = self._balatrobot_with_ability(
+            "j_mystic_summit",
+            {"d_remaining": 1, "mult": 20},
+            discards_left=1,
+        )
+        self.assertEqual(snap_mys1["jokers"][0]["mult_val"], 20.0)
+        self.assertAlmostEqual(self._combat_delta(snap_mys1, [0])[1], 20.0, places=9)
+
+        # Odd Todd configured extra=40 scalar and mapping (no flat double count).
+        for extra in (40, {"chips": 40}):
+            snap_odd, _ = self._balatrobot_with_ability(
+                "j_odd_todd", extra
+            )
+            self.assertEqual(snap_odd["jokers"][0]["extra"], extra)
+            self.assertEqual(snap_odd["jokers"][0]["chips_val"], 0.0)
+            self.assertAlmostEqual(
+                self._combat_delta(snap_odd, [0])[0], 40.0, places=9
+            )
+
+        # Arithmetic helpers respect configured extras when canonical values are 0.
+        self.assertEqual(
+            evaluate_joker_arithmetic(
+                {"key": "j_blue_joker", "chips_val": 0.0, "extra": {"chips": 1}},
+                {"deck_remaining": 40},
+            )["chips"],
+            40.0,
+        )
+        self.assertEqual(
+            evaluate_joker_arithmetic(
+                {"key": "j_blue_joker", "chips_val": 0.0, "extra": {"chips": 2}},
+                {"deck_remaining": 40},
+            )["chips"],
+            80.0,
+        )
+        self.assertEqual(
+            evaluate_joker_arithmetic(
+                {"key": "j_odd_todd", "chips_val": 0.0, "extra": {"chips": 40}},
+                {"deck_remaining": 40},
+            )["chips"],
+            40.0,
+        )
+        # Default extras remain unchanged.
+        self.assertEqual(
+            evaluate_joker_arithmetic(
+                {"key": "j_blue_joker", "chips_val": 0.0},
+                {"deck_remaining": 40},
+            )["chips"],
+            80.0,
+        )
+        self.assertEqual(
+            evaluate_joker_arithmetic(
+                {"key": "j_odd_todd", "chips_val": 0.0},
+                {"deck_remaining": 40},
+            )["chips"],
+            31.0,
         )
 
     def test_odd_todd_blue_joker_and_certificate_scoring(self) -> None:

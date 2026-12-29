@@ -6561,6 +6561,11 @@ def _run_agent_locked(
                 live_overlap_scheduler.close()
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
+            finally:
+                # Final HUD payload must not retain overlap_pimc_active=true after
+                # the background scheduler has been closed for process exit.
+                last_overlap_pimc_status = "closed"
+                last_dwell_active = False
         if live_log is not None:
             try:
                 if live_log_run_open:
