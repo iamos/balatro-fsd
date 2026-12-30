@@ -1243,6 +1243,7 @@ _STRICT_FLOAT_CONFIG_KEYS: tuple[str, ...] = (
     "v41_new_feature_init_scale",
     "v41_cls_readout_init_std",
     "v42_readout_gate_init",
+    "v43_val_l3_grad_scale",
 )
 
 
@@ -1573,6 +1574,9 @@ def load_token_checkpoint(
     use_v42_layer_fused_pma: bool | None = None,
     v42_pma_pol_queries: int | None = None,
     v42_pma_val_queries: int | None = None,
+    v43_val_l3_grad_scale: float | None = None,
+    use_v43_phase_routed_pma: bool | None = None,
+    use_v43_combat_macro_gate: bool | None = None,
     reinit_v42_readout: bool = False,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
@@ -1942,6 +1946,26 @@ def load_token_checkpoint(
             )
         kwargs["v42_pma_val_queries"] = val_i
         cfg["v42_pma_val_queries"] = val_i
+    if v43_val_l3_grad_scale is not None:
+        val_f = float(v43_val_l3_grad_scale)
+        if (
+            isinstance(v43_val_l3_grad_scale, bool)
+            or not math.isfinite(val_f)
+            or val_f < 0.0
+            or val_f > 1.0
+        ):
+            raise ValueError(
+                "v43_val_l3_grad_scale must be finite and in [0.0, 1.0], got "
+                f"{v43_val_l3_grad_scale!r}"
+            )
+        kwargs["v43_val_l3_grad_scale"] = val_f
+        cfg["v43_val_l3_grad_scale"] = val_f
+    if use_v43_phase_routed_pma is not None:
+        kwargs["use_v43_phase_routed_pma"] = bool(use_v43_phase_routed_pma)
+        cfg["use_v43_phase_routed_pma"] = bool(use_v43_phase_routed_pma)
+    if use_v43_combat_macro_gate is not None:
+        kwargs["use_v43_combat_macro_gate"] = bool(use_v43_combat_macro_gate)
+        cfg["use_v43_combat_macro_gate"] = bool(use_v43_combat_macro_gate)
     resolved_new_feature_init_scale = float(
         kwargs.get(
             "v41_new_feature_init_scale",
@@ -2169,6 +2193,20 @@ def load_token_checkpoint(
                 )
             )
         ]
+        v43_missing = [
+            k
+            for k in missing
+            if (
+                bool(getattr(model, "use_v43_phase_routed_pma", False))
+                and k == "v43_pol_pma_queries_shop"
+            )
+            or (
+                bool(getattr(model, "use_v43_combat_macro_gate", False))
+                and k.startswith(
+                    ("v43_combat_macro_gate.", "v43_combat_macro_gate_scale")
+                )
+            )
+        ]
         subset_missing = [
             k
             for k in missing
@@ -2192,6 +2230,7 @@ def load_token_checkpoint(
             and k not in v42_readout_gate_missing
             and k not in decoupled_readout_missing
             and k not in layer_fused_pma_missing
+            and k not in v43_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -2263,6 +2302,14 @@ def load_token_checkpoint(
         cfg["use_v42_layer_fused_pma"] = True
         cfg["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
         cfg["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
+    if float(getattr(model, "v43_val_l3_grad_scale", 1.0)) != 1.0:
+        cfg["v43_val_l3_grad_scale"] = float(
+            getattr(model, "v43_val_l3_grad_scale", 1.0)
+        )
+    if bool(getattr(model, "use_v43_phase_routed_pma", False)):
+        cfg["use_v43_phase_routed_pma"] = True
+    if bool(getattr(model, "use_v43_combat_macro_gate", False)):
+        cfg["use_v43_combat_macro_gate"] = True
 
     def _reinit_v42_cls_proj(proj: Any) -> None:
         if proj is None:
@@ -2769,6 +2816,9 @@ _V41_MODEL_CONFIG_FIELDS: tuple[tuple[str, str, object], ...] = (
     ("use_v42_layer_fused_pma", "use_v42_layer_fused_pma", False),
     ("v42_pma_pol_queries", "v42_pma_pol_queries", 4),
     ("v42_pma_val_queries", "v42_pma_val_queries", 4),
+    ("v43_val_l3_grad_scale", "v43_val_l3_grad_scale", 1.0),
+    ("use_v43_phase_routed_pma", "use_v43_phase_routed_pma", False),
+    ("use_v43_combat_macro_gate", "use_v43_combat_macro_gate", False),
 )
 
 

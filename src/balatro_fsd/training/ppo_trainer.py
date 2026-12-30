@@ -1124,6 +1124,7 @@ def _classify_param_module(name: str) -> str:
             "v42_layer_mix_logits",
             "v42_pol_pma_",
             "v42_val_pma_",
+            "v43_pol_pma_",
             "v42_readout_gate",
             "v42_pol_readout_gate",
             "v42_val_readout_gate",
@@ -1138,6 +1139,7 @@ def _classify_param_module(name: str) -> str:
     if name.startswith(
         (
             "pointer_",
+            "v43_combat_macro_gate",
             "policy_head.",
             "blind_head.",
             "combat_head.",
@@ -2271,6 +2273,18 @@ def finalize_rollout_gae_public(
         if truncated_raw is not None
         else None
     )
+    truncated_values_raw = getattr(buffer, "truncated_values", None)
+    truncated_values_arr = (
+        np.asarray(truncated_values_raw[:n], dtype=np.float32).reshape(-1)
+        if truncated_values_raw is not None
+        else None
+    )
+    truncated_values_valid_raw = getattr(buffer, "truncated_values_valid", None)
+    truncated_values_valid_arr = (
+        np.asarray(truncated_values_valid_raw[:n], dtype=bool).reshape(-1)
+        if truncated_values_valid_raw is not None
+        else None
+    )
     phase_raw = getattr(buffer, "phase_idx", None)
     phase_arr = (
         np.asarray(phase_raw[:n], dtype=np.int64).reshape(-1)
@@ -2317,6 +2331,8 @@ def finalize_rollout_gae_public(
             values_baseline=baseline_values,
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=truncated_arr,
+            truncated_values=truncated_values_arr,
+            truncated_values_valid=truncated_values_valid_arr,
             phase_idx=phase_arr,
             actions=actions_arr,
             n_envs=n_envs,
@@ -5700,6 +5716,9 @@ def fresh_token_config(
     use_v42_layer_fused_pma: bool = False,
     v42_pma_pol_queries: int = 4,
     v42_pma_val_queries: int = 4,
+    v43_val_l3_grad_scale: float = 1.0,
+    use_v43_phase_routed_pma: bool = False,
+    use_v43_combat_macro_gate: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     layout = obs_layout_for_version(obs_version)
@@ -5770,6 +5789,9 @@ def fresh_token_config(
         "use_v42_layer_fused_pma": bool(use_v42_layer_fused_pma),
         "v42_pma_pol_queries": int(v42_pma_pol_queries),
         "v42_pma_val_queries": int(v42_pma_val_queries),
+        "v43_val_l3_grad_scale": float(v43_val_l3_grad_scale),
+        "use_v43_phase_routed_pma": bool(use_v43_phase_routed_pma),
+        "use_v43_combat_macro_gate": bool(use_v43_combat_macro_gate),
     }
 
 
@@ -5814,6 +5836,9 @@ def init_fresh_token_model(
     use_v42_layer_fused_pma: bool = False,
     v42_pma_pol_queries: int = 4,
     v42_pma_val_queries: int = 4,
+    v43_val_l3_grad_scale: float = 1.0,
+    use_v43_phase_routed_pma: bool = False,
+    use_v43_combat_macro_gate: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -5857,6 +5882,9 @@ def init_fresh_token_model(
         use_v42_layer_fused_pma=use_v42_layer_fused_pma,
         v42_pma_pol_queries=v42_pma_pol_queries,
         v42_pma_val_queries=v42_pma_val_queries,
+        v43_val_l3_grad_scale=v43_val_l3_grad_scale,
+        use_v43_phase_routed_pma=use_v43_phase_routed_pma,
+        use_v43_combat_macro_gate=use_v43_combat_macro_gate,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -5933,6 +5961,15 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     )
     kwargs["v42_pma_val_queries"] = int(
         getattr(model, "v42_pma_val_queries", 4)
+    )
+    kwargs["v43_val_l3_grad_scale"] = float(
+        getattr(model, "v43_val_l3_grad_scale", 1.0)
+    )
+    kwargs["use_v43_phase_routed_pma"] = bool(
+        getattr(model, "use_v43_phase_routed_pma", False)
+    )
+    kwargs["use_v43_combat_macro_gate"] = bool(
+        getattr(model, "use_v43_combat_macro_gate", False)
     )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
@@ -6313,6 +6350,16 @@ def run_ppo(
     want_v42_layer_fused_pma = bool(getattr(args, "use_v42_layer_fused_pma", False))
     want_v42_pma_pol_queries = int(getattr(args, "v42_pma_pol_queries", 4) or 4)
     want_v42_pma_val_queries = int(getattr(args, "v42_pma_val_queries", 4) or 4)
+    raw_v43_val_l3_scale = getattr(args, "v43_val_l3_grad_scale", None)
+    want_v43_val_l3_scale = (
+        float(raw_v43_val_l3_scale) if raw_v43_val_l3_scale is not None else 1.0
+    )
+    want_v43_phase_routed_pma = bool(
+        getattr(args, "use_v43_phase_routed_pma", False)
+    )
+    want_v43_combat_macro_gate = bool(
+        getattr(args, "use_v43_combat_macro_gate", False)
+    )
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     v41_adapter_lr_mult = float(getattr(args, "v41_adapter_lr_mult", 1.0) or 1.0)
@@ -6405,6 +6452,9 @@ def run_ppo(
             use_v42_layer_fused_pma=want_v42_layer_fused_pma,
             v42_pma_pol_queries=want_v42_pma_pol_queries,
             v42_pma_val_queries=want_v42_pma_val_queries,
+            v43_val_l3_grad_scale=want_v43_val_l3_scale,
+            use_v43_phase_routed_pma=want_v43_phase_routed_pma,
+            use_v43_combat_macro_gate=want_v43_combat_macro_gate,
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -6487,6 +6537,17 @@ def run_ppo(
             ),
             v42_pma_val_queries=(
                 want_v42_pma_val_queries if want_v42_layer_fused_pma else None
+            ),
+            v43_val_l3_grad_scale=(
+                want_v43_val_l3_scale
+                if raw_v43_val_l3_scale is not None
+                else None
+            ),
+            use_v43_phase_routed_pma=(
+                True if want_v43_phase_routed_pma else None
+            ),
+            use_v43_combat_macro_gate=(
+                True if want_v43_combat_macro_gate else None
             ),
             reinit_v42_readout=bool(getattr(args, "reinit_v42_readout", False)),
             use_dual_privileged_critic=True if want_dual_priv else None,
@@ -6582,6 +6643,15 @@ def run_ppo(
     )
     cfg["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
     cfg["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
+    cfg["v43_val_l3_grad_scale"] = float(
+        getattr(model, "v43_val_l3_grad_scale", 1.0)
+    )
+    cfg["use_v43_phase_routed_pma"] = bool(
+        getattr(model, "use_v43_phase_routed_pma", False)
+    )
+    cfg["use_v43_combat_macro_gate"] = bool(
+        getattr(model, "use_v43_combat_macro_gate", False)
+    )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
     )

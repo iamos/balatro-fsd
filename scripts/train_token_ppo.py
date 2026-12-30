@@ -393,6 +393,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of Value PMA queries when --use-v42-layer-fused-pma is ON (default 4).",
     )
     parser.add_argument(
+        "--v43-val-l3-grad-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Opt-in V43: scale critic/p_win gradients flowing into encoder L3 "
+            "(in [0.0, 1.0]; 0.0 isolates L3 from critic rank collapse; default 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--use-v43-phase-routed-pma",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in V43: use separate Combat vs Shop Policy PMA query parameters "
+            "(requires --use-v42-layer-fused-pma; default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--use-v43-combat-macro-gate",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in V43: add zero-init residual physics-margin MLP gate on combat "
+            "pointer action-type logits (requires pointer_v1 + split phase heads "
+            "+ physics skip; default OFF)."
+        ),
+    )
+    parser.add_argument(
         "--v42-backbone-lr-mult",
         type=float,
         default=1.0,

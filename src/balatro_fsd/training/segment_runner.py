@@ -530,6 +530,9 @@ class SegmentSpec:
     use_v42_layer_fused_pma: bool = False
     v42_pma_pol_queries: int | None = None
     v42_pma_val_queries: int | None = None
+    v43_val_l3_grad_scale: float | None = None
+    use_v43_phase_routed_pma: bool = False
+    use_v43_combat_macro_gate: bool = False
     reinit_v42_readout: bool = False
     v42_backbone_lr_mult: float | None = None
     v42_head_lr_mult: float | None = None
@@ -694,6 +697,14 @@ def build_train_cmd(
             cmd.extend(["--v42-pma-pol-queries", str(int(spec.v42_pma_pol_queries))])
         if spec.v42_pma_val_queries is not None:
             cmd.extend(["--v42-pma-val-queries", str(int(spec.v42_pma_val_queries))])
+    if spec.v43_val_l3_grad_scale is not None:
+        cmd.extend(
+            ["--v43-val-l3-grad-scale", repr(float(spec.v43_val_l3_grad_scale))]
+        )
+    if spec.use_v43_phase_routed_pma:
+        cmd.append("--use-v43-phase-routed-pma")
+    if spec.use_v43_combat_macro_gate:
+        cmd.append("--use-v43-combat-macro-gate")
     if spec.reinit_v42_readout:
         cmd.append("--reinit-v42-readout")
     if spec.v42_backbone_lr_mult is not None:

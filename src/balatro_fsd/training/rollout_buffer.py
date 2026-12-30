@@ -156,6 +156,11 @@ def rollout_buffer_field_specs(
     # Per-step TimeLimit truncation bit (subset of dones; truncated steps are not
     # true terminals and bootstrap V(s') in GAE / mask unknown aux outcomes).
     _add("truncated", (cap,), np.bool_, torch.bool)
+    # Pre-reset V(s_final_truncated) evaluated by the collector before auto-reset,
+    # transferred over shared memory so async ring + public-baseline GAE never
+    # leaks post-reset next-episode V(s_0) into truncated steps.
+    _add("truncated_values", (cap,), np.float32, torch.float32)
+    _add("truncated_values_valid", (cap,), np.bool_, torch.bool)
     _add("teacher_logits", (cap, NUM_MACRO_ACTIONS), np.float32, torch.float32)
     _add("teacher_values", (cap,), np.float32, torch.float32)
     _add("phase_idx", (cap,), np.int64, torch.int64)
@@ -328,6 +333,8 @@ class TokenRolloutBuffer:
         self.rewards = arrays["rewards"]
         self.dones = arrays["dones"]
         self.truncated = arrays["truncated"]
+        self.truncated_values = arrays["truncated_values"]
+        self.truncated_values_valid = arrays["truncated_values_valid"]
         self.teacher_logits = arrays["teacher_logits"]
         self.teacher_values = arrays["teacher_values"]
         self.phase_idx = arrays["phase_idx"]
@@ -378,6 +385,8 @@ class TokenRolloutBuffer:
                 self.rewards,
                 self.dones,
                 self.truncated,
+                self.truncated_values,
+                self.truncated_values_valid,
                 self.teacher_logits,
                 self.teacher_values,
                 self.phase_idx,
@@ -436,6 +445,7 @@ class TokenRolloutBuffer:
         physics_summary: np.ndarray | None = None,
         truncated: bool = False,
         value_pub: float | None = None,
+        truncated_value: float | None = None,
     ) -> None:
         if self.size >= self.capacity:
             raise IndexError("TokenRolloutBuffer capacity exceeded")
@@ -464,6 +474,12 @@ class TokenRolloutBuffer:
         self.rewards[i] = float(reward)
         self.dones[i] = bool(done)
         self.truncated[i] = bool(truncated)
+        if truncated_value is not None and math.isfinite(float(truncated_value)):
+            self.truncated_values[i] = float(truncated_value)
+            self.truncated_values_valid[i] = True
+        else:
+            self.truncated_values[i] = 0.0
+            self.truncated_values_valid[i] = False
         if teacher_logits is None:
             self.teacher_logits[i] = 0.0
         else:

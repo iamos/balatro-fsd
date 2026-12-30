@@ -1332,6 +1332,8 @@ def finalize_rollout_gae_arrays(
     values_baseline: np.ndarray,
     dones: np.ndarray,
     truncated: np.ndarray | None = None,
+    truncated_values: np.ndarray | None = None,
+    truncated_values_valid: np.ndarray | None = None,
     phase_idx: np.ndarray | None = None,
     actions: np.ndarray | None = None,
     n_envs: int,
@@ -1395,6 +1397,25 @@ def finalize_rollout_gae_arrays(
     if steps > 1:
         next_2d[:, :-1] = np.where(terminal_2d[:, :-1], 0.0, values_2d[:, 1:])
     next_2d[:, -1] = np.where(terminal_2d[:, -1], 0.0, boot)
+    if truncated_2d.any() and truncated_values is not None:
+        tv_arr = np.asarray(truncated_values, dtype=np.float32).reshape(-1)
+        if tv_arr.shape != dones_bool.shape:
+            raise ValueError(
+                f"truncated_values shape {tv_arr.shape} != dones shape "
+                f"{dones_bool.shape}"
+            )
+        tv_2d = tv_arr.reshape(env_n, steps)
+        tv_mask = dones_2d & truncated_2d & np.isfinite(tv_2d)
+        if truncated_values_valid is not None:
+            tv_valid = np.asarray(truncated_values_valid, dtype=bool).reshape(-1)
+            if tv_valid.shape != dones_bool.shape:
+                raise ValueError(
+                    f"truncated_values_valid shape {tv_valid.shape} != dones shape "
+                    f"{dones_bool.shape}"
+                )
+            tv_mask = tv_mask & tv_valid.reshape(env_n, steps)
+        if tv_mask.any():
+            next_2d = np.where(tv_mask, tv_2d, next_2d)
     gae_dones = dones_2d.copy()
     gae_dones[:, -1] = True
     value_std_used = float(value_std)

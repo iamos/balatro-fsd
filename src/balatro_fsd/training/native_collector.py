@@ -559,6 +559,15 @@ def finalize_rollout_gae(
                 )
             trunc_vals_2d = trunc_vals.reshape(env_n, steps)
             use_trunc_val = truncated_2d & np.isfinite(trunc_vals_2d)
+            trunc_valid_attr = getattr(buffer, "truncated_values_valid", None)
+            if trunc_valid_attr is not None:
+                trunc_valid = np.asarray(trunc_valid_attr[:n], dtype=bool)
+                if trunc_valid.shape != dones_bool.shape:
+                    raise ValueError(
+                        f"truncated_values_valid shape {trunc_valid.shape} != dones shape "
+                        f"{dones_bool.shape}"
+                    )
+                use_trunc_val = use_trunc_val & trunc_valid.reshape(env_n, steps)
             if use_trunc_val.any():
                 next_2d = np.where(use_trunc_val, trunc_vals_2d, next_2d)
     gae_dones = dones_2d.copy()
@@ -1714,6 +1723,12 @@ def collect_rollout_native(
                 model.train()
 
     n = buffer.size
+    has_shm_trunc_vals = (
+        hasattr(buffer, "truncated_values")
+        and hasattr(buffer, "truncated_values_valid")
+        and isinstance(getattr(buffer, "truncated_values", None), np.ndarray)
+        and isinstance(getattr(buffer, "truncated_values_valid", None), np.ndarray)
+    )
     if truncated_captures:
         trunc_values_arr = _evaluate_truncated_token_values(
             model=model,
@@ -1725,7 +1740,17 @@ def collect_rollout_native(
             public_value_bootstrap=public_value_bootstrap,
             model_use_skip=model_use_skip,
         )
-        setattr(buffer, "truncated_values", trunc_values_arr)
+        if has_shm_trunc_vals:
+            tv_valid = np.isfinite(trunc_values_arr)
+            buffer.truncated_values[:n] = np.where(
+                tv_valid, trunc_values_arr, np.float32(0.0)
+            )
+            buffer.truncated_values_valid[:n] = tv_valid
+        else:
+            setattr(buffer, "truncated_values", trunc_values_arr)
+    elif has_shm_trunc_vals:
+        buffer.truncated_values[:n] = 0.0
+        buffer.truncated_values_valid[:n] = False
     elif hasattr(buffer, "truncated_values"):
         setattr(buffer, "truncated_values", None)
     dones_bool = buffer.dones[:n].astype(bool, copy=False)

@@ -2512,6 +2512,13 @@ def build_v32a_segment_spec(
             if getattr(args, "use_v42_layer_fused_pma", False)
             else None
         ),
+        v43_val_l3_grad_scale=getattr(args, "v43_val_l3_grad_scale", None),
+        use_v43_phase_routed_pma=bool(
+            getattr(args, "use_v43_phase_routed_pma", False)
+        ),
+        use_v43_combat_macro_gate=bool(
+            getattr(args, "use_v43_combat_macro_gate", False)
+        ),
         reinit_v42_readout=(
             bool(getattr(args, "reinit_v42_readout", False))
             and int(seg_num) == int(args.start_segment)
@@ -2921,6 +2928,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-v42-layer-fused-pma", action="store_true", default=False)
     p.add_argument("--v42-pma-pol-queries", type=int, default=4)
     p.add_argument("--v42-pma-val-queries", type=int, default=4)
+    p.add_argument("--v43-val-l3-grad-scale", type=float, default=None)
+    p.add_argument("--use-v43-phase-routed-pma", action="store_true", default=False)
+    p.add_argument("--use-v43-combat-macro-gate", action="store_true", default=False)
     p.add_argument("--reinit-v42-readout", action="store_true", default=False)
     p.add_argument("--v42-backbone-lr-mult", type=float, default=None)
     p.add_argument("--v42-head-lr-mult", type=float, default=None)

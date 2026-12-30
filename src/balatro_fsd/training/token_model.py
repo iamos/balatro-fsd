@@ -597,6 +597,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_v42_layer_fused_pma: bool = False,
         v42_pma_pol_queries: int = 4,
         v42_pma_val_queries: int = 4,
+        v43_val_l3_grad_scale: float = 1.0,
+        use_v43_phase_routed_pma: bool = False,
+        use_v43_combat_macro_gate: bool = False,
     ) -> None:
         super().__init__()
         layout = obs_layout_for_version(obs_version)
@@ -1344,6 +1347,38 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.use_v42_layer_fused_pma = bool(use_v42_layer_fused_pma)
         self.v42_pma_pol_queries = int(v42_pma_pol_queries)
         self.v42_pma_val_queries = int(v42_pma_val_queries)
+        val_l3_scale = float(v43_val_l3_grad_scale)
+        if (
+            isinstance(v43_val_l3_grad_scale, bool)
+            or not math.isfinite(val_l3_scale)
+            or val_l3_scale < 0.0
+            or val_l3_scale > 1.0
+        ):
+            raise ValueError(
+                "v43_val_l3_grad_scale must be finite and in [0.0, 1.0], got "
+                f"{v43_val_l3_grad_scale!r}"
+            )
+        self.v43_val_l3_grad_scale = val_l3_scale
+        self.use_v43_phase_routed_pma = bool(use_v43_phase_routed_pma)
+        self.use_v43_combat_macro_gate = bool(use_v43_combat_macro_gate)
+        if self.use_v43_phase_routed_pma and not self.use_v42_layer_fused_pma:
+            raise ValueError(
+                "use_v43_phase_routed_pma=True requires use_v42_layer_fused_pma=True"
+            )
+        if self.use_v43_combat_macro_gate:
+            if self.policy_head_mode != "pointer_v1":
+                raise ValueError(
+                    "use_v43_combat_macro_gate=True requires policy_head_mode='pointer_v1'"
+                )
+            if not self.use_split_phase_heads:
+                raise ValueError(
+                    "use_v43_combat_macro_gate=True requires use_split_phase_heads=True"
+                )
+            if not self.use_physics_skip or self.physics_skip_dim <= 0:
+                raise ValueError(
+                    "use_v43_combat_macro_gate=True requires use_physics_skip=True "
+                    "with physics_skip_dim > 0"
+                )
         if self.use_v42_layer_fused_pma:
             if (
                 isinstance(v42_pma_pol_queries, bool)
@@ -1473,6 +1508,28 @@ class BalatroEntityTokenTransformer(nn.Module):
 
             _init_v42_pma_proj(self.v42_pol_pma_proj)
             _init_v42_pma_proj(self.v42_val_pma_proj)
+
+        self.v43_pol_pma_queries_shop: nn.Parameter | None = None
+        if self.use_v43_phase_routed_pma:
+            self.v43_pol_pma_queries_shop = nn.Parameter(
+                torch.randn(1, self.v42_pma_pol_queries, d_model) * 0.02
+            )
+
+        self.v43_combat_macro_gate: nn.Sequential | None = None
+        self.v43_combat_macro_gate_scale: nn.Parameter | None = None
+        if self.use_v43_combat_macro_gate:
+            self.v43_combat_macro_gate = nn.Sequential(
+                nn.LayerNorm(self.physics_skip_dim),
+                nn.Linear(self.physics_skip_dim, 64),
+                nn.SiLU(),
+                nn.Linear(64, POINTER_NUM_ACTION_TYPES),
+            )
+            final_lin = self.v43_combat_macro_gate[-1]
+            nn.init.zeros_(final_lin.weight)
+            nn.init.zeros_(final_lin.bias)
+            self.v43_combat_macro_gate_scale = nn.Parameter(
+                torch.ones(POINTER_NUM_ACTION_TYPES, dtype=torch.float32)
+            )
 
         self.v42_readout_gate: nn.Parameter | None = None
         self.v42_pol_readout_gate: nn.Parameter | None = None
@@ -1866,12 +1923,21 @@ class BalatroEntityTokenTransformer(nn.Module):
             val_out = self.val_readout_proj(ln_out)
         return pol_out.to(dtype=dtype), val_out.to(dtype=dtype)
 
+    @staticmethod
+    def _scale_grad(x: torch.Tensor, scale: float) -> torch.Tensor:
+        if scale >= 1.0:
+            return x
+        if scale <= 0.0:
+            return x.detach()
+        return x * scale + x.detach() * (1.0 - scale)
+
     def _compute_v42_layer_fused_pma(
         self,
         layer_outputs: list[torch.Tensor],
         full_pad_mask: torch.Tensor,
         *,
         out_dtype: torch.dtype,
+        is_combat: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Layer-fused entity tokens -> decoupled Policy & Value PMA readouts (fp32)."""
         assert (
@@ -1897,6 +1963,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             return zeros, zeros.clone()
         with torch.amp.autocast(device_type=device.type, enabled=False):
             weights = F.softmax(self.v42_layer_mix_logits.float(), dim=0)
+            isolate_val_l3 = self.v43_val_l3_grad_scale < 1.0
             h_fused = torch.zeros(
                 bsz,
                 kpm.shape[1],
@@ -1904,11 +1971,25 @@ class BalatroEntityTokenTransformer(nn.Module):
                 dtype=torch.float32,
                 device=device,
             )
+            h_fused_val: torch.Tensor | None = (
+                torch.zeros_like(h_fused) if isolate_val_l3 else None
+            )
+            last_li = len(layer_outputs) - 1
             for li, h_l in enumerate(layer_outputs):
                 ent_norm = F.layer_norm(h_l[:, 1:, :].float(), (self.d_model,))
-                h_fused = h_fused + weights[li] * ent_norm
+                term = weights[li] * ent_norm
+                h_fused = h_fused + term
+                if h_fused_val is not None:
+                    if li == last_li:
+                        val_ent = self._scale_grad(
+                            ent_norm, self.v43_val_l3_grad_scale
+                        )
+                        h_fused_val = h_fused_val + weights[li] * val_ent
+                    else:
+                        h_fused_val = h_fused_val + term
             valid_f = (~kpm).to(dtype=torch.float32).unsqueeze(-1)
             h_fused = h_fused * valid_f
+            val_keys = (h_fused_val * valid_f) if h_fused_val is not None else h_fused
             all_pad = kpm.all(dim=1)
             arange = torch.arange(kpm.shape[1], device=device).unsqueeze(0)
             kpm_safe = torch.where(
@@ -1916,13 +1997,22 @@ class BalatroEntityTokenTransformer(nn.Module):
                 torch.zeros_like(kpm),
                 kpm,
             )
-            q_pol = self.v42_pol_pma_queries.float().expand(bsz, -1, -1)
+            q_pol_combat = self.v42_pol_pma_queries.float().expand(bsz, -1, -1)
+            if self.v43_pol_pma_queries_shop is not None and is_combat is not None:
+                q_pol_shop = self.v43_pol_pma_queries_shop.float().expand(bsz, -1, -1)
+                q_pol = torch.where(
+                    is_combat.to(dtype=torch.bool).view(bsz, 1, 1),
+                    q_pol_combat,
+                    q_pol_shop,
+                )
+            else:
+                q_pol = q_pol_combat
             q_val = self.v42_val_pma_queries.float().expand(bsz, -1, -1)
             pol_attn_out, _ = self.v42_pol_pma_attn(
                 q_pol, h_fused, h_fused, key_padding_mask=kpm_safe, need_weights=False
             )
             val_attn_out, _ = self.v42_val_pma_attn(
-                q_val, h_fused, h_fused, key_padding_mask=kpm_safe, need_weights=False
+                q_val, val_keys, val_keys, key_padding_mask=kpm_safe, need_weights=False
             )
             zero_mask = all_pad.view(-1, 1, 1)
             pol_attn_out = torch.where(
@@ -2237,18 +2327,21 @@ class BalatroEntityTokenTransformer(nn.Module):
             )
         norm_branches = self.v42_readout_mode != "legacy"
         if self.use_v42_layer_fused_pma:
+            is_combat_pma = (global_feats[:, 1] > 0.5) if self.use_v43_phase_routed_pma else None
             pol_pma_out, val_pma_out = self._compute_v42_layer_fused_pma(
                 layer_outputs,
                 full_pad_mask,
                 out_dtype=encoded.dtype,
+                is_combat=is_combat_pma,
             )
+            val_l3_scale = self.v43_val_l3_grad_scale
             if self.v42_readout_mode == "replace":
                 pol_cls = F.layer_norm(pol_pma_out, (self.d_model,))
                 val_cls = F.layer_norm(val_pma_out, (self.d_model,))
                 if ctx_fuse_res is not None:
                     ctx_norm = F.layer_norm(ctx_fuse_res, (self.d_model,))
                     pol_cls = pol_cls + ctx_norm
-                    val_cls = val_cls + ctx_norm
+                    val_cls = val_cls + self._scale_grad(ctx_norm, val_l3_scale)
             elif self.v42_readout_mode == "balance_gate":
                 assert (
                     self.v42_pol_readout_gate is not None
@@ -2258,6 +2351,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 if ctx_fuse_res is not None:
                     base_cls = base_cls + ctx_fuse_res
                 cls_norm = F.layer_norm(base_cls, (self.d_model,))
+                val_cls_norm = self._scale_grad(cls_norm, val_l3_scale)
                 pol_pool_norm = F.layer_norm(pol_pma_out, (self.d_model,))
                 val_pool_norm = F.layer_norm(val_pma_out, (self.d_model,))
                 g_pol = torch.sigmoid(self.v42_pol_readout_gate).to(
@@ -2267,13 +2361,13 @@ class BalatroEntityTokenTransformer(nn.Module):
                     dtype=encoded.dtype
                 )
                 pol_cls = (1.0 - g_pol) * cls_norm + g_pol * pol_pool_norm
-                val_cls = (1.0 - g_val) * cls_norm + g_val * val_pool_norm
+                val_cls = (1.0 - g_val) * val_cls_norm + g_val * val_pool_norm
             else:
                 base_cls = encoded[:, 0, :]
                 if ctx_fuse_res is not None:
                     base_cls = base_cls + ctx_fuse_res
                 pol_cls = base_cls + pol_pma_out
-                val_cls = base_cls + val_pma_out
+                val_cls = self._scale_grad(base_cls, val_l3_scale) + val_pma_out
             cls_out = self.norm(pol_cls)
             val_cls_out = self.norm(val_cls)
         elif self.use_v42_decoupled_readout:
@@ -2459,6 +2553,13 @@ class BalatroEntityTokenTransformer(nn.Module):
                     mlp_ctx = cls_ctx if self.use_context_conditioned_physics_skip else None
                     c_out = c_out + self.pointer_type_skip_mlp_combat(phys_in, ctx=mlp_ctx)
                     s_out = s_out + self.pointer_type_skip_mlp_shop(phys_in, ctx=mlp_ctx)
+                if self.v43_combat_macro_gate is not None:
+                    assert self.v43_combat_macro_gate_scale is not None
+                    phys_in_gate = cls_out[:, -self.physics_skip_dim :].to(dtype=c_out.dtype)
+                    gate_delta = self.v43_combat_macro_gate(
+                        phys_in_gate
+                    ) * self.v43_combat_macro_gate_scale.to(dtype=c_out.dtype)
+                    c_out = c_out + gate_delta
                 return torch.where(is_combat, c_out, s_out)
             assert self.pointer_type_head is not None
             return self.pointer_type_head(cls_out)
@@ -3728,6 +3829,9 @@ def model_kwargs_from_config(
         ),
         "v42_pma_pol_queries": int(cfg.get("v42_pma_pol_queries", 4)),
         "v42_pma_val_queries": int(cfg.get("v42_pma_val_queries", 4)),
+        "v43_val_l3_grad_scale": float(cfg.get("v43_val_l3_grad_scale", 1.0)),
+        "use_v43_phase_routed_pma": bool(cfg.get("use_v43_phase_routed_pma", False)),
+        "use_v43_combat_macro_gate": bool(cfg.get("use_v43_combat_macro_gate", False)),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))
