@@ -103,18 +103,19 @@ pub(super) struct ArenaMetrics {
     pub(super) total_vouchers_bought: usize,
     pub(super) total_planet_levels_gained: u64,
     pub(super) outcomes: Vec<GameOutcome>,
-    // Observation-only card telemetry (offer -> pick rates, held-run win rate, final scaling,
-    // consumable `used` counts). Never affects decisions, rewards, schema, or tokens.
-    pub(super) card_offers: BTreeMap<String, usize>,
-    pub(super) card_picks: BTreeMap<String, usize>,
-    pub(super) card_seen_runs: BTreeMap<String, usize>,
-    pub(super) card_win_runs: BTreeMap<String, usize>,
-    pub(super) card_used: BTreeMap<String, usize>,
-    pub(super) card_scaling_sum: BTreeMap<String, f64>,
-    pub(super) card_scaling_runs: BTreeMap<String, usize>,
-    pub(super) card_names: BTreeMap<String, String>,
+    // Observation-only card telemetry (offer -> pick rates, generated counts, held-run win rate,
+    // final scaling, consumable `used` counts). Never affects decisions, rewards, schema, or tokens.
+    pub(super) card_offers: FxHashMap<String, usize>,
+    pub(super) card_picks: FxHashMap<String, usize>,
+    pub(super) card_generated: FxHashMap<String, usize>,
+    pub(super) card_seen_runs: FxHashMap<String, usize>,
+    pub(super) card_win_runs: FxHashMap<String, usize>,
+    pub(super) card_used: FxHashMap<String, usize>,
+    pub(super) card_scaling_sum: FxHashMap<String, f64>,
+    pub(super) card_scaling_runs: FxHashMap<String, usize>,
+    pub(super) card_names: FxHashMap<String, String>,
     // Observation-only poker hand counts across won runs (matches strategic_diversity.py).
-    pub(super) winning_hand_type_counts: BTreeMap<String, usize>,
+    pub(super) winning_hand_type_counts: FxHashMap<String, usize>,
     // Pure-physics order optimization telemetry (PlayHand executions only).
     pub(super) order_played_hands: usize,
     pub(super) order_improved_hands: usize,
@@ -154,16 +155,21 @@ fn is_card_telemetry_recording(key: &str, card_set: &str) -> bool {
 }
 
 #[inline]
-pub(super) fn bump_count_map(map: &mut BTreeMap<String, usize>, key: &str) {
+pub(super) fn bump_count_map(map: &mut FxHashMap<String, usize>, key: &str) {
+    add_count_map(map, key, 1);
+}
+
+#[inline]
+pub(super) fn add_count_map(map: &mut FxHashMap<String, usize>, key: &str, delta: usize) {
     if let Some(count) = map.get_mut(key) {
-        *count += 1;
+        *count += delta;
     } else {
-        map.insert(key.to_string(), 1);
+        map.insert(key.to_string(), delta);
     }
 }
 
 #[inline]
-pub(super) fn add_sum_map(map: &mut BTreeMap<String, f64>, key: &str, delta: f64) {
+pub(super) fn add_sum_map(map: &mut FxHashMap<String, f64>, key: &str, delta: f64) {
     if let Some(sum) = map.get_mut(key) {
         *sum += delta;
     } else {
@@ -178,13 +184,13 @@ fn ensure_card_name(metrics: &mut ArenaMetrics, key: &str, name: &str) {
     }
 }
 
-pub(super) fn merge_count_maps(dst: &mut BTreeMap<String, usize>, src: BTreeMap<String, usize>) {
+pub(super) fn merge_count_maps(dst: &mut FxHashMap<String, usize>, src: FxHashMap<String, usize>) {
     for (k, v) in src {
         *dst.entry(k).or_insert(0) += v;
     }
 }
 
-pub(super) fn merge_sum_maps(dst: &mut BTreeMap<String, f64>, src: BTreeMap<String, f64>) {
+pub(super) fn merge_sum_maps(dst: &mut FxHashMap<String, f64>, src: FxHashMap<String, f64>) {
     for (k, v) in src {
         *dst.entry(k).or_insert(0.0) += v;
     }
@@ -203,6 +209,19 @@ pub(super) fn record_card_pick(metrics: &mut ArenaMetrics, key: &str, name: &str
         return;
     }
     bump_count_map(&mut metrics.card_picks, key);
+    ensure_card_name(metrics, key, name);
+}
+
+pub(super) fn record_card_generated(
+    metrics: &mut ArenaMetrics,
+    key: &str,
+    name: &str,
+    card_set: &str,
+) {
+    if !is_card_telemetry_recording(key, card_set) {
+        return;
+    }
+    bump_count_map(&mut metrics.card_generated, key);
     ensure_card_name(metrics, key, name);
 }
 
@@ -350,6 +369,7 @@ impl ArenaMetrics {
         self.total_planet_levels_gained += o.total_planet_levels_gained;
         merge_count_maps(&mut self.card_offers, o.card_offers);
         merge_count_maps(&mut self.card_picks, o.card_picks);
+        merge_count_maps(&mut self.card_generated, o.card_generated);
         merge_count_maps(&mut self.card_seen_runs, o.card_seen_runs);
         merge_count_maps(&mut self.card_win_runs, o.card_win_runs);
         merge_count_maps(&mut self.card_used, o.card_used);
@@ -378,5 +398,39 @@ impl ArenaMetrics {
         self.hand_score_count += o.hand_score_count;
         self.upstream_panic_resets += o.upstream_panic_resets;
         self.outcomes.extend(o.outcomes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_generated_filters_and_merges_with_fx_maps() {
+        let mut a = ArenaMetrics::default();
+        record_card_generated(&mut a, "c_fool", "The Fool", "Tarot");
+        record_card_generated(&mut a, "c_base", "Default Base", "Default");
+        record_card_generated(&mut a, "j_joker", "Joker", "Joker");
+        let mut b = ArenaMetrics::default();
+        record_card_generated(&mut b, "c_fool", "The Fool", "Tarot");
+        record_card_generated(&mut b, "c_hermit", "The Hermit", "Tarot");
+        a.merge_from(b);
+        assert_eq!(a.card_generated.get("c_fool").copied(), Some(2));
+        assert_eq!(a.card_generated.get("c_hermit").copied(), Some(1));
+        assert_eq!(a.card_generated.get("j_joker").copied(), Some(1));
+        assert_eq!(a.card_generated.get("c_base"), None);
+        assert_eq!(
+            a.card_names.get("c_fool").map(String::as_str),
+            Some("The Fool")
+        );
+    }
+
+    #[test]
+    fn add_count_map_updates_existing_and_inserts_new() {
+        let mut map = FxHashMap::default();
+        add_count_map(&mut map, "Pair", 3);
+        add_count_map(&mut map, "Pair", 2);
+        bump_count_map(&mut map, "Pair");
+        assert_eq!(map.get("Pair").copied(), Some(6));
     }
 }

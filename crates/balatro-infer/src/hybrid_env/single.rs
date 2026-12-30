@@ -337,6 +337,7 @@ pub struct HybridEnvCore {
     /// Pure training-infrastructure FIFO of explicit `(run_seed, stake, deck?)` reset requests.
     pub(super) reset_queue: Arc<Mutex<VecDeque<ResetTask>>>,
     pub(super) current_run_seed: String,
+    pub(super) panic_seed_buf: String,
     pub(super) num_macro_actions: usize,
     /// Rust-internal Failure-Driven Restart runtime (`None` = OFF, zero-allocation hot path).
     pub(super) fdr: Option<FdrRuntime>,
@@ -620,6 +621,7 @@ impl HybridEnvCore {
             hard_seed_offset: 0,
             reset_queue: Arc::new(Mutex::new(VecDeque::new())),
             current_run_seed: String::new(),
+            panic_seed_buf: String::new(),
             num_macro_actions,
             fdr,
             fdr_config,
@@ -798,6 +800,7 @@ impl HybridEnvCore {
         self.boss_impact_cache_val = balatro_core::encoder::BossImpactHint::default();
         self.boss_impact_detail_cache_val = BossImpactDetail::default();
         self.current_run_seed.clear();
+        self.panic_seed_buf.clear();
         self.current_stake = self.stake;
         self.current_back = self.back;
         self.steps = 0;
@@ -936,16 +939,20 @@ impl HybridEnvCore {
         repair_deadlocked_pack(&mut g);
 
         let snap = extract_snapshot(&g);
-        let (mask, pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(&g);
+        balatro_core::extract_action_mask_and_pointer_mask_into(
+            &g,
+            &mut self.mask,
+            &mut self.pointer_mask,
+        );
         if let Some(sol) = combat.as_mut() {
-            enrich_combat_features(&snap, &mask, sol);
+            enrich_combat_features(&snap, &self.mask, sol);
         }
         let hint = to_combat_hint(combat.as_ref());
         let (obs, amask) = if compute_obs_v4 {
             encode_env_obs_and_mask(
                 self.token_version,
                 &snap,
-                &mask,
+                &self.mask,
                 hint.as_ref(),
                 self.num_macro_actions,
             )
@@ -963,12 +970,13 @@ impl HybridEnvCore {
         } else {
             (None, ProbePhysicsDetail::default())
         };
-        let token = encode_entity_tokens_for(
+        balatro_core::token_encoder::encode_entity_tokens_into(
             self.token_version,
             &snap,
             hint.as_ref(),
             Some(&boss_impact),
             physics_hint.as_ref(),
+            &mut self.token,
         );
         let physics_summary = build_physics_summary(
             &snap,
@@ -989,12 +997,9 @@ impl HybridEnvCore {
 
         self.obs = obs;
         self.action_mask = amask;
-        self.token = token;
         self.physics_summary = physics_summary;
         self.privileged = privileged;
         self.snapshot = snap;
-        self.mask = mask;
-        self.pointer_mask = pointer_mask;
         self.combat = combat;
         self.play_candidates = play_candidates;
         self.play_subsets = play_subsets;
@@ -1454,16 +1459,22 @@ impl HybridEnvCore {
 
         balatro_core::extract_snapshot_into(g, &mut self.snapshot_prev);
         let next_snap = &self.snapshot_prev;
-        let (next_mask, next_pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(g);
+        let prev_can_reroll_boss = self.mask.can_reroll_boss;
+        balatro_core::extract_action_mask_and_pointer_mask_into(
+            g,
+            &mut self.mask,
+            &mut self.pointer_mask,
+        );
+        let next_mask = &self.mask;
         if let Some(sol) = next_combat.as_mut() {
-            enrich_combat_features(next_snap, &next_mask, sol);
+            enrich_combat_features(next_snap, next_mask, sol);
         }
         let next_hint = to_combat_hint(next_combat.as_ref());
         let next_obs_amask = if compute_obs_v4 {
             Some(encode_env_obs_and_mask(
                 self.token_version,
                 next_snap,
-                &next_mask,
+                next_mask,
                 next_hint.as_ref(),
                 self.num_macro_actions,
             ))
@@ -1489,12 +1500,13 @@ impl HybridEnvCore {
         } else {
             (None, ProbePhysicsDetail::default())
         };
-        let next_token = encode_entity_tokens_for(
+        balatro_core::token_encoder::encode_entity_tokens_into(
             self.token_version,
             next_snap,
             next_hint.as_ref(),
             Some(&next_boss_impact),
             next_physics_hint.as_ref(),
+            &mut self.token,
         );
         let next_physics_summary = build_physics_summary(
             next_snap,
@@ -1508,7 +1520,7 @@ impl HybridEnvCore {
         } else {
             None
         };
-        let token_truncation = next_token.truncation;
+        let token_truncation = self.token.truncation;
 
         let new_blinds = self.blinds_beaten;
         let new_ante = (g.gs.round_resets.ante.max(1.0)) as u32;
@@ -1739,7 +1751,7 @@ impl HybridEnvCore {
         }
 
         // Telemetry-only counters (observation/reward/policy paths above are unchanged).
-        if self.mask.can_reroll_boss {
+        if prev_can_reroll_boss {
             self.run_reroll_boss_available_decisions += 1;
         }
         if canonical_op == MacroOp::RerollBoss {
@@ -1851,14 +1863,11 @@ impl HybridEnvCore {
             self.obs = next_obs;
             self.action_mask = next_amask;
         }
-        self.token = next_token;
         self.physics_summary = next_physics_summary;
         if let Some(priv_vec) = next_privileged {
             self.privileged = priv_vec;
         }
         std::mem::swap(&mut self.snapshot, &mut self.snapshot_prev);
-        self.mask = next_mask;
-        self.pointer_mask = next_pointer_mask;
         self.combat = next_combat;
         self.play_candidates = next_candidates;
         self.play_subsets = next_subsets;
@@ -1892,6 +1901,23 @@ impl HybridEnvCore {
         let terminal_obs = if (done || truncated) && auto_reset {
             let term = if compute_obs_v4 {
                 Some(Box::new(self.obs))
+            } else if truncated {
+                // Preserve a genuine pre-reset observation on TimeLimit truncation even when
+                // legacy obs_v4 computation is disabled so bootstrap callers never see `None`.
+                let obs = if self.token_version.uses_v8_layout() {
+                    [0.0f32; HYBRID_OBS_DIM]
+                } else {
+                    let hint = to_combat_hint(self.combat.as_ref());
+                    encode_env_obs_and_mask(
+                        self.token_version,
+                        &self.snapshot,
+                        &self.mask,
+                        hint.as_ref(),
+                        self.num_macro_actions,
+                    )
+                    .0
+                };
+                Some(Box::new(obs))
             } else {
                 None
             };

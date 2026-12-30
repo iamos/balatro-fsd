@@ -36,6 +36,39 @@ fn snapshot_max_hand_score(snapshot: &StateSnapshot) -> Option<f64> {
         .map(|sol| sol.expected_score)
 }
 
+/// Track newly created jokers/consumables by `sort_id` diff without heuristics.
+/// When a shop/pack pick places a card directly into `jokers`/`consumables`, `held_pick_key`
+/// skips that single card so picks are not double-counted as generated.
+fn sync_held_card_telemetry(
+    game: &Game,
+    prev_sort_ids: &mut Vec<u32>,
+    cur_sort_ids: &mut Vec<u32>,
+    metrics: &mut ArenaMetrics,
+    held_pick_key: Option<&str>,
+) {
+    cur_sort_ids.clear();
+    let mut skip_key = held_pick_key;
+    for card in game
+        .gs
+        .areas
+        .jokers()
+        .iter()
+        .chain(game.gs.areas.consumables().iter())
+    {
+        let id = card.sort_id;
+        cur_sort_ids.push(id);
+        if !prev_sort_ids.contains(&id) {
+            let key = card.center.key();
+            if skip_key == Some(key) {
+                skip_key = None;
+            } else {
+                record_card_generated(metrics, key, card.name(), card.set().name());
+            }
+        }
+    }
+    std::mem::swap(prev_sort_ids, cur_sort_ids);
+}
+
 pub(super) struct EvalSlot {
     pub(super) active: bool,
     pub(super) optimize_order: bool,
@@ -71,6 +104,8 @@ pub(super) struct EvalSlot {
     pub(super) run_reroll_boss_used_decisions: usize,
     pub(super) run_held_jokers: FxHashSet<String>,
     pub(super) run_held_consumables: FxHashSet<String>,
+    pub(super) prev_held_sort_ids: Vec<u32>,
+    pub(super) cur_held_sort_ids: Vec<u32>,
     pub(super) last_obs_phase: Option<PhaseKind>,
     pub(super) shop_offers_pending: bool,
     pub(super) current_seed: String,
@@ -161,6 +196,8 @@ impl EvalSlot {
             run_reroll_boss_used_decisions: 0,
             run_held_jokers: FxHashSet::default(),
             run_held_consumables: FxHashSet::default(),
+            prev_held_sort_ids: Vec::new(),
+            cur_held_sort_ids: Vec::new(),
             last_obs_phase: None,
             shop_offers_pending: false,
             current_seed: String::new(),
@@ -251,6 +288,15 @@ impl EvalSlot {
             self.run_reroll_boss_used_decisions = 0;
             self.run_held_jokers.clear();
             self.run_held_consumables.clear();
+            self.prev_held_sort_ids.clear();
+            self.cur_held_sort_ids.clear();
+            sync_held_card_telemetry(
+                &game,
+                &mut self.prev_held_sort_ids,
+                &mut self.cur_held_sort_ids,
+                &mut self.metrics,
+                None,
+            );
             self.last_obs_phase = None;
             self.shop_offers_pending = false;
             self.postmortem_blind_entry = None;
@@ -308,6 +354,13 @@ impl EvalSlot {
                 if mask.can_cash_out && game.step(&Action::CashOut).is_ok() {
                     self.steps += 1;
                     self.swaps_this_hand = 0;
+                    sync_held_card_telemetry(
+                        game,
+                        &mut self.prev_held_sort_ids,
+                        &mut self.cur_held_sort_ids,
+                        &mut self.metrics,
+                        None,
+                    );
                     continue;
                 }
             }
@@ -326,9 +379,12 @@ impl EvalSlot {
                 play_candidates = cands;
                 if !self.optimize_order && !self.disable_auto_joker_swaps && !check_swaps {
                     // Audit-only diagnostic: would a 5th greedy swap still improve?
-                    let mut diag_scratch = SolverScratch::default();
-                    if balatro_solver::solve_combat_with_scratch(game, true, &mut diag_scratch)
-                        .is_some_and(|s| !s.joker_swaps.is_empty())
+                    if balatro_solver::solve_combat_with_scratch(
+                        game,
+                        true,
+                        &mut self.solver_scratch,
+                    )
+                    .is_some_and(|s| !s.joker_swaps.is_empty())
                     {
                         self.metrics.auto_swap_cap_blocked += 1;
                     }
@@ -369,7 +425,8 @@ impl EvalSlot {
                 None
             };
 
-            let snap = extract_snapshot(game);
+            let mut snap = self.snap.take().unwrap_or_default();
+            balatro_core::extract_snapshot_into(game, &mut snap);
             if self.capture_postmortem
                 && game.gs.phase == Phase::SelectingHand
                 && self.postmortem_blind_entry.is_none()
@@ -1180,6 +1237,22 @@ impl EvalSlot {
                 if let Some((key, name, card_set)) = &used_card {
                     record_card_used(&mut self.metrics, key, name, card_set);
                 }
+                let held_pick_key = pick_offer.as_ref().and_then(|(key, _, card_set)| {
+                    if chosen_op_str == "BuyCard"
+                        || (chosen_op_str == "PickPackCard" && card_set == "Joker")
+                    {
+                        Some(key.as_str())
+                    } else {
+                        None
+                    }
+                });
+                sync_held_card_telemetry(
+                    game,
+                    &mut self.prev_held_sort_ids,
+                    &mut self.cur_held_sort_ids,
+                    &mut self.metrics,
+                    held_pick_key,
+                );
                 if !card_mask_fallback
                     && let Some((base_score, optimized_score, joker_re, card_re)) = order_telemetry
                 {
@@ -1249,6 +1322,13 @@ impl EvalSlot {
                 self.rerolls_this_shop = rerolls;
                 game.step(&action2).map_err(|e| e.to_string())?;
                 self.steps += 1;
+                sync_held_card_telemetry(
+                    game,
+                    &mut self.prev_held_sort_ids,
+                    &mut self.cur_held_sort_ids,
+                    &mut self.metrics,
+                    None,
+                );
                 if snap2.phase == PhaseKind::Shop {
                     match canonical_op_for_macro(follow_macro) {
                         MacroOp::BuyCard | MacroOp::BuyAndUse | MacroOp::RedeemVoucher => {
@@ -1309,6 +1389,8 @@ impl EvalSlot {
         self.action_mask = [false; NUM_MACRO_ACTIONS];
         self.token = EntityTokens::zeroed_for(self.token_version);
         self.physics_summary = PhysicsSummary::default();
+        self.prev_held_sort_ids.clear();
+        self.cur_held_sort_ids.clear();
         self.clear_recent_ante_ring();
     }
 
@@ -1467,11 +1549,11 @@ impl EvalSlot {
             for ht in jackdaw_core::hand_eval::HandType::ALL {
                 let played = game.gs.hands[ht.index()].played;
                 if played.is_finite() && played > 0.0 {
-                    *self
-                        .metrics
-                        .winning_hand_type_counts
-                        .entry(ht.name().to_string())
-                        .or_insert(0) += played as usize;
+                    add_count_map(
+                        &mut self.metrics.winning_hand_type_counts,
+                        ht.name(),
+                        played as usize,
+                    );
                 }
             }
             self.metrics.won_shop_exit_dollars_sum += self.run_shop_exit_dollars_sum;
@@ -1525,7 +1607,7 @@ impl EvalSlot {
             if self.last_blind_is_boss
                 && let Some(ref bname) = self.last_blind_name
             {
-                *self.metrics.boss_deaths.entry(bname.clone()).or_insert(0) += 1;
+                bump_count_map(&mut self.metrics.boss_deaths, bname);
             }
             self.metrics.lost_shop_exit_dollars_sum += self.run_shop_exit_dollars_sum;
             self.metrics.lost_shop_exit_count += self.run_shop_exit_count;
@@ -1592,6 +1674,8 @@ impl EvalSlot {
         }
         self.run_held_jokers.clear();
         self.run_held_consumables.clear();
+        self.prev_held_sort_ids.clear();
+        self.cur_held_sort_ids.clear();
         self.last_obs_phase = None;
         self.shop_offers_pending = false;
         self.run_oneshot_opportunities = 0;
@@ -1606,5 +1690,47 @@ impl EvalSlot {
         self.run_reroll_boss_used = false;
         self.run_reroll_boss_available_decisions = 0;
         self.run_reroll_boss_used_decisions = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_held_card_telemetry_tracks_generated_and_skips_one_held_pick() {
+        let game = Game::new_run(&RunSpec {
+            back: centers::B_MAGIC,
+            stake: 1,
+            seed: "ORDER5_MAGIC_GEN".to_string(),
+            challenge: None,
+        })
+        .expect("magic deck run");
+        assert_eq!(game.gs.areas.consumables().len(), 2);
+        let starting_key = game.gs.areas.consumables().at(0).center.key();
+
+        let mut prev = Vec::new();
+        let mut cur = Vec::new();
+        let mut metrics = ArenaMetrics::default();
+        // Starting Magic Deck consumables: both count as generated when no pick occurred.
+        sync_held_card_telemetry(&game, &mut prev, &mut cur, &mut metrics, None);
+        assert_eq!(metrics.card_generated.get(starting_key).copied(), Some(2));
+
+        // Re-syncing unchanged held cards must not double-count.
+        sync_held_card_telemetry(&game, &mut prev, &mut cur, &mut metrics, None);
+        assert_eq!(metrics.card_generated.get(starting_key).copied(), Some(2));
+
+        // If one matching card is treated as a shop/pack pick, only the remaining card counts.
+        let mut prev2 = Vec::new();
+        let mut cur2 = Vec::new();
+        let mut metrics2 = ArenaMetrics::default();
+        sync_held_card_telemetry(
+            &game,
+            &mut prev2,
+            &mut cur2,
+            &mut metrics2,
+            Some(starting_key),
+        );
+        assert_eq!(metrics2.card_generated.get(starting_key).copied(), Some(1));
     }
 }

@@ -4,8 +4,6 @@
 //! pointer_v1 physics features (`enrich_combat_features`, discard candidate slot 0) and
 //! shop lookahead (`lookahead.rs`) depend on them for bit-exact observations.
 
-use std::collections::BTreeMap;
-
 use balatro_core::token_encoder::POKER_HAND_NAMES;
 use balatro_core::{ActionMask, PhaseKind, StateSnapshot};
 use balatro_solver::CombatSolution;
@@ -31,8 +29,92 @@ pub(crate) fn rank_num(rank: Option<&str>) -> Option<u8> {
     }
 }
 
-fn find_straight_draw_mask(hand: &[balatro_core::CardView]) -> Vec<bool> {
-    let mut keep = vec![false; hand.len()];
+const SUIT_NAMES_ASCII: [&str; 4] = ["Clubs", "Diamonds", "Hearts", "Spades"];
+
+#[inline]
+fn suit_ascii_slot(suit: &str) -> Option<usize> {
+    match suit {
+        "Clubs" => Some(0),
+        "Diamonds" => Some(1),
+        "Hearts" => Some(2),
+        "Spades" => Some(3),
+        _ => None,
+    }
+}
+
+#[inline]
+fn rank_slot(rank: &str) -> Option<usize> {
+    rank_num(Some(rank)).map(|r| usize::from(r - 2))
+}
+
+#[inline]
+fn rank_count(rank_counts: &[usize; 13], rank: Option<&str>) -> usize {
+    rank.and_then(rank_slot).map_or(0, |idx| rank_counts[idx])
+}
+
+#[derive(Clone, Copy)]
+struct HandCounts {
+    suits: [usize; 4],
+    ranks: [usize; 13],
+}
+
+#[inline]
+fn count_hand_suits_and_ranks(hand: &[balatro_core::CardView]) -> HandCounts {
+    let mut suits = [0usize; 4];
+    let mut ranks = [0usize; 13];
+    for c in hand {
+        if let Some(s) = c.suit.as_deref().and_then(suit_ascii_slot) {
+            suits[s] += 1;
+        }
+        if let Some(r) = c.rank.as_deref().and_then(rank_slot) {
+            ranks[r] += 1;
+        }
+    }
+    HandCounts { suits, ranks }
+}
+
+#[inline]
+fn max_suit_ascii(suit_counts: &[usize; 4]) -> Option<(&'static str, usize)> {
+    // Matches `BTreeMap<&str, usize>::iter().max_by_key(|(_, cnt)| **cnt)`:
+    // ASCII order is "Clubs" < "Diamonds" < "Hearts" < "Spades", and `max_by_key`
+    // returns the LAST element among ties (`>=` in ascending ASCII order).
+    let mut best: Option<(usize, usize)> = None;
+    for (i, &cnt) in suit_counts.iter().enumerate() {
+        if cnt > 0 && best.is_none_or(|(_, bc)| cnt >= bc) {
+            best = Some((i, cnt));
+        }
+    }
+    best.map(|(i, cnt)| (SUIT_NAMES_ASCII[i], cnt))
+}
+
+enum StraightKeepMask {
+    Inline { buf: [bool; 16], len: usize },
+    Heap(Vec<bool>),
+}
+
+impl StraightKeepMask {
+    #[inline]
+    fn as_slice(&self) -> &[bool] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+fn find_straight_draw_mask(hand: &[balatro_core::CardView]) -> StraightKeepMask {
+    let mut keep = if hand.len() <= 16 {
+        StraightKeepMask::Inline {
+            buf: [false; 16],
+            len: hand.len(),
+        }
+    } else {
+        StraightKeepMask::Heap(vec![false; hand.len()])
+    };
+    let keep_slice = match &mut keep {
+        StraightKeepMask::Inline { buf, len } => &mut buf[..*len],
+        StraightKeepMask::Heap(v) => v.as_mut_slice(),
+    };
     let mut rank_present = [false; 15];
     for c in hand {
         if !c.debuffed
@@ -69,7 +151,7 @@ fn find_straight_draw_mask(hand: &[balatro_core::CardView]) -> Vec<bool> {
                 let key = if r == 14 && low == 1 { 1 } else { ru };
                 if in_win && !used_rank[key] {
                     used_rank[key] = true;
-                    keep[i] = true;
+                    keep_slice[i] = true;
                 }
             }
         }
@@ -80,7 +162,7 @@ fn find_straight_draw_mask(hand: &[balatro_core::CardView]) -> Vec<bool> {
 fn discard_keep_priority(
     idx: usize,
     card: &balatro_core::CardView,
-    rank_counts: &BTreeMap<&str, usize>,
+    rank_counts: &[usize; 13],
     flush_suit: Option<&str>,
     straight_keep: &[bool],
     keep_play: &[usize],
@@ -115,7 +197,7 @@ fn discard_keep_priority(
         keep += 50.0;
     }
     if let Some(r) = card.rank.as_deref() {
-        let cnt = rank_counts.get(r).copied().unwrap_or(0);
+        let cnt = rank_count(rank_counts, Some(r));
         if cnt >= 2 {
             keep += 35.0 * ((cnt - 1) as f64);
         }
@@ -142,16 +224,9 @@ fn poker_hand_base(snapshot: &StateSnapshot, hand_type: &str) -> Option<f64> {
         .map(|h| h.chips * h.mult)
 }
 
-fn is_side_pair_protected(
-    card: &balatro_core::CardView,
-    rank_counts: &BTreeMap<&str, usize>,
-) -> bool {
+fn is_side_pair_protected(card: &balatro_core::CardView, rank_counts: &[usize; 13]) -> bool {
     // Purple Seal is intentionally excluded: discarding it grants a free Tarot.
-    card.seal.as_deref() != Some("Purple")
-        && card
-            .rank
-            .as_deref()
-            .is_some_and(|r| rank_counts.get(r).copied().unwrap_or(0) >= 2)
+    card.seal.as_deref() != Some("Purple") && rank_count(rank_counts, card.rank.as_deref()) >= 2
 }
 
 fn mouth_locked_hand_name(snapshot: &StateSnapshot) -> Option<&'static str> {
@@ -171,25 +246,16 @@ fn mouth_locked_hand_name(snapshot: &StateSnapshot) -> Option<&'static str> {
         .find_map(|(idx, &played)| played.then(|| POKER_HAND_NAMES.get(idx).copied()).flatten())
 }
 
-fn choose_locked_discard_indices(
+fn choose_locked_discard_indices_with_counts(
     snapshot: &StateSnapshot,
     mask: &ActionMask,
     locked_hand: &str,
+    counts: &HandCounts,
+    straight_keep: &[bool],
 ) -> Vec<usize> {
     if snapshot.hand.is_empty() {
         return Vec::new();
     }
-    let mut rank_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut suit_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for c in &snapshot.hand {
-        if let Some(s) = c.suit.as_deref() {
-            *suit_counts.entry(s).or_insert(0) += 1;
-        }
-        if let Some(r) = c.rank.as_deref() {
-            *rank_counts.entry(r).or_insert(0) += 1;
-        }
-    }
-    let straight_keep = find_straight_draw_mask(&snapshot.hand);
     let flush_locked = matches!(
         locked_hand,
         "Flush" | "Straight Flush" | "Flush House" | "Flush Five"
@@ -208,10 +274,7 @@ fn choose_locked_discard_indices(
         return Vec::new();
     }
     let flush_suit = if flush_locked {
-        suit_counts
-            .iter()
-            .max_by_key(|(_, cnt)| **cnt)
-            .map(|(s, _)| *s)
+        max_suit_ascii(&counts.suits).map(|(s, _)| s)
     } else {
         None
     };
@@ -230,7 +293,7 @@ fn choose_locked_discard_indices(
         if straight_locked && straight_keep.get(idx).copied().unwrap_or(false) {
             return true;
         }
-        if rank_locked && is_side_pair_protected(c, &rank_counts) {
+        if rank_locked && is_side_pair_protected(c, &counts.ranks) {
             return true;
         }
         false
@@ -243,7 +306,7 @@ fn choose_locked_discard_indices(
         .map(|(i, c)| {
             (
                 i,
-                discard_keep_priority(i, c, &rank_counts, flush_suit, &straight_keep, &[]),
+                discard_keep_priority(i, c, &counts.ranks, flush_suit, straight_keep, &[]),
             )
         })
         .collect();
@@ -264,33 +327,21 @@ fn choose_locked_discard_indices(
     picks
 }
 
-pub(crate) fn choose_discard_indices(
+fn choose_discard_indices_with_counts(
     snapshot: &StateSnapshot,
     keep_play: &[usize],
     remaining: f64,
     expected_score: f64,
     combat: Option<&CombatSolution>,
+    counts: &HandCounts,
+    straight_keep: &[bool],
 ) -> Vec<usize> {
     if snapshot.hand.is_empty() {
         return Vec::new();
     }
-    let mut suit_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut rank_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for c in &snapshot.hand {
-        if let Some(s) = c.suit.as_deref() {
-            *suit_counts.entry(s).or_insert(0) += 1;
-        }
-        if let Some(r) = c.rank.as_deref() {
-            *rank_counts.entry(r).or_insert(0) += 1;
-        }
-    }
-
-    let flush_suit = suit_counts
-        .into_iter()
-        .max_by_key(|(_, cnt)| *cnt)
+    let flush_suit = max_suit_ascii(&counts.suits)
         .filter(|(_, cnt)| *cnt == 4)
         .map(|(s, _)| s);
-    let straight_keep = find_straight_draw_mask(&snapshot.hand);
     // Only chase a 4-card flush draw when its estimated score (scaled by the level-based
     // Flush/current-hand base ratio) is strictly better than the solver's current best hand.
     // This prevents breaking a strong Pair/Trips/Two Pair to chase a weak Flush.
@@ -334,9 +385,9 @@ pub(crate) fn choose_discard_indices(
                     discard_keep_priority(
                         i,
                         c,
-                        &rank_counts,
+                        &counts.ranks,
                         flush_suit,
-                        &straight_keep,
+                        straight_keep,
                         keep_play,
                     ),
                 )
@@ -368,7 +419,7 @@ pub(crate) fn choose_discard_indices(
         .map(|(i, c)| {
             (
                 i,
-                discard_keep_priority(i, c, &rank_counts, flush_suit, &straight_keep, keep_play),
+                discard_keep_priority(i, c, &counts.ranks, flush_suit, straight_keep, keep_play),
             )
         })
         .collect();
@@ -377,9 +428,9 @@ pub(crate) fn choose_discard_indices(
     // full house / four-of-a-kind redraw asset is not thrown away just to hit max discard count.
     if candidates
         .iter()
-        .any(|(i, _)| !is_side_pair_protected(&snapshot.hand[*i], &rank_counts))
+        .any(|(i, _)| !is_side_pair_protected(&snapshot.hand[*i], &counts.ranks))
     {
-        candidates.retain(|(i, _)| !is_side_pair_protected(&snapshot.hand[*i], &rank_counts));
+        candidates.retain(|(i, _)| !is_side_pair_protected(&snapshot.hand[*i], &counts.ranks));
     }
 
     if candidates.is_empty() {
@@ -394,9 +445,9 @@ pub(crate) fn choose_discard_indices(
                     discard_keep_priority(
                         i,
                         c,
-                        &rank_counts,
+                        &counts.ranks,
                         flush_suit,
-                        &straight_keep,
+                        straight_keep,
                         keep_play,
                     ),
                 )
@@ -420,6 +471,30 @@ pub(crate) fn choose_discard_indices(
     forced.extend(candidates.into_iter().take(take_n).map(|(i, _)| i));
     forced.truncate(5);
     forced
+}
+
+#[cfg(any(test, feature = "legacy-heuristic"))]
+pub(crate) fn choose_discard_indices(
+    snapshot: &StateSnapshot,
+    keep_play: &[usize],
+    remaining: f64,
+    expected_score: f64,
+    combat: Option<&CombatSolution>,
+) -> Vec<usize> {
+    if snapshot.hand.is_empty() {
+        return Vec::new();
+    }
+    let counts = count_hand_suits_and_ranks(&snapshot.hand);
+    let straight_keep = find_straight_draw_mask(&snapshot.hand);
+    choose_discard_indices_with_counts(
+        snapshot,
+        keep_play,
+        remaining,
+        expected_score,
+        combat,
+        &counts,
+        straight_keep.as_slice(),
+    )
 }
 
 /// Compute the v5 discard counterfactual scalars for `combat` using public snapshot state
@@ -465,37 +540,40 @@ pub fn smart_discard_indices(
         return Vec::new();
     }
     let remaining = (snapshot.blind_chips - snapshot.chips).max(1.0);
-    let keep_play: Vec<usize> = combat.map(|c| c.play_indices.clone()).unwrap_or_default();
+    let keep_play: &[usize] = combat.map_or(&[], |c| c.play_indices.as_slice());
     let expected_score = combat.map_or(0.0, |c| c.expected_score);
+    let counts = count_hand_suits_and_ranks(&snapshot.hand);
+    let straight_keep = find_straight_draw_mask(&snapshot.hand);
+    let straight_keep_slice = straight_keep.as_slice();
 
     // The Mouth locks the round to the first played hand type: discard toward that hand type
     // instead of letting the generic heuristic cycle side cards.
     if let Some(locked_hand) = mouth_locked_hand_name(snapshot) {
-        let picks = choose_locked_discard_indices(snapshot, mask, locked_hand);
+        let picks = choose_locked_discard_indices_with_counts(
+            snapshot,
+            mask,
+            locked_hand,
+            &counts,
+            straight_keep_slice,
+        );
         if !picks.is_empty() {
             return picks;
         }
     }
 
-    let mut ranked =
-        choose_discard_indices(snapshot, &keep_play, remaining, expected_score, combat);
+    let mut ranked = choose_discard_indices_with_counts(
+        snapshot,
+        keep_play,
+        remaining,
+        expected_score,
+        combat,
+        &counts,
+        straight_keep_slice,
+    );
     if ranked.is_empty() {
-        let mut suit_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut rank_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for c in &snapshot.hand {
-            if let Some(s) = c.suit.as_deref() {
-                *suit_counts.entry(s).or_insert(0) += 1;
-            }
-            if let Some(r) = c.rank.as_deref() {
-                *rank_counts.entry(r).or_insert(0) += 1;
-            }
-        }
-        let flush_suit = suit_counts
-            .into_iter()
-            .max_by_key(|(_, cnt)| *cnt)
+        let flush_suit = max_suit_ascii(&counts.suits)
             .filter(|(_, cnt)| *cnt >= 4)
             .map(|(s, _)| s);
-        let straight_keep = find_straight_draw_mask(&snapshot.hand);
 
         let mut by_keep: Vec<(usize, f64)> = snapshot
             .hand
@@ -508,10 +586,10 @@ pub fn smart_discard_indices(
                     discard_keep_priority(
                         i,
                         c,
-                        &rank_counts,
+                        &counts.ranks,
                         flush_suit,
-                        &straight_keep,
-                        &keep_play,
+                        straight_keep_slice,
+                        keep_play,
                     ),
                 )
             })
@@ -542,9 +620,10 @@ pub fn smart_discard_indices(
             .collect();
         if non_play
             .iter()
-            .any(|(idx, _)| !is_side_pair_protected(&snapshot.hand[*idx], &rank_counts))
+            .any(|(idx, _)| !is_side_pair_protected(&snapshot.hand[*idx], &counts.ranks))
         {
-            non_play.retain(|(idx, _)| !is_side_pair_protected(&snapshot.hand[*idx], &rank_counts));
+            non_play
+                .retain(|(idx, _)| !is_side_pair_protected(&snapshot.hand[*idx], &counts.ranks));
         }
         let preserve_play = !non_play.is_empty();
         let candidates = if preserve_play { non_play } else { by_keep };
@@ -745,10 +824,10 @@ pub fn extract_discard_candidates(
     let hand = &snapshot.hand;
     let n = hand.len();
 
-    let mut rank_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut rank_counts = [0usize; 13];
     for c in hand {
-        if let Some(r) = c.rank.as_deref() {
-            *rank_counts.entry(r).or_insert(0) += 1;
+        if let Some(r) = c.rank.as_deref().and_then(rank_slot) {
+            rank_counts[r] += 1;
         }
     }
     let forced_base = forced_discard_base(mask, snapshot);
@@ -765,11 +844,7 @@ pub fn extract_discard_candidates(
         .filter(|(i, c)| {
             !is_forced(*i)
                 && !view_is_protected_hold(c)
-                && rank_counts
-                    .get(c.rank.as_deref().unwrap_or(""))
-                    .copied()
-                    .unwrap_or(0)
-                    <= 1
+                && rank_count(&rank_counts, c.rank.as_deref()) <= 1
         })
         .map(|(i, c)| (rank_num(c.rank.as_deref()).unwrap_or(0), i))
         .collect();
@@ -813,8 +888,9 @@ pub fn extract_discard_candidates(
         .filter_map(|c| rank_num(c.rank.as_deref()))
         .max()
         .unwrap_or(0);
+    let straight_keep_slice = straight_keep.as_slice();
     let keep_high_or_draw = |idx: usize, c: &balatro_core::CardView| -> bool {
-        straight_keep.get(idx).copied().unwrap_or(false)
+        straight_keep_slice.get(idx).copied().unwrap_or(false)
             || (max_rank > 0 && rank_num(c.rank.as_deref()) == Some(max_rank))
     };
     let mut s3_cands: Vec<(u8, usize)> = hand

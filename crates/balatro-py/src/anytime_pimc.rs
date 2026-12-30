@@ -230,8 +230,8 @@ fn py_value_to_json(value: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 /// Persistent anytime PIMC session. Constructor accepts optional `obs_version`,
-/// `seed_max_index`, and `rayon_threads` (accepted for pool-constructor symmetry; the current
-/// single-chunk loop executes deterministically on the calling thread with reusable scratch).
+/// `seed_max_index`, and `rayon_threads` (`rayon_threads > 1` runs deterministic Rayon chunk
+/// fan-out reduced in world-major order for bit-identical parity with single-threaded runs).
 #[pyclass(name = "AnytimePimcSession", module = "balatro_fsd._native")]
 pub(super) struct AnytimePimcSession {
     inner: RustAnytimePimcSession,
@@ -247,6 +247,60 @@ impl AnytimePimcSession {
         let inner = RustAnytimePimcSession::new(version, seed_max_index, rayon_threads)
             .map_err(value_error)?;
         Ok(Self { inner })
+    }
+
+    /// Pre-parse and install an active search without running rollouts.
+    ///
+    /// Returns `True` if an existing unfinished search with the same key was reused without
+    /// re-parsing `PlayerView`, or `False` if a new search was prepared.
+    #[pyo3(signature = (obs_payload, legal_mask = None))]
+    fn prepare(
+        &mut self,
+        py: Python<'_>,
+        obs_payload: &Bound<'_, PyAny>,
+        legal_mask: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        let payload_json = py_value_to_json(obs_payload)?;
+        let mask_json = match legal_mask {
+            Some(mask) => Some(py_value_to_json(mask)?),
+            None => None,
+        };
+        let inner = &mut self.inner;
+        py.detach(move || inner.prepare_owned(payload_json, mask_json))
+            .map_err(value_error)
+    }
+
+    /// Execute continuation chunks against the active prepared search without re-walking Python
+    /// payloads, cloning snapshots, or re-parsing `PlayerView`.
+    #[pyo3(signature = (
+        chunk_size = 16,
+        max_chunks = 1,
+        early_stop_margin = f64::INFINITY,
+        cancel_handle = None
+    ))]
+    fn run_prepared_chunks(
+        &mut self,
+        py: Python<'_>,
+        chunk_size: usize,
+        max_chunks: usize,
+        early_stop_margin: f64,
+        cancel_handle: Option<Py<PimcCancelHandle>>,
+    ) -> PyResult<AnytimePimcResult> {
+        let cancel = cancel_handle
+            .as_ref()
+            .map(|handle| handle.borrow(py).inner.clone());
+        let inner = &mut self.inner;
+        let result = py
+            .detach(move || {
+                inner.run_prepared_chunks(
+                    chunk_size,
+                    max_chunks,
+                    early_stop_margin,
+                    cancel.as_ref(),
+                )
+            })
+            .map_err(value_error)?;
+        Ok(AnytimePimcResult { inner: result })
     }
 
     #[pyo3(signature = (
@@ -279,9 +333,9 @@ impl AnytimePimcSession {
         let inner = &mut self.inner;
         let result = py
             .detach(move || {
-                inner.start_or_run_chunks(
-                    &payload_json,
-                    mask_json.as_ref(),
+                inner.start_or_run_chunks_owned(
+                    payload_json,
+                    mask_json,
                     chunk_size,
                     max_chunks,
                     early_stop_margin,

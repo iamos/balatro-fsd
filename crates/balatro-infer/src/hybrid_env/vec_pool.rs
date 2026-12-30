@@ -108,6 +108,9 @@ pub(super) enum WorkerCommand {
 #[repr(align(128))]
 pub(super) struct CachePaddedAtomicUsize(AtomicUsize);
 
+#[repr(align(128))]
+pub(super) struct CachePaddedAtomicU64(AtomicU64);
+
 /// Fixed-size env storage supporting disjoint concurrent mutable access across workers.
 ///
 /// Safety invariant: within any epoch between `cmd_cv.notify_all()` and `wait_pool_barrier`,
@@ -152,7 +155,7 @@ pub(super) struct PoolShared {
     pub(super) done_cv: Condvar,
     pub(super) n_bg: usize,
     pub(super) shutting_down: AtomicBool,
-    pub(super) upstream_panic_resets_atomic: AtomicU64,
+    pub(super) upstream_panic_resets_atomic: CachePaddedAtomicU64,
 }
 
 /// Persistent worker-pool batch environment executing `n_envs` `HybridEnvCore` instances in
@@ -425,7 +428,7 @@ impl HybridVecEnvCore {
             done_cv: Condvar::new(),
             n_bg,
             shutting_down: AtomicBool::new(false),
-            upstream_panic_resets_atomic: AtomicU64::new(init_panics),
+            upstream_panic_resets_atomic: CachePaddedAtomicU64(AtomicU64::new(init_panics)),
         });
 
         let mut workers = Vec::with_capacity(n_bg);
@@ -499,7 +502,7 @@ impl HybridVecEnvCore {
                 cmd,
                 &mut self.disc_buf,
                 &mut self.disc_scratch,
-                Some(&self.shared.upstream_panic_resets_atomic),
+                Some(&self.shared.upstream_panic_resets_atomic.0),
             )
         }
     }
@@ -658,6 +661,7 @@ impl HybridVecEnvCore {
             + self
                 .shared
                 .upstream_panic_resets_atomic
+                .0
                 .load(Ordering::Relaxed)
     }
 
@@ -1781,7 +1785,8 @@ where
     // Capture the in-flight episode metadata before the fallible step so panic recovery
     // reports the aborted episode (not the auto-reset successor). This keeps Python
     // outcome labels and PLR active-task bookkeeping in sync.
-    let ended_seed = env.current_run_seed.clone();
+    env.panic_seed_buf.clear();
+    env.panic_seed_buf.push_str(&env.current_run_seed);
     let ended_stake = env.current_stake;
     let ended_ante = env.snapshot.ante;
     let ended_dollars = env.snapshot.dollars;
@@ -1791,6 +1796,7 @@ where
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(env))) {
         Ok(res) => res,
         Err(payload) => {
+            let ended_seed = env.panic_seed_buf.clone();
             let msg = format_panic_payload(payload.as_ref());
             eprintln!("[balatro-vec-pool] caught upstream env panic (resetting env): {msg}");
             let queued_before = !lock_unpoisoned(&env.reset_queue).is_empty();
@@ -2225,7 +2231,7 @@ fn steal_loop(
             cmd,
             disc_buf,
             disc_scratch,
-            Some(&shared.upstream_panic_resets_atomic),
+            Some(&shared.upstream_panic_resets_atomic.0),
         )?;
     }
     Ok(())
