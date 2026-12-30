@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import torch
 import torch.nn.functional as F
 
-from balatro_fsd.diagnostics.repr_health import v42_readout_branch_norms
+from balatro_fsd.diagnostics.repr_health import (
+    v42_readout_branch_norms,
+    v42_readout_branch_norms_for_batch,
+)
 from balatro_fsd.diagnostics.telemetry_sanity import telemetry_sanity_check
 from balatro_fsd.training.hardware import resolve_auto_hw_profile
 from balatro_fsd.training.segment_runner import _summarize_eval_payload
@@ -51,8 +56,13 @@ _ensure_native_stub()
 
 from balatro_fsd.training.ppo_trainer import (  # noqa: E402
     _safe_masked_teacher_kl,
+    accumulate_fdr_cumulative_totals,
+    apply_fdr_final_summary_fields,
+    build_fdr_steering_cycle_fields,
     compute_fresh_episode_stats,
 )
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestFreshEpisodeStats(unittest.TestCase):
@@ -78,6 +88,61 @@ class TestFreshEpisodeStats(unittest.TestCase):
             stats,
             {"fresh_episodes": 0, "fresh_wins": 0, "fresh_win_rate_pct": 0.0},
         )
+
+    def test_cumulative_fdr_across_cycles_and_final_summary(self) -> None:
+        cum_ep, cum_w = 0, 0
+        # Cycle 1: cumulative episodes=60, per-cycle FDR=20/2.
+        fields1, cum_ep, cum_w = build_fdr_steering_cycle_fields(
+            cumulative_episodes_completed=cum_ep,
+            cumulative_wins=cum_w,
+            cycle_episodes_completed=20,
+            cycle_wins=2,
+            episodes_finished=60,
+            wins=20,
+            cycle_win_rate=0.10,
+        )
+        self.assertEqual((cum_ep, cum_w), (20, 2))
+        self.assertEqual(fields1["fdr_episodes_completed"], 20)
+        self.assertEqual(fields1["fdr_wins"], 2)
+        self.assertEqual(fields1["fresh_episodes"], 40)
+        self.assertEqual(fields1["fresh_wins"], 18)
+        self.assertAlmostEqual(fields1["fresh_win_rate_pct"], 45.0, places=2)
+
+        # Cycle 2: cumulative episodes=100, per-cycle FDR=30/3 -> cum FDR=50/5.
+        fields2, cum_ep, cum_w = build_fdr_steering_cycle_fields(
+            cumulative_episodes_completed=cum_ep,
+            cumulative_wins=cum_w,
+            cycle_episodes_completed=30,
+            cycle_wins=3,
+            episodes_finished=100,
+            wins=40,
+            cycle_win_rate=0.10,
+        )
+        self.assertEqual((cum_ep, cum_w), (50, 5))
+        # Per-cycle fields stay per-cycle for JSONL cumulative parsers.
+        self.assertEqual(fields2["fdr_episodes_completed"], 30)
+        self.assertEqual(fields2["fdr_wins"], 3)
+        # Fresh split subtracts cumulative FDR (50), not just last cycle (30).
+        self.assertEqual(fields2["fresh_episodes"], 50)
+        self.assertEqual(fields2["fresh_wins"], 35)
+        self.assertAlmostEqual(fields2["fresh_win_rate_pct"], 70.0, places=2)
+        self.assertNotEqual(fields2["fresh_episodes"], 70)
+
+        steering_final = {"episodes_finished": 100, "wins": 40}
+        out = apply_fdr_final_summary_fields(
+            steering_final, fdr_episodes_completed=cum_ep, fdr_wins=cum_w
+        )
+        self.assertIs(out, steering_final)
+        self.assertEqual(out["fdr_episodes_completed"], 50)
+        self.assertEqual(out["fdr_wins"], 5)
+        self.assertEqual(out["fresh_episodes"], 50)
+        self.assertEqual(out["fresh_wins"], 35)
+        self.assertAlmostEqual(out["fresh_win_rate_pct"], 70.0, places=2)
+
+    def test_accumulate_fdr_cumulative_totals(self) -> None:
+        self.assertEqual(accumulate_fdr_cumulative_totals(0, 0, 20, 2), (20, 2))
+        self.assertEqual(accumulate_fdr_cumulative_totals(20, 2, 30, 3), (50, 5))
+        self.assertEqual(accumulate_fdr_cumulative_totals(-5, -1, -2, -3), (0, 0))
 
 
 class TestV42ReadoutBranchNormsIntegration(unittest.TestCase):
@@ -117,6 +182,109 @@ class TestV42ReadoutBranchNormsIntegration(unittest.TestCase):
         )
         self.assertEqual(empty["cls_l3_norm"], 0.0)
         self.assertEqual(empty["pooled_to_cls_ratio"], 0.0)
+
+    def test_batch_helper_slices_each_group_tensor_all_modes(self) -> None:
+        for mode, decoupled in (
+            ("legacy", False),
+            ("replace", False),
+            ("balance_gate", False),
+            ("balance_gate", True),
+        ):
+            cfg = {
+                "d_model": 64,
+                "nhead": 2,
+                "num_layers": 2,
+                "dim_feedforward": 128,
+                "dropout": 0.0,
+                "obs_version": "v11_zero_drop_p2",
+                "policy_head_mode": "pointer_v1",
+                "enable_subset_scorer": True,
+                "v42_readout_mode": mode,
+                "v41_cls_readout_init_std": 0.02,
+            }
+            if decoupled:
+                cfg["use_v42_decoupled_readout"] = True
+            model = BalatroEntityTokenTransformer(
+                **model_kwargs_from_config(cfg)
+            ).eval()
+            bsz = 6
+            global_f = torch.zeros(
+                bsz, int(model.global_token_dim), dtype=torch.float32
+            )
+            # Native-style list of per-group tensors (len > 1).
+            group_f = [
+                torch.zeros(
+                    bsz,
+                    model.group_max_slots[g],
+                    model.group_dims[g],
+                    dtype=torch.float32,
+                )
+                for g in model.token_groups
+            ]
+            self.assertGreater(len(group_f), 1)
+            cat_ids = torch.zeros(
+                bsz,
+                int(model.token_seq_len) - 1,
+                len(model.cat_fields),
+                dtype=torch.long,
+            )
+            pad_mask = torch.zeros(
+                bsz, int(model.token_seq_len), dtype=torch.bool
+            )
+            # max_batch=2 exercises batch>n_b and would fail if the list
+            # itself were sliced via grp_t[:n_b] instead of each tensor.
+            stats = v42_readout_branch_norms_for_batch(
+                model, global_f, group_f, cat_ids, pad_mask, max_batch=2
+            )
+            self.assertIsNotNone(stats)
+            self.assertEqual(stats["mode"], mode)
+            for key in (
+                "cls_l3_norm",
+                "pooled_norm",
+                "final_cls_norm",
+                "pooled_to_cls_ratio",
+            ):
+                self.assertIn(key, stats)
+                self.assertGreaterEqual(float(stats[key]), 0.0)
+            if decoupled:
+                self.assertTrue(stats["decoupled"])
+                for key in (
+                    "pol_pooled_norm",
+                    "val_pooled_norm",
+                    "pol_final_cls_norm",
+                    "val_final_cls_norm",
+                ):
+                    self.assertIn(key, stats)
+            else:
+                self.assertNotIn("decoupled", stats)
+
+    def test_eval_helper_attaches_v42_branch_norms_field(self) -> None:
+        eval_path = ROOT / "scripts" / "eval_token_transformer.py"
+        spec = importlib.util.spec_from_file_location(
+            "_test_eval_v42_branch_norms", eval_path
+        )
+        assert spec is not None and spec.loader is not None
+        eval_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = eval_mod
+        spec.loader.exec_module(eval_mod)
+
+        norms = {"mode": "balance_gate", "cls_l3_norm": 1.25}
+        repr_health = eval_mod.attach_v42_branch_norms(None, norms)
+        self.assertEqual(repr_health["v42_readout_branch_norms"], norms)
+        existing = {"cls_to_pool_ratio": 1.1}
+        out = eval_mod.attach_v42_branch_norms(existing, norms)
+        self.assertIs(out, existing)
+        self.assertEqual(out["v42_readout_branch_norms"], norms)
+        self.assertEqual(out["cls_to_pool_ratio"], 1.1)
+        self.assertIs(
+            eval_mod.attach_v42_branch_norms(existing, None), existing
+        )
+        source = eval_path.read_text(encoding="utf-8")
+        self.assertIn("v42_readout_branch_norms_for_batch(", source)
+        self.assertNotIn("grp_t[:n_b]", source)
+        self.assertIn(
+            "attach_v42_branch_norms(repr_health, v42_branch_norms)", source
+        )
 
 
 class TestSafeMaskedTeacherKL(unittest.TestCase):

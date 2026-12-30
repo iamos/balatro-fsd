@@ -221,6 +221,11 @@ V41_ADAPTER_PARAM_PREFIXES: tuple[str, ...] = (
     "new_feat_global_proj.",
     "new_feat_group_projs.",
 )
+V42_GATE_PARAM_NAMES: tuple[str, ...] = (
+    "v42_readout_gate",
+    "v42_pol_readout_gate",
+    "v42_val_readout_gate",
+)
 V42_BACKBONE_PARAM_PREFIXES: tuple[str, ...] = (
     "encoder.",
     "global_proj.",
@@ -370,6 +375,28 @@ MODULE_DIAG_GROUPS: tuple[str, ...] = (
 )
 
 
+def _validate_v42_gate_lr(value: Any, *, name: str = "--v42-gate-lr") -> float | None:
+    """Validate opt-in absolute LR for V42 readout gate parameters (None = disabled)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    try:
+        gate_lr = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} must be a finite number >= 0, got {value!r}"
+        ) from exc
+    if not math.isfinite(gate_lr) or gate_lr < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return gate_lr
+
+
+def validate_v42_gate_lr_arg(args: Any) -> float | None:
+    """Validate CLI ``--v42-gate-lr`` (default None preserves legacy grouping)."""
+    return _validate_v42_gate_lr(getattr(args, "v42_gate_lr", None))
+
+
 def _validate_base_weight_decay(value: Any) -> float:
     """Validate opt-in AdamW base weight decay (default 0.0 legacy)."""
     if isinstance(value, bool):
@@ -462,6 +489,76 @@ def compute_fresh_episode_stats(
     }
 
 
+def accumulate_fdr_cumulative_totals(
+    cumulative_episodes_completed: int,
+    cumulative_wins: int,
+    cycle_episodes_completed: int,
+    cycle_wins: int,
+) -> tuple[int, int]:
+    """Add one cycle's per-cycle FDR counts to segment cumulative totals."""
+    return (
+        max(0, int(cumulative_episodes_completed or 0))
+        + max(0, int(cycle_episodes_completed or 0)),
+        max(0, int(cumulative_wins or 0)) + max(0, int(cycle_wins or 0)),
+    )
+
+
+def build_fdr_steering_cycle_fields(
+    *,
+    cumulative_episodes_completed: int,
+    cumulative_wins: int,
+    cycle_episodes_completed: int,
+    cycle_wins: int,
+    episodes_finished: int,
+    wins: int,
+    cycle_win_rate: float,
+) -> tuple[dict[str, int | float], int, int]:
+    """Build per-cycle steering FDR/fresh fields and updated cumulative totals.
+
+    Per-cycle ``fdr_episodes_completed``/``fdr_wins`` stay per-cycle for
+    backward compatibility with cumulative JSONL parsers; the fresh split uses
+    cumulative FDR totals against cumulative segment episodes/wins.
+    """
+    cum_ep, cum_w = accumulate_fdr_cumulative_totals(
+        cumulative_episodes_completed,
+        cumulative_wins,
+        cycle_episodes_completed,
+        cycle_wins,
+    )
+    fields: dict[str, int | float] = {
+        "fdr_episodes_completed": int(max(0, int(cycle_episodes_completed or 0))),
+        "fdr_wins": int(max(0, int(cycle_wins or 0))),
+        "fdr_win_rate": float(cycle_win_rate),
+    }
+    fields.update(
+        compute_fresh_episode_stats(episodes_finished, wins, cum_ep, cum_w)
+    )
+    return fields, cum_ep, cum_w
+
+
+def apply_fdr_final_summary_fields(
+    steering_final: dict[str, Any],
+    *,
+    fdr_episodes_completed: int,
+    fdr_wins: int,
+) -> dict[str, Any]:
+    """Write cumulative FDR totals + fresh split into final steering summary."""
+    ep_final = int(steering_final.get("episodes_finished", 0) or 0)
+    if "wins" in steering_final and steering_final.get("wins") is not None:
+        wins_final = int(steering_final["wins"])
+    else:
+        losses_final = int(steering_final.get("losses", 0) or 0)
+        wins_final = max(0, ep_final - losses_final)
+    fdr_ep = max(0, int(fdr_episodes_completed or 0))
+    fdr_w = max(0, int(fdr_wins or 0))
+    steering_final["fdr_episodes_completed"] = fdr_ep
+    steering_final["fdr_wins"] = fdr_w
+    steering_final.update(
+        compute_fresh_episode_stats(ep_final, wins_final, fdr_ep, fdr_w)
+    )
+    return steering_final
+
+
 def _safe_masked_teacher_kl(
     student_logits: torch.Tensor,
     teacher_logits: torch.Tensor,
@@ -529,6 +626,7 @@ def build_ppo_optimizer(
     v41_adapter_lr_mult: float = 1.0,
     v42_backbone_lr_mult: float = 1.0,
     v42_head_lr_mult: float = 1.0,
+    v42_gate_lr: float | None = None,
     base_weight_decay: float = 0.0,
 ) -> torch.optim.AdamW:
     """Create AdamW with optional physics-skip, p_win_calib_head, V41 adapter, and V42 differential LR/WD groups."""
@@ -539,10 +637,12 @@ def build_ppo_optimizer(
     v42_head_lr_mult = _validate_lr_mult(
         v42_head_lr_mult, "--v42-head-lr-mult", allow_zero=False
     )
+    v42_gate_lr = _validate_v42_gate_lr(v42_gate_lr)
     split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
     split_v41_adapter = abs(float(v41_adapter_lr_mult) - 1.0) > 1e-12
     split_v42_backbone = abs(v42_backbone_lr_mult - 1.0) > 1e-12
     split_v42_head = abs(v42_head_lr_mult - 1.0) > 1e-12
+    split_v42_gate = v42_gate_lr is not None
     use_split = (
         abs(float(skip_lr_mult) - 1.0) > 1e-12
         or skip_weight_decay is not None
@@ -550,6 +650,7 @@ def build_ppo_optimizer(
         or split_v41_adapter
         or split_v42_backbone
         or split_v42_head
+        or split_v42_gate
         or base_weight_decay > 0.0
     )
     trainable_params = [param for param in model.parameters() if param.requires_grad]
@@ -569,6 +670,7 @@ def build_ppo_optimizer(
         "v41_adapter": [],
         "v42_backbone": [],
         "v42_head": [],
+        "v42_gate": [],
     }
     for name, param in model.named_parameters():
         if not param.requires_grad:
@@ -579,6 +681,8 @@ def build_ppo_optimizer(
             abs(float(skip_lr_mult) - 1.0) > 1e-12 or skip_weight_decay is not None
         ):
             buckets["skip"].append((name, param))
+        elif split_v42_gate and name.startswith(V42_GATE_PARAM_NAMES):
+            buckets["v42_gate"].append((name, param))
         elif split_v41_adapter and name.startswith(V41_ADAPTER_PARAM_PREFIXES):
             buckets["v41_adapter"].append((name, param))
         elif split_v42_backbone and name.startswith(V42_BACKBONE_PARAM_PREFIXES):
@@ -638,7 +742,8 @@ def build_ppo_optimizer(
 
     _append_bucket(buckets["base"], lr_mult=1.0, weight_decay=float(base_weight_decay))
     if not groups and not any(
-        buckets[k] for k in ("skip", "pwin", "v41_adapter", "v42_backbone", "v42_head")
+        buckets[k]
+        for k in ("skip", "pwin", "v41_adapter", "v42_backbone", "v42_head", "v42_gate")
     ):
         groups.append(
             {
@@ -674,6 +779,22 @@ def build_ppo_optimizer(
             buckets["v42_head"],
             lr_mult=float(v42_head_lr_mult),
             weight_decay=float(base_weight_decay),
+        )
+    if buckets["v42_gate"]:
+        assert v42_gate_lr is not None
+        base_lr_for_mult = float(lr)
+        gate_lr_mult = (
+            float(v42_gate_lr) / base_lr_for_mult
+            if math.isfinite(base_lr_for_mult) and base_lr_for_mult > 0.0
+            else 1.0
+        )
+        groups.append(
+            {
+                "params": [p for _, p in buckets["v42_gate"]],
+                "lr": float(v42_gate_lr),
+                "weight_decay": 0.0,
+                "lr_mult": float(gate_lr_mult),
+            }
         )
     return torch.optim.AdamW(groups, fused=fused)
 
@@ -5762,6 +5883,7 @@ def run_ppo(
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     v41_adapter_lr_mult = float(getattr(args, "v41_adapter_lr_mult", 1.0) or 1.0)
+    v42_gate_lr = validate_v42_gate_lr_arg(args)
     raw_v42_backbone_lr_mult = getattr(args, "v42_backbone_lr_mult", 1.0)
     v42_backbone_lr_mult = _validate_lr_mult(
         1.0 if raw_v42_backbone_lr_mult is None else raw_v42_backbone_lr_mult,
@@ -6179,6 +6301,7 @@ def run_ppo(
         v41_adapter_lr_mult=v41_adapter_lr_mult,
         v42_backbone_lr_mult=v42_backbone_lr_mult,
         v42_head_lr_mult=v42_head_lr_mult,
+        v42_gate_lr=v42_gate_lr,
         base_weight_decay=base_weight_decay,
     )
     if len(optimizer.param_groups) > 1:
@@ -6868,8 +6991,14 @@ def run_ppo(
     async_producer_pid: int | None = None
     last_steering_final: dict[str, Any] | None = None
     last_fdr_active = False
+    # Cumulative FDR totals for this process/segment. Steering env episode
+    # counters also restart at 0 on --resume-partial (only model/optimizer/RNG
+    # state is restored), so fresh = cumulative episodes - cumulative FDR and
+    # the per-cycle steering_line FDR fields stay mutually consistent.
     last_fdr_ep = 0
     last_fdr_wins = 0
+    cum_fdr_episodes = 0
+    cum_fdr_wins = 0
     completed_all_cycles = False
 
     if async_active:
@@ -8069,9 +8198,6 @@ def run_ppo(
                 or fdr_ep_now > 0
             )
             if fdr_active_log:
-                steering_line["fdr_episodes_completed"] = fdr_ep_now
-                steering_line["fdr_wins"] = fdr_wins_now
-                steering_line["fdr_win_rate"] = fdr_wr_now
                 if isinstance(rollout_info.get("fdr"), dict):
                     steering_line["fdr"] = dict(rollout_info["fdr"])
                 ep_finished_now = int(steering_now.get("episodes_finished", 0) or 0)
@@ -8080,14 +8206,21 @@ def run_ppo(
                 else:
                     losses_now = int(steering_now.get("losses", 0) or 0)
                     wins_now = max(0, ep_finished_now - losses_now)
-                steering_line.update(
-                    compute_fresh_episode_stats(
-                        ep_finished_now, wins_now, fdr_ep_now, fdr_wins_now
+                fdr_fields, cum_fdr_episodes, cum_fdr_wins = (
+                    build_fdr_steering_cycle_fields(
+                        cumulative_episodes_completed=cum_fdr_episodes,
+                        cumulative_wins=cum_fdr_wins,
+                        cycle_episodes_completed=fdr_ep_now,
+                        cycle_wins=fdr_wins_now,
+                        episodes_finished=ep_finished_now,
+                        wins=wins_now,
+                        cycle_win_rate=fdr_wr_now,
                     )
                 )
+                steering_line.update(fdr_fields)
                 last_fdr_active = True
-                last_fdr_ep = fdr_ep_now
-                last_fdr_wins = fdr_wins_now
+                last_fdr_ep = cum_fdr_episodes
+                last_fdr_wins = cum_fdr_wins
             by_deck_stake_now = steering_now.get("by_deck_stake")
             if isinstance(by_deck_stake_now, dict) and by_deck_stake_now:
                 steering_line["by_deck_stake"] = dict(by_deck_stake_now)
@@ -8609,18 +8742,10 @@ def run_ppo(
         }
     steering_final_out = summary.get("steering_final")
     if isinstance(steering_final_out, dict) and last_fdr_active:
-        ep_final = int(steering_final_out.get("episodes_finished", 0) or 0)
-        if "wins" in steering_final_out and steering_final_out.get("wins") is not None:
-            wins_final = int(steering_final_out["wins"])
-        else:
-            losses_final = int(steering_final_out.get("losses", 0) or 0)
-            wins_final = max(0, ep_final - losses_final)
-        steering_final_out["fdr_episodes_completed"] = int(last_fdr_ep)
-        steering_final_out["fdr_wins"] = int(last_fdr_wins)
-        steering_final_out.update(
-            compute_fresh_episode_stats(
-                ep_final, wins_final, last_fdr_ep, last_fdr_wins
-            )
+        apply_fdr_final_summary_fields(
+            steering_final_out,
+            fdr_episodes_completed=last_fdr_ep,
+            fdr_wins=last_fdr_wins,
         )
     sanity_report = telemetry_sanity_check(summary, kind="train_summary")
     summary["telemetry_sanity"] = sanity_report

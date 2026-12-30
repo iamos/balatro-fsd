@@ -2502,6 +2502,7 @@ def build_v32a_segment_spec(
         ),
         v42_backbone_lr_mult=getattr(args, "v42_backbone_lr_mult", None),
         v42_head_lr_mult=getattr(args, "v42_head_lr_mult", None),
+        v42_gate_lr=getattr(args, "v42_gate_lr", None),
         deck_mixture=getattr(args, "deck_mixture", None),
         fdr_weighted_selection=bool(
             getattr(args, "fdr_weighted_selection", False)
@@ -2854,6 +2855,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reinit-v42-readout", action="store_true", default=False)
     p.add_argument("--v42-backbone-lr-mult", type=float, default=None)
     p.add_argument("--v42-head-lr-mult", type=float, default=None)
+    p.add_argument("--v42-gate-lr", type=float, default=None)
     p.add_argument("--deck-mixture", type=str, default=None)
     p.add_argument("--fdr-weighted-selection", action="store_true", default=False)
     p.add_argument(

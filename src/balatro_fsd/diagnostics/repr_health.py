@@ -2223,6 +2223,32 @@ def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
     }
 
 
+def v42_readout_branch_norms_for_batch(
+    model: Any,
+    global_feats: Any,
+    group_feats: Any,
+    cat_ids: Any,
+    pad_mask: Any,
+    *,
+    max_batch: int = 32,
+) -> dict[str, Any]:
+    """Slice batched token tensors (including per-group list) then compute branch norms.
+
+    ``native_token_tensors`` returns ``group_feats`` as a list of per-group
+    tensors ``[B, slots, dim]``; every group tensor must be sliced on its
+    leading batch dimension instead of slicing the Python list itself.
+    """
+    n_b = min(max(0, int(max_batch)), int(global_feats.shape[0]))
+    slices = list(group_feats)
+    return v42_readout_branch_norms(
+        model,
+        global_feats[:n_b],
+        [g[:n_b] for g in slices],
+        cat_ids[:n_b],
+        pad_mask[:n_b],
+    )
+
+
 def v42_readout_branch_norms(
     model: Any,
     global_feats: Any,

@@ -530,6 +530,7 @@ class SegmentSpec:
     reinit_v42_readout: bool = False
     v42_backbone_lr_mult: float | None = None
     v42_head_lr_mult: float | None = None
+    v42_gate_lr: float | None = None
     deck_mixture: str | None = None
     fdr_weighted_selection: bool = False
     physics_summary_version: int | None = None
@@ -687,6 +688,8 @@ def build_train_cmd(
         )
     if spec.v42_head_lr_mult is not None:
         cmd.extend(["--v42-head-lr-mult", repr(float(spec.v42_head_lr_mult))])
+    if spec.v42_gate_lr is not None:
+        cmd.extend(["--v42-gate-lr", repr(float(spec.v42_gate_lr))])
     if spec.deck_mixture:
         cmd.extend(["--deck-mixture", str(spec.deck_mixture)])
     if spec.fdr_weighted_selection:

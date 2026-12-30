@@ -32,6 +32,10 @@ DEFAULT_MAIN_OUT_DIR = "artifacts/v42_main"
 DEFAULT_R3_PILOT_OUT_ROOT = "artifacts/v42_r3_pilot"
 R3_BALANCE_GATE_DECOUPLED_DIR = "balance_gate_decoupled"
 R3_BALANCE_GATE_DECOUPLED_PREFIX = "entity_token_v42_balance_gate_decoupled"
+DEFAULT_GATE_LR_PILOT_OUT_ROOT = "artifacts/v42_gate_lr_pilot"
+GATE_LR_PILOT_SUBDIR = "balance_gate_highlr"
+GATE_LR_PILOT_PREFIX = "entity_token_v42_balance_gate_highlr"
+DEFAULT_GATE_LR_PILOT = 0.003
 
 ARM_DIRECT_POOL_REPLACE = "direct_pool_replace"
 ARM_BALANCE_GATE = "balance_gate"
@@ -157,6 +161,7 @@ def build_readout_ab_command(
     v42_decoupled_readout: bool = False,
     arm_subdir: str | None = None,
     artifact_prefix: str | None = None,
+    v42_gate_lr: float | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build exact ``run_v32a_converge.py`` command for one V42 Readout A/B arm."""
     cfg = _arm_config(arm)
@@ -257,6 +262,8 @@ def build_readout_ab_command(
     ]
     if v42_decoupled_readout:
         cmd.append("--v42-decoupled-readout")
+    if v42_gate_lr is not None:
+        cmd.extend(["--v42-gate-lr", repr(float(v42_gate_lr))])
     cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if cfg["v41_cls_readout_init_std"] is not None:
         cmd.extend(
@@ -285,6 +292,7 @@ def build_readout_ab_command(
         "artifact_prefix": resolved_artifact_prefix,
         "seed_prefix": str(seed_prefix),
         "use_v42_decoupled_readout": bool(v42_decoupled_readout),
+        "v42_gate_lr": (float(v42_gate_lr) if v42_gate_lr is not None else None),
         "start_checkpoint": str(start_checkpoint),
         "segments": int(segments),
         "cycles_per_segment": int(cycles_per_segment),
@@ -341,6 +349,44 @@ def build_r3_pilot_command(
     return cmd, meta
 
 
+def build_gate_lr_pilot_command(
+    *,
+    start_checkpoint: str,
+    out_dir: str,
+    segments: int,
+    cycles_per_segment: int,
+    python: str | None = None,
+    seed_prefix: str = "TOKEN_TRAIN_V42_AB_",
+    v42_gate_lr: float = DEFAULT_GATE_LR_PILOT,
+) -> tuple[list[str], dict[str, Any]]:
+    """Build the V42 single-variable balance_gate high gate-LR pilot command.
+
+    Identical to the task-848 ``balance_gate`` readout-ab arm (decoupled OFF)
+    plus dedicated absolute ``--v42-gate-lr`` (default 0.003).
+    """
+    cmd, meta = build_readout_ab_command(
+        arm=ARM_BALANCE_GATE,
+        start_checkpoint=start_checkpoint,
+        out_dir=out_dir,
+        segments=segments,
+        cycles_per_segment=cycles_per_segment,
+        python=python,
+        seed_prefix=seed_prefix,
+        v42_decoupled_readout=False,
+        arm_subdir=GATE_LR_PILOT_SUBDIR,
+        artifact_prefix=GATE_LR_PILOT_PREFIX,
+        v42_gate_lr=v42_gate_lr,
+    )
+    meta = dict(meta)
+    meta["mode"] = "gate-lr-pilot"
+    meta["pilot_variant"] = GATE_LR_PILOT_SUBDIR
+    meta["arm"] = ARM_BALANCE_GATE
+    meta["use_v42_decoupled_readout"] = False
+    meta["v42_gate_lr"] = float(v42_gate_lr)
+    meta["command"] = cmd
+    return cmd, meta
+
+
 def build_main_command(
     *,
     resume: str,
@@ -361,6 +407,7 @@ def build_main_command(
     python: str | None = None,
     seed_prefix: str = "TOKEN_TRAIN_V42_MAIN_",
     v42_decoupled_readout: bool = False,
+    v42_gate_lr: float | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build exact ``run_v32a_converge.py`` command for V42 Tier-1 multi-deck + PLR main."""
     py = python or resolve_python()
@@ -444,6 +491,8 @@ def build_main_command(
     ]
     if v42_decoupled_readout:
         cmd.append("--v42-decoupled-readout")
+    if v42_gate_lr is not None:
+        cmd.extend(["--v42-gate-lr", repr(float(v42_gate_lr))])
     cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if deck_mixture:
         cmd.extend(["--deck-mixture", str(deck_mixture)])
@@ -466,6 +515,7 @@ def build_main_command(
         "physics_summary_version": int(physics_summary_version),
         "v42_readout_mode": str(v42_readout_mode),
         "use_v42_decoupled_readout": bool(v42_decoupled_readout),
+        "v42_gate_lr": (float(v42_gate_lr) if v42_gate_lr is not None else None),
         "deck_mixture": deck_mixture,
         "fdr_weighted_selection": bool(fdr_weighted_selection),
         "fdr_min_ante": int(fdr_min_ante),
@@ -1005,11 +1055,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Unified V42 Readout A/B & Main driver")
     p.add_argument(
         "--mode",
-        choices=("readout-ab", "main", "r3-pilot"),
+        choices=("readout-ab", "main", "r3-pilot", "gate-lr-pilot"),
         required=True,
         help=(
             "Execution mode: readout-ab pilot, r3-pilot (balance_gate + "
-            "decoupled readout single-variable pilot), or Tier-1 main."
+            "decoupled readout single-variable pilot), gate-lr-pilot "
+            "(balance_gate high gate-LR pilot), or Tier-1 main."
         ),
     )
     p.add_argument(
@@ -1056,6 +1107,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Pass --v42-decoupled-readout to training (readout-ab/main/r3-pilot).",
     )
+    p.add_argument(
+        "--v42-gate-lr",
+        type=float,
+        default=None,
+        help=(
+            "Opt-in absolute LR for V42 readout gate parameters in a dedicated "
+            "weight-decay=0 AdamW group (default None keeps legacy grouping; "
+            "gate-lr-pilot defaults to 0.003)."
+        ),
+    )
     p.add_argument("--deck-mixture", default=None)
     p.add_argument(
         "--fdr-weighted-selection",
@@ -1081,6 +1142,34 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     py = resolve_python()
+
+    if args.mode == "gate-lr-pilot":
+        out_root = Path(args.out_dir or DEFAULT_GATE_LR_PILOT_OUT_ROOT)
+        sha_info = verify_start_checkpoint_sha(
+            Path(args.start_checkpoint),
+            skip_sha_check=bool(args.skip_sha_check),
+        )
+        gate_lr = (
+            DEFAULT_GATE_LR_PILOT
+            if args.v42_gate_lr is None
+            else float(args.v42_gate_lr)
+        )
+        cmd, meta = build_gate_lr_pilot_command(
+            start_checkpoint=str(args.start_checkpoint),
+            out_dir=str(out_root),
+            segments=int(args.segments),
+            cycles_per_segment=int(args.cycles_per_segment),
+            python=py,
+            v42_gate_lr=gate_lr,
+        )
+        meta["start_checkpoint_check"] = sha_info
+        if args.dry_run:
+            print(json.dumps(meta, indent=2), flush=True)
+            return 0
+        env = dict(os.environ)
+        env.setdefault("PYTHONPATH", "src")
+        proc = subprocess.run(cmd, cwd=str(ROOT), env=env, check=False)
+        return int(proc.returncode)
 
     if args.mode == "r3-pilot":
         out_dir = Path(args.out_dir or DEFAULT_R3_PILOT_OUT_ROOT)
@@ -1138,6 +1227,7 @@ def main(argv: list[str] | None = None) -> int:
                 cycles_per_segment=int(args.cycles_per_segment),
                 python=py,
                 v42_decoupled_readout=bool(args.v42_decoupled_readout),
+                v42_gate_lr=args.v42_gate_lr,
             )
             plan["arms"][arm] = meta
             cmds.append((arm, cmd))
@@ -1192,6 +1282,7 @@ def main(argv: list[str] | None = None) -> int:
         physics_summary_version=int(args.physics_summary_version),
         python=py,
         v42_decoupled_readout=bool(args.v42_decoupled_readout),
+        v42_gate_lr=args.v42_gate_lr,
     )
     if args.dry_run:
         print(json.dumps(meta, indent=2), flush=True)
