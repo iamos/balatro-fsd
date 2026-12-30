@@ -36,7 +36,8 @@
 | **15** | **P2** | 3/5 | 저장소 위생·유지보수성 대폭 개선 | L | `Python-only` | 저장소/모놀리식 정리 (`git worktree prune` 33건 + 병합 브랜치 70건 삭제, `postgame_review.py` 11.2k / `ppo_trainer.py` 9.2k / `run_balatrobot_agent.py` 9.2k 분할, `eval_token_transformer.py` 구 36-macro 분기 정리) | 단계적 수행 |
 | **16** | **P2** | 3/5 | PyTorch 무의존 추론 + 장기 쇼케이스/실게임 검증 | L | `Full-stack` | S4-long ONNX/Rust fp32 전환 + Wave 4.5 Cyber Aquarium(Endless Ante 12+) + Windows Steam 리플레이 점수 Differential 테스트 | #9, #11 |
 
-> **상세 참고**: 최근 병합 완료 5트랙 — Sim2Live `combat_physics.py`(`4ecd57a`), 테스트/경합(`3f598ee`), S2 Pure Lovely(`ee348ec` + `b5f6cc0`), Telemetry 무결성(`c0cbbc0`), Eval/Postmortem 진단(`9fcebc9`).
+> **상세 참고**: 최근 병합 완료 12트랙 — Sim2Live `combat_physics.py`(`4ecd57a`), 테스트/경합(`3f598ee`), S2 Pure Lovely(`ee348ec` + `b5f6cc0`), Telemetry 무결성(`c0cbbc0`), Eval/Postmortem 진단(`9fcebc9`), Shop Search `p_win_prob`(`8f55d64`), Safe Teacher KL 단일화(`61af3ed`), 테스트 위생·`XFAIL-2` 승격(`ec739f4`), 공용 `bridge/rules.py`+`probabilities_normal`(`889e1af`), Cycle 1A `TimeLimit.truncated` `TerminalTokenObs`(`f4c52de`), Cycle 1B Latency Phase B `R1`–`R3`(`c8bbdf7`), `Python P2-LibOpt`+MPS mem JSON+`warmup_done`(`04366a2`).
+> 최신 `_native.abi3.so` SHA-256: `1369742e0f4a177abca517fe2aaef3275e2794d3d3d7fd25417e5ddf0bf7a2da` (4,370,640 bytes; `bitexact_cycle1.json` vs `bitexact_stage2.json` 20/20 SHA-256 exact match, `steering_exact=True`, `otool -L` clean).
 
 ## Wave 1 — v39a 안정화 (Python-only)
 
@@ -141,7 +142,7 @@
 
 - [ ] [Full-stack | live] **Standalone 유저 배포 마일스톤 (판정 B: S2 Pure Lovely + S3 TCP Action Dispatcher 통합 → S4 추론 경량화/원클릭 런처)** — 설계 근거: [`docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md`](architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md) (부록 A `LOVELY-SMODS-FEASIBILITY`; 구현은 V42 본 학습 진입 후 CPU 트랙에서 진행).
 - [~] [Full-stack | live] **S2 — 패키지 경계·SMODS/Lovely 격리·dead-weight trim** (코드·테스트 완료, Windows installer/preflight 프로필 분리 잔여):
-  - `[x]` `bridge/__init__.py` lazy import + `player_view_adapter.py`의 `balatrobot_adapter` top-level 의존 제거 (feature: `abe163c`; merge: `ee348ec`; `rl_policy.py:17-20` `SHOP_REROLL_CAP`/`apply_shop_reroll_guard` 공용 helper 추출은 후속 잔여).
+  - `[x]` `bridge/__init__.py` lazy import + `player_view_adapter.py`의 `balatrobot_adapter` top-level 의존 제거 + `rl_policy.py` `SHOP_REROLL_CAP`/`apply_shop_reroll_guard` 공용 `bridge/rules.py` 분리 완료 (features: `abe163c`, `4b70c1f`; merges: `ee348ec`, `889e1af`).
   - `[x]` `rl_policy.py` `token_online` facade 제거 → `policy_math.py` 직접 import로 `metrics.py`/`rollout_buffer.py` 유입 제거 (feature: `abe163c`; merge: `ee348ec`; `$TORCH_PY` 런타임 테스트 PASS).
   - `[x]` 순수 Lovely용 `lovely.toml` 생성(`mods/BalatroFSD_Exporter/lovely.toml`, `mods/BalatroFSD_HUD/lovely.toml`), `SMODS.current_mod.path` 제거 + `love.filesystem` fallback, 중복 로드 가드(`_G._BALATRO_FSD_*_LOADED`), Exporter 7개 헬퍼 `local` 검증 고정, `BACKLOG-XFAIL-3` 승격, SMODS-free `lupa` 테스트 하네스 `_mod_dir` 정합화 (feature: `abe163c`, fix: `b5f6cc0`; merge: `ee348ec`; 145/145 OK); `[ ]` `install.ps1`/`preflight_win11.py` standalone 프로필 분리 및 실기 Steam Balatro 1.0.1 `main.lua` anchor 검증.
   - `[ ]` `LOVELY_LOADER_DLL` 추상화(`winmm.dll` vs `version.dll` 확인), 공식 릴리스 자동 다운로드(+zip/DLL 이중 SHA-256) 및 `-LovelyZipPath` 옵션, `libraryfolders.vdf` 신/구형 탐지 + 폴더 선택 prompt, 기존 DLL 무음 덮어쓰기 금지(`-ReplaceLovely` 백업), `.balatro_fsd_install_manifest.json` 기반 `uninstall.ps1`.
@@ -156,23 +157,23 @@
 - [x] [Rust-rebuild | core-infer] Telemetry `generated` counter (`card_generated`) 및 `j_blackboard picks > offers` 처리 완료 (commit: `0966ff4`; merge: `ab7daa0`; `eval_arena/{metrics.rs:110, arena.rs:1458,1467,1477}`)
 - [x] [Rust-rebuild | core-infer] `fdr.rs` canonical additive PLR `(1 - ρ) * P_S + ρ * P_C` 교체 완료 (commit: `e1fd4ad`; merge: `b2b72e0`; `fdr.rs:27-28,245-337`)
 - [x] [Rust-rebuild | core-infer] `eval_arena/metrics.rs` `c_base` 제외 (`is_card_telemetry_set`) 완료 (commits: `e1fd4ad`, `0834f0c`; merges: `b2b72e0`, `4906fe2`)
-- [~] [Full-stack | core-infer] `TimeLimit.truncated` pre-reset bootstrap capture: Rust `terminal_obs` 캡처 완료 (`0966ff4`, `single.rs:1901-1906`); Python `native_collector.py:539-551` `V(s_final_truncated)` 부트스트랩 연결 잔여 (`BACKLOG-XFAIL-1`)
+- [x] [Full-stack | core-infer] `TimeLimit.truncated` pre-reset bootstrap capture: Rust `TerminalTokenObs` 캡처 + `buf.rs` `info["terminal_token_obs"]` + Python `native_collector.py` fp32 `V(s_final_truncated)` 부트스트랩 + `BACKLOG-XFAIL-1` 승격 완료 (feature: `773ab88`; merge: `f4c52de`; `order5_integrity_contracts` & `test_timelimit_truncated_bootstrap` PASS; 비절단 0-ULP 불변; 참고: `ppo_trainer.py` `finalize_rollout_gae_arrays` 분기 연계는 후속 잔여).
 - [x] [Rust-rebuild | core-infer] `reward.rs:104-119` `loss_terminal_score_penalty` `is_finite()` 가드 완료 (commit: `e1fd4ad`; merge: `b2b72e0`)
 - [x] [Rust-rebuild | core-infer] `extract.rs` finite/range casts + `single.rs:711` `unit_from_u64` 53-bit `f64` shift 수정 완료 (commit: `e1fd4ad`; merge: `b2b72e0`)
 - [x] [Rust-rebuild | core-infer] `eval_arena` `FxHashMap`/`FxHashSet` + `&str` check 완료 (commits: `e1fd4ad`, `0966ff4`; merges: `b2b72e0`, `ab7daa0`)
-- [ ] [Rust-rebuild | core-infer] **Latency 4-Tier Phase B (`R1`–`R3`)** (`docs/architecture/LATENCY_SLA_4TIER_AUDIT.md` §4): `R1` `eval_arena` `encode_ms`/`step_physics_ms`/`mean_batch_latency_ms`, `R2` `anytime_pimc.rs` `world_init_ms`/`eval_ms`/`early_stop_check_ms`, `R3` `closed_loop_pool.rs` `init_ms`/`step_ms`
-- [ ] [Rust-rebuild | core-infer] 소규모 Rust 감사 정리: optional PyO3 input-action borrow, `live_order.rs:604` `.unwrap_or(cur)`, `discard_subsets.rs:280` `if n > 8` `high_lut`
+- [x] [Rust-rebuild | core-infer] **Latency 4-Tier Phase B (`R1`–`R3`)** 완료 (feature: `4d82a0e`; merge: `c8bbdf7`; `R1` `eval_arena` `encode_ms`/`step_physics_ms`/`mean_batch_latency_ms`, `R2` `anytime_pimc` `world_init_ms`/`eval_ms`/`early_stop_check_ms`, `R3` `closed_loop_pool` `init_ms`/`step_ms` + PyO3 노출; `bitexact_cycle1.json` 20/20 exact)
+- [ ] [Rust-rebuild | core-infer] 소규모 Rust 감사 정리: optional PyO3 input-action borrow, `crates/balatro-infer/src/discard_subsets.rs:281-300` `if n > 8` `high_lut` (`live_order.rs:633` `.unwrap_or(cur)`는 이미 panic-safe로 유지)
 - [ ] [Rust-rebuild | core-infer] `v12` 관측 스펙(`docs/plans/V42_V12_SPEC.md`) + F5 상점 `>8` 바우처/부스터 예약·확장 + Painted `hand > 16` u32/u64 subset bitmask (v42 라인 종료 후 착수)
 
 ## Python P2-LibOpt (Low Priority)
 
 > Deferred low-priority library/sync micro-optimizations from `docs/architecture/MATH_AND_LIBRARY_AUDIT.md`.
 
-- [ ] [Python-only | train] `Categorical(validate_args=False)` where logits/probs are already sanitized.
-- [ ] [Python-only | train] CPU PMA `.item()` host sync avoidance.
-- [ ] [Python-only | train] V41 block-util telemetry sync consolidation.
+- [x] [Python-only | train] `Categorical(validate_args=False)` where logits/probs are already sanitized (feature: `f52c5b1`; merge: `04366a2`).
+- [x] [Python-only | train] CPU PMA `.item()` host sync avoidance (`_compute_post_readout_queries` unified zero-`.item()` path; feature: `f52c5b1`; merge: `04366a2`).
+- [x] [Python-only | train] V41 block-util telemetry sync consolidation (single `torch.stack(...).cpu().tolist()` D2H; feature: `f52c5b1`; merge: `04366a2`) + `_compute_v41_cls_readout` fp32 autocast 보호.
 - [ ] [Python-only | train] Collector D2H `.astype(copy=True)` redundant copy reduction.
-- [ ] [Python-only | train] Shared-memory staging copy consolidation.
+- [x] [Python-only | train] Shared-memory staging copy consolidation (`write_state_dict_to_shared` direct `shm.buf` copy; feature: `f52c5b1`; merge: `04366a2`).
 
 ## Hardware Utilization Optimization (Pure-System, No RL-Math Change)
 
@@ -180,7 +181,7 @@
 
 - [x] [Python-only | train] `hardware.py:87-102`: M5 Ultra `--auto-hw` Rayon thread cap `20 -> 24` + `BFSD_APPLE_MAX_THREADS` override 반영 완료 (commit: `77ecefe`; merge: `0c25a76`; `24–28` 실측 sweep 선택).
 - [~] [Python-only | train] `native_collector.py`: 포인터/마스크 버퍼 사전 할당 완료 (`8746186`, merge: `758ddfb`); `priv_buf`/`phys_summary_buf` `np.ascontiguousarray` 및 D2H 융합 잔여.
-- [ ] [Python-only | train] `ppo_trainer.py` / `shared_ring.py`: 1-cycle `--profile-collector` sub-timer breakdown + `write_state_dict_to_shared` copy trim + MPS memory JSON 직렬화.
+- [~] [Python-only | train] `ppo_trainer.py` / `shared_ring.py`: `write_state_dict_to_shared` 복사 축소 + MPS memory JSON 직렬화 + `critic_warmup_updates_done` 보존 완료 (`f52c5b1`, merge: `04366a2`); 1-cycle `--profile-collector` sub-timer breakdown 잔여.
 
 ## Telemetry Integrity Hardening
 
@@ -194,13 +195,14 @@
 
 ## 기술부채 & 테스트 위생 (2026-12-30 감사)
 
-- [ ] **[P0 | Python-only]** `_safe_masked_teacher_kl` 단일화: `policy_math.py:127-173,917-933` (`masked_type_teacher_kl`, `masked_row_teacher_kl`, `masked_teacher_kl`)에 `torch.isfinite`/`-1e8` 가드 통합 → `rollout_buffer.py:1387-1411` 및 `ppo_trainer.py:3630` pointer entity KL 보호.
-- [ ] **[P0 | Python-only]** `rl_policy` `mock.patch` `AttributeError` 4건 수정 (`test_live_transition_crash_guards.py:302`, `test_live_boundary_hardening.py:505,570` — `strategy/__init__.py` torch-free 유지, 패치 전 import 또는 `patch.object`).
-- [ ] **[P1 | Python-only]** `BACKLOG-XFAIL-2` regex 드리프트 해소 및 승격 (`test_backlog_contracts_xfail.py:113`: `BTreeMap` → `(?:BTreeMap|FxHashMap)` — `metrics.rs:110`에 이미 구현됨).
-- [ ] **[P1 | Python-only]** `test_live1_hud_disconnected_fix.py:225-237,271-272` mock `io.open` write/append CWD 누출 수정 (`fsd_hud_launch.log` 생성 방지).
-- [ ] **[P1 | Python-only]** `test_win11_pacing_overlap_integration.py:1219` `meta_b["phase_ready"] = True` 정합화 및 `test_win11_ante8_cashout_logging_fixes.py` / `test_win11_live_perf_fixes.py` HTTP 하네스 4건 재검증·수정.
-- [ ] **[P1 | Python-only]** `probabilities_normal` 어댑터 전달 (`player_view_adapter.py`, `balatrobot_adapter.py` → 정규화 스냅샷; `combat_physics.py:251-253`에서 이미 소비 중).
-- [ ] **[P1 | Python-only]** `player_view_adapter.py` ↔ `balatrobot_adapter.py` 중복 규칙 19개 및 `rl_policy.py:18-19` `SHOP_REROLL_CAP`/`apply_shop_reroll_guard`를 공용 `bridge/rules.py`로 추출 (+ `rl_policy.py:865-916` Rust `encode_live_frame_json` 전환 검토).
-- [ ] **[P2 | Python-only]** `eval_shop_search.py:1656-1660` `--critic-source p_win_prob` 지원 추가 (~30줄) + `eval_closed_loop_search.py --leaf-value-source p_win` Gold-500 재벤치마크.
-- [ ] **[P2 | Ops]** `git worktree prune` (33 prunable worktrees) + 병합 완료 로컬 브랜치 70개 정리.
+- [x] **[P0 | Python-only]** `_safe_masked_teacher_kl` 단일화 완료 (`policy_math.py` `safe_masked_teacher_kl`, `rollout_buffer.evaluate_buffer(..., has_teacher=...)`, `ppo_trainer.py` 위임; feature: `806b14d`; merge: `61af3ed`).
+- [x] **[P0 | Python-only]** `rl_policy` `mock.patch` `AttributeError` 4건 수정 완료 (feature: `3b3f0d3`; merge: `ec739f4`).
+- [x] **[P1 | Python-only]** `BACKLOG-XFAIL-2` regex 드리프트 해소 및 승격 완료 (`(?:BTreeMap|FxHashMap)`; feature: `3b3f0d3`; merge: `ec739f4`).
+- [x] **[P1 | Python-only]** `fsd_hud_launch.log` CWD 누출 2곳 수정 완료 (`test_live1_hud_disconnected_fix.py` + `test_win11_live_perf_fixes.py`; feature: `3b3f0d3`; merge: `ec739f4`; `NO_HUD_LOG=OK`).
+- [x] **[P1 | Python-only]** `test_win11_pacing_overlap_integration.py` + Win11 HTTP 하네스 4건 수정 완료 (feature: `3b3f0d3`; merge: `ec739f4`; 121/121 OK).
+- [x] **[P1 | Python-only]** `probabilities_normal` 양쪽 어댑터 전달 완료 (`player_view_adapter.py`, `balatrobot_adapter.py` → `combat_physics.py`; feature: `4b70c1f`; merge: `889e1af`).
+- [x] **[P1 | Python-only]** `rl_policy.py` `SHOP_REROLL_CAP`/`apply_shop_reroll_guard` + 공용 규칙 `bridge/rules.py` 추출 완료 (feature: `4b70c1f`; merge: `889e1af`; 잔여 중복 규칙 12개+ 및 `encode_live_frame_json` 전환은 후속).
+- [~] **[P1 | Python-only]** `eval_shop_search.py` `--critic-source p_win_prob` 배선 완료 (feature: `c2fbba7`; merge: `8f55d64`); `[ ]` GPU Gold-500 실측 A/B (`eval_shop_search.py` + `eval_closed_loop_search.py --leaf-value-source p_win`) 잔여.
+- [~] **[P2 | Ops]** `git worktree prune` 완료(81개 등록 worktree는 활성 경로 존재로 보존); 워크트리 정리 후 병합 완료 로컬 브랜치 삭제 잔여.
+- [x] **[P0 | Read-Only]** Spectral `0%` 사용 원인 감사 완료: 과거 텔레메트리 회계 아티팩트이며 `main`(`78a6b3b`→`0966ff4`)에 이미 수정됨(V42 eval 18종 Spectral 전부 `used == picks`).
 - [ ] **[P2 | Refactor]** 모놀리식 상위 파일 점진 분할 (`postgame_review.py` 11,235L, `ppo_trainer.py` 9,234L, `run_balatrobot_agent.py` 9,189L, `BalatroFSD_HUD.lua` 5,784L, `BalatroFSD_Exporter.lua` 5,264L, `balatrobot_adapter.py` 5,222L) + `eval_token_transformer.py` 레거시 36-macro 분기 정리 + `try/except: pass` 157건 점진 감사.
