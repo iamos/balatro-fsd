@@ -745,6 +745,20 @@ class BalatroEntityTokenTransformer(nn.Module):
             num_layers=num_layers,
             enable_nested_tensor=False,
         )
+        # Break nn.TransformerEncoder's deepcopy weight symmetry across layers on fresh init.
+        for layer in self.encoder.layers:
+            if hasattr(layer, "self_attn") and hasattr(
+                layer.self_attn, "_reset_parameters"
+            ):
+                layer.self_attn._reset_parameters()
+            if hasattr(layer, "linear1") and hasattr(layer.linear1, "reset_parameters"):
+                layer.linear1.reset_parameters()
+            if hasattr(layer, "linear2") and hasattr(layer.linear2, "reset_parameters"):
+                layer.linear2.reset_parameters()
+            if hasattr(layer, "norm1") and hasattr(layer.norm1, "reset_parameters"):
+                layer.norm1.reset_parameters()
+            if hasattr(layer, "norm2") and hasattr(layer.norm2, "reset_parameters"):
+                layer.norm2.reset_parameters()
         self.norm = nn.LayerNorm(d_model)
         self.use_post_readout_queries = bool(use_post_readout_queries)
         self.num_readout_queries = int(num_readout_queries)

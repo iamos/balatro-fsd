@@ -522,5 +522,157 @@ class TestV42BranchNormalizationAndDiagnostics(unittest.TestCase):
                 self.assertGreater(val, 0.0, f"{mode}:{k}={val}")
 
 
+class TestV42EncoderSymmetryAndReinit(unittest.TestCase):
+    def test_fresh_encoder_layers_have_distinct_weights(self) -> None:
+        model = _build_model(_base_cfg(num_layers=2), seed=131)
+        layer0 = model.encoder.layers[0]
+        layer1 = model.encoder.layers[1]
+        self.assertFalse(
+            torch.allclose(
+                layer0.self_attn.in_proj_weight,
+                layer1.self_attn.in_proj_weight,
+            )
+        )
+        self.assertFalse(
+            torch.allclose(
+                layer0.linear1.weight,
+                layer1.linear1.weight,
+            )
+        )
+
+    def test_reinit_v42_readout_overrides_nonzero_v41_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v41_cfg = _base_cfg(
+                use_v41_cls_readout=True,
+                v41_cls_readout_init_std=0.02,
+            )
+            v41_model = _build_model(v41_cfg, seed=137).eval()
+            assert v41_model.v41_cls_readout_proj is not None
+            assert v41_model.v41_cls_readout_ln is not None
+            with torch.no_grad():
+                v41_model.v41_cls_readout_ln.weight.fill_(1.75)
+                v41_model.v41_cls_readout_ln.bias.fill_(-0.25)
+                v41_model.v41_cls_readout_proj.weight.fill_(0.1234)
+                v41_model.v41_cls_readout_proj.bias.fill_(0.5678)
+            src_ln_w = v41_model.v41_cls_readout_ln.weight.detach().clone()
+            src_ln_b = v41_model.v41_cls_readout_ln.bias.detach().clone()
+            src_proj_w = v41_model.v41_cls_readout_proj.weight.detach().clone()
+            src_proj_b = v41_model.v41_cls_readout_proj.bias.detach().clone()
+
+            ckpt_path = Path(td) / "v41_nonzero.pt"
+            save_token_checkpoint(ckpt_path, v41_model, v41_cfg, {}, {})
+
+            for mode in ("replace", "balance_gate"):
+                # reinit_v42_readout=False preserves source weights exactly.
+                kept, *_ = load_token_checkpoint(
+                    ckpt_path,
+                    device="cpu",
+                    v42_readout_mode=mode,
+                    v42_readout_gate_init=-1.75,
+                    reinit_v42_readout=False,
+                )
+                assert kept.v41_cls_readout_ln is not None
+                assert kept.v41_cls_readout_proj is not None
+                self.assertTrue(torch.equal(kept.v41_cls_readout_ln.weight, src_ln_w))
+                self.assertTrue(torch.equal(kept.v41_cls_readout_ln.bias, src_ln_b))
+                self.assertTrue(torch.equal(kept.v41_cls_readout_proj.weight, src_proj_w))
+                self.assertTrue(torch.equal(kept.v41_cls_readout_proj.bias, src_proj_b))
+
+                # reinit_v42_readout=True resets LN, proj (weight + bias), and balance_gate gate.
+                reset, *_ = load_token_checkpoint(
+                    ckpt_path,
+                    device="cpu",
+                    v42_readout_mode=mode,
+                    v42_readout_gate_init=-1.75,
+                    reinit_v42_readout=True,
+                )
+                assert reset.v41_cls_readout_ln is not None
+                assert reset.v41_cls_readout_proj is not None
+                self.assertTrue(
+                    torch.equal(
+                        reset.v41_cls_readout_ln.weight,
+                        torch.ones_like(src_ln_w),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        reset.v41_cls_readout_ln.bias,
+                        torch.zeros_like(src_ln_b),
+                    )
+                )
+                self.assertFalse(torch.allclose(reset.v41_cls_readout_proj.weight, src_proj_w))
+                self.assertGreater(
+                    float(reset.v41_cls_readout_proj.weight.detach().norm().item()),
+                    0.0,
+                )
+                self.assertEqual(
+                    float(reset.v41_cls_readout_proj.bias.detach().abs().max().item()),
+                    0.0,
+                )
+                if mode == "balance_gate":
+                    assert reset.v42_readout_gate is not None
+                    self.assertTrue(
+                        torch.allclose(
+                            reset.v42_readout_gate,
+                            torch.full_like(reset.v42_readout_gate, -1.75),
+                        )
+                    )
+
+            # Also verify replace mode with init_std=0.0 uses xavier_normal_(gain=0.5) and balance_gate resets existing non-init gate.
+            gate_cfg = _base_cfg(
+                v42_readout_mode="balance_gate",
+                v42_readout_gate_init=-2.0,
+                v41_cls_readout_init_std=0.0,
+            )
+            gate_model = _build_model(gate_cfg, seed=139).eval()
+            assert gate_model.v42_readout_gate is not None
+            assert gate_model.v41_cls_readout_proj is not None
+            with torch.no_grad():
+                gate_model.v42_readout_gate.fill_(3.5)
+                gate_model.v41_cls_readout_proj.weight.fill_(0.25)
+                gate_model.v41_cls_readout_proj.bias.fill_(0.5)
+            gate_ckpt = Path(td) / "v42_gate_trained.pt"
+            save_token_checkpoint(gate_ckpt, gate_model, gate_cfg, {}, {})
+
+            gate_kept, *_ = load_token_checkpoint(
+                gate_ckpt,
+                device="cpu",
+                v42_readout_gate_init=-1.25,
+                reinit_v42_readout=False,
+            )
+            assert gate_kept.v42_readout_gate is not None
+            self.assertTrue(
+                torch.allclose(
+                    gate_kept.v42_readout_gate,
+                    torch.full_like(gate_kept.v42_readout_gate, 3.5),
+                )
+            )
+
+            gate_reset, *_ = load_token_checkpoint(
+                gate_ckpt,
+                device="cpu",
+                v42_readout_gate_init=-1.25,
+                reinit_v42_readout=True,
+            )
+            assert gate_reset.v42_readout_gate is not None
+            assert gate_reset.v41_cls_readout_proj is not None
+            self.assertTrue(
+                torch.allclose(
+                    gate_reset.v42_readout_gate,
+                    torch.full_like(gate_reset.v42_readout_gate, -1.25),
+                )
+            )
+            self.assertFalse(
+                torch.allclose(
+                    gate_reset.v41_cls_readout_proj.weight,
+                    torch.full_like(gate_reset.v41_cls_readout_proj.weight, 0.25),
+                )
+            )
+            self.assertEqual(
+                float(gate_reset.v41_cls_readout_proj.bias.detach().abs().max().item()),
+                0.0,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
