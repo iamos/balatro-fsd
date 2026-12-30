@@ -4,10 +4,20 @@
 //! `jackdaw.player_view/1` snapshot with the existing closed-loop engine and evaluates the
 //! caller's explicit pointer-action candidates. No raw `Game`, hidden deck order, hidden RNG,
 //! or strategy heuristic is used. The default rollout horizon is one applied candidate action
-//! with a public terminal/leaf score:
-//! - `CL_STATUS_CLEARED` -> `1.0`
-//! - `CL_STATUS_LOST` / `CL_STATUS_ABORTED` / invalid -> `0.0` (invalid candidate excluded)
-//! - `CL_STATUS_RUNNING` -> `clamp(final_score_ratio, 0, 0.99)` (strictly below a clear).
+//! followed by a public-state leaf value estimate on a single fair scale:
+//! - True run win / genuine combat blind clear (engine left `SelectingHand` after the
+//!   applied action actually cleared the blind) -> `1.0`.
+//! - Phase-boundary `CL_STATUS_CLEARED` in Shop/Pack/Blind modes is **not** terminal value:
+//!   all shop/pack/blind candidates are scored by the same public-state potential (money,
+//!   owned cards, run capacity, and positive net shop/pack option value), so `NextRound`,
+//!   `SkipBlind`, `PickPackCard`, `BuyCard`, `OpenBooster`, `RedeemVoucher` and `Reroll`
+//!   are compared on equal terms.
+//! - Non-lethal combat `CL_STATUS_RUNNING` uses blind progress plus remaining hands and
+//!   discards (with hand consumption priced above discard consumption), so a weak non-lethal
+//!   `PlayHand` cannot outrank `Discard`, while a genuine lethal `PlayHand` still scores 1.0.
+//! - `CL_STATUS_LOST` / `CL_STATUS_ABORTED` / invalid -> `0.0` (invalid candidate excluded).
+//!
+//! All non-terminal leaf scores are in `(0, 0.99)`, strictly below a terminal clear.
 //!
 //! Work is scheduled world-major (every legal candidate sees the same world seed before the
 //! next world starts), so cumulative means are paired-CRN and deterministic. Chunks execute at
@@ -20,13 +30,17 @@ use std::time::{Duration, Instant};
 
 use balatro_core::pointer::NUM_POINTER_ACTION_TYPES;
 use balatro_core::token_encoder::TokenVersion;
+use jackdaw_core::area::AreaId;
+use jackdaw_core::card::{Card, EditionKind, Extra, ExtraVal};
+use jackdaw_core::game::Game;
+use jackdaw_core::state::Phase;
 use rayon::prelude::*;
 use serde_json::Value;
 
 use crate::MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE;
 use crate::closed_loop::{
     CL_STATUS_ABORTED, CL_STATUS_CLEARED, CL_STATUS_INVALID, CL_STATUS_LOST, CL_STATUS_RUNNING,
-    ClosedLoopBase, ClosedLoopMode, RolloutWorld, init_rollout_world_into, world_final_score_ratio,
+    ClosedLoopBase, ClosedLoopMode, RolloutWorld, init_rollout_world_into, world_cleared_blind,
 };
 use crate::closed_loop_pool::snapshot_closed_loop_task_from_view;
 use crate::lookahead::LookaheadLeafScratch;
@@ -104,7 +118,9 @@ struct CandidateAcc {
     attempts: usize,
     valid: usize,
     invalid: usize,
-    cleared: usize,
+    /// Number of valid rollouts whose leaf is a genuine terminal success (true run win or
+    /// actual combat blind clear), never a phase-boundary episode status.
+    terminal_wins: usize,
     sum_score: f64,
 }
 
@@ -114,7 +130,7 @@ impl CandidateAcc {
             attempts: 0,
             valid: 0,
             invalid: 0,
-            cleared: 0,
+            terminal_wins: 0,
             sum_score: 0.0,
         }
     }
@@ -139,6 +155,7 @@ struct UnitOutcome {
     status: u8,
     guard_overrides: usize,
     score: f64,
+    terminal_success: bool,
 }
 
 struct ParsedRequest {
@@ -289,7 +306,7 @@ impl ActiveSearch {
         let k = self.worlds_per_candidate;
         let deterministic = self.legal_indices.iter().copied().find(|&idx| {
             let acc = &self.acc[idx];
-            acc.attempts == k && acc.valid == k && acc.invalid == 0 && acc.cleared == k
+            acc.attempts == k && acc.valid == k && acc.invalid == 0 && acc.terminal_wins == k
         });
         if let Some(idx) = deterministic {
             self.forced_best = Some(idx);
@@ -583,17 +600,18 @@ impl AnytimePimcSession {
                                         false,
                                     );
                                     let status = world_scratch.status;
-                                    let score = if status == CL_STATUS_INVALID {
-                                        0.0
+                                    let leaf = if status == CL_STATUS_INVALID {
+                                        LeafValue::zero()
                                     } else {
-                                        leaf_score(world_scratch, status)
+                                        evaluate_leaf(world_scratch, status, mode)
                                     };
                                     UnitOutcome {
                                         executed: true,
                                         cand_idx,
                                         status,
                                         guard_overrides: world_scratch.guard_overrides as usize,
-                                        score,
+                                        score: leaf.score,
+                                        terminal_success: leaf.terminal_success,
                                     }
                                 },
                             )
@@ -648,10 +666,10 @@ impl AnytimePimcSession {
                         world_init_ns += t_init.elapsed().as_nanos();
                         let t_eval = Instant::now();
                         let status = self.world_scratch.status;
-                        let score = if status == CL_STATUS_INVALID {
-                            0.0
+                        let leaf = if status == CL_STATUS_INVALID {
+                            LeafValue::zero()
                         } else {
-                            leaf_score(&self.world_scratch, status)
+                            evaluate_leaf(&self.world_scratch, status, active.mode)
                         };
                         apply_outcome(
                             active,
@@ -660,7 +678,8 @@ impl AnytimePimcSession {
                                 cand_idx,
                                 status,
                                 guard_overrides: self.world_scratch.guard_overrides as usize,
-                                score,
+                                score: leaf.score,
+                                terminal_success: leaf.terminal_success,
                             },
                         );
                         eval_ns += t_eval.elapsed().as_nanos();
@@ -737,8 +756,8 @@ fn apply_outcome(active: &mut ActiveSearch, outcome: UnitOutcome) {
         acc.invalid += 1;
     } else {
         acc.valid += 1;
-        if outcome.status == CL_STATUS_CLEARED {
-            acc.cleared += 1;
+        if outcome.terminal_success {
+            acc.terminal_wins += 1;
         }
         acc.sum_score += outcome.score;
     }
@@ -746,20 +765,294 @@ fn apply_outcome(active: &mut ActiveSearch, outcome: UnitOutcome) {
     active.rollouts_done += 1;
 }
 
-fn leaf_score(world: &RolloutWorld, status: u8) -> f64 {
-    match status {
-        CL_STATUS_CLEARED => 1.0,
-        CL_STATUS_RUNNING => {
-            let ratio = f64::from(world_final_score_ratio(world));
-            if ratio.is_finite() {
-                ratio.clamp(0.0, 0.99)
-            } else {
-                0.0
+/// Non-terminal scores stay strictly below the terminal-success value `1.0`.
+const NONTERMINAL_SCORE_CEILING: f64 = 0.99;
+
+/// Combat continuation potential weights. A standard 4-hand / 4-discard round is
+/// normalized against `COMBAT_RESOURCE_NORMALIZER = 8`, so one consumed hand costs
+/// `0.55 / 8` and one consumed discard costs `0.10 / 8`. Progress toward the blind
+/// (`chips / blind_chips`) is weighted `0.35`. Thus a weak non-lethal PlayHand must
+/// add more than `(0.55 - 0.10) / 8 / 0.35 = 16.1%` of the blind target to be worth
+/// a hand, while preserving strong non-lethal plays and all lethal clears.
+const COMBAT_PROGRESS_WEIGHT: f64 = 0.35;
+const COMBAT_HAND_WEIGHT: f64 = 0.55;
+const COMBAT_DISCARD_WEIGHT: f64 = 0.10;
+const COMBAT_RESOURCE_NORMALIZER: f64 = 8.0;
+
+/// Monotonic squashing scale for the public-state potential (money-equivalent points).
+/// Stretching by this scale keeps ordering differences well above f64 noise while
+/// guaranteeing every non-terminal value stays inside `(0, 0.99)`.
+const PUBLIC_POTENTIAL_SQUASH_SCALE: f64 = 100.0;
+
+/// Permanent run-capacity/economy values (dollar-equivalent points, expressed as
+/// deviations from the standard starting configuration so only state changes move
+/// the potential). These let voucher redemptions that change hand size / slots /
+/// economy fields score on the same scale as cards and money.
+const RUN_BASE_HAND_SIZE: f64 = 8.0;
+const RUN_BASE_JOKER_SLOTS: f64 = 5.0;
+const RUN_BASE_CONSUMABLE_SLOTS: f64 = 2.0;
+const RUN_BASE_INTEREST_CAP: f64 = 25.0;
+const RUN_BASE_REROLL_COST: f64 = 5.0;
+const RUN_HAND_SIZE_VALUE: f64 = 12.0;
+const RUN_JOKER_SLOT_VALUE: f64 = 10.0;
+const RUN_CONSUMABLE_SLOT_VALUE: f64 = 5.0;
+const RUN_INTEREST_CAP_VALUE: f64 = 0.2;
+const RUN_DISCOUNT_PERCENT_VALUE: f64 = 0.2;
+const RUN_FREE_REROLL_VALUE: f64 = 1.0;
+const RUN_REROLL_COST_VALUE: f64 = 0.5;
+const RUN_HAND_LEVEL_VALUE: f64 = 2.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LeafValue {
+    score: f64,
+    /// True only for a genuine terminal success: true run win or a combat blind clear
+    /// that the engine actually accepted (never a Shop/Pack/Blind phase boundary).
+    terminal_success: bool,
+}
+
+impl LeafValue {
+    fn zero() -> Self {
+        Self {
+            score: 0.0,
+            terminal_success: false,
+        }
+    }
+
+    fn terminal() -> Self {
+        Self {
+            score: 1.0,
+            terminal_success: true,
+        }
+    }
+
+    fn nonterminal(score: f64) -> Self {
+        let score = if score.is_finite() {
+            score.clamp(0.0, NONTERMINAL_SCORE_CEILING)
+        } else {
+            0.0
+        };
+        Self {
+            score,
+            terminal_success: false,
+        }
+    }
+}
+
+/// Single fair leaf evaluation for one applied candidate action.
+///
+/// Invariants:
+/// - `INVALID`, `ABORTED`, `LOST`, null game, or a non-winning `GameOver` score `0.0`.
+/// - True run wins (`balatro_core::is_true_win`) score the terminal `1.0`.
+/// - Only a genuine combat blind clear (`CL_STATUS_CLEARED` + `world.blind_cleared`,
+///   set exclusively when the engine left `SelectingHand` after the action cleared
+///   the blind) scores terminal `1.0`. A phase-boundary `CL_STATUS_CLEARED` in Shop,
+///   Pack, or Blind modes is evaluated as an ordinary successor state instead.
+/// - Combat non-lethal states use progress + remaining hand/discard continuation value,
+///   so hand consumption is priced and weak non-lethal PlayHand cannot beat Discard.
+/// - Shop/Pack/Blind successors share one public-state potential (money + owned card
+///   assets + run capacity + positive net shop/pack option value), meaning all shop
+///   actions are ordered by the same value scale and NextRound only wins when its
+///   successor state is genuinely at least as valuable.
+fn evaluate_leaf(world: &RolloutWorld, status: u8, mode: ClosedLoopMode) -> LeafValue {
+    if matches!(
+        status,
+        CL_STATUS_INVALID | CL_STATUS_ABORTED | CL_STATUS_LOST
+    ) {
+        return LeafValue::zero();
+    }
+    let Some(game) = world.game.as_ref() else {
+        return LeafValue::zero();
+    };
+    if balatro_core::is_true_win(&game.gs) {
+        return LeafValue::terminal();
+    }
+    if game.gs.phase == Phase::GameOver {
+        return LeafValue::zero();
+    }
+    match mode {
+        ClosedLoopMode::Combat | ClosedLoopMode::CombatMulti(_) => {
+            if matches!(status, CL_STATUS_CLEARED | CL_STATUS_RUNNING)
+                && world_cleared_blind(world, status)
+            {
+                return LeafValue::terminal();
+            }
+            LeafValue::nonterminal(combat_continuation_score(world, game, mode))
+        }
+        ClosedLoopMode::Shop | ClosedLoopMode::Pack | ClosedLoopMode::Blind => {
+            // Episode-boundary `CL_STATUS_CLEARED` is deliberately ignored here:
+            // the successor public state (not the status code) determines value.
+            LeafValue::nonterminal(public_state_score(game))
+        }
+    }
+}
+
+fn combat_continuation_score(world: &RolloutWorld, game: &Game, mode: ClosedLoopMode) -> f64 {
+    let blind_chips = game.gs.blind.as_ref().map_or(0.0, |b| b.chips);
+    let chip_ratio = if blind_chips.is_finite() && blind_chips > 0.0 && game.gs.chips.is_finite() {
+        (game.gs.chips / blind_chips).clamp(0.0, NONTERMINAL_SCORE_CEILING)
+    } else {
+        0.0
+    };
+    let progress = match mode {
+        ClosedLoopMode::CombatMulti(target) if target > 0 => {
+            let cleared = world.blinds_cleared as f64;
+            ((cleared + chip_ratio) / f64::from(target)).clamp(0.0, NONTERMINAL_SCORE_CEILING)
+        }
+        _ => chip_ratio,
+    };
+    let hands_left = game.gs.current_round.hands_left.max(0.0);
+    let discards_left = game.gs.current_round.discards_left.max(0.0);
+    let hand_term = (hands_left / COMBAT_RESOURCE_NORMALIZER).clamp(0.0, 1.0);
+    let discard_term = (discards_left / COMBAT_RESOURCE_NORMALIZER).clamp(0.0, 1.0);
+    let raw = COMBAT_PROGRESS_WEIGHT * progress
+        + COMBAT_HAND_WEIGHT * hand_term
+        + COMBAT_DISCARD_WEIGHT * discard_term;
+    if raw.is_finite() {
+        raw.clamp(0.0, NONTERMINAL_SCORE_CEILING)
+    } else {
+        0.0
+    }
+}
+
+/// Public-state asset value in approximate dollar-equivalent points. Uses only
+/// public card fields (sale value for non-playing cards and numeric ability/edition
+/// effects); never inspects center keys or hidden state.
+fn card_asset_value(card: &Card) -> f64 {
+    let ability = &card.ability;
+    let mut value = 0.0;
+    if !matches!(
+        card.set(),
+        jackdaw_data::CenterSet::Default | jackdaw_data::CenterSet::Enhanced
+    ) {
+        value += card.sell_cost.max(0.0);
+    }
+    value += ability.mult.max(0.0) * 0.75;
+    value += ability.h_mult.max(0.0) * 0.5;
+    value += (ability.x_mult - 1.0).max(0.0) * 3.0;
+    value += ability.t_mult.max(0.0) * 0.5;
+    value += ability.t_chips.max(0.0) / 50.0;
+    value += ability.bonus.max(0.0) / 25.0;
+    value += ability.perma_bonus.max(0.0) / 25.0;
+    value += ability.h_dollars.max(0.0) * 0.5;
+    value += ability.p_dollars.max(0.0) * 0.5;
+    value += ability.h_size.max(0.0) * 2.0;
+    value += ability.d_size.max(0.0) * 1.0;
+    value += ability.extra_value.max(0.0) * 0.5;
+    // Generic bounded contribution from public numeric `extra` values. This
+    // captures effect tables (e.g. x-mult / scaling numbers) without inspecting
+    // center keys, and saturates so large rules values cannot dominate value.
+    let extra_contribution = |x: f64| {
+        if x.is_finite() {
+            2.0 * (x.abs() / (1.0 + x.abs()))
+        } else {
+            0.0
+        }
+    };
+    match &ability.extra {
+        Extra::Num(x) => value += extra_contribution(*x),
+        Extra::Table(table) => {
+            for (_, entry) in table.entries() {
+                if let ExtraVal::Num(x) = entry {
+                    value += extra_contribution(*x);
+                }
             }
         }
-        CL_STATUS_LOST | CL_STATUS_ABORTED | CL_STATUS_INVALID => 0.0,
-        _ => 0.0,
+        Extra::Nil | Extra::Str(_) => {}
     }
+    if let Some(base) = card.base.as_ref() {
+        value += base.nominal().max(0.0) / 20.0;
+    }
+    if let Some(edition) = card.edition {
+        if let Some(chips) = edition.chips.get() {
+            value += chips.max(0.0) / 50.0;
+        }
+        if let Some(mult) = edition.mult.get() {
+            value += mult.max(0.0) * 0.75;
+        }
+        if let Some(x_mult) = edition.x_mult.get() {
+            value += (x_mult - 1.0).max(0.0) * 3.0;
+        }
+        if edition.kind == EditionKind::Negative {
+            value += 3.0;
+        }
+    }
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Public-state potential for Shop/Pack/Blind successors:
+/// money + owned cards (jokers, consumables, playing cards) + permanent run
+/// capacity/economy + positive net value of currently accessible shop offers +
+/// positive value of currently open pack choices (top `choices_remaining`).
+/// Phase identity itself carries no bonus, so leaving a shop via NextRound only
+/// wins when no available action produces a higher-value successor state.
+fn public_state_potential(game: &Game) -> f64 {
+    let gs = &game.gs;
+    let mut raw = gs.dollars;
+    for card in gs.areas.jokers().iter() {
+        raw += card_asset_value(card);
+    }
+    for card in gs.areas.consumables().iter() {
+        raw += card_asset_value(card);
+    }
+    for area in [AreaId::Deck, AreaId::Hand, AreaId::Discard, AreaId::Play] {
+        for card in gs.areas.get(area).iter() {
+            raw += card_asset_value(card);
+        }
+    }
+    raw += (gs.hand_size.max(0.0) - RUN_BASE_HAND_SIZE) * RUN_HAND_SIZE_VALUE;
+    raw += (gs.joker_slots.max(0.0) - RUN_BASE_JOKER_SLOTS) * RUN_JOKER_SLOT_VALUE;
+    raw += (gs.consumable_slots.max(0.0) - RUN_BASE_CONSUMABLE_SLOTS) * RUN_CONSUMABLE_SLOT_VALUE;
+    raw += (gs.interest_cap.max(0.0) - RUN_BASE_INTEREST_CAP) * RUN_INTEREST_CAP_VALUE;
+    raw += gs.discount_percent.max(0.0) * RUN_DISCOUNT_PERCENT_VALUE;
+    raw += gs.current_round.free_rerolls.max(0.0) * RUN_FREE_REROLL_VALUE;
+    raw -= (gs.base_reroll_cost.max(0.0) - RUN_BASE_REROLL_COST) * RUN_REROLL_COST_VALUE;
+    for hand in &gs.hands {
+        raw += (hand.level - 1.0).max(0.0) * RUN_HAND_LEVEL_VALUE;
+    }
+    let pack_returns_to_shop = gs
+        .pack
+        .as_ref()
+        .is_some_and(|pack| pack.return_phase == Phase::Shop);
+    let shop_visible =
+        gs.phase == Phase::Shop || (gs.phase == Phase::PackOpening && pack_returns_to_shop);
+    if shop_visible {
+        for offer in gs.areas.shop_jokers().iter() {
+            raw += (card_asset_value(offer) - offer.cost).max(0.0);
+        }
+        for voucher in gs.areas.shop_vouchers().iter() {
+            raw += (card_asset_value(voucher) - voucher.cost).max(0.0);
+        }
+        // Unopened shop booster contents are hidden until OpenBooster; no
+        // speculative hidden-information value is assigned here.
+    }
+    if gs.phase == Phase::PackOpening
+        && let Some(pack) = gs.pack.as_ref()
+        && pack.choices_remaining.is_finite()
+        && pack.choices_remaining > 0.0
+    {
+        let mut options: Vec<f64> = gs.areas.pack_cards().iter().map(card_asset_value).collect();
+        options.sort_by(|a, b| b.total_cmp(a));
+        let picks = (pack.choices_remaining.ceil() as usize).min(options.len());
+        raw += options.into_iter().take(picks).sum::<f64>();
+    }
+    if raw.is_finite() { raw } else { 0.0 }
+}
+
+fn public_state_score(game: &Game) -> f64 {
+    squash_nonterminal_potential(public_state_potential(game))
+}
+
+fn squash_nonterminal_potential(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let x = raw / PUBLIC_POTENTIAL_SQUASH_SCALE;
+    let unit = 0.5 + 0.5 * (x / (1.0 + x.abs()));
+    (unit * NONTERMINAL_SCORE_CEILING).clamp(0.0, NONTERMINAL_SCORE_CEILING)
 }
 
 enum ParseOutcome {
@@ -1276,9 +1569,13 @@ mod tests {
     use super::*;
     use crate::eval_arena::NativeEvalArenaCore;
     use balatro_core::encoder::HYBRID_OBS_DIM;
+    use balatro_core::public_reseed::PublicSnapshot;
     use balatro_core::token_encoder::{ENTITY_SLOTS, NUM_CAT_FIELDS, TOKEN_SEQ_LEN};
     use balatro_solver::{SUBSET_FEAT_DIM, SUBSET_MAX};
-    use jackdaw_core::state::Phase;
+    use jackdaw_core::action::Action;
+    use jackdaw_core::card::CostContext;
+    use jackdaw_core::run::RunSpec;
+    use jackdaw_core::state::{BlindState, PackState, Phase};
     use serde_json::json;
 
     fn phase_index(arena: &NativeEvalArenaCore) -> usize {
@@ -1502,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn anytime_deterministic_terminal_dominance_stops_when_all_worlds_clear() {
+    fn anytime_blind_select_phase_transition_is_not_terminal_dominance() {
         let arena = arena_at_phase(Phase::BlindSelect);
         let snap = arena
             .capture_public_snapshot_json(0, None)
@@ -1526,14 +1823,17 @@ mod tests {
         let result = session
             .start_or_run_chunks(&payload, None, 2, 50, f64::INFINITY, None)
             .expect("run");
-        assert!(result.early_stopped);
-        assert_eq!(
+        assert!(result.finished);
+        // SelectBlind -> SelectingHand is an episode-boundary transition, not a
+        // terminal win: it must not be scored 1.0 nor trigger deterministic dominance.
+        assert!(!result.early_stopped);
+        assert_ne!(
             result.early_stop_reason.as_deref(),
             Some("deterministic_terminal_dominance")
         );
         assert_eq!(result.chunks_done, 2);
         assert_eq!(result.rollouts_done, 4);
-        assert_eq!(result.scores, vec![1.0, 1.0]);
+        assert!(result.scores.iter().all(|&s| s > 0.0 && s < 0.99));
         assert_eq!(result.best_action, 0);
     }
 
@@ -1730,5 +2030,492 @@ mod tests {
             assert!(res.eval_ms.is_finite() && res.eval_ms >= 0.0);
             assert!(res.early_stop_check_ms.is_finite() && res.early_stop_check_ms >= 0.0);
         }
+    }
+
+    fn test_run_game(seed: &str) -> Game {
+        Game::new_run(&RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: seed.to_string(),
+            challenge: None,
+        })
+        .expect("new_run")
+    }
+
+    fn test_card(sort_id: u32, center: jackdaw_data::CenterId) -> Card {
+        Card::new(sort_id, center, None, 0.0, &CostContext::default())
+    }
+
+    fn push_new_card(game: &mut Game, area: AreaId, center: jackdaw_data::CenterId) {
+        let sort_id = game.gs.next_sort_id();
+        game.gs.areas.push(area, test_card(sort_id, center));
+    }
+
+    fn leaf_world(game: Game, status: u8, blind_cleared: bool) -> RolloutWorld {
+        let mut world = RolloutWorld::empty(TokenVersion::V9AllDeck, status);
+        world.game = Some(game);
+        world.blind_cleared = blind_cleared;
+        world
+    }
+
+    fn shop_base_game(seed: &str) -> Game {
+        let mut game = test_run_game(seed);
+        game.gs.phase = Phase::Shop;
+        game.gs.dollars = 10.0;
+        for area in [
+            AreaId::ShopJokers,
+            AreaId::ShopVouchers,
+            AreaId::ShopBooster,
+            AreaId::PackCards,
+        ] {
+            game.gs.areas.clear(area);
+        }
+        game
+    }
+
+    fn combat_state_game(
+        seed: &str,
+        chips: f64,
+        blind_chips: f64,
+        hands_left: f64,
+        discards_left: f64,
+    ) -> Game {
+        let mut game = test_run_game(seed);
+        game.gs.phase = Phase::SelectingHand;
+        game.gs.chips = chips;
+        game.gs.current_round.hands_left = hands_left;
+        game.gs.current_round.discards_left = discards_left;
+        game.gs.blind = Some(BlindState {
+            key: None,
+            chips: blind_chips,
+            mult: 1.0,
+            dollars: 0.0,
+            boss: false,
+            disabled: false,
+            triggered: false,
+            prepped: false,
+            eye_hands: Vec::new(),
+            mouth_hand: None,
+            discards_sub: None,
+            hands_sub: None,
+        });
+        game
+    }
+
+    #[test]
+    fn anytime_shop_leaf_next_round_is_not_terminal_and_buy_or_booster_beats_it() {
+        let base = shop_base_game("PIMC_SHOP_LEAF");
+
+        // NextRound: Shop episode boundary (`CL_STATUS_CLEARED` from closed_loop),
+        // leaving the shop with the same $10 and no shop options.
+        let mut next_round = base.clone();
+        next_round.gs.phase = Phase::BlindSelect;
+        let next_world = leaf_world(next_round, CL_STATUS_CLEARED, false);
+        let next_leaf = evaluate_leaf(&next_world, CL_STATUS_CLEARED, ClosedLoopMode::Shop);
+        assert!(!next_leaf.terminal_success);
+        assert!(next_leaf.score > 0.0 && next_leaf.score < 0.99);
+
+        // BuyCard successor: spend $4 on a strong public joker (Cavendish x3).
+        let mut buy = base.clone();
+        buy.gs.dollars = 6.0;
+        push_new_card(&mut buy, AreaId::Jokers, jackdaw_data::centers::J_CAVENDISH);
+        let buy_world = leaf_world(buy, CL_STATUS_RUNNING, false);
+        let buy_leaf = evaluate_leaf(&buy_world, CL_STATUS_RUNNING, ClosedLoopMode::Shop);
+        assert!(!buy_leaf.terminal_success);
+        assert!(buy_leaf.score < 0.99);
+        assert!(
+            buy_leaf.score > next_leaf.score + 1e-6,
+            "BuyCard successor {:.6} must beat NextRound {:.6}",
+            buy_leaf.score,
+            next_leaf.score
+        );
+
+        // OpenBooster successor: spend $4 on a booster whose revealed choices
+        // include a strong public joker (the pack is opened in the successor).
+        let mut open = base.clone();
+        open.gs.dollars = 6.0;
+        open.gs.phase = Phase::PackOpening;
+        open.gs.pack = Some(PackState {
+            kind: "Buffoon".to_string(),
+            choices_remaining: 1.0,
+            dealt: Vec::new(),
+            return_phase: Phase::Shop,
+        });
+        push_new_card(
+            &mut open,
+            AreaId::PackCards,
+            jackdaw_data::centers::J_CAVENDISH,
+        );
+        let open_world = leaf_world(open, CL_STATUS_RUNNING, false);
+        let open_leaf = evaluate_leaf(&open_world, CL_STATUS_RUNNING, ClosedLoopMode::Shop);
+        assert!(!open_leaf.terminal_success);
+        assert!(open_leaf.score < 0.99);
+        assert!(
+            open_leaf.score > next_leaf.score + 1e-6,
+            "OpenBooster successor {:.6} must beat NextRound {:.6}",
+            open_leaf.score,
+            next_leaf.score
+        );
+
+        // Reroll / RedeemVoucher successors use the exact same value scale and are
+        // never terminal either (they remain ordinary nonterminal shop states).
+        let mut reroll = base.clone();
+        reroll.gs.dollars = 5.0;
+        let reroll_world = leaf_world(reroll, CL_STATUS_RUNNING, false);
+        let reroll_leaf = evaluate_leaf(&reroll_world, CL_STATUS_RUNNING, ClosedLoopMode::Shop);
+        assert!(!reroll_leaf.terminal_success);
+        assert!(reroll_leaf.score < next_leaf.score);
+        assert!(reroll_leaf.score < 0.99);
+    }
+
+    #[test]
+    fn anytime_shop_next_round_selected_when_shop_empty_and_no_better_action() {
+        // Genuine empty shop with no affordable reroll / no offers: NextRound must
+        // still be selected normally, just without the artificial 1.0 bonus.
+        let mut empty = shop_base_game("PIMC_SHOP_EMPTY");
+        empty.gs.dollars = 0.0;
+        empty.gs.current_round.reroll_cost = 5.0;
+        let snap = PublicSnapshot::capture(&empty, 7)
+            .view_json()
+            .expect("view json");
+        let cands = vec![
+            PimcAction {
+                action_type: 10, // NextRound
+                entity_slot: 0,
+                card_mask: 0,
+                target_mask: 0,
+            },
+            PimcAction {
+                action_type: 9, // Reroll (unaffordable here)
+                entity_slot: 0,
+                card_mask: 0,
+                target_mask: 0,
+            },
+        ];
+        let payload = payload_for(&snap, &cands, 4);
+        let mut session = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("sess");
+        let result = session
+            .start_or_run_chunks(&payload, None, 4, 100, f64::INFINITY, None)
+            .expect("run");
+        assert!(result.finished);
+        assert_eq!(result.best_action, 0, "empty shop should keep NextRound");
+        assert!(result.scores[0].is_finite());
+        assert!(result.scores[0] > 0.0 && result.scores[0] < 0.99);
+        assert_ne!(
+            result.early_stop_reason.as_deref(),
+            Some("deterministic_terminal_dominance")
+        );
+    }
+
+    #[test]
+    fn anytime_shop_session_buy_card_beats_next_round_without_terminal_100() {
+        let mut shop = shop_base_game("PIMC_SHOP_SESSION_BUY");
+        push_new_card(
+            &mut shop,
+            AreaId::ShopJokers,
+            jackdaw_data::centers::J_CAVENDISH,
+        );
+        let snap = PublicSnapshot::capture(&shop, 13)
+            .view_json()
+            .expect("view json");
+        let cands = vec![
+            PimcAction {
+                action_type: 10, // NextRound
+                entity_slot: 0,
+                card_mask: 0,
+                target_mask: 0,
+            },
+            PimcAction {
+                action_type: 5, // BuyCard slot 31 => shop index 0
+                entity_slot: 31,
+                card_mask: 0,
+                target_mask: 0,
+            },
+        ];
+        let payload = payload_for(&snap, &cands, 4);
+        let mut session = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("sess");
+        let result = session
+            .start_or_run_chunks(&payload, None, 8, 100, f64::INFINITY, None)
+            .expect("run");
+        assert!(result.finished);
+        assert!(result.scores.iter().all(|s| s.is_finite()));
+        assert!(
+            result.scores[0] > 0.0 && result.scores[0] < 0.99,
+            "NextRound must not get artificial 1.0: {:?}",
+            result.scores
+        );
+        assert!(
+            result.scores[1] > result.scores[0] + 1e-6,
+            "BuyCard ({}) should outscore NextRound ({})",
+            result.scores[1],
+            result.scores[0]
+        );
+        assert_eq!(result.best_action, 1, "PIMC should select BuyCard");
+        assert_ne!(
+            result.early_stop_reason.as_deref(),
+            Some("deterministic_terminal_dominance")
+        );
+    }
+
+    #[test]
+    fn anytime_combat_nonlethal_weak_play_does_not_beat_discard() {
+        let discard_game = combat_state_game("PIMC_COMBAT_NONLETHAL", 0.0, 600.0, 4.0, 3.0);
+        let weak_play_game = combat_state_game("PIMC_COMBAT_NONLETHAL", 56.0, 600.0, 3.0, 4.0);
+        let discard_world = leaf_world(discard_game, CL_STATUS_RUNNING, false);
+        let play_world = leaf_world(weak_play_game, CL_STATUS_RUNNING, false);
+        let discard_leaf = evaluate_leaf(&discard_world, CL_STATUS_RUNNING, ClosedLoopMode::Combat);
+        let play_leaf = evaluate_leaf(&play_world, CL_STATUS_RUNNING, ClosedLoopMode::Combat);
+        assert!(!discard_leaf.terminal_success);
+        assert!(!play_leaf.terminal_success);
+        assert!(discard_leaf.score < 0.99 && play_leaf.score < 0.99);
+        assert!(
+            discard_leaf.score > play_leaf.score + 1e-6,
+            "Discard continuation {:.6} must beat weak PlayHand(56) {:.6}",
+            discard_leaf.score,
+            play_leaf.score
+        );
+
+        // A substantial non-lethal play (200/600) still can beat Discard: this is a
+        // value trade-off, not an unconditional PlayHand block.
+        let strong_play_game = combat_state_game("PIMC_COMBAT_NONLETHAL", 200.0, 600.0, 3.0, 4.0);
+        let strong_world = leaf_world(strong_play_game, CL_STATUS_RUNNING, false);
+        let strong_leaf = evaluate_leaf(&strong_world, CL_STATUS_RUNNING, ClosedLoopMode::Combat);
+        assert!(strong_leaf.score > discard_leaf.score + 1e-6);
+        assert!(strong_leaf.score < 0.99 && !strong_leaf.terminal_success);
+    }
+
+    #[test]
+    fn anytime_combat_lethal_clear_gets_terminal_priority_only_on_real_clear() {
+        let lethal_game = combat_state_game("PIMC_COMBAT_LETHAL", 600.0, 600.0, 3.0, 4.0);
+        let lethal_world = leaf_world(lethal_game, CL_STATUS_CLEARED, true);
+        let lethal_leaf = evaluate_leaf(&lethal_world, CL_STATUS_CLEARED, ClosedLoopMode::Combat);
+        assert!(lethal_leaf.terminal_success);
+        assert_eq!(lethal_leaf.score, 1.0);
+
+        let discard_game = combat_state_game("PIMC_COMBAT_LETHAL", 0.0, 600.0, 4.0, 3.0);
+        let discard_world = leaf_world(discard_game, CL_STATUS_RUNNING, false);
+        let discard_leaf = evaluate_leaf(&discard_world, CL_STATUS_RUNNING, ClosedLoopMode::Combat);
+        assert!(!discard_leaf.terminal_success);
+        assert!(lethal_leaf.score > discard_leaf.score + 0.5);
+
+        // A status-only `CL_STATUS_CLEARED` without the engine's actual
+        // blind-clear flag must not receive the terminal 1.0 bonus.
+        let fake_clear_game = combat_state_game("PIMC_COMBAT_LETHAL", 0.0, 600.0, 4.0, 4.0);
+        let fake_world = leaf_world(fake_clear_game, CL_STATUS_CLEARED, false);
+        let fake_leaf = evaluate_leaf(&fake_world, CL_STATUS_CLEARED, ClosedLoopMode::Combat);
+        assert!(!fake_leaf.terminal_success);
+        assert!(fake_leaf.score < 0.99);
+
+        // Non-terminal machine checks remain 0 / excluded semantics.
+        let mut lost_game = combat_state_game("PIMC_COMBAT_LETHAL", 0.0, 600.0, 0.0, 0.0);
+        lost_game.gs.phase = Phase::GameOver;
+        let lost_world = leaf_world(lost_game, CL_STATUS_LOST, false);
+        assert_eq!(
+            evaluate_leaf(&lost_world, CL_STATUS_LOST, ClosedLoopMode::Combat).score,
+            0.0
+        );
+        let aborted_world = leaf_world(
+            combat_state_game("PIMC_COMBAT_LETHAL", 0.0, 600.0, 4.0, 4.0),
+            CL_STATUS_ABORTED,
+            false,
+        );
+        assert_eq!(
+            evaluate_leaf(&aborted_world, CL_STATUS_ABORTED, ClosedLoopMode::Combat).score,
+            0.0
+        );
+        let invalid_world = leaf_world(
+            combat_state_game("PIMC_COMBAT_LETHAL", 0.0, 600.0, 4.0, 4.0),
+            CL_STATUS_INVALID,
+            false,
+        );
+        assert_eq!(
+            evaluate_leaf(&invalid_world, CL_STATUS_INVALID, ClosedLoopMode::Combat).score,
+            0.0
+        );
+    }
+
+    #[test]
+    fn anytime_combat_session_lethal_play_beats_discard() {
+        let mut game = test_run_game("PIMC_COMBAT_SESSION_LETHAL");
+        game.step_in_place(&Action::SelectBlind)
+            .expect("select blind");
+        assert_eq!(game.gs.phase, Phase::SelectingHand);
+        game.gs.blind.as_mut().expect("blind").chips = 1.0;
+        game.gs.chips = 0.0;
+        let snap = PublicSnapshot::capture(&game, 17)
+            .view_json()
+            .expect("view json");
+        let cands = vec![
+            PimcAction {
+                action_type: 4, // Discard
+                entity_slot: 0,
+                card_mask: 1,
+                target_mask: 0,
+            },
+            PimcAction {
+                action_type: 3, // PlayHand
+                entity_slot: 0,
+                card_mask: 1,
+                target_mask: 0,
+            },
+        ];
+        let payload = payload_for(&snap, &cands, 4);
+        let mut session = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("sess");
+        let result = session
+            .start_or_run_chunks(&payload, None, 8, 100, f64::INFINITY, None)
+            .expect("run");
+        assert!(result.finished);
+        assert_eq!(result.scores[1], 1.0, "lethal PlayHand must score 1.0");
+        assert!(
+            result.scores[0] < 0.99,
+            "Discard must stay nonterminal: {}",
+            result.scores[0]
+        );
+        assert_eq!(result.best_action, 1, "PIMC must select lethal PlayHand");
+    }
+    #[test]
+    fn anytime_combat_session_nonlethal_weak_play_keeps_discard() {
+        let mut game = test_run_game("PIMC_COMBAT_SESSION_NONLETHAL");
+        game.step_in_place(&Action::SelectBlind)
+            .expect("select blind");
+        assert_eq!(game.gs.phase, Phase::SelectingHand);
+        game.gs.blind.as_mut().expect("blind").chips = 600.0;
+        game.gs.chips = 0.0;
+        game.gs.current_round.hands_left = 4.0;
+        game.gs.current_round.discards_left = 4.0;
+        let snap = PublicSnapshot::capture(&game, 19)
+            .view_json()
+            .expect("view json");
+        let cands = vec![
+            PimcAction {
+                action_type: 3, // PlayHand first (simulates policy preference)
+                entity_slot: 0,
+                card_mask: 1,
+                target_mask: 0,
+            },
+            PimcAction {
+                action_type: 4, // Discard
+                entity_slot: 0,
+                card_mask: 1,
+                target_mask: 0,
+            },
+        ];
+        let payload = payload_for(&snap, &cands, 4);
+        let mut session = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("sess");
+        let result = session
+            .start_or_run_chunks(&payload, None, 8, 100, f64::INFINITY, None)
+            .expect("run");
+        assert!(result.finished);
+        assert!(result.scores.iter().all(|s| s.is_finite()));
+        assert!(
+            result.scores[1] > result.scores[0],
+            "Discard ({}) should beat weak non-lethal PlayHand ({})",
+            result.scores[1],
+            result.scores[0]
+        );
+        assert!(result.scores[0] < 0.99 && result.scores[1] < 0.99);
+        assert_eq!(result.best_action, 1, "PIMC should keep Discard");
+    }
+
+    #[test]
+    fn anytime_shop_session_free_booster_beats_next_round() {
+        let mut shop = shop_base_game("PIMC_SHOP_SESSION_BOOSTER");
+        let sort_id = shop.gs.next_sort_id();
+        let mut booster = test_card(sort_id, jackdaw_data::centers::P_BUFFOON_NORMAL_1);
+        booster.cost = 0.0;
+        shop.gs.areas.push(AreaId::ShopBooster, booster);
+        let snap = PublicSnapshot::capture(&shop, 23)
+            .view_json()
+            .expect("view json");
+        let cands = vec![
+            PimcAction {
+                action_type: 10, // NextRound
+                entity_slot: 0,
+                card_mask: 0,
+                target_mask: 0,
+            },
+            PimcAction {
+                action_type: 8, // OpenBooster slot 31 => shop index 0 (no jokers/vouchers)
+                entity_slot: 31,
+                card_mask: 0,
+                target_mask: 0,
+            },
+        ];
+        let payload = payload_for(&snap, &cands, 4);
+        let mut session = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("sess");
+        let result = session
+            .start_or_run_chunks(&payload, None, 8, 100, f64::INFINITY, None)
+            .expect("run");
+        assert!(result.finished);
+        assert!(result.scores.iter().all(|s| s.is_finite()));
+        assert!(
+            result.scores[0] > 0.0 && result.scores[0] < 0.99,
+            "NextRound must not get artificial 1.0: {:?}",
+            result.scores
+        );
+        assert!(
+            result.scores[1] > result.scores[0] + 1e-6,
+            "OpenBooster ({}) should outscore NextRound ({})",
+            result.scores[1],
+            result.scores[0]
+        );
+        assert_eq!(result.best_action, 1, "PIMC should select OpenBooster");
+    }
+
+    #[test]
+    fn anytime_leaf_helper_bounds_and_status_semantics() {
+        let samples = [-10_000.0, -10.0, -0.5, 0.0, 0.5, 10.0, 10_000.0];
+        let squashed: Vec<f64> = samples
+            .iter()
+            .map(|&raw| squash_nonterminal_potential(raw))
+            .collect();
+        for &score in &squashed {
+            assert!(score.is_finite());
+            assert!(score > 0.0 && score < 0.99, "score out of bounds: {score}");
+        }
+        for pair in squashed.windows(2) {
+            assert!(pair[0] < pair[1], "squash must be strictly monotone");
+        }
+
+        // Status machine semantics: INVALID/ABORTED/LOST are zero; RUNNING and
+        // episode-boundary CLEARED share the same nonterminal successor value in
+        // Shop/Pack/Blind modes (status never grants artificial 1.0).
+        let mut game = test_run_game("PIMC_LEAF_HELPERS");
+        game.gs.dollars = 10.0;
+        for mode in [
+            ClosedLoopMode::Shop,
+            ClosedLoopMode::Pack,
+            ClosedLoopMode::Blind,
+        ] {
+            let running = leaf_world(game.clone(), CL_STATUS_RUNNING, false);
+            let cleared = leaf_world(game.clone(), CL_STATUS_CLEARED, false);
+            let lost = leaf_world(game.clone(), CL_STATUS_LOST, false);
+            let aborted = leaf_world(game.clone(), CL_STATUS_ABORTED, false);
+            let invalid = leaf_world(game.clone(), CL_STATUS_INVALID, false);
+            let r = evaluate_leaf(&running, CL_STATUS_RUNNING, mode);
+            let c = evaluate_leaf(&cleared, CL_STATUS_CLEARED, mode);
+            assert!(!r.terminal_success && !c.terminal_success);
+            assert!(r.score > 0.0 && r.score < 0.99);
+            assert_eq!(r.score, c.score);
+            assert_eq!(evaluate_leaf(&lost, CL_STATUS_LOST, mode).score, 0.0);
+            assert_eq!(evaluate_leaf(&aborted, CL_STATUS_ABORTED, mode).score, 0.0);
+            assert_eq!(evaluate_leaf(&invalid, CL_STATUS_INVALID, mode).score, 0.0);
+        }
+
+        // Null game and true-win terminal semantics.
+        let null_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        assert_eq!(
+            evaluate_leaf(&null_world, CL_STATUS_RUNNING, ClosedLoopMode::Shop).score,
+            0.0
+        );
+        let mut win_game = test_run_game("PIMC_LEAF_TRUE_WIN");
+        win_game.gs.won = true;
+        win_game.gs.win_ante = 8.0;
+        win_game.gs.round_resets.ante = 9.0;
+        win_game.gs.phase = Phase::Shop;
+        let win_world = leaf_world(win_game, CL_STATUS_CLEARED, false);
+        let win_leaf = evaluate_leaf(&win_world, CL_STATUS_CLEARED, ClosedLoopMode::Shop);
+        assert!(win_leaf.terminal_success);
+        assert_eq!(win_leaf.score, 1.0);
     }
 }

@@ -138,6 +138,11 @@ pub(crate) struct RolloutWorld {
     pub(crate) steps_done: u32,
     pub(crate) plays_done: u32,
     pub(crate) blinds_cleared: u32,
+    /// True only when the most recent step actually cleared a blind (left
+    /// `SelectingHand` with the round won, or for CombatMulti advanced past a
+    /// blind). Phase-boundary episode transitions in Shop/Pack/Blind never set
+    /// this flag, so they can never be mistaken for a terminal win.
+    pub(crate) blind_cleared: bool,
     pub(crate) rerolls_this_shop: usize,
     pub(crate) entered_target_blind: bool,
     pub(crate) in_blind_phase: bool,
@@ -166,6 +171,7 @@ impl RolloutWorld {
             steps_done: 0,
             plays_done: 0,
             blinds_cleared: 0,
+            blind_cleared: false,
             rerolls_this_shop: 0,
             entered_target_blind: false,
             in_blind_phase: false,
@@ -488,6 +494,13 @@ pub(crate) fn world_single_blind_cleared(
     }
 }
 
+/// Whether `status` is a genuine combat blind clear (not a Shop/Pack/Blind
+/// episode-boundary `CL_STATUS_CLEARED`). Only meaningful for Combat modes; the
+/// flag is set exclusively in the combat branches of `update_world_status`.
+pub(crate) fn world_cleared_blind(world: &RolloutWorld, status: u8) -> bool {
+    status == CL_STATUS_CLEARED && world.blind_cleared
+}
+
 pub(crate) fn update_world_status(
     world: &mut RolloutWorld,
     mode: ClosedLoopMode,
@@ -495,6 +508,7 @@ pub(crate) fn update_world_status(
     max_play_actions: u32,
     max_steps: u32,
 ) {
+    world.blind_cleared = false;
     let Some(game) = world.game.as_ref() else {
         world.status = CL_STATUS_ABORTED;
         return;
@@ -515,6 +529,11 @@ pub(crate) fn update_world_status(
             // the world RUNNING until the policy chooses NextRound; the legacy
             // post-blind return-to-shop check is kept only for compatibility when
             // a world somehow enters from a blind phase.
+            //
+            // IMPORTANT: `CL_STATUS_CLEARED` here is an episode-boundary signal,
+            // not a won run and not a value of 1.0. Anytime-PIMC leaf scoring
+            // must evaluate the resulting public state on the same value scale
+            // as every other candidate (see `anytime_pimc::evaluate_leaf`).
             if prev_phase == Phase::Shop
                 && matches!(phase, Phase::BlindSelect | Phase::SelectingHand)
             {
@@ -533,7 +552,9 @@ pub(crate) fn update_world_status(
         }
         ClosedLoopMode::Pack => {
             // A Pack episode ends as soon as the pack phase is left (picked card
-            // or SkipPack returning to Shop / next phase).
+            // or SkipPack returning to Shop / next phase). `CL_STATUS_CLEARED`
+            // is only an episode boundary; leaf value comes from the successor
+            // public state, never from the status code alone.
             if prev_phase == Phase::PackOpening && phase != Phase::PackOpening {
                 world.status = CL_STATUS_CLEARED;
                 return;
@@ -542,7 +563,8 @@ pub(crate) fn update_world_status(
         ClosedLoopMode::Blind => {
             // A BlindSelect decision is evaluated at its immediate post-action
             // public state (SelectBlind -> SelectingHand, SkipBlind -> next
-            // BlindSelect, RerollBoss -> refreshed BlindSelect).
+            // BlindSelect, RerollBoss -> refreshed BlindSelect). This status is
+            // an episode boundary, not a terminal win bonus.
             if prev_phase == Phase::BlindSelect {
                 world.status = CL_STATUS_CLEARED;
                 return;
@@ -550,6 +572,10 @@ pub(crate) fn update_world_status(
         }
         ClosedLoopMode::Combat => {
             if prev_phase == Phase::SelectingHand && phase != Phase::SelectingHand {
+                // The engine only leaves SelectingHand after an applied PlayHand
+                // actually met `chips >= blind_chips` (a losing round goes to
+                // GameOver/LOST above). This is a genuine blind clear.
+                world.blind_cleared = true;
                 world.status = CL_STATUS_CLEARED;
                 return;
             }
@@ -557,6 +583,7 @@ pub(crate) fn update_world_status(
         ClosedLoopMode::CombatMulti(target_blinds) => {
             if prev_phase == Phase::SelectingHand && phase != Phase::SelectingHand {
                 world.blinds_cleared = world.blinds_cleared.saturating_add(1);
+                world.blind_cleared = true;
                 if world.blinds_cleared >= target_blinds {
                     world.status = CL_STATUS_CLEARED;
                     return;
@@ -739,6 +766,7 @@ pub(crate) fn step_world_pointer(
             world.plays_done = world.plays_done.saturating_add(1);
         }
         advance_auto_steps(world);
+        world.blind_cleared = false;
         update_world_status(world, mode, prev_phase, max_play_actions, max_steps);
         if world.status != CL_STATUS_RUNNING {
             if world.status == CL_STATUS_CLEARED {
@@ -882,6 +910,7 @@ pub(crate) fn init_rollout_world_into(
     world.steps_done = 0;
     world.plays_done = 0;
     world.blinds_cleared = 0;
+    world.blind_cleared = false;
     world.rerolls_this_shop = 0;
     world.entered_target_blind = false;
     world.in_blind_phase = false;
@@ -2303,5 +2332,64 @@ mod tests {
             96,
         );
         assert_eq!(endless_world.status, CL_STATUS_CLEARED);
+    }
+    #[test]
+    fn closed_loop_phase_boundary_cleared_is_not_a_blind_clear() {
+        let mut game = Game::new_run(&jackdaw_core::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "CL_PHASE_BOUNDARY_CLEAR_TEST".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+
+        // Shop -> BlindSelect (NextRound) is an episode boundary only.
+        game.gs.phase = Phase::BlindSelect;
+        let mut shop = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        shop.game = Some(game.clone());
+        update_world_status(&mut shop, ClosedLoopMode::Shop, Phase::Shop, 4, 96);
+        assert_eq!(shop.status, CL_STATUS_CLEARED);
+        assert!(!shop.blind_cleared);
+        assert!(!world_cleared_blind(&shop, shop.status));
+
+        // PackOpening -> Shop (leave pack) is an episode boundary only.
+        game.gs.phase = Phase::Shop;
+        let mut pack = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        pack.game = Some(game.clone());
+        update_world_status(&mut pack, ClosedLoopMode::Pack, Phase::PackOpening, 4, 96);
+        assert_eq!(pack.status, CL_STATUS_CLEARED);
+        assert!(!pack.blind_cleared);
+        assert!(!world_cleared_blind(&pack, pack.status));
+
+        // BlindSelect -> SelectingHand (choose/skip blind) is an episode boundary only.
+        game.gs.phase = Phase::SelectingHand;
+        let mut blind = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        blind.game = Some(game.clone());
+        update_world_status(&mut blind, ClosedLoopMode::Blind, Phase::BlindSelect, 4, 96);
+        assert_eq!(blind.status, CL_STATUS_CLEARED);
+        assert!(!blind.blind_cleared);
+        assert!(!world_cleared_blind(&blind, blind.status));
+
+        // Combat SelectingHand -> next phase is a genuine blind clear only when
+        // update_world_status observes the combat transition.
+        game.gs.phase = Phase::Shop;
+        let mut combat = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        combat.game = Some(game.clone());
+        update_world_status(
+            &mut combat,
+            ClosedLoopMode::Combat,
+            Phase::SelectingHand,
+            4,
+            96,
+        );
+        assert_eq!(combat.status, CL_STATUS_CLEARED);
+        assert!(combat.blind_cleared);
+        assert!(world_cleared_blind(&combat, combat.status));
+
+        // A bare CLEARED status without the combat flag is never a clear.
+        let mut fake = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_CLEARED);
+        fake.game = Some(game);
+        assert!(!fake.blind_cleared);
+        assert!(!world_cleared_blind(&fake, CL_STATUS_CLEARED));
     }
 }
