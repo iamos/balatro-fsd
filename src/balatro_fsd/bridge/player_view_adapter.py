@@ -12,8 +12,7 @@ from __future__ import annotations
 
 import copy
 import math
-import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from balatro_fsd.bridge.player_view_centers import CENTER_KEY_TO_NAME, CENTER_KEY_TO_SET
@@ -26,6 +25,16 @@ from balatro_fsd.bridge.protocol import (
     to_float as _to_float,
     to_int as _to_int,
     to_str as _to_str,
+)
+from balatro_fsd.bridge.rules import (
+    REROLL_BOSS_RPC_SUPPORTED as REROLL_BOSS_RPC_SUPPORTED,
+    SHOP_REROLL_CAP as SHOP_REROLL_CAP,
+    apply_shop_reroll_guard as apply_shop_reroll_guard,
+    can_reroll_boss_public as can_reroll_boss_public,
+    normalize_key as _normalize_key,
+    normalize_probabilities_normal as normalize_probabilities_normal,
+    pack_skip_legal as pack_skip_legal,
+    snapshot_pack_cards as _snapshot_pack_cards,
 )
 from balatro_fsd.card_targets import card_target_requirement, has_valid_target_selection
 from balatro_fsd.schema import SCHEMA_VERSION
@@ -45,91 +54,6 @@ from balatro_fsd.strategy.physics_formulas import (
     mystic_summit_extra as _mystic_summit_extra,
 )
 from balatro_fsd.util.json_safe import json_safe_public as _public_json_value
-
-# Mirrored from balatrobot_adapter.py so standalone PlayerView translation does
-# not import the 5.2k-line RPC/StateTranslator adapter (kept in lockstep by
-# test_standalone_s2_boundaries.py until shared bridge/public_rules.py lands).
-REROLL_BOSS_RPC_SUPPORTED: bool = False
-
-
-def _normalize_key(value: Any) -> str:
-    return (
-        re.sub(r"[^a-z0-9]", "", str(value).strip().lower())
-        if value is not None
-        else ""
-    )
-
-
-def _snapshot_pack_cards(snapshot: Mapping[str, Any] | None) -> list[Any]:
-    if not isinstance(snapshot, Mapping):
-        return []
-    raw = snapshot.get("pack_cards")
-    if raw is None:
-        return []
-    if isinstance(raw, Mapping):
-        if "cards" in raw:
-            cards = raw.get("cards")
-            if isinstance(cards, (list, tuple)):
-                return [card for card in cards if isinstance(card, Mapping)]
-            return []
-        return [value for value in raw.values() if isinstance(value, Mapping)]
-    if isinstance(raw, (list, tuple)):
-        return [card for card in raw if isinstance(card, Mapping)]
-    return []
-
-
-def can_reroll_boss_public(
-    *,
-    phase: str,
-    dollars: int,
-    bankrupt_at: int,
-    used_vouchers: Iterable[str],
-    boss_rerolled: bool,
-) -> bool:
-    """Mirror Rust ``pointer.rs`` / ``legal.rs`` canonical RerollBoss condition."""
-    if str(phase) != "blind_select":
-        return False
-    if int(dollars) - int(bankrupt_at) - 10 < 0:
-        return False
-    vouchers = {str(v) for v in used_vouchers}
-    if "v_retcon" in vouchers:
-        return True
-    return "v_directors_cut" in vouchers and not bool(boss_rerolled)
-
-
-def pack_skip_legal(
-    snapshot: Mapping[str, Any] | None,
-    *,
-    pack_kind: str = "",
-) -> bool:
-    """Mirror Rust ``can_skip_booster`` and PlayerView pack-kind skip rules."""
-    if not isinstance(snapshot, Mapping):
-        return False
-    pack_cards = _snapshot_pack_cards(snapshot)
-    if not pack_cards:
-        return False
-    hand = list(snapshot.get("hand") or [])
-    hand_limit = max(0, _to_int(snapshot.get("hand_size"), 8))
-    if str(pack_kind).strip():
-        normalized_kind = _normalize_key(pack_kind)
-        needs_dealt_hand = normalized_kind in {
-            "arcana",
-            "tarot",
-            "tarotpack",
-            "spectral",
-            "spectralpack",
-        }
-    else:
-        sets = {
-            _to_str(card.get("set"), "").strip().lower()
-            for card in pack_cards
-            if isinstance(card, Mapping)
-        }
-        needs_dealt_hand = bool(sets & {"tarot", "spectral"})
-    if not needs_dealt_hand:
-        return True
-    return bool(hand) or hand_limit <= 0
-
 
 TOP_LEVEL_KEYS = (
     "format",
@@ -726,6 +650,7 @@ SNAPSHOT_DEFAULTS: dict[str, Any] = {
     "hand_size": 8,
     "bankrupt_at": 0,
     "shop_free": False,
+    "probabilities_normal": 1.0,
     "back": "",
     "no_blind_reward_small": False,
     "stake_scaling": 0.0,
@@ -1697,6 +1622,9 @@ class PlayerViewAdapter:
             "hand_size": hand_size,
             "bankrupt_at": _round_i64(game.get("bankrupt_at"), 0),
             "shop_free": _to_bool(shop_free_raw, False),
+            "probabilities_normal": normalize_probabilities_normal(
+                game.get("probabilities_normal")
+            ),
             "back": back,
             "no_blind_reward_small": stake >= 2,
             "stake_scaling": 3.0 if stake >= 6 else (2.0 if stake >= 3 else 0.0),
