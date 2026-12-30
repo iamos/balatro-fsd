@@ -7,6 +7,9 @@
 //! this through the PyO3 `joker_reorder_json` helper and never implement joker-order
 //! heuristics in Python.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use balatro_core::schema::{CardView, JokerView, PhaseKind, StateSnapshot};
 use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
@@ -237,6 +240,34 @@ fn seal_values() -> [Seal; 4] {
     [Seal::Red, Seal::Blue, Seal::Purple, Seal::Gold]
 }
 
+#[derive(Default)]
+struct LiveOrderCache {
+    templates: HashMap<(jackdaw_data::CenterId, u8), Game>,
+    scratch: SolverScratch,
+    subsets: PlaySubsets,
+}
+
+thread_local! {
+    static LIVE_ORDER_CACHE: RefCell<LiveOrderCache> = RefCell::new(LiveOrderCache::default());
+}
+
+fn clone_template_game(back: jackdaw_data::CenterId, stake: u8) -> Result<Game, String> {
+    LIVE_ORDER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(template) = cache.templates.get(&(back, stake)) {
+            return Ok(template.clone());
+        }
+        let template = Game::new_run(&RunSpec {
+            back,
+            stake,
+            seed: "PUBLIC_SNAPSHOT_JOKER_REORDER".to_string(),
+            challenge: None,
+        })?;
+        cache.templates.insert((back, stake), template.clone());
+        Ok(template)
+    })
+}
+
 /// Reconstruct the minimal public-state game needed by the scoring/order solver.
 ///
 /// Only canonical public `StateSnapshot` fields are read. A deterministic template
@@ -247,12 +278,7 @@ pub fn public_game_from_snapshot(snapshot: &StateSnapshot) -> Result<Game, Strin
         .filter(|c| c.get().set == CenterSet::Back)
         .unwrap_or(centers::B_RED);
     let stake = snapshot.stake.clamp(1, 8);
-    let template = Game::new_run(&RunSpec {
-        back,
-        stake,
-        seed: "PUBLIC_SNAPSHOT_JOKER_REORDER".to_string(),
-        challenge: None,
-    })?;
+    let template = clone_template_game(back, stake)?;
     let mut gs = template.gs;
     let hands_played = snapshot.hands_played as f64;
     let ante = snapshot.ante.max(1) as f64;
@@ -560,67 +586,69 @@ pub fn joker_reorder_from_snapshot(snapshot: &StateSnapshot) -> Result<JokerReor
         return Ok(noop_plan(n, 0.0, String::new(), "noop_no_hand"));
     }
     let mut game = public_game_from_snapshot(snapshot)?;
-    let mut scratch = SolverScratch::default();
-    let mut subsets = PlaySubsets::default();
-    let base_sol = solve_combat_with_subsets_opt(&game, false, false, &mut scratch, &mut subsets)
-        .ok_or_else(|| "solver returned no combat solution".to_string())?;
-    let before_score = base_sol.expected_score;
-    let initial_hand_type = base_sol.hand_type.clone();
-    let initial = solve_combat_with_subsets_opt(&game, true, false, &mut scratch, &mut subsets)
-        .ok_or_else(|| "solver returned no combat solution".to_string())?;
-    if initial.joker_swaps.is_empty() {
-        return Ok(noop_plan(
-            n,
+    LIVE_ORDER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let LiveOrderCache {
+            scratch, subsets, ..
+        } = &mut *cache;
+        let base_sol = solve_combat_with_subsets_opt(&game, false, false, scratch, subsets)
+            .ok_or_else(|| "solver returned no combat solution".to_string())?;
+        let before_score = base_sol.expected_score;
+        let initial_hand_type = base_sol.hand_type.clone();
+        let initial = solve_combat_with_subsets_opt(&game, true, false, scratch, subsets)
+            .ok_or_else(|| "solver returned no combat solution".to_string())?;
+        if initial.joker_swaps.is_empty() {
+            return Ok(noop_plan(
+                n,
+                before_score,
+                initial_hand_type,
+                "noop_optimal",
+            ));
+        }
+        let mut cur = initial;
+        let mut swaps: Vec<usize> = Vec::new();
+        let mut target_order = identity_order(n);
+        while swaps.len() < 4 {
+            let Some(&swap_idx) = cur.joker_swaps.first() else {
+                break;
+            };
+            if swap_idx + 1 >= target_order.len() {
+                break;
+            }
+            if game
+                .step_in_place(&Action::SwapJokersRight(swap_idx))
+                .is_err()
+            {
+                break;
+            }
+            target_order.swap(swap_idx, swap_idx + 1);
+            swaps.push(swap_idx);
+            let Some(next) = solve_combat_with_subsets_opt(&game, true, false, scratch, subsets)
+            else {
+                break;
+            };
+            cur = next;
+        }
+        let final_sol =
+            solve_combat_with_subsets_opt(&game, false, false, scratch, subsets).unwrap_or(cur);
+        let after_score = final_sol.expected_score;
+        let order_changed = target_order != identity_order(n);
+        let improved = order_changed && after_score > before_score + 1e-9;
+        Ok(JokerReorderPlan {
+            target_order,
+            swaps,
             before_score,
-            initial_hand_type,
-            "noop_optimal",
-        ));
-    }
-    let mut cur = initial;
-    let mut swaps: Vec<usize> = Vec::new();
-    let mut target_order = identity_order(n);
-    while swaps.len() < 4 {
-        let Some(&swap_idx) = cur.joker_swaps.first() else {
-            break;
-        };
-        if swap_idx + 1 >= target_order.len() {
-            break;
-        }
-        if game
-            .step_in_place(&Action::SwapJokersRight(swap_idx))
-            .is_err()
-        {
-            break;
-        }
-        target_order.swap(swap_idx, swap_idx + 1);
-        swaps.push(swap_idx);
-        let Some(next) =
-            solve_combat_with_subsets_opt(&game, true, false, &mut scratch, &mut subsets)
-        else {
-            break;
-        };
-        cur = next;
-    }
-    let final_sol = solve_combat_with_subsets_opt(&game, false, false, &mut scratch, &mut subsets)
-        .or(Some(cur))
-        .expect("solver solution present");
-    let after_score = final_sol.expected_score;
-    let order_changed = target_order != identity_order(n);
-    let improved = order_changed && after_score > before_score + 1e-9;
-    Ok(JokerReorderPlan {
-        target_order,
-        swaps,
-        before_score,
-        after_score,
-        hand_type: final_sol.hand_type,
-        improved,
-        reason: if improved {
-            "reordered".to_string()
-        } else if order_changed {
-            "reordered_equal".to_string()
-        } else {
-            "noop_optimal".to_string()
-        },
+            after_score,
+            hand_type: final_sol.hand_type,
+            improved,
+            reason: if improved {
+                "reordered".to_string()
+            } else if order_changed {
+                "reordered_equal".to_string()
+            } else {
+                "noop_optimal".to_string()
+            },
+        })
     })
 }
 

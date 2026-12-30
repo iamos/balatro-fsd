@@ -342,6 +342,7 @@ impl NativeEvalArena {
 
     pub(super) fn write_token_batch_into(
         &self,
+        py: Python<'_>,
         mut global_feats: PyBuffer<f32>,
         mut group_feats: PyBuffer<f32>,
         mut cat_ids: PyBuffer<i64>,
@@ -377,8 +378,8 @@ impl NativeEvalArena {
         let group_slice = writable(&mut group_feats, group_len, "group_feats")?;
         let cat_slice = writable(&mut cat_ids, cat_len, "cat_ids")?;
         let pad_slice = writable(&mut pad_mask, pad_len, "pad_mask")?;
-        self.inner
-            .write_token_batch_into(global_slice, group_slice, cat_slice, pad_slice)
+        let inner = &self.inner;
+        py.detach(|| inner.write_token_batch_into(global_slice, group_slice, cat_slice, pad_slice))
             .map_err(value_error)
     }
 
@@ -455,6 +456,7 @@ impl NativeEvalArena {
 
     pub(super) fn write_physics_summary_into(
         &self,
+        py: Python<'_>,
         mut physics_summary: PyBuffer<f32>,
     ) -> PyResult<usize> {
         let k = self.inner.active_count();
@@ -465,8 +467,8 @@ impl NativeEvalArena {
         }
         let len = physics_summary.item_count();
         let slice = writable(&mut physics_summary, len, "physics_summary")?;
-        self.inner
-            .write_physics_summary_into(slice)
+        let inner = &self.inner;
+        py.detach(|| inner.write_physics_summary_into(slice))
             .map_err(value_error)
     }
 
@@ -492,6 +494,7 @@ impl NativeEvalArena {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_pointer_mask_batch_into(
         &self,
+        py: Python<'_>,
         mut action_type_mask: PyBuffer<u32>,
         mut entity_mask: PyBuffer<u64>,
         mut card_active: PyBuffer<u8>,
@@ -546,8 +549,9 @@ impl NativeEvalArena {
         let card_max_slice = writable(&mut card_max, card_max_len, "card_max")?;
         let card_allowed_slice = writable(&mut card_allowed, card_allowed_len, "card_allowed")?;
         let card_forced_slice = writable(&mut card_forced, card_forced_len, "card_forced")?;
-        self.inner
-            .write_pointer_mask_batch_into(
+        let inner = &self.inner;
+        py.detach(|| {
+            inner.write_pointer_mask_batch_into(
                 action_type_slice,
                 entity_slice,
                 card_active_slice,
@@ -556,7 +560,8 @@ impl NativeEvalArena {
                 card_allowed_slice,
                 card_forced_slice,
             )
-            .map_err(value_error)
+        })
+        .map_err(value_error)
     }
 
     #[pyo3(signature = (action_types, entity_slots, card_masks, target_masks, batch_latency_ms = 0.0))]
@@ -583,6 +588,7 @@ impl NativeEvalArena {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_combat_candidates_into(
         &self,
+        py: Python<'_>,
         mut play_feats: PyBuffer<f32>,
         mut play_masks: PyBuffer<u32>,
         mut play_valid: PyBuffer<u8>,
@@ -628,14 +634,15 @@ impl NativeEvalArena {
         let df = writable(&mut disc_feats, df_len, "disc_feats")?;
         let dm = writable(&mut disc_masks, dm_len, "disc_masks")?;
         let dv = writable(&mut disc_valid, dv_len, "disc_valid")?;
-        self.inner
-            .write_combat_candidates_into(pf, pm, pv, df, dm, dv)
+        let inner = &self.inner;
+        py.detach(|| inner.write_combat_candidates_into(pf, pm, pv, df, dm, dv))
             .map_err(value_error)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_combat_subsets_into(
         &self,
+        py: Python<'_>,
         mut play_masks: PyBuffer<u16>,
         mut play_feats: PyBuffer<f32>,
         mut play_count: PyBuffer<i32>,
@@ -681,8 +688,8 @@ impl NativeEvalArena {
         let dm = writable(&mut disc_masks, dm_len, "disc_masks")?;
         let df = writable(&mut disc_feats, df_len, "disc_feats")?;
         let dc = writable(&mut disc_count, dc_len, "disc_count")?;
-        self.inner
-            .write_combat_subsets_into(pm, pf, pc, dm, df, dc)
+        let inner = &self.inner;
+        py.detach(|| inner.write_combat_subsets_into(pm, pf, pc, dm, df, dc))
             .map_err(value_error)
     }
 
@@ -698,6 +705,7 @@ impl NativeEvalArena {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_combat_lookahead_into(
         &self,
+        py: Python<'_>,
         action_types: PyBuffer<u8>,
         card_masks: PyBuffer<u32>,
         counts: PyBuffer<u8>,
@@ -789,8 +797,9 @@ impl NativeEvalArena {
             }
             None => None,
         };
-        self.inner
-            .write_combat_lookahead_into(
+        let inner = &self.inner;
+        py.detach(|| {
+            inner.write_combat_lookahead_into(
                 &at_vec,
                 &cm_vec,
                 &cnt_vec,
@@ -806,7 +815,8 @@ impl NativeEvalArena {
                 pad,
                 summary_slice,
             )
-            .map_err(value_error)
+        })
+        .map_err(value_error)
     }
 
     #[pyo3(signature = (
@@ -825,6 +835,7 @@ impl NativeEvalArena {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_shop_lookahead_into(
         &self,
+        py: Python<'_>,
         actions_flat: PyBuffer<i64>,
         counts: PyBuffer<i64>,
         max_candidates: usize,
@@ -910,8 +921,9 @@ impl NativeEvalArena {
             }
             None => None,
         };
-        self.inner
-            .write_shop_lookahead_into(
+        let inner = &self.inner;
+        py.detach(|| {
+            inner.write_shop_lookahead_into(
                 &actions_vec,
                 &counts_vec,
                 max_candidates,
@@ -924,7 +936,8 @@ impl NativeEvalArena {
                 pad,
                 summary_slice,
             )
-            .map_err(value_error)
+        })
+        .map_err(value_error)
     }
 
     pub(super) fn summary_json(&mut self) -> String {

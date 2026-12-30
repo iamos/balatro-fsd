@@ -326,9 +326,12 @@ impl EvalSlot {
                 play_candidates = cands;
                 if !self.optimize_order && !self.disable_auto_joker_swaps && !check_swaps {
                     // Audit-only diagnostic: would a 5th greedy swap still improve?
-                    let mut diag_scratch = SolverScratch::default();
-                    if balatro_solver::solve_combat_with_scratch(game, true, &mut diag_scratch)
-                        .is_some_and(|s| !s.joker_swaps.is_empty())
+                    if balatro_solver::solve_combat_with_scratch(
+                        game,
+                        true,
+                        &mut self.solver_scratch,
+                    )
+                    .is_some_and(|s| !s.joker_swaps.is_empty())
                     {
                         self.metrics.auto_swap_cap_blocked += 1;
                     }
@@ -369,7 +372,8 @@ impl EvalSlot {
                 None
             };
 
-            let snap = extract_snapshot(game);
+            let mut snap = self.snap.take().unwrap_or_default();
+            balatro_core::extract_snapshot_into(game, &mut snap);
             if self.capture_postmortem
                 && game.gs.phase == Phase::SelectingHand
                 && self.postmortem_blind_entry.is_none()

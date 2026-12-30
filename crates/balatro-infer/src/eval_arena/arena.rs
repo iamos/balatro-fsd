@@ -26,6 +26,10 @@ pub(super) fn percentile_ms(sorted: &[f64], p: f64) -> f64 {
 pub struct NativeEvalArenaCore {
     pub(super) slots: Vec<EvalSlot>,
     pub(super) active_slot_indices: Vec<usize>,
+    pub(super) slot_pointer_actions: Vec<Option<(usize, usize, u32, u32)>>,
+    pub(super) slot_actions: Vec<Option<usize>>,
+    pub(super) slot_cards: Vec<Option<u32>>,
+    pub(super) slot_followups: Vec<Option<i64>>,
     pub(super) next_seed_idx: AtomicUsize,
     pub(super) n_games: usize,
     pub(super) seed_offset: usize,
@@ -188,6 +192,10 @@ impl NativeEvalArenaCore {
                 })
                 .collect(),
             active_slot_indices: Vec::with_capacity(n_slots),
+            slot_pointer_actions: vec![None; n_slots],
+            slot_actions: vec![None; n_slots],
+            slot_cards: vec![None; n_slots],
+            slot_followups: vec![None; n_slots],
             next_seed_idx: AtomicUsize::new(0),
             n_games,
             seed_offset,
@@ -1011,9 +1019,9 @@ impl NativeEvalArenaCore {
         if batch_latency_ms >= 0.0 && batch_latency_ms.is_finite() {
             self.latencies_ms.push(batch_latency_ms);
         }
-        let mut slot_actions: Vec<Option<(usize, usize, u32, u32)>> = vec![None; self.slots.len()];
+        self.slot_pointer_actions.fill(None);
         for (i, &slot_idx) in self.active_slot_indices.iter().enumerate() {
-            slot_actions[slot_idx] = Some((
+            self.slot_pointer_actions[slot_idx] = Some((
                 action_types[i] as usize,
                 entity_slots[i] as usize,
                 card_masks[i],
@@ -1021,7 +1029,10 @@ impl NativeEvalArenaCore {
             ));
         }
 
-        let chunk_size = self.slots.len().div_ceil(self.n_threads);
+        let slots = &mut self.slots;
+        let slot_pointer_actions = &self.slot_pointer_actions;
+        let n_threads = self.n_threads;
+        let chunk_size = slots.len().div_ceil(n_threads);
         let next_idx = &self.next_seed_idx;
         let cfg = ArenaCfg {
             n_games: self.n_games,
@@ -1036,11 +1047,10 @@ impl NativeEvalArenaCore {
         };
 
         std::thread::scope(|s| -> Result<(), String> {
-            let mut handles = Vec::with_capacity(self.n_threads);
-            for (slot_chunk, act_chunk) in self
-                .slots
+            let mut handles = Vec::with_capacity(n_threads);
+            for (slot_chunk, act_chunk) in slots
                 .chunks_mut(chunk_size)
-                .zip(slot_actions.chunks(chunk_size))
+                .zip(slot_pointer_actions.chunks(chunk_size))
             {
                 handles.push(s.spawn(move || -> Result<(), String> {
                     for (slot, maybe_act) in slot_chunk.iter_mut().zip(act_chunk.iter()) {
@@ -1135,24 +1145,29 @@ impl NativeEvalArenaCore {
             self.latencies_ms.push(batch_latency_ms);
         }
 
-        let mut slot_actions: Vec<Option<usize>> = vec![None; self.slots.len()];
+        self.slot_actions.fill(None);
         for (&slot_idx, &act) in self.active_slot_indices.iter().zip(actions.iter()) {
-            slot_actions[slot_idx] = Some(act);
+            self.slot_actions[slot_idx] = Some(act);
         }
-        let mut slot_cards: Vec<Option<u32>> = vec![None; self.slots.len()];
+        self.slot_cards.fill(None);
         if let Some(cms) = card_masks {
             for (&slot_idx, &cm) in self.active_slot_indices.iter().zip(cms.iter()) {
-                slot_cards[slot_idx] = Some(cm);
+                self.slot_cards[slot_idx] = Some(cm);
             }
         }
-        let mut slot_followups: Vec<Option<i64>> = vec![None; self.slots.len()];
+        self.slot_followups.fill(None);
         if let Some(fus) = followups {
             for (&slot_idx, &f) in self.active_slot_indices.iter().zip(fus.iter()) {
-                slot_followups[slot_idx] = Some(f);
+                self.slot_followups[slot_idx] = Some(f);
             }
         }
 
-        let chunk_size = self.slots.len().div_ceil(self.n_threads);
+        let slots = &mut self.slots;
+        let slot_actions = &self.slot_actions;
+        let slot_cards = &self.slot_cards;
+        let slot_followups = &self.slot_followups;
+        let n_threads = self.n_threads;
+        let chunk_size = slots.len().div_ceil(n_threads);
         let next_idx = &self.next_seed_idx;
         let cfg = ArenaCfg {
             n_games: self.n_games,
@@ -1167,9 +1182,8 @@ impl NativeEvalArenaCore {
         };
 
         std::thread::scope(|s| -> Result<(), String> {
-            let mut handles = Vec::with_capacity(self.n_threads);
-            for (((slot_chunk, act_chunk), card_chunk), follow_chunk) in self
-                .slots
+            let mut handles = Vec::with_capacity(n_threads);
+            for (((slot_chunk, act_chunk), card_chunk), follow_chunk) in slots
                 .chunks_mut(chunk_size)
                 .zip(slot_actions.chunks(chunk_size))
                 .zip(slot_cards.chunks(chunk_size))
