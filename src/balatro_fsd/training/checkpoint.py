@@ -1570,6 +1570,9 @@ def load_token_checkpoint(
     v42_readout_mode: str | None = None,
     v42_readout_gate_init: float | None = None,
     use_v42_decoupled_readout: bool | None = None,
+    use_v42_layer_fused_pma: bool | None = None,
+    v42_pma_pol_queries: int | None = None,
+    v42_pma_val_queries: int | None = None,
     reinit_v42_readout: bool = False,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
@@ -1920,6 +1923,25 @@ def load_token_checkpoint(
     if use_v42_decoupled_readout is not None:
         kwargs["use_v42_decoupled_readout"] = bool(use_v42_decoupled_readout)
         cfg["use_v42_decoupled_readout"] = bool(use_v42_decoupled_readout)
+    if use_v42_layer_fused_pma is not None:
+        kwargs["use_v42_layer_fused_pma"] = bool(use_v42_layer_fused_pma)
+        cfg["use_v42_layer_fused_pma"] = bool(use_v42_layer_fused_pma)
+    if v42_pma_pol_queries is not None:
+        val_i = int(v42_pma_pol_queries)
+        if isinstance(v42_pma_pol_queries, bool) or val_i < 1:
+            raise ValueError(
+                f"v42_pma_pol_queries must be >= 1, got {v42_pma_pol_queries!r}"
+            )
+        kwargs["v42_pma_pol_queries"] = val_i
+        cfg["v42_pma_pol_queries"] = val_i
+    if v42_pma_val_queries is not None:
+        val_i = int(v42_pma_val_queries)
+        if isinstance(v42_pma_val_queries, bool) or val_i < 1:
+            raise ValueError(
+                f"v42_pma_val_queries must be >= 1, got {v42_pma_val_queries!r}"
+            )
+        kwargs["v42_pma_val_queries"] = val_i
+        cfg["v42_pma_val_queries"] = val_i
     resolved_new_feature_init_scale = float(
         kwargs.get(
             "v41_new_feature_init_scale",
@@ -1983,19 +2005,34 @@ def load_token_checkpoint(
         )
     legacy_cls_readout_proj_state: dict[str, torch.Tensor] | None = None
     legacy_v42_readout_gate_state: torch.Tensor | None = None
-    if bool(getattr(model, "use_v42_decoupled_readout", False)):
+    layer_fused_pma = bool(getattr(model, "use_v42_layer_fused_pma", False))
+    if bool(getattr(model, "use_v42_decoupled_readout", False)) or layer_fused_pma:
         # Legacy V40/V41 checkpoints store a single shared v41_cls_readout_proj
         # (and may store legacy v42_readout_gate). Drop those keys before load so
         # they are not rejected as unexpected; they are optionally warm-started
         # into the decoupled projections/gates below unless reinit is requested.
         state_dict = dict(state_dict)
-        legacy_proj: dict[str, torch.Tensor] = {}
-        for suffix in ("weight", "bias"):
-            key = f"v41_cls_readout_proj.{suffix}"
-            if key in state_dict:
-                legacy_proj[suffix] = state_dict.pop(key)
-        if legacy_proj:
-            legacy_cls_readout_proj_state = legacy_proj
+        if bool(getattr(model, "use_v42_decoupled_readout", False)):
+            legacy_proj: dict[str, torch.Tensor] = {}
+            for suffix in ("weight", "bias"):
+                key = f"v41_cls_readout_proj.{suffix}"
+                if key in state_dict:
+                    legacy_proj[suffix] = state_dict.pop(key)
+            if legacy_proj:
+                legacy_cls_readout_proj_state = legacy_proj
+        elif layer_fused_pma and not bool(
+            getattr(model, "use_v41_cls_readout", False)
+        ):
+            for key in list(state_dict.keys()):
+                if key.startswith(
+                    (
+                        "v41_cls_readout_ln.",
+                        "v41_cls_readout_proj.",
+                        "pol_readout_proj.",
+                        "val_readout_proj.",
+                    )
+                ):
+                    state_dict.pop(key)
         legacy_gate = state_dict.pop("v42_readout_gate", None)
         if isinstance(legacy_gate, torch.Tensor):
             legacy_v42_readout_gate_state = legacy_gate
@@ -2103,6 +2140,35 @@ def load_token_checkpoint(
                 )
             )
         ]
+        layer_fused_pma_missing = [
+            k
+            for k in missing
+            if bool(getattr(model, "use_v42_layer_fused_pma", False))
+            and (
+                k == "v42_layer_mix_logits"
+                or k.startswith(
+                    (
+                        "v42_pol_pma_queries",
+                        "v42_pol_pma_attn.",
+                        "v42_pol_pma_norm.",
+                        "v42_pol_pma_proj.",
+                        "v42_val_pma_queries",
+                        "v42_val_pma_attn.",
+                        "v42_val_pma_norm.",
+                        "v42_val_pma_proj.",
+                    )
+                )
+                or (
+                    k
+                    in (
+                        "v42_pol_readout_gate",
+                        "v42_val_readout_gate",
+                    )
+                    and getattr(model, "v42_readout_mode", "legacy")
+                    == "balance_gate"
+                )
+            )
+        ]
         subset_missing = [
             k
             for k in missing
@@ -2125,6 +2191,7 @@ def load_token_checkpoint(
             and k not in v41_cls_readout_missing
             and k not in v42_readout_gate_missing
             and k not in decoupled_readout_missing
+            and k not in layer_fused_pma_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -2188,9 +2255,14 @@ def load_token_checkpoint(
                 model.critic_mlp.residual[-1].bias.zero_()
     v42_mode = getattr(model, "v42_readout_mode", "legacy")
     decoupled_readout = bool(getattr(model, "use_v42_decoupled_readout", False))
+    layer_fused_pma = bool(getattr(model, "use_v42_layer_fused_pma", False))
     if decoupled_readout:
         cfg["use_v42_decoupled_readout"] = True
         cfg["use_v41_cls_readout"] = True
+    if layer_fused_pma:
+        cfg["use_v42_layer_fused_pma"] = True
+        cfg["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
+        cfg["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
 
     def _reinit_v42_cls_proj(proj: Any) -> None:
         if proj is None:
@@ -2210,19 +2282,50 @@ def load_token_checkpoint(
         if proj.bias is not None:
             proj.bias.zero_()
 
-    if reinit_v42_readout and v42_mode in ("replace", "balance_gate"):
+    def _reinit_v42_pma_proj(proj: Any) -> None:
+        if proj is None:
+            return
+        if v42_mode == "balance_gate":
+            torch.nn.init.normal_(proj.weight, mean=0.0, std=0.02)
+        else:
+            torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
+        if proj.bias is not None:
+            proj.bias.zero_()
+
+    if reinit_v42_readout and (
+        v42_mode in ("replace", "balance_gate") or layer_fused_pma
+    ):
         with torch.no_grad():
-            if getattr(model, "v41_cls_readout_ln", None) is not None:
-                model.v41_cls_readout_ln.reset_parameters()
-            if decoupled_readout:
-                # Reinitialize both decoupled Policy/Value projections.
-                _reinit_v42_cls_proj(getattr(model, "pol_readout_proj", None))
-                _reinit_v42_cls_proj(getattr(model, "val_readout_proj", None))
-            else:
-                _reinit_v42_cls_proj(getattr(model, "v41_cls_readout_proj", None))
+            if layer_fused_pma:
+                mix = getattr(model, "v42_layer_mix_logits", None)
+                if mix is not None:
+                    mix.zero_()
+                for q_name in ("v42_pol_pma_queries", "v42_val_pma_queries"):
+                    q = getattr(model, q_name, None)
+                    if q is not None:
+                        torch.nn.init.normal_(q, mean=0.0, std=0.02)
+                for attn_name in ("v42_pol_pma_attn", "v42_val_pma_attn"):
+                    attn = getattr(model, attn_name, None)
+                    if attn is not None and hasattr(attn, "_reset_parameters"):
+                        attn._reset_parameters()
+                for norm_name in ("v42_pol_pma_norm", "v42_val_pma_norm"):
+                    norm = getattr(model, norm_name, None)
+                    if norm is not None and hasattr(norm, "reset_parameters"):
+                        norm.reset_parameters()
+                _reinit_v42_pma_proj(getattr(model, "v42_pol_pma_proj", None))
+                _reinit_v42_pma_proj(getattr(model, "v42_val_pma_proj", None))
+            if v42_mode in ("replace", "balance_gate"):
+                if getattr(model, "v41_cls_readout_ln", None) is not None:
+                    model.v41_cls_readout_ln.reset_parameters()
+                if decoupled_readout:
+                    # Reinitialize both decoupled Policy/Value projections.
+                    _reinit_v42_cls_proj(getattr(model, "pol_readout_proj", None))
+                    _reinit_v42_cls_proj(getattr(model, "val_readout_proj", None))
+                else:
+                    _reinit_v42_cls_proj(getattr(model, "v41_cls_readout_proj", None))
             if v42_mode == "balance_gate":
                 gate_init = float(getattr(model, "v42_readout_gate_init", -2.0))
-                if decoupled_readout:
+                if decoupled_readout or layer_fused_pma:
                     for gate_name in (
                         "v42_pol_readout_gate",
                         "v42_val_readout_gate",
@@ -2269,7 +2372,7 @@ def load_token_checkpoint(
                                     )
                                 )
         if (
-            decoupled_readout
+            (decoupled_readout or layer_fused_pma)
             and v42_mode == "balance_gate"
             and legacy_v42_readout_gate_state is not None
         ):
@@ -2286,6 +2389,15 @@ def load_token_checkpoint(
                         )
         if v42_mode == "replace":
             with torch.no_grad():
+                if layer_fused_pma:
+                    for attr in ("v42_pol_pma_proj", "v42_val_pma_proj"):
+                        proj = getattr(model, attr, None)
+                        if proj is not None and bool(
+                            (proj.weight.detach() == 0).all().item()
+                        ):
+                            torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
+                            if proj.bias is not None:
+                                proj.bias.zero_()
                 if decoupled_readout:
                     for attr in ("pol_readout_proj", "val_readout_proj"):
                         proj = getattr(model, attr, None)
@@ -2654,6 +2766,9 @@ _V41_MODEL_CONFIG_FIELDS: tuple[tuple[str, str, object], ...] = (
         V42_DEFAULT_READOUT_GATE_INIT,
     ),
     ("use_v42_decoupled_readout", "use_v42_decoupled_readout", False),
+    ("use_v42_layer_fused_pma", "use_v42_layer_fused_pma", False),
+    ("v42_pma_pol_queries", "v42_pma_pol_queries", 4),
+    ("v42_pma_val_queries", "v42_pma_val_queries", 4),
 )
 
 

@@ -2132,17 +2132,32 @@ def evaluate_neural_utilization_gate(
     }
 
 
+def v42_layer_mix_weights(model: Any) -> list[float] | None:
+    """Return softmax layer-mixing weights for ``use_v42_layer_fused_pma`` (or ``None``)."""
+    if not bool(getattr(model, "use_v42_layer_fused_pma", False)):
+        return None
+    logits = getattr(model, "v42_layer_mix_logits", None)
+    if logits is None:
+        return None
+    import torch
+
+    w = torch.softmax(logits.detach().float(), dim=0)
+    return [round(float(v), 6) for v in w.cpu().tolist()]
+
+
 def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
     """Return sigmoid gate summary statistics for v42 ``balance_gate`` readout."""
     mode = str(getattr(model, "v42_readout_mode", "legacy"))
-    decoupled = bool(getattr(model, "use_v42_decoupled_readout", False))
+    layer_fused = bool(getattr(model, "use_v42_layer_fused_pma", False))
+    decoupled = bool(getattr(model, "use_v42_decoupled_readout", False)) or layer_fused
+    mix_weights = v42_layer_mix_weights(model) if layer_fused else None
     if decoupled:
         import torch
 
         pol_gate = getattr(model, "v42_pol_readout_gate", None)
         val_gate = getattr(model, "v42_val_readout_gate", None)
         if pol_gate is None and val_gate is None:
-            return {
+            res: dict[str, Any] = {
                 "enabled": False,
                 "mode": mode,
                 "decoupled": True,
@@ -2159,6 +2174,9 @@ def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
                 "val_max": None,
                 "val_pct_above_50": None,
             }
+            if layer_fused:
+                res["layer_mix_weights"] = mix_weights
+            return res
 
         def _summary(gate: Any) -> dict[str, float] | None:
             if gate is None:
@@ -2177,7 +2195,7 @@ def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
         val = _summary(val_gate)
         parts = [gate for gate in (pol_gate, val_gate) if gate is not None]
         g_all = torch.sigmoid(torch.cat([g.detach().float().reshape(-1) for g in parts]))
-        return {
+        res = {
             "enabled": True,
             "mode": mode,
             "decoupled": True,
@@ -2200,6 +2218,9 @@ def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
                 val["pct_above_50"] if val is not None else None
             ),
         }
+        if layer_fused:
+            res["layer_mix_weights"] = mix_weights
+        return res
     gate = getattr(model, "v42_readout_gate", None)
     if gate is None:
         return {
@@ -2264,7 +2285,9 @@ def v42_readout_branch_norms(
     import torch
 
     mode = str(getattr(model, "v42_readout_mode", "legacy"))
-    decoupled = bool(getattr(model, "use_v42_decoupled_readout", False))
+    layer_fused = bool(getattr(model, "use_v42_layer_fused_pma", False))
+    decoupled = bool(getattr(model, "use_v42_decoupled_readout", False)) or layer_fused
+    mix_weights = v42_layer_mix_weights(model) if layer_fused else None
     if int(global_feats.shape[0]) == 0:
         out: dict[str, Any] = {
             "mode": mode,
@@ -2283,6 +2306,14 @@ def v42_readout_branch_norms(
                     "val_final_cls_norm": 0.0,
                 }
             )
+        if layer_fused:
+            out.update(
+                {
+                    "pol_pma_norm": 0.0,
+                    "val_pma_norm": 0.0,
+                    "layer_mix_weights": mix_weights,
+                }
+            )
         return out
     captured: dict[str, torch.Tensor] = {}
     hooks: list[Any] = []
@@ -2297,10 +2328,18 @@ def v42_readout_branch_norms(
         hooks.append(readout_proj.register_forward_hook(_capture_pooled))
 
     if decoupled:
-        for key, attr in (
-            ("pol_pooled", "pol_readout_proj"),
-            ("val_pooled", "val_readout_proj"),
-        ):
+        pairs: tuple[tuple[str, str], ...] = (
+            (
+                ("pol_pma", "v42_pol_pma_proj"),
+                ("val_pma", "v42_val_pma_proj"),
+            )
+            if layer_fused
+            else (
+                ("pol_pooled", "pol_readout_proj"),
+                ("val_pooled", "val_readout_proj"),
+            )
+        )
+        for key, attr in pairs:
             proj = getattr(model, attr, None)
             if proj is not None and hasattr(proj, "register_forward_hook"):
 
@@ -2333,8 +2372,16 @@ def v42_readout_branch_norms(
                 cls_l3 = encoded[:, 0, :].detach().float()
                 final_cls = pol_out.detach().float()
                 val_final_cls = val_out.detach().float()
-                pol_pooled = captured.get("pol_pooled")
-                val_pooled = captured.get("val_pooled")
+                pol_pooled = (
+                    captured.get("pol_pma")
+                    if layer_fused
+                    else captured.get("pol_pooled")
+                )
+                val_pooled = (
+                    captured.get("val_pma")
+                    if layer_fused
+                    else captured.get("val_pooled")
+                )
                 if pol_pooled is None or val_pooled is None:
                     ent = encoded[:, 1:, :].detach().float()
                     valid = (
@@ -2397,6 +2444,14 @@ def v42_readout_branch_norms(
                 "val_pooled_norm": round(val_pooled_norm, 6),
                 "pol_final_cls_norm": round(pol_final_norm, 6),
                 "val_final_cls_norm": round(val_final_norm, 6),
+            }
+        )
+    if layer_fused:
+        out.update(
+            {
+                "pol_pma_norm": round(pol_pooled_norm, 6),
+                "val_pma_norm": round(val_pooled_norm, 6),
+                "layer_mix_weights": mix_weights,
             }
         )
     return out

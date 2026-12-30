@@ -30,6 +30,7 @@ class ModelInvariantsUnitTest(unittest.TestCase):
         use_p_win_head: bool = True,
         use_v41_cls_readout: bool = False,
         use_v42_decoupled_readout: bool = False,
+        use_v42_layer_fused_pma: bool = False,
         seed: int = 7,
     ):
         import torch
@@ -56,6 +57,9 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             "v42_readout_mode": v42_readout_mode,
             "v42_readout_gate_init": -0.5,
             "use_v42_decoupled_readout": use_v42_decoupled_readout,
+            "use_v42_layer_fused_pma": use_v42_layer_fused_pma,
+            "v42_pma_pol_queries": 4,
+            "v42_pma_val_queries": 4,
             "use_dual_privileged_critic": use_dual_privileged_critic,
             "use_p_win_head": use_p_win_head,
             "critic_mode": "hl_gauss",
@@ -178,19 +182,26 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             "disc_subset_logits",
         )
         cases = (
-            ("legacy", False),
-            ("replace", False),
-            ("balance_gate", False),
-            ("balance_gate", True),
-            ("replace", True),
-            ("legacy", True),
+            ("legacy", False, False),
+            ("replace", False, False),
+            ("balance_gate", False, False),
+            ("balance_gate", True, False),
+            ("replace", True, False),
+            ("legacy", True, False),
+            ("balance_gate", False, True),
+            ("replace", False, True),
         )
-        for mode, decoupled in cases:
-            with self.subTest(v42_readout_mode=mode, decoupled=decoupled):
+        for mode, decoupled, layer_fused_pma in cases:
+            with self.subTest(
+                v42_readout_mode=mode,
+                decoupled=decoupled,
+                layer_fused_pma=layer_fused_pma,
+            ):
                 model = self._make_model(
                     v42_readout_mode=mode,
-                    use_v41_cls_readout=(mode != "legacy"),
+                    use_v41_cls_readout=(mode != "legacy" and not layer_fused_pma),
                     use_v42_decoupled_readout=decoupled,
+                    use_v42_layer_fused_pma=layer_fused_pma,
                     seed=13,
                 )
                 batch = self._make_batch(model, batch=3, seed=21)
