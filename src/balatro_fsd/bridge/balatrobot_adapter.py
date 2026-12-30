@@ -59,14 +59,37 @@ from balatro_fsd.bridge.protocol import to_float as _to_float
 from balatro_fsd.bridge.protocol import to_int as _to_int
 from balatro_fsd.bridge.protocol import to_str as _to_str
 from balatro_fsd.bridge.rules import (
+    ABILITY_BOOL_FIELDS as _ABILITY_BOOL_FIELDS,
+    ABILITY_NUMERIC_FIELDS as _ABILITY_NUMERIC_FIELDS,
+    ABILITY_OPTIONAL_NUMERIC_FIELDS as _ABILITY_OPTIONAL_NUMERIC_FIELDS,
+    CONSUMABLE_SETS as CONSUMABLE_SETS,
+    DECK_KEY_TO_NAME as DECK_KEY_TO_NAME,
+    DECK_NAME_TO_KEY as DECK_NAME_TO_KEY,
     REROLL_BOSS_RPC_SUPPORTED as REROLL_BOSS_RPC_SUPPORTED,
     SHOP_REROLL_CAP as SHOP_REROLL_CAP,
+    apply_deck_stake_modifiers as _apply_deck_stake_modifiers,
     apply_shop_reroll_guard as apply_shop_reroll_guard,
     can_reroll_boss_public as can_reroll_boss_public,
+    consumable_usable as _rules_consumable_usable,
+    count_legal_actions as _count_legal_actions,
+    edition_arithmetic_bonus as _rules_edition_arithmetic_bonus,
+    empty_deck_summary as _empty_deck_summary,
+    infer_set_from_key as _infer_set_from_key,
+    joker_ability_fields as _rules_joker_ability_fields,
+    joker_functional_stats as _rules_joker_functional_stats,
+    joker_swap_count as _rules_joker_swap_count,
+    normalize_deck_key as _rules_normalize_deck_key,
     normalize_key as _normalize_key,
     normalize_probabilities_normal as normalize_probabilities_normal,
+    orbital_hand_public as _orbital_hand_public,
     pack_skip_legal as pack_skip_legal,
+    phase_scalar_flags as _phase_scalar_flags,
+    pickable_pack_masks as _pickable_pack_masks,
+    playing_card_base_chips as _playing_card_base_chips,
+    sellable_masks as _sellable_masks,
+    shop_buy_and_use_masks as _shop_buy_and_use_masks,
     snapshot_pack_cards as snapshot_pack_cards,
+    voucher_and_booster_masks as _voucher_and_booster_masks,
 )
 from balatro_fsd.card_targets import (
     CONSUMABLE_CARD_TARGET_REQUIREMENTS,
@@ -103,25 +126,6 @@ _reject_json_constant = reject_json_constant
 # ---------------------------------------------------------------------------
 # Canonical public constants (mirrors src/balatro_fsd/schema.py / training vocab)
 # ---------------------------------------------------------------------------
-
-DECK_NAME_TO_KEY: dict[str, str] = {
-    "RED": "b_red",
-    "BLUE": "b_blue",
-    "YELLOW": "b_yellow",
-    "GREEN": "b_green",
-    "BLACK": "b_black",
-    "MAGIC": "b_magic",
-    "NEBULA": "b_nebula",
-    "GHOST": "b_ghost",
-    "ABANDONED": "b_abandoned",
-    "CHECKERED": "b_checkered",
-    "ZODIAC": "b_zodiac",
-    "PAINTED": "b_painted",
-    "ANAGLYPH": "b_anaglyph",
-    "PLASMA": "b_plasma",
-    "ERRATIC": "b_erratic",
-}
-DECK_KEY_TO_NAME: dict[str, str] = {v: k for k, v in DECK_NAME_TO_KEY.items()}
 
 STAKE_NAME_TO_LEVEL: dict[str, int] = {
     "WHITE": 1,
@@ -647,36 +651,6 @@ _PUBLIC_JOKER_EFFECT_CHANNELS: dict[str, str] = {
     "j_castle": "chips",
     "j_wee": "chips",
 }
-_ABILITY_NUMERIC_FIELDS: tuple[str, ...] = (
-    "mult",
-    "h_mult",
-    "h_x_mult",
-    "h_dollars",
-    "p_dollars",
-    "t_mult",
-    "t_chips",
-    "x_mult",
-    "h_size",
-    "d_size",
-    "extra_value",
-    "perma_bonus",
-    "bonus",
-    "hands_played_at_create",
-)
-_ABILITY_OPTIONAL_NUMERIC_FIELDS: tuple[str, ...] = (
-    "invis_rounds",
-    "caino_xmult",
-    "yorick_discards",
-    "burnt_hand",
-    "loyalty_remaining",
-)
-_ABILITY_BOOL_FIELDS: tuple[str, ...] = (
-    "forced_selection",
-    "couponed",
-    "played_this_ante",
-    "perma_debuff",
-    "queue_negative_removal",
-)
 _EFFECT_CURRENT_RE = re.compile(
     r"(?i)(?:currently|current|현재)\s*([^)]*)"
 )
@@ -1830,8 +1804,8 @@ def evaluate_joker_arithmetic(
     is_scaling = _to_bool(card.get("is_scaling"), False)
     scaling_counter = max(0.0, _to_float(card.get("scaling_counter"), 0.0))
     edition = _to_str(card.get("edition"), "").strip().lower()
-    ed_chips, ed_mult, ed_x = _EDITION_ARITHMETIC_BONUS.get(
-        edition, (0.0, 0.0, 1.0)
+    ed_chips, ed_mult, ed_x = _rules_edition_arithmetic_bonus(
+        edition, _EDITION_ARITHMETIC_BONUS
     )
     acrobat_active = False
     if key == "j_acrobat":
@@ -2185,19 +2159,7 @@ class StateTranslator:
             raw = _lookup(raw, "key", "name", "back")
         if raw is None:
             return ""
-        text = str(raw).strip()
-        if text in DECK_NAME_TO_KEY:
-            return DECK_NAME_TO_KEY[text]
-        upper = text.upper()
-        if upper in DECK_NAME_TO_KEY:
-            return DECK_NAME_TO_KEY[upper]
-        lower = text.lower()
-        if lower in DECK_KEY_TO_NAME:
-            return lower
-        normalized = re.sub(r"\s+deck$", "", upper.strip())
-        if normalized in DECK_NAME_TO_KEY:
-            return DECK_NAME_TO_KEY[normalized]
-        return lower if lower.startswith("b_") else ""
+        return _rules_normalize_deck_key(str(raw), preserve_unknown=False)
 
     @staticmethod
     def _stake_level(gamestate: Mapping[str, Any]) -> int:
@@ -2317,15 +2279,12 @@ class StateTranslator:
                 return mapped
         if self._is_playing_card_key(key):
             return "Enhanced" if _extra_lookup(card, "enhancement") else "Default"
-        if key.startswith("j_"):
-            return "Joker"
-        if key.startswith("c_"):
-            return "Spectral" if key in _GHOST_SPECTRAL_KEYS else "Tarot"
-        if key.startswith("v_"):
-            return "Voucher"
-        if key.startswith("p_"):
-            return "Booster"
-        return "Default"
+        return _infer_set_from_key(
+            key,
+            spectral_keys=_GHOST_SPECTRAL_KEYS,
+            default="Default",
+            include_back_and_enhanced=False,
+        )
 
     @staticmethod
     def _map_edition(raw: Any) -> str | None:
@@ -2420,14 +2379,14 @@ class StateTranslator:
         *,
         has_extra: bool = False,
     ) -> float:
-        if has_extra:
-            return _to_float(extra_chips, 0.0)
-        if enhancement == "m_stone":
-            return 50.0
-        nominal = _RANK_NOMINAL_CHIPS.get(rank or "", 0.0)
-        if enhancement == "m_bonus":
-            nominal += 30.0
-        return nominal
+        return _playing_card_base_chips(
+            rank=rank,
+            enhancement=enhancement,
+            explicit_chips=extra_chips,
+            has_explicit=has_extra,
+            use_enhancement_defaults=True,
+            rank_nominal_chips=_RANK_NOMINAL_CHIPS,
+        )
 
     def _translate_hand_card(self, card: Any, index: int) -> dict[str, Any]:
         card_map = _as_mapping(card)
@@ -2629,54 +2588,13 @@ class StateTranslator:
     ) -> dict[str, Any]:
         """Translate public PlayerView ability fields (F2 zero-drop) matching schema.rs."""
         if hidden:
-            numeric_defaults = {
-                ability_field: 0.0 for ability_field in _ABILITY_NUMERIC_FIELDS
-            }
-            return {
-                **numeric_defaults,
-                "extra": None,
-                "forced_selection": False,
-                "invis_rounds": None,
-                "caino_xmult": None,
-                "yorick_discards": None,
-                "burnt_hand": None,
-                "loyalty_remaining": None,
-                "to_do_poker_hand": None,
-                "couponed": False,
-                "played_this_ante": False,
-                "perma_debuff": False,
-                "queue_negative_removal": False,
-            }
+            return _rules_joker_ability_fields(None, hidden=True)
         ability = self._resolved_joker_ability(card)
-        fields: dict[str, Any] = {
-            ability_field: _to_float(ability.get(ability_field), 0.0)
-            for ability_field in _ABILITY_NUMERIC_FIELDS
-        }
-        fields["extra"] = _public_json_value(ability.get("extra"))
-        fields["forced_selection"] = _to_bool(
-            ability.get("forced_selection"), False
+        return _rules_joker_ability_fields(
+            ability,
+            hidden=False,
+            sanitize_extra=_public_json_value,
         )
-        for option_key in _ABILITY_OPTIONAL_NUMERIC_FIELDS:
-            raw = ability.get(option_key)
-            if raw is None or isinstance(raw, bool):
-                fields[option_key] = None
-            else:
-                try:
-                    value = float(raw)
-                except (TypeError, ValueError, OverflowError):
-                    value = float("nan")
-                fields[option_key] = value if math.isfinite(value) else None
-        todo_raw = ability.get("to_do_poker_hand")
-        todo_text = _to_str(todo_raw).strip() if todo_raw is not None else ""
-        fields["to_do_poker_hand"] = todo_text or None
-        for flag_key in (
-            "couponed",
-            "played_this_ante",
-            "perma_debuff",
-            "queue_negative_removal",
-        ):
-            fields[flag_key] = _to_bool(ability.get(flag_key), False)
-        return fields
 
     def _joker_functional_fields(
         self,
@@ -2703,100 +2621,33 @@ class StateTranslator:
 
         key = self._card_key(card_map)
         ability = self._resolved_joker_ability(card_map)
-        raw_chips = max(0.0, _to_float(ability.get("t_chips"), 0.0))
-        raw_mult = max(
-            0.0,
-            _to_float(ability.get("mult"), 0.0)
-            + _to_float(ability.get("t_mult"), 0.0),
-        )
-        raw_x = max(1.0, _to_float(ability.get("x_mult"), 1.0))
-        caino_raw = ability.get("caino_xmult")
-        if caino_raw is not None and not isinstance(caino_raw, bool):
-            raw_x = max(raw_x, _to_float(caino_raw, 0.0))
-        extra = ability.get("extra")
-        if isinstance(extra, Mapping):
-            if key == "j_half":
-                # Half Joker (+Mult when played hand has <= size cards) depends
-                # on the chosen PlayHand subset; evaluated per-subset in combat.
-                pass
-            elif key == "j_mystic_summit":
-                d_remaining, summit_mult = _mystic_summit_extra(extra)
-                if (
-                    discards_left is not None
-                    and max(0, _to_int(discards_left, 0)) == int(d_remaining)
-                ):
-                    raw_mult += summit_mult
-            elif key in ("j_blue_joker", "j_odd_todd"):
-                # Blue Joker is evaluated per remaining deck card below; Odd Todd
-                # is per scored odd-rank card in combat_physics. Never also fold
-                # their mapping extra into flat chips_val (double counting).
-                pass
-            else:
-                raw_chips += max(0.0, _to_float(extra.get("chips"), 0.0))
-                raw_mult += max(0.0, _to_float(extra.get("mult"), 0.0))
-                for extra_key in ("x_mult", "Xmult", "xmult"):
-                    if extra_key in extra:
-                        xm_val = _to_float(extra.get(extra_key), 0.0)
-                        if xm_val > 1.0:
-                            raw_x = max(raw_x, xm_val)
-        if key == "j_blue_joker" and deck_remaining is not None:
-            raw_chips += _blue_joker_chips_per_card(extra) * float(
-                max(0, _to_int(deck_remaining, 0))
+        chips_val, mult_val, x_mult_val, is_scaling, scaling_counter = (
+            _rules_joker_functional_stats(
+                key=key,
+                ability=ability,
+                edition=self._edition_from_card(card_map),
+                is_joker=True,
+                phase=phase,
+                hands_left=hands_left,
+                discards_left=discards_left,
+                deck_remaining=deck_remaining,
+                edition_table=_EDITION_ARITHMETIC_BONUS,
+                scaling_keys=_IS_SCALING_JOKER_KEYS,
+                blue_joker_chips_per_card=_blue_joker_chips_per_card,
+                mystic_summit_extra=_mystic_summit_extra,
+                clamp_nonneg=True,
             )
-        # Scalar exact-value jokers such as j_odd_todd (extra=31) are per-scored-card
-        # effects; combat scoring applies them to matching cards, not unconditionally.
-        # j_certificate has no immediate scoring effect (round-start hand addition only).
-
-        edition = self._edition_from_card(card_map)
-        ed_chips, ed_mult, ed_x = _EDITION_ARITHMETIC_BONUS.get(
-            edition or "", (0.0, 0.0, 1.0)
         )
-        chips_val = max(0.0, raw_chips + ed_chips)
-        mult_val = max(0.0, raw_mult + ed_mult)
-        if key == "j_acrobat":
-            # Public scalar ability.extra=3 is Acrobat's last-hand xMult,
-            # active only while selecting a hand with hands_left <= 1.
-            acrobat_active = (
-                _to_str(phase, "") == "selecting_hand"
-                and hands_left is not None
-                and max(0, _to_int(hands_left, 0)) <= 1
-            )
-            base_x = 3.0 if acrobat_active else 1.0
-            x_mult_val = base_x * (ed_x if ed_x > 1.0 else 1.0)
-        else:
-            x_mult_val = max(1.0, raw_x) * (ed_x if ed_x > 1.0 else 1.0)
         if direct_chips is not _SENTINEL:
             chips_val = _to_float(direct_chips, 0.0)
         if direct_mult is not _SENTINEL:
             mult_val = _to_float(direct_mult, 0.0)
-        if key != "j_acrobat" and direct_x is not _SENTINEL:
+        if key not in ("j_acrobat", "j_baseball") and direct_x is not _SENTINEL:
             x_mult_val = _to_float(direct_x, 1.0)
         if direct_scaling is not _SENTINEL:
             is_scaling = _to_bool(direct_scaling, False)
-        else:
-            is_scaling = key in _IS_SCALING_JOKER_KEYS
         if direct_counter is not _SENTINEL:
             scaling_counter = _to_float(direct_counter, 0.0)
-        elif is_scaling:
-            counter = 0.0
-            if caino_raw is not None and not isinstance(caino_raw, bool):
-                counter = _to_float(caino_raw, 0.0)
-            elif _to_float(ability.get("x_mult"), 1.0) > 1.0:
-                counter = _to_float(ability.get("x_mult"), 0.0)
-            elif _to_float(ability.get("mult"), 0.0) > 0.0:
-                counter = _to_float(ability.get("mult"), 0.0)
-            elif _to_float(ability.get("t_chips"), 0.0) > 0.0:
-                counter = _to_float(ability.get("t_chips"), 0.0)
-            elif isinstance(extra, Mapping):
-                for extra_key in ("chips", "mult", "x_mult", "Xmult", "dollars"):
-                    if extra_key in extra and extra.get(extra_key) is not None:
-                        counter = _to_float(extra.get(extra_key), 0.0)
-                        break
-            elif isinstance(extra, (int, float)) and not isinstance(extra, bool):
-                counter = _to_float(extra, 0.0)
-            scaling_counter = max(0.0, counter)
-        else:
-            scaling_counter = 0.0
         return {
             "chips_val": chips_val,
             "mult_val": mult_val,
@@ -2952,26 +2803,7 @@ class StateTranslator:
 
     @staticmethod
     def _empty_deck_summary() -> dict[str, Any]:
-        return {
-            "suit_counts": [0, 0, 0, 0],
-            "face_cards": 0,
-            "aces": 0,
-            "enhanced_cards": 0,
-            "steel_cards": 0,
-            "glass_cards": 0,
-            "gold_cards": 0,
-            "edition_cards": 0,
-            "seal_cards": 0,
-            "full_deck_rank_counts": [0] * 13,
-            "remaining_suit_counts": [0, 0, 0, 0],
-            "remaining_rank_counts": [0] * 13,
-            "full_enhancement_counts": [0] * 8,
-            "full_seal_counts": [0] * 4,
-            "full_edition_counts": [0] * 4,
-            "remaining_enhancement_counts": [0] * 8,
-            "remaining_seal_counts": [0] * 4,
-            "remaining_edition_counts": [0] * 4,
-        }
+        return _empty_deck_summary()
 
     @staticmethod
     def _starting_full_deck_summary(back: str) -> dict[str, Any]:
@@ -3647,8 +3479,6 @@ class StateTranslator:
         def _orbital_hand(slot_key: str, tag_key: str | None) -> str | None:
             # Public-State-Only: mirror PlayerView blinds()[slot].orbital_hand, which
             # is exposed only while that slot's skip tag is tag_orbital (Boss has none).
-            if tag_key != "tag_orbital":
-                return None
             blinds = _as_mapping(gamestate.get("blinds"))
             slot_obj = _as_mapping(blinds.get(slot_key)) or _as_mapping(
                 blinds.get(slot_key.capitalize())
@@ -3656,10 +3486,7 @@ class StateTranslator:
             raw = _lookup(slot_obj, "orbital_hand", "orbitalHand", "orbital_hand_name")
             if raw is None:
                 raw = _lookup(gamestate, f"orbital_hand_{slot_key}")
-            if isinstance(raw, Mapping):
-                raw = _lookup(raw, "name", "key")
-            text = _to_str(raw) if raw is not None else ""
-            return text or None
+            return _orbital_hand_public(raw, tag_key, strip_whitespace=False)
 
         small_tag = blind_tags[0] if len(blind_tags) > 0 else None
         big_tag = blind_tags[1] if len(blind_tags) > 1 else None
@@ -3667,20 +3494,21 @@ class StateTranslator:
         orbital_hand_big = _orbital_hand("big", big_tag)
 
         # Deterministic public deck/stake modifiers (mirrors balatro-core extract defaults).
-        derived_no_interest = back == "b_green"
-        derived_ante_scaling = 2.0 if back == "b_plasma" else 1.0
-        derived_spectral_rate = 2.0 if back == "b_ghost" else 0.0
-        derived_money_per_hand = 2 if back == "b_green" else 1
-        derived_money_per_discard = 1 if back == "b_green" else 0
-        derived_stake_scaling = 3.0 if stake >= 6 else (2.0 if stake >= 3 else 0.0)
-        derived_interest_cap = (
-            100
-            if "v_money_tree" in used_vouchers
-            else (50 if "v_seed_money" in used_vouchers else 25)
+        modifiers = _apply_deck_stake_modifiers(
+            back,
+            stake,
+            used_vouchers=used_vouchers,
+            joker_keys=(j["key"] for j in jokers),
         )
-        joker_keys = [j["key"] for j in jokers]
-        derived_interest_amount = 1 + joker_keys.count("j_to_the_moon")
-        derived_bankrupt_at = -20 * joker_keys.count("j_credit_card")
+        derived_no_interest = modifiers["no_interest"]
+        derived_ante_scaling = modifiers["ante_scaling"]
+        derived_spectral_rate = modifiers["spectral_rate"]
+        derived_money_per_hand = modifiers["money_per_hand"]
+        derived_money_per_discard = modifiers["money_per_discard"]
+        derived_stake_scaling = modifiers["stake_scaling"]
+        derived_interest_cap = modifiers["interest_cap"]
+        derived_interest_amount = modifiers["interest_amount"]
+        derived_bankrupt_at = modifiers["bankrupt_at"]
 
         def pick(key: str, derived: Any) -> Any:
             value = _nested_public_lookup(
@@ -3985,79 +3813,21 @@ class StateTranslator:
         Mirrors vanilla ``Card:can_use_consumeable`` and ``Card:check_use``
         (jackdaw ``Game::can_use_consumeable_with`` / ``Game::check_use``).
         """
-        if (
-            cons.get("debuffed") is True
-            or cons.get("usable") is False
-            or cons.get("can_use") is False
-        ):
-            return False
-        if raw_card is not None:
-            raw_state = _as_mapping(raw_card.get("state"))
-            raw_fsd = _as_mapping(raw_card.get("fsd"))
-            if (
-                raw_state.get("debuff") is True
-                or raw_state.get("debuffed") is True
-                or raw_card.get("usable") is False
-                or raw_card.get("can_use") is False
-                or raw_fsd.get("usable") is False
-                or raw_fsd.get("can_use") is False
-            ):
-                return False
-        key = _to_str(cons.get("key", ""))
-        if not key or key == "hidden":
-            return False
-        jokers = list(snapshot.get("jokers") or [])
-        consumables = list(snapshot.get("consumables") or [])
-        joker_limit = max(0, _to_int(snapshot.get("joker_limit"), 5))
-        consumable_limit = max(0, _to_int(snapshot.get("consumable_limit"), 2))
-        consumable_room = len(consumables) < consumable_limit or in_consumables
-        if for_pack:
-            if phase != "pack_opening":
-                return False
-        elif phase not in ("selecting_hand", "shop"):
-            return False
-        if key in ALWAYS_USABLE_CONSUMABLES:
-            return True
-        if key == "c_wheel_of_fortune":
-            return _joker_editionless(jokers)
-        if key == "c_ankh":
-            if not jokers or joker_limit <= 1:
-                return False
-            if check_use and len(jokers) >= joker_limit:
-                return False
-            return True
-        if key == "c_aura":
-            # balatrobot `use` never highlights a target for Aura (its config has no
-            # `max_highlighted`), so Aura is only selectable from packs.
-            if not for_pack:
-                return False
-            if phase != "pack_opening":
-                return False
-            return has_valid_target_selection(snapshot, cons, for_pack=True)
-        if key in ("c_ectoplasm", "c_hex"):
-            return _joker_editionless(jokers)
-        if key in ("c_emperor", "c_high_priestess"):
-            return consumable_room
-        if key == "c_fool":
-            last_tp = _to_str(snapshot.get("last_tarot_planet") or "")
-            return consumable_room and bool(last_tp) and last_tp != "c_fool"
-        if key in ("c_judgement", "c_soul", "c_wraith"):
-            return len(jokers) < joker_limit
-        if card_target_requirement(cons, for_pack=for_pack) is not None:
-            if for_pack:
-                if phase != "pack_opening":
-                    return False
-            elif phase != "selecting_hand":
-                return False
-            return has_valid_target_selection(snapshot, cons, for_pack=for_pack)
-        if key in TARGET_LESS_HAND_CONSUMABLES:
-            if for_pack:
-                if phase != "pack_opening":
-                    return False
-            elif phase != "selecting_hand":
-                return False
-            return len(list(snapshot.get("hand") or [])) > 1
-        return False
+        return _rules_consumable_usable(
+            cons,
+            snapshot,
+            phase,
+            raw_card=raw_card,
+            pack_kind=None,
+            for_pack=for_pack,
+            check_use=check_use,
+            in_consumables=in_consumables,
+            always_usable=ALWAYS_USABLE_CONSUMABLES,
+            target_less_hand=TARGET_LESS_HAND_CONSUMABLES,
+            joker_editionless_fn=_joker_editionless,
+            card_target_requirement_fn=card_target_requirement,
+            has_valid_target_fn=has_valid_target_selection,
+        )
 
     def _action_mask(
         self,
@@ -4072,71 +3842,50 @@ class StateTranslator:
         spendable = int(snapshot["dollars"]) - int(snapshot["bankrupt_at"])
 
         forced_hand_indices = [int(card["index"]) for card in hand if card.get("forced_selection")]
-        can_play_hand = phase == "selecting_hand" and len(hand) > 0 and snapshot["hands_left"] > 0
-        can_discard = phase == "selecting_hand" and len(hand) > 0 and snapshot["discards_left"] > 0
-
         joker_limit = int(snapshot["joker_limit"])
         consumable_limit = int(snapshot["consumable_limit"])
 
-        buyable_shop_indices: list[int] = []
-        buy_and_use_choices: list[dict[str, Any]] = []
-        if phase == "shop":
-            raw_shop_list = _raw_area_cards(
-                _lookup(gamestate, "shop", "shop_jokers", "shop_cards")
+        raw_shop_list = (
+            _raw_area_cards(_lookup(gamestate, "shop", "shop_jokers", "shop_cards"))
+            if phase == "shop"
+            else []
+        )
+        buyable_shop_indices, buy_and_use_choices = _shop_buy_and_use_masks(
+            phase=phase,
+            shop_items=shop_items,
+            raw_shop_items=raw_shop_list,
+            joker_count=len(jokers),
+            joker_limit=joker_limit,
+            consumable_count=len(consumables),
+            consumable_limit=consumable_limit,
+            spendable=spendable,
+            consumable_usable_fn=lambda item, raw_c: self._consumable_usable(
+                item,
+                snapshot,
+                "shop",
+                raw_card=raw_c,
+                check_use=True,
+                in_consumables=False,
+            ),
+            free_cost_always_ok=False,
+            allow_unknown_set=True,
+        )
+        redeemable_voucher_indices, openable_booster_indices = (
+            _voucher_and_booster_masks(
+                phase=phase,
+                shop_vouchers=snapshot["shop_vouchers"],
+                shop_boosters=snapshot["shop_boosters"],
+                spendable=spendable,
+                shop_only=True,
+                free_booster_always_ok=False,
             )
-            for pos, item in enumerate(shop_items):
-                idx = int(item["index"])
-                if int(item["cost"]) > spendable:
-                    continue
-                item_set = item.get("set")
-                # balatrobot buy.lua has no Negative full-slot exception (vanilla
-                # check_for_buy_space does).  Live masks follow the RPC endpoint.
-                if item_set == "Joker" and len(jokers) >= joker_limit:
-                    continue
-                if (
-                    item_set in ("Tarot", "Planet", "Spectral")
-                    and len(consumables) >= consumable_limit
-                ):
-                    continue
-                buyable_shop_indices.append(idx)
-                if item_set in ("Tarot", "Planet", "Spectral"):
-                    raw_shop_c = (
-                        _as_mapping(raw_shop_list[pos])
-                        if pos < len(raw_shop_list)
-                        else None
-                    )
-                    # Composite [buy, use] must pass both endpoints: the bought card
-                    # needs a consumable slot and use.lua runs check_use (Ankh full).
-                    if self._consumable_usable(
-                        item,
-                        snapshot,
-                        "shop",
-                        raw_card=raw_shop_c,
-                        check_use=True,
-                        in_consumables=False,
-                    ):
-                        buy_and_use_choices.append({"index": idx, "targets": None})
-
-        redeemable_voucher_indices: list[int] = []
-        openable_booster_indices: list[int] = []
-        if phase == "shop":
-            redeemable_voucher_indices = [
-                int(item["index"])
-                for item in snapshot["shop_vouchers"]
-                if int(item["cost"]) <= spendable
-            ]
-            openable_booster_indices = [
-                int(item["index"])
-                for item in snapshot["shop_boosters"]
-                if int(item["cost"]) <= spendable
-            ]
-
-        if phase in ("selecting_hand", "shop"):
-            sellable_joker_indices = [int(j["index"]) for j in jokers if not j.get("eternal")]
-            sellable_consumable_indices = [int(c["index"]) for c in consumables]
-        else:
-            sellable_joker_indices = []
-            sellable_consumable_indices = []
+        )
+        sellable_joker_indices, sellable_consumable_indices = _sellable_masks(
+            phase=phase,
+            jokers=jokers,
+            consumables=consumables,
+            respect_raw_sellable=False,
+        )
 
         usable_consumable_indices: list[int] = []
         usable_consumable_choices: list[dict[str, Any]] = []
@@ -4161,108 +3910,84 @@ class StateTranslator:
                 usable_consumable_indices.append(idx)
                 usable_consumable_choices.append({"index": idx, "targets": None})
 
-        pickable_pack_indices: list[int] = []
-        pickable_pack_choices: list[dict[str, Any]] = []
         pack_cards = snapshot_pack_cards(snapshot)
         has_pack_cards = bool(pack_cards)
-        if phase == "pack_opening" and has_pack_cards:
-            raw_pack_list = _raw_area_cards(_lookup(gamestate, "pack", "pack_cards"))
-            for pos, card in enumerate(pack_cards):
-                idx = int(card["index"])
-                card_set = card.get("set")
-                # balatrobot's pack endpoint refuses any Joker pick at full slots
-                # (no Negative exception in v1.5.2).
-                if card_set == "Joker" and len(jokers) >= joker_limit:
-                    continue
-                if card_set in ("Tarot", "Planet", "Spectral"):
-                    raw_pc = (
-                        _as_mapping(raw_pack_list[pos])
-                        if pos < len(raw_pack_list)
-                        else None
-                    )
-                    if not self._consumable_usable(
-                        card,
-                        snapshot,
-                        phase,
-                        for_pack=True,
-                        raw_card=raw_pc,
-                        check_use=True,
-                        in_consumables=False,
-                    ):
-                        continue
-                pickable_pack_indices.append(idx)
-                pickable_pack_choices.append({"index": idx, "targets": None})
-
-        can_select_blind = phase == "blind_select"
-        can_skip_blind = phase == "blind_select" and snapshot.get("blind_on_deck") != "Boss"
-        can_cash_out = phase == "round_eval"
-        can_reroll = phase == "shop" and (
-            int(snapshot["free_rerolls"]) > 0
-            or int(snapshot["reroll_cost"]) <= spendable
+        raw_pack_list = (
+            _raw_area_cards(_lookup(gamestate, "pack", "pack_cards"))
+            if phase == "pack_opening" and has_pack_cards
+            else []
         )
-        can_next_round = phase == "shop"
-        # Rust `can_reroll_boss` condition (BlindSelect + Retcon/Director's Cut + $10)
-        # is mirrored above, but BalatroBot v1.5.2 has no RPC endpoint for RerollBoss,
-        # so the live mask intentionally keeps the RPC-legal False value.
+        pickable_pack_indices, pickable_pack_choices = _pickable_pack_masks(
+            phase=phase,
+            pack_cards=pack_cards,
+            raw_pack_cards=raw_pack_list,
+            joker_count=len(jokers),
+            joker_limit=joker_limit,
+            consumable_usable_fn=lambda card, raw_pc: self._consumable_usable(
+                card,
+                snapshot,
+                phase,
+                for_pack=True,
+                raw_card=raw_pc,
+                check_use=True,
+                in_consumables=False,
+            ),
+            require_choices_left=False,
+        )
+
         raw_boss_rerolled = _nested_public_lookup(
             gamestate,
             "boss_rerolled",
             containers=("round", "round_info", "current_round", "sim", "run"),
         )
-        can_reroll_boss = can_reroll_boss_public(
-            phase=phase,
-            dollars=int(snapshot["dollars"]),
-            bankrupt_at=int(snapshot["bankrupt_at"]),
-            used_vouchers=snapshot["used_vouchers"],
-            boss_rerolled=_to_bool(raw_boss_rerolled, False),
-        ) and REROLL_BOSS_RPC_SUPPORTED
         raw_pack_kind = ""
         raw_pack_obj = _lookup(gamestate, "pack", default=None)
         if isinstance(raw_pack_obj, Mapping):
             raw_pack_kind = _to_str(raw_pack_obj.get("kind"), "")
-        # Rust `can_skip_booster` (`dealt_or_none`): empty/undelivered Arcana or
-        # Spectral packs (no hand yet) cannot be skipped.  Empty pack cards also stay
-        # masked out because Steamodded's delayed booster callback can nil-deref.
-        can_skip_pack = phase == "pack_opening" and pack_skip_legal(
-            snapshot, pack_kind=raw_pack_kind
+        flags = _phase_scalar_flags(
+            phase=phase,
+            blind_on_deck=snapshot.get("blind_on_deck"),
+            hand_len=len(hand),
+            hands_left=int(snapshot["hands_left"]),
+            discards_left=int(snapshot["discards_left"]),
+            dollars=int(snapshot["dollars"]),
+            bankrupt_at=int(snapshot["bankrupt_at"]),
+            used_vouchers=snapshot["used_vouchers"],
+            boss_rerolled=_to_bool(raw_boss_rerolled, False),
+            free_rerolls=int(snapshot["free_rerolls"]),
+            reroll_cost=int(snapshot["reroll_cost"]),
+            snapshot=snapshot,
+            pack_kind=raw_pack_kind,
+            has_pack_cards=has_pack_cards,
+            free_reroll_always_ok=False,
+            reroll_boss_rpc_supported=REROLL_BOSS_RPC_SUPPORTED,
         )
+        can_select_blind = flags["can_select_blind"]
+        can_skip_blind = flags["can_skip_blind"]
+        can_reroll_boss = flags["can_reroll_boss"]
+        can_play_hand = flags["can_play_hand"]
+        can_discard = flags["can_discard"]
+        can_cash_out = flags["can_cash_out"]
+        can_reroll = flags["can_reroll"]
+        can_next_round = flags["can_next_round"]
+        can_skip_pack = flags["can_skip_pack"]
 
-        # Match balatro-core `extract_action_mask` legal count conventions where feasible
-        # (includes SortHand/hand swaps/joker swaps; metadata only, not encoded in tensors).
-        legal_count = 0
-        if can_select_blind:
-            legal_count += 1
-        if can_skip_blind:
-            legal_count += 1
-        if can_reroll_boss:
-            legal_count += 1
-        if can_play_hand:
-            legal_count += 1
-        if can_discard:
-            legal_count += 1
-        if phase == "selecting_hand" and len(hand) > 1:
-            legal_count += 2  # SortHand(Desc), SortHand(SuitDesc)
-            legal_count += 2 * (len(hand) - 1)  # SwapHandLeft/Right
-        if can_cash_out:
-            legal_count += 1
-        if can_reroll:
-            legal_count += 1
-        if can_next_round:
-            legal_count += 1
-        if can_skip_pack:
-            legal_count += 1
-        legal_count += len(buyable_shop_indices)
-        legal_count += len(buy_and_use_choices)
-        legal_count += len(redeemable_voucher_indices)
-        legal_count += len(openable_booster_indices)
-        legal_count += len(pickable_pack_indices)
-        legal_count += len(sellable_joker_indices)
-        legal_count += len(sellable_consumable_indices)
-        legal_count += len(usable_consumable_choices)
-        joker_swaps = 2 * max(0, len(jokers) - 1)
-        # balatrobot `rearrange` (joker swaps) requires SELECTING_HAND/SHOP/BOOSTER.
-        if phase in ("selecting_hand", "shop", "pack_opening"):
-            legal_count += joker_swaps
+        joker_swaps = _rules_joker_swap_count([False] * len(jokers))
+        legal_count = _count_legal_actions(
+            phase=phase,
+            hand_len=len(hand),
+            flags=flags,
+            buyable_shop_indices=buyable_shop_indices,
+            buy_and_use_choices=buy_and_use_choices,
+            redeemable_voucher_indices=redeemable_voucher_indices,
+            openable_booster_indices=openable_booster_indices,
+            pickable_pack_indices=pickable_pack_indices,
+            sellable_joker_indices=sellable_joker_indices,
+            sellable_consumable_indices=sellable_consumable_indices,
+            usable_consumable_choices=usable_consumable_choices,
+            joker_swaps=joker_swaps,
+            include_pack_hand_swaps=False,
+        )
 
         return {
             "phase": phase,
