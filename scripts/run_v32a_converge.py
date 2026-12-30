@@ -2491,6 +2491,14 @@ def build_v32a_segment_spec(
             getattr(args, "use_v41_new_feature_adapter", False)
         ),
         v41_new_feature_init_std=getattr(args, "v41_new_feature_init_std", None),
+        v42_readout_mode=getattr(args, "v42_readout_mode", None),
+        v42_readout_gate_init=getattr(args, "v42_readout_gate_init", None),
+        v42_backbone_lr_mult=getattr(args, "v42_backbone_lr_mult", None),
+        v42_head_lr_mult=getattr(args, "v42_head_lr_mult", None),
+        deck_mixture=getattr(args, "deck_mixture", None),
+        fdr_weighted_selection=bool(
+            getattr(args, "fdr_weighted_selection", False)
+        ),
         physics_summary_version=getattr(args, "physics_summary_version", None),
         device=args.device,
         torch_threads=(
@@ -2828,6 +2836,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--v41-cls-readout-init-std", type=float, default=None)
     p.add_argument("--use-v41-new-feature-adapter", action="store_true", default=False)
     p.add_argument("--v41-new-feature-init-std", type=float, default=None)
+    p.add_argument(
+        "--v42-readout-mode",
+        type=str,
+        choices=("legacy", "replace", "direct_pool_replace", "balance_gate"),
+        default=None,
+    )
+    p.add_argument("--v42-readout-gate-init", type=float, default=None)
+    p.add_argument("--v42-backbone-lr-mult", type=float, default=None)
+    p.add_argument("--v42-head-lr-mult", type=float, default=None)
+    p.add_argument("--deck-mixture", type=str, default=None)
+    p.add_argument("--fdr-weighted-selection", action="store_true", default=False)
     p.add_argument(
         "--physics-summary-version",
         type=int,

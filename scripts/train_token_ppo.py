@@ -331,6 +331,63 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--v42-readout-mode",
+        type=str,
+        choices=("legacy", "replace", "direct_pool_replace", "balance_gate"),
+        default=None,
+        help=(
+            "V42 readout mode override: legacy (L3[0] + pooled residual), "
+            "replace/direct_pool_replace (pooled only), or balance_gate "
+            "(convex sigmoid gate). Default None preserves checkpoint config "
+            "(fresh models default to legacy)."
+        ),
+    )
+    parser.add_argument(
+        "--v42-readout-gate-init",
+        type=float,
+        default=None,
+        help=(
+            "Initial logit value for v42_readout_gate in balance_gate mode "
+            "(default None preserves checkpoint config; fresh default -2.0)."
+        ),
+    )
+    parser.add_argument(
+        "--v42-backbone-lr-mult",
+        type=float,
+        default=1.0,
+        help=(
+            "Optimizer LR multiplier for encoder/input projection backbone "
+            "parameters (must be finite and >= 0.0; 0.0 freezes backbone; default 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--v42-head-lr-mult",
+        type=float,
+        default=1.0,
+        help=(
+            "Optimizer LR multiplier for policy/subset/value head parameters "
+            "(must be finite and > 0.0; default 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--deck-mixture",
+        type=str,
+        default=None,
+        help=(
+            "Optional multi-deck sampling mixture (e.g. "
+            "'b_red:0.4,b_blue:0.15,...'); default None uses single --deck."
+        ),
+    )
+    parser.add_argument(
+        "--fdr-weighted-selection",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable opt-in PLR weighted FDR snapshot selection "
+            "(weight = (max(priority, 0) + 1) * (1 + staleness))."
+        ),
+    )
+    parser.add_argument(
         "--use-mc-pwin-advantage",
         action="store_true",
         help=(
