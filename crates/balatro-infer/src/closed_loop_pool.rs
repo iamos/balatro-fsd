@@ -12,17 +12,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-#[cfg(test)]
-static DEBUG_PANIC_NEXT_POOL_INIT: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-pub(crate) fn debug_arm_next_pool_init_panic() {
-    DEBUG_PANIC_NEXT_POOL_INIT.store(true, Ordering::SeqCst);
-}
 
 use balatro_core::PhaseKind;
 use balatro_core::pointer::{
@@ -376,6 +366,8 @@ struct PoolSlot {
     max_steps: u32,
     deadline: Instant,
     row_is_clean_free: bool,
+    #[cfg(test)]
+    panic_next_init: bool,
 }
 
 impl PoolSlot {
@@ -394,6 +386,8 @@ impl PoolSlot {
             max_steps: 32,
             deadline: Instant::now(),
             row_is_clean_free: false,
+            #[cfg(test)]
+            panic_next_init: false,
         }
     }
 }
@@ -976,7 +970,7 @@ fn init_slot_worker(
     let base = &spec.base;
     let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
-        if DEBUG_PANIC_NEXT_POOL_INIT.swap(false, Ordering::SeqCst) {
+        if std::mem::take(&mut slot.panic_next_init) {
             panic!("injected closed-loop pool init panic");
         }
         init_rollout_world(
@@ -1255,13 +1249,24 @@ fn write_world_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::closed_loop::{CL_STATUS_ABORTED, ClosedLoopMode, debug_arm_next_step_panic};
+    use crate::closed_loop::{CL_STATUS_ABORTED, ClosedLoopMode};
     use crate::eval_arena::NativeEvalArenaCore;
     use balatro_core::physics_summary::ps_idx;
     use balatro_core::token_encoder::{ENTITY_SLOTS, NUM_CAT_FIELDS, TOKEN_SEQ_LEN};
-    use std::sync::Mutex;
 
-    static PANIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+    impl ClosedLoopPool {
+        fn arm_next_init_panic(&mut self, slot_idx: usize) {
+            self.slots[slot_idx].panic_next_init = true;
+        }
+
+        fn arm_next_step_panic(&mut self, slot_idx: usize) {
+            self.slots[slot_idx]
+                .world
+                .as_mut()
+                .expect("slot world must be initialized")
+                .panic_next_step = true;
+        }
+    }
 
     struct TestRows {
         slot_state: Vec<u8>,
@@ -1414,7 +1419,6 @@ mod tests {
 
     #[test]
     fn test_pool_init_panic_is_isolated_to_one_slot() {
-        let _guard = PANIC_TEST_LOCK.lock().unwrap();
         let arena = arena_at_start();
         let version = TokenVersion::V9AllDeck;
         let mut pool = ClosedLoopPool::new(PoolConfig {
@@ -1427,7 +1431,7 @@ mod tests {
         pool.enqueue_task(make_task(&arena)).expect("enqueue");
         let mut rows_buf = TestRows::new(1, version);
         let mut rows = rows_buf.rows_mut(1, version);
-        debug_arm_next_pool_init_panic();
+        pool.arm_next_init_panic(0);
         let mut report = StepReport::default();
         let active = pool.initial_fill(&mut rows, &mut report).expect("fill");
         assert_eq!(active, 0);
@@ -1439,7 +1443,6 @@ mod tests {
 
     #[test]
     fn test_pool_step_panic_becomes_aborted_await_pwin_leaf() {
-        let _guard = PANIC_TEST_LOCK.lock().unwrap();
         let arena = arena_at_start();
         let version = TokenVersion::V9AllDeck;
         let mut pool = ClosedLoopPool::new(PoolConfig {
@@ -1456,7 +1459,7 @@ mod tests {
         assert_eq!(pool.initial_fill(&mut rows, &mut report).expect("fill"), 1);
         let slot_generation = rows[0].slot_gen[0];
         assert_eq!(rows[0].slot_state[0], SLOT_PHASE_RUNNING);
-        debug_arm_next_step_panic();
+        pool.arm_next_step_panic(0);
         let actions = ActionRows {
             action_types: &[0],
             entity_slots: &[0],

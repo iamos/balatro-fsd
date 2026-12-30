@@ -804,8 +804,11 @@ class NoBlindOnDeckTransitionTest(unittest.TestCase):
                             "0",
                             "--timeout-s",
                             "2.0",
+                            # blind_transition_error intentionally bypasses tight in-place
+                            # ui_retry so the single action_barrier refusal breaker re-polls
+                            # gamestate before retrying on the next step (2 steps = refuse + recover).
                             "--max-steps",
-                            "1",
+                            "2",
                             "--auto-log-rotate",
                         ]
                     )
