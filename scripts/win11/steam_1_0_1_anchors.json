@@ -1,0 +1,38 @@
+{
+  "schema": "balatro_fsd.lovely_anchor_manifest/1",
+  "target_version": "1.0.1",
+  "target_file": "main.lua",
+  "archive_member": "main.lua",
+  "expected_sha256": null,
+  "sha256_note": "Populate expected_sha256 only from a real Steam Balatro 1.0.1 archive; never fabricate a placeholder hash.",
+  "lovely_min_version": "v0.10.0",
+  "anchors": [
+    {
+      "id": "love_load_entry",
+      "pattern": "function love.load()",
+      "position": "after",
+      "expected_count": 1,
+      "description": "LOVE2D entry hook used by standalone BalatroFSD Lovely manifests; confirm on live Steam Balatro 1.0.1 before Lovely-only distribution."
+    }
+  ],
+  "manifests": {
+    "BalatroFSD_Exporter": {
+      "manifest_path": "mods/BalatroFSD_Exporter/lovely.toml",
+      "module_source": "BalatroFSD_Exporter.lua",
+      "module_name": "balatro_fsd_exporter",
+      "anchor_id": "love_load_entry",
+      "pattern": "function love.load()",
+      "position": "after",
+      "times": 1
+    },
+    "BalatroFSD_HUD": {
+      "manifest_path": "mods/BalatroFSD_HUD/lovely.toml",
+      "module_source": "BalatroFSD_HUD.lua",
+      "module_name": "balatro_fsd_hud",
+      "anchor_id": "love_load_entry",
+      "pattern": "function love.load()",
+      "position": "after",
+      "times": 1
+    }
+  }
+}

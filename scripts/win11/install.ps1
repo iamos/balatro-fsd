@@ -11,14 +11,19 @@
     Layers (each guarded so an already-valid install is never clobbered):
       1. Core CLI tools: git, uv, cargo/rustc (winget when missing); gh optional
       2. Repository sync: git pull --ff-only when clean, else git clone -Repo into -InstallDir
-      3. External Balatro mods: Lovely Injector (winmm.dll via
-         https://github.com/ethangreen-dev/lovely-injector/releases),
-         Steamodded (smods), coder/balatrobot
+      3. External Balatro mods: Lovely Injector (default winmm.dll via -LovelyLoaderDll
+         from https://github.com/ethangreen-dev/lovely-injector/releases or -LovelyZipPath);
+         in -Profile dev (default) also Steamodded (smods) and coder/balatrobot;
+         in -Profile standalone installs Lovely + BalatroFSD_Exporter + BalatroFSD_HUD only
+         and writes .balatro_fsd_install_manifest.json
       4. Python 3.14 .venv, PyTorch, _native.pyd, GitHub Release SHA-256 checkpoint,
          and Zero-Shell HUD via scripts/win11/bootstrap_win11.py
 
 .EXAMPLE
     .\scripts\win11\install.ps1 -DryRun
+
+.EXAMPLE
+    .\scripts\win11\install.ps1 -Profile standalone -LovelyLoaderDll version.dll -ReplaceLovely
 
 .EXAMPLE
     .\scripts\win11\install.ps1 -Repo https://github.com/<owner>/balatro-fsd.git -InstallDir C:\dev\balatro-fsd
@@ -30,13 +35,25 @@ param(
     [string]$InstallDir = "C:\dev\balatro-fsd",
     [string]$ReleaseTag = "",
     [switch]$SkipMods,
-    [switch]$RebuildNative
+    [switch]$RebuildNative,
+    [ValidateSet("dev", "standalone")]
+    [string]$Profile = "dev",
+    [string]$LovelyLoaderDll = "winmm.dll",
+    [string]$LovelyZipPath = "",
+    [switch]$ReplaceLovely
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $script:DryRun = [bool]$DryRun
+$script:Profile = $Profile
+$script:LovelyLoaderDll = $LovelyLoaderDll
+$script:LovelyZipPath = $LovelyZipPath
+$script:ReplaceLovely = [bool]$ReplaceLovely
+$script:InstalledMods = New-Object System.Collections.Generic.List[string]
+$script:InstalledLovelySha256 = ""
+$script:InstalledBalatroDir = ""
 # Pinned Windows 11 live-stack versions (keep in sync with docs and tests).
 $script:PinnedLovelyTag = "v0.10.0"
 $script:PinnedLovelyAssetName = "lovely-x86_64-pc-windows-msvc.zip"
@@ -277,7 +294,15 @@ function Get-SteamLibraries {
                 $pathMatches = [regex]::Matches($text, '"path"\s+"([^"]+)"')
                 foreach ($match in $pathMatches) {
                     $library = $match.Groups[1].Value -replace '\\\\', '\'
-                    if (-not $libraries.Contains($library)) {
+                    if ($library -and (-not $libraries.Contains($library))) {
+                        $libraries.Add($library)
+                    }
+                }
+                # Legacy Steam libraryfolders.vdf format: "1"  "D:\\SteamLibrary"
+                $legacyMatches = [regex]::Matches($text, '"\d+"\s+"([A-Za-z]:\\\\[^"]+)"')
+                foreach ($match in $legacyMatches) {
+                    $library = $match.Groups[1].Value -replace '\\\\', '\'
+                    if ($library -and (-not $libraries.Contains($library))) {
                         $libraries.Add($library)
                     }
                 }
@@ -307,12 +332,21 @@ function Find-BalatroInstallDir {
 }
 
 function Install-LovelyInjector {
-    param([string]$BalatroDir)
+    param(
+        [string]$BalatroDir,
+        [string]$LoaderDll = $script:LovelyLoaderDll,
+        [string]$ZipOverride = $script:LovelyZipPath,
+        [bool]$AllowReplace = $script:ReplaceLovely
+    )
+    $loaderName = [string]$LoaderDll
+    Assert-SafeLoaderDllName -Name $loaderName
     $lovelyTarget = $null
+    $existingTarget = $false
     if ($BalatroDir) {
-        $lovelyTarget = Join-Path $BalatroDir "winmm.dll"
+        $lovelyTarget = Join-Path $BalatroDir $loaderName
     }
     if ($lovelyTarget -and (Test-Path -LiteralPath $lovelyTarget)) {
+        $existingTarget = $true
         $existingLovelyHash = ""
         try {
             $existingLovelyHash = (Get-FileHash -LiteralPath $lovelyTarget -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -320,32 +354,55 @@ function Install-LovelyInjector {
             $existingLovelyHash = ""
         }
         if ($existingLovelyHash -eq $script:PinnedLovelyDllSha256) {
+            $script:InstalledLovelySha256 = $existingLovelyHash
             Write-Step "Lovely Injector already present (verified pinned $($script:PinnedLovelyTag)): $lovelyTarget"
             return
         }
-        Write-Warning "Existing Lovely Injector winmm.dll SHA-256 does not match pinned $($script:PinnedLovelyTag); reinstalling pinned copy."
+        if (-not $AllowReplace) {
+            if ($script:DryRun) {
+                Write-DryRun "Existing $loaderName SHA-256 does not match pinned $($script:PinnedLovelyTag); re-run with -ReplaceLovely to back up and replace it."
+                return
+            }
+            throw "Existing Lovely Injector $loaderName SHA-256 does not match pinned $($script:PinnedLovelyTag) (got $existingLovelyHash). Refusing to overwrite without -ReplaceLovely."
+        }
+        Write-Warning "Existing Lovely Injector $loaderName SHA-256 does not match pinned $($script:PinnedLovelyTag); -ReplaceLovely set, will back up before replacing."
     }
     if (-not $BalatroDir) {
         if ($script:DryRun) {
-            Write-DryRun "Balatro install directory not detected; would fetch pinned Lovely Injector $($script:PinnedLovelyTag) asset $($script:PinnedLovelyAssetName) from https://github.com/ethangreen-dev/lovely-injector/releases, verify SHA-256 $($script:PinnedLovelyZipSha256), and place winmm.dll in the Balatro folder when detected"
+            Write-DryRun "Balatro install directory not detected; would obtain pinned Lovely Injector $($script:PinnedLovelyTag) asset $($script:PinnedLovelyAssetName) (zip override='$ZipOverride'), verify SHA-256 $($script:PinnedLovelyZipSha256), and place $loaderName in the Balatro folder when detected"
             return
         }
-        Write-Warning "Balatro install directory not found; cannot install Lovely Injector (winmm.dll)."
+        Write-Warning "Balatro install directory not found; cannot install Lovely Injector ($loaderName)."
         return
     }
     if ($script:DryRun) {
-        Write-DryRun "would fetch pinned Lovely Injector $($script:PinnedLovelyTag) asset $($script:PinnedLovelyAssetName) from https://github.com/ethangreen-dev/lovely-injector/releases, verify zip SHA-256 $($script:PinnedLovelyZipSha256) + winmm.dll SHA-256 $($script:PinnedLovelyDllSha256), and atomically install to $lovelyTarget"
+        if ($ZipOverride) {
+            Write-DryRun "would use offline Lovely zip override '$ZipOverride', verify zip SHA-256 $($script:PinnedLovelyZipSha256) + $loaderName SHA-256 $($script:PinnedLovelyDllSha256), and atomically install to $lovelyTarget"
+        } else {
+            Write-DryRun "would fetch pinned Lovely Injector $($script:PinnedLovelyTag) asset $($script:PinnedLovelyAssetName) from https://github.com/ethangreen-dev/lovely-injector/releases, verify zip SHA-256 $($script:PinnedLovelyZipSha256) + $loaderName SHA-256 $($script:PinnedLovelyDllSha256), and atomically install to $lovelyTarget"
+        }
         return
     }
     $stagingDir = $null
     $tmpLovely = $null
+    $backupLovely = $null
+    $replacedExisting = $false
+    $installSucceeded = $false
     try {
         $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
-        $zipUrl = "https://github.com/ethangreen-dev/lovely-injector/releases/download/$($script:PinnedLovelyTag)/$($script:PinnedLovelyAssetName)"
         $zipPath = Join-Path $stagingDir $script:PinnedLovelyAssetName
-        $headers = @{ "User-Agent" = "balatro-fsd-win11-installer" }
-        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -Headers $headers
+        if ($ZipOverride) {
+            if (-not (Test-Path -LiteralPath $ZipOverride -PathType Leaf)) {
+                throw "Offline Lovely zip override not found: $ZipOverride"
+            }
+            Copy-Item -LiteralPath $ZipOverride -Destination $zipPath -Force
+            Write-Step "Using offline Lovely Injector zip override: $ZipOverride"
+        } else {
+            $zipUrl = "https://github.com/ethangreen-dev/lovely-injector/releases/download/$($script:PinnedLovelyTag)/$($script:PinnedLovelyAssetName)"
+            $headers = @{ "User-Agent" = "balatro-fsd-win11-installer" }
+            Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -Headers $headers
+        }
         $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($zipHash -ne $script:PinnedLovelyZipSha256) {
             throw "Lovely Injector zip SHA-256 mismatch for pinned $($script:PinnedLovelyTag): expected $($script:PinnedLovelyZipSha256), got $zipHash"
@@ -353,13 +410,17 @@ function Install-LovelyInjector {
         $extractDir = Join-Path $stagingDir "extract"
         New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
         Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-        $dll = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "winmm.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $dll = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter $loaderName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $dll) {
+            # Fallback to the single proxy DLL inside the upstream release zip when renamed via -LovelyLoaderDll.
+            $dll = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
         if (($null -eq $dll) -or ($dll.Length -le 0)) {
-            throw "winmm.dll not found or empty inside Lovely Injector release zip."
+            throw "$loaderName (or Lovely proxy DLL) not found or empty inside Lovely Injector release zip."
         }
         $dllHash = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($dllHash -ne $script:PinnedLovelyDllSha256) {
-            throw "Lovely Injector winmm.dll SHA-256 mismatch for pinned $($script:PinnedLovelyTag): expected $($script:PinnedLovelyDllSha256), got $dllHash"
+            throw "Lovely Injector $loaderName SHA-256 mismatch for pinned $($script:PinnedLovelyTag): expected $($script:PinnedLovelyDllSha256), got $dllHash"
         }
         $tmpLovely = $lovelyTarget + ".tmp." + $PID
         if (Test-Path -LiteralPath $tmpLovely) {
@@ -367,16 +428,41 @@ function Install-LovelyInjector {
         }
         Copy-Item -LiteralPath $dll.FullName -Destination $tmpLovely -Force
         if (-not (Test-Path -LiteralPath $tmpLovely) -or ((Get-Item -LiteralPath $tmpLovely).Length -le 0)) {
-            throw "Staged Lovely Injector winmm.dll is missing or empty."
+            throw "Staged Lovely Injector $loaderName is missing or empty."
+        }
+        if ($existingTarget) {
+            $backupLovely = $lovelyTarget + ".bak." + (Get-Date).ToString("yyyyMMddHHmmss")
+            Copy-Item -LiteralPath $lovelyTarget -Destination $backupLovely -Force
+            Write-Step "Backed up existing $loaderName to: $backupLovely"
         }
         Move-Item -LiteralPath $tmpLovely -Destination $lovelyTarget -Force
-        Write-Step "Installed pinned Lovely Injector $($script:PinnedLovelyTag): $lovelyTarget"
+        $replacedExisting = $existingTarget
+        $installedHash = (Get-FileHash -LiteralPath $lovelyTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($installedHash -ne $script:PinnedLovelyDllSha256) {
+            throw "Installed Lovely Injector $loaderName post-move SHA-256 verification failed."
+        }
+        $script:InstalledLovelySha256 = $installedHash
+        $installSucceeded = $true
+        Write-Step "Installed pinned Lovely Injector $($script:PinnedLovelyTag) as ${loaderName}: $lovelyTarget"
+    } catch {
+        if ($replacedExisting -and $backupLovely -and (Test-Path -LiteralPath $backupLovely)) {
+            try {
+                Copy-Item -LiteralPath $backupLovely -Destination $lovelyTarget -Force
+                Write-Warning "Rolled back $loaderName from backup: $backupLovely"
+            } catch {
+                Write-Warning "Failed to roll back $loaderName from backup ${backupLovely}: $($_.Exception.Message)"
+            }
+        }
+        throw
     } finally {
         if ($tmpLovely -and (Test-Path -LiteralPath $tmpLovely)) {
             Remove-Item -LiteralPath $tmpLovely -Force -ErrorAction SilentlyContinue
         }
         if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($installSucceeded -and $backupLovely -and (Test-Path -LiteralPath $backupLovely)) {
+            Write-Step "Retained previous $loaderName backup at: $backupLovely"
         }
     }
 }
@@ -562,14 +648,20 @@ function Install-BalatroBot {
 function Install-ExternalMods {
     $balatroDir = Find-BalatroInstallDir
     if ($balatroDir) {
+        $script:InstalledBalatroDir = $balatroDir
         Write-Step "Balatro install detected: $balatroDir"
     } else {
         Write-Warning "Balatro install directory not detected via Steam registry/libraryfolders.vdf or fallback path."
     }
-    Install-LovelyInjector -BalatroDir $balatroDir
-    Install-Steamodded
-    Install-BalatroBot
+    Install-LovelyInjector -BalatroDir $balatroDir -LoaderDll $script:LovelyLoaderDll -ZipOverride $script:LovelyZipPath -AllowReplace $script:ReplaceLovely
+    if ($script:Profile -eq "standalone") {
+        Write-Step "Standalone profile active: skipping Steamodded and BalatroBot installation."
+    } else {
+        Install-Steamodded
+        Install-BalatroBot
+    }
     Install-BalatroFsdMods
+    Write-InstallManifest -RepoRoot $RepoRoot
 }
 
 function Read-ModManifest {
@@ -683,10 +775,17 @@ function Install-FsdModDirectory {
         }
     }
     if (-not $needsCopy) {
+        if (-not $script:InstalledMods.Contains($ModFolder)) {
+            $script:InstalledMods.Add($ModFolder)
+        }
         Write-Step "$ModFolder already installed (verified version $($sourceManifest.version), id $($sourceManifest.id), files identical): $targetDir"
         return
     }
     $stagingDir = $null
+    $backupDir = $null
+    $hudConfigBackup = $null
+    $modMovedAside = $false
+    $modInstallSucceeded = $false
     try {
         $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
         $stagedMod = Join-Path $stagingDir $ModFolder
@@ -700,8 +799,19 @@ function Install-FsdModDirectory {
         if (-not (Test-Path -LiteralPath $ModsDir)) {
             New-Item -ItemType Directory -Path $ModsDir -Force | Out-Null
         }
+        $existingHudConfig = Join-Path $targetDir "fsd_hud_config.json"
+        if (Test-Path -LiteralPath $existingHudConfig -PathType Leaf) {
+            $hudConfigBackup = Join-Path $stagingDir "fsd_hud_config.json.bak"
+            Copy-Item -LiteralPath $existingHudConfig -Destination $hudConfigBackup -Force
+            Write-Step "Backed up $ModFolder fsd_hud_config.json for preservation across refresh."
+        }
         if (Test-Path -LiteralPath $targetDir) {
-            Remove-Item -LiteralPath $targetDir -Recurse -Force
+            $backupDir = $targetDir + ".bak." + $PID
+            if (Test-Path -LiteralPath $backupDir) {
+                Remove-Item -LiteralPath $backupDir -Recurse -Force
+            }
+            Move-Item -LiteralPath $targetDir -Destination $backupDir -Force
+            $modMovedAside = $true
         }
         Copy-Item -LiteralPath $stagedMod -Destination $targetDir -Recurse -Force
         $installedManifest = Read-ModManifest -Path $targetManifestPath
@@ -709,8 +819,32 @@ function Install-FsdModDirectory {
             ([string]$installedManifest.version -ne [string]$sourceManifest.version)) {
             throw "Installed $ModFolder manifest verification failed: $targetDir"
         }
+        if ($hudConfigBackup -and (Test-Path -LiteralPath $hudConfigBackup -PathType Leaf)) {
+            Copy-Item -LiteralPath $hudConfigBackup -Destination (Join-Path $targetDir "fsd_hud_config.json") -Force
+            Write-Step "Restored preserved fsd_hud_config.json into $targetDir"
+        }
+        $modInstallSucceeded = $true
+        if (-not $script:InstalledMods.Contains($ModFolder)) {
+            $script:InstalledMods.Add($ModFolder)
+        }
         Write-Step "Installed $ModFolder $($installedManifest.version) (verified id/version): $targetDir"
+    } catch {
+        if ($modMovedAside -and $backupDir -and (Test-Path -LiteralPath $backupDir)) {
+            try {
+                if (Test-Path -LiteralPath $targetDir) {
+                    Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                Move-Item -LiteralPath $backupDir -Destination $targetDir -Force
+                Write-Warning "Rolled back $ModFolder to previous directory from: $backupDir"
+            } catch {
+                Write-Warning "Failed to roll back $ModFolder from ${backupDir}: $($_.Exception.Message)"
+            }
+        }
+        throw
     } finally {
+        if ($modInstallSucceeded -and $backupDir -and (Test-Path -LiteralPath $backupDir)) {
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
         if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -728,6 +862,51 @@ function Install-BalatroFsdMods {
     $modsDir = Join-Path $env:APPDATA "Balatro\Mods"
     Install-FsdModDirectory -RepoRoot $RepoRoot -ModsDir $modsDir -ModFolder "BalatroFSD_Exporter" -ManifestName "BalatroFSD_Exporter.json"
     Install-FsdModDirectory -RepoRoot $RepoRoot -ModsDir $modsDir -ModFolder "BalatroFSD_HUD" -ManifestName "BalatroFSD_HUD.json"
+}
+
+function Assert-SafeLoaderDllName {
+    param([string]$Name)
+    if (-not $Name -or ($Name.Trim().Length -eq 0)) {
+        throw "LovelyLoaderDll must not be empty."
+    }
+    if ($Name -match '[\\/]' -or $Name -match '\.\.') {
+        throw "Invalid LovelyLoaderDll '$Name': must be a bare filename without path separators."
+    }
+    if ($Name -notmatch '(?i)\.dll$') {
+        throw "Invalid LovelyLoaderDll '$Name': filename must end with .dll."
+    }
+}
+
+function Write-InstallManifest {
+    param([string]$RepoRoot)
+    if (-not $RepoRoot) { return }
+    $manifestPath = Join-Path $RepoRoot ".balatro_fsd_install_manifest.json"
+    if ($script:DryRun) {
+        Write-DryRun "would write install manifest to $manifestPath (profile=$($script:Profile), loader_dll=$($script:LovelyLoaderDll))"
+        return
+    }
+    $payload = [ordered]@{
+        schema               = "balatro_fsd.win11_install_manifest/1"
+        profile              = $script:Profile
+        lovely_tag           = $script:PinnedLovelyTag
+        lovely_loader_dll    = $script:LovelyLoaderDll
+        lovely_loader_sha256 = $script:InstalledLovelySha256
+        balatro_dir          = $script:InstalledBalatroDir
+        installed_mods       = @($script:InstalledMods)
+        installed_at         = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    $json = $payload | ConvertTo-Json -Depth 4
+    $tmpPath = $manifestPath + ".tmp." + $PID
+    try {
+        $utf8NoBom = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
+        [System.IO.File]::WriteAllText($tmpPath, $json + "`r`n", $utf8NoBom)
+        Move-Item -LiteralPath $tmpPath -Destination $manifestPath -Force
+        Write-Step "Wrote install manifest: $manifestPath"
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Test-WindowsAppsPython {
@@ -821,7 +1000,8 @@ function Invoke-BootstrapPython {
     Invoke-External -FilePath $invokeCommand -Arguments ($invokePrefix + $bootstrapArgs) | Out-Null
 }
 
-Write-Step "balatro-fsd Windows 11 bootstrap (dry-run=$($script:DryRun))"
+Write-Step "balatro-fsd Windows 11 bootstrap (dry-run=$($script:DryRun), profile=$($script:Profile), loader_dll=$($script:LovelyLoaderDll))"
+Assert-SafeLoaderDllName -Name $script:LovelyLoaderDll
 
 Ensure-CoreTools
 $RepoRoot = Sync-Repository -RequestedRepo $Repo -RequestedInstallDir $InstallDir
