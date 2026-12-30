@@ -5,17 +5,7 @@
 //! (the same public observation schema as `NativeEvalArena`) and returns greedy policy
 //! actions. No privileged features or strategy heuristics exist here.
 
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-#[cfg(test)]
-static DEBUG_PANIC_NEXT_STEP: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-pub(crate) fn debug_arm_next_step_panic() {
-    DEBUG_PANIC_NEXT_STEP.store(true, Ordering::SeqCst);
-}
 
 use balatro_core::action_map::{ActionPolicy, resolve_pointer_action};
 use balatro_core::encoder::CombatHint;
@@ -155,6 +145,8 @@ pub(crate) struct RolloutWorld {
     pub(crate) last_guard_overridden: bool,
     pub(crate) solver_scratch: SolverScratch,
     pub(crate) physics_cache: PhysicsProbeCache,
+    #[cfg(test)]
+    pub(crate) panic_next_step: bool,
 }
 
 impl RolloutWorld {
@@ -181,6 +173,8 @@ impl RolloutWorld {
             last_guard_overridden: false,
             solver_scratch: SolverScratch::default(),
             physics_cache: PhysicsProbeCache::default(),
+            #[cfg(test)]
+            panic_next_step: false,
         }
     }
 }
@@ -729,7 +723,7 @@ pub(crate) fn step_world_pointer(
     let is_play = matches!(action, Action::PlayHand(_));
     let step_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
-        if DEBUG_PANIC_NEXT_STEP.swap(false, Ordering::SeqCst) {
+        if std::mem::take(&mut world.panic_next_step) {
             panic!("injected closed-loop step panic");
         }
         let step_ok = world
