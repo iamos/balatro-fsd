@@ -76,7 +76,8 @@ flowchart TD
 | `scripts/` | 현행 28개 Python 스크립트: 학습/드라이버(`train_token_ppo.py`, `run_v32a_converge.py`, `run_v38_pipeline.py`, `run_v31c_converge.py` 레거시), GRVC/ExIt/Postmortem(`calibrate_pwin_grvc.py`, `review_lost_games.py`, `audit_exit_dataset.py`, `inspect_postmortem.py`, `probe_postmortem_solvability.py`, `eval_closed_loop_search.py`), 평가/감사(`eval_token_transformer.py`, `eval_shop_search.py`, `compare_checkpoints.py`, `audit_gold_losses.py`, `audit_csell_value_gap.py`, `audit_score_ratio_tie_tau.py`, `audit_resolver_ceiling_pointer.py`, `bench_closed_loop_pool.py`), 검증/CI(`verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`, `verify_bit_exact_256x128.py`, `verify_luajit_oracles.py`, `ci_lint_changed_lines.py`), 운영(`run_balatrobot_agent.py`) |
 | `tests/unit/` | 117개 단위 테스트 모듈 (스키마·Lua 패리티·인코더·포인터·Zero-Drop 계약·핫패스 동등성·fp32 boundary·R2 Lookahead·All-Deck·fighting-spirit·승격 게이트·Win11 duplex TCP/FSM 회귀 등) |
 | `configs/` | 보상·하이퍼파라미터 설정 JSON (`v15*`, `v16*` 등 보존) |
-| `mods/balatro_fsd_bridge/` | Windows Steamodded Lua 브릿지 (`advisor` / `autopilot` / `fsd`) |
+| `mods/` | Windows 라이브 모드: 활성 `BalatroFSD_Exporter/`·`BalatroFSD_HUD/` (Pure Lovely `lovely.toml` + SMODS-free Lua) 및 레거시 `balatro_fsd_bridge/` (`advisor` / `autopilot` / `fsd`) |
+| `docs/BACKLOG.md` | 우선순위·중요도·영향도 Top-16 마스터 로드맵, 기술부채 및 완료 커밋 추적 |
 | `MASTER_PLAN.md` | 프로젝트 전체 로드맵(`Stage A–D`), 기준선, 불변 원칙 단일 진실 공급원(`v3.0`) |
 
 ## Observation & Model Summary

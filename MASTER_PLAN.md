@@ -262,13 +262,20 @@
 
 ## 8. V42 · Standalone 배포 현황 & Architecture / Audit Index
 
-- **V42 트랙**: `Readout A/B -> Tier-1 Multi-Deck + PLR -> Tier-2 15-Deck` (조건부 후속 `V42-R1`/`R2`/`R3` 및 최적화·텔레메트리 백로그는 [`docs/BACKLOG.md`](docs/BACKLOG.md) 추적).
-- **Standalone 배포 트랙**: **Verdict B** (`S2 Pure Lovely + S3 TCP Action Dispatcher -> S4 inference lightweighting / one-click launcher`; 구현 상세는 [`docs/BACKLOG.md`](docs/BACKLOG.md) 및 아래 디커플링 감사 문서 참조).
+- **현재 기준선 (2026-12-30)**:
+  - **PGO 네이티브 (`_native.abi3.so`)**: `ab7daa0` 빌드, SHA-256 `76fb679622f01559523843229c5ebf3544be2d9e468a696df4f1bbeee930405b` (미재빌드 불변).
+  - **최신 V41/V42 지표**: `v41_main_seg6` Gold-500 `27.2%` / White-100 `91.0%` (`val_ece_pwin_g=0.0387`), `v42_highlr` s2 Gold-500 `29.0%` / White-100 `84.0%`, `v42_r1_pma` s2 Gold-500 `26.6%` / White-100 `92.0%` (`val_ece_pwin_g=0.0162`).
+  - **V42 트랙**: `deck_mixture` + additive PLR(`fdr.rs`) + `V42-R1`/`R2`/`R3` opt-in 구현 머지 완료; `balance_gate` 고정(`sigmoid(-2.0)≈0.12`)으로 인한 Readout Collapse 해소를 위해 `gate_free_2seg` 검증 진행 중 (`AGENTS.md §8.3` 통과 후 `6L × d=256` A/B 허용).
+  - **5트랙 엔지니어링 병합 완료**: Sim2Live `combat_physics`(`4ecd57a`), 테스트/경합(`3f598ee`), S2 Pure Lovely 코드·Lua·테스트(`ee348ec` + `b5f6cc0`), Telemetry `kl_t1`/`pwin_calib_ece` 무결성(`c0cbbc0`), Eval/Postmortem 세분화 진단(`9fcebc9`).
+  - **Standalone 배포 트랙 (Verdict B)**: `S2 Pure Lovely`(코드/Lua/테스트 완료, Windows installer/preflight 프로필 분리 잔여) → `S3 TCP Action Dispatcher`(16액션, `BACKLOG-XFAIL-4`) → `S4-short` 경량 패키징 / `S4-long` ONNX·Rust 추론.
+  - **차기 P0 우선순위** (상세 Top-16 로드맵·기술부채는 [`docs/BACKLOG.md`](docs/BACKLOG.md)): ① 교정 `p_win_calib_head`(`val_ece_pwin_g <= 0.039`) 기반 Tier-2/3 탐색 Gold-500 해금, ② `MACRO_MISS`(`Discard` 78.5–83%)/비-Verdant `cSell`/Spectral `0%` 사용 원인 감사·수정, ③ V42 gate-free Readout 해소, ④ `policy_math.py` `_safe_masked_teacher_kl` 단일화, ⑤ 테스트/계약 위생 sweep, ⑥ `TimeLimit.truncated` Python 부트스트랩 연결. F5 상점 overflow(`>8`)는 실측 eval `0/164,200`판·학습 `<=0.00342%` 에피소드로 확인되어 `v12` 스펙으로 보류.
 
 ### Architecture & Audit Reports Index
 - [`ACADEMIC_RIGOR_AND_DESIGN_AUDIT.md`](docs/architecture/ACADEMIC_RIGOR_AND_DESIGN_AUDIT.md) — 학술 정합성 및 설계 감사
 - [`HARDWARE_UTILIZATION_PROFILE.md`](docs/architecture/HARDWARE_UTILIZATION_PROFILE.md) — 하드웨어 활용률 프로파일 및 순수 시스템 최적화 후보
+- [`LATENCY_SLA_4TIER_AUDIT.md`](docs/architecture/LATENCY_SLA_4TIER_AUDIT.md) — 4계층 지연 SLA 감사 및 additive 스키마 설계 (Phase A 완료 / Phase B 예정)
 - [`LIVE_BRIDGE_DECOUPLING_AUDIT.md`](docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md) — 라이브 브릿지 디커플링 및 Standalone 배포 감사 (S2→S3→S4)
 - [`MATH_AND_LIBRARY_AUDIT.md`](docs/architecture/MATH_AND_LIBRARY_AUDIT.md) — 수식 정합성 및 라이브러리/동기화 감사
 - [`MODEL_AND_TRAINING_DEEP_DIVE.md`](docs/architecture/MODEL_AND_TRAINING_DEEP_DIVE.md) — 모델·학습 파이프라인 심층 분석
+- [`RUST_OPTIMIZATION_AND_INTEGRITY_AUDIT.md`](docs/architecture/RUST_OPTIMIZATION_AND_INTEGRITY_AUDIT.md) — Rust 0-ULP 최적화·무결성·Sim-to-Live 드리프트·F5 절단 감사
 - [`TELEMETRY_INTEGRITY_AUDIT.md`](docs/architecture/TELEMETRY_INTEGRITY_AUDIT.md) — 텔레메트리 무결성 감사 및 `<1s` 검증기 스펙
