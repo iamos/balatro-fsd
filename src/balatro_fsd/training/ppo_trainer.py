@@ -474,6 +474,55 @@ def _safe_approx_kl_and_ratio_m1(
     return approx_kl, ratio_m1
 
 
+def _mps_memory_stats_mb(device: torch.device) -> dict[str, float | None]:
+    """Return MPS allocated/driver memory in MB, or None values on non-MPS devices."""
+    if (
+        device.type != "mps"
+        or not hasattr(torch, "mps")
+        or not hasattr(torch, "backends")
+        or not hasattr(torch.backends, "mps")
+        or not torch.backends.mps.is_available()
+    ):
+        return {
+            "mps_allocated_mb": None,
+            "mps_driver_allocated_mb": None,
+        }
+    cur_fn = getattr(torch.mps, "current_allocated_memory", None)
+    drv_fn = getattr(torch.mps, "driver_allocated_memory", None)
+    return {
+        "mps_allocated_mb": (
+            round(float(cur_fn()) / (1024.0 * 1024.0), 1)
+            if callable(cur_fn)
+            else None
+        ),
+        "mps_driver_allocated_mb": (
+            round(float(drv_fn()) / (1024.0 * 1024.0), 1)
+            if callable(drv_fn)
+            else None
+        ),
+    }
+
+
+def _resolve_critic_warmup_updates_done(
+    *,
+    prev_online_state: dict[str, Any] | None = None,
+    critic_warmup_total: int = 0,
+    critic_warmup_remaining: int = 0,
+    critic_warmup_done: int = 0,
+) -> int:
+    """Resolve persisted critic_warmup_updates_done without regressing on reassignment."""
+    prev_done = 0
+    if isinstance(prev_online_state, dict):
+        raw = prev_online_state.get("critic_warmup_updates_done", 0)
+        if raw is not None:
+            prev_done = int(raw)
+    done = max(prev_done, int(critic_warmup_done))
+    total = int(critic_warmup_total)
+    if total > 0:
+        done = max(done, total - int(critic_warmup_remaining))
+    return max(0, done)
+
+
 def compute_fresh_episode_stats(
     episodes_finished: int,
     wins: int,
@@ -4048,10 +4097,53 @@ def ppo_update(
                 dead_blocks: list[str] = []
                 missing_blocks: list[str] = []
                 blocks_out: dict[str, dict[str, Any]] = {}
+                # Consolidate all per-block scalar reductions into a single D2H sync.
+                _scalar_tensors: list[torch.Tensor] = []
+                _block_entries: list[
+                    tuple[str, int | None, int | None, int | None, bool, int]
+                ] = []
                 for bname, binfo in _v41_util_acc.items():
                     slices = binfo["slices"]
                     if not slices:
                         missing_blocks.append(bname)
+                        _block_entries.append((bname, None, None, None, False, 0))
+                        continue
+                    _w_sq_terms: list[torch.Tensor] = []
+                    for _key, _param, _s, _e in slices:
+                        _w = (
+                            _param[:, _s:_e].detach().float()
+                            if (_s is not None and _e is not None)
+                            else _param.detach().float()
+                        )
+                        _w_sq_terms.append(torch.sum(_w * _w))
+                    _w_sq_t = (
+                        _w_sq_terms[0]
+                        if len(_w_sq_terms) == 1
+                        else torch.stack(_w_sq_terms).sum()
+                    )
+                    _idx_w = len(_scalar_tensors)
+                    _scalar_tensors.append(_w_sq_t.detach())
+                    _idx_wg = len(_scalar_tensors)
+                    _scalar_tensors.append(binfo["wg_sum"].detach().float())
+                    _idx_gsq = len(_scalar_tensors)
+                    _scalar_tensors.append(binfo["grad_sq_sum"].detach().float())
+                    _block_entries.append(
+                        (
+                            bname,
+                            _idx_w,
+                            _idx_wg,
+                            _idx_gsq,
+                            bool(binfo["has_grad"]),
+                            int(binfo["grad_mb_count"]),
+                        )
+                    )
+                _scalar_vals = (
+                    torch.stack(_scalar_tensors).cpu().tolist()
+                    if _scalar_tensors
+                    else []
+                )
+                for bname, idx_w, idx_wg, idx_gsq, has_grad, grad_mb_cnt in _block_entries:
+                    if idx_w is None or idx_wg is None or idx_gsq is None:
                         blocks_out[bname] = {
                             "status": "missing",
                             "weight_l2": 0.0,
@@ -4060,24 +4152,15 @@ def ppo_update(
                             "has_grad": False,
                         }
                         continue
-                    weight_sq = 0.0
-                    for _key, _param, _s, _e in slices:
-                        _w = (
-                            _param[:, _s:_e].detach().float()
-                            if (_s is not None and _e is not None)
-                            else _param.detach().float()
-                        )
-                        weight_sq += float(torch.sum(_w * _w).item())
-                    has_grad = bool(binfo["has_grad"])
-                    grad_mb_cnt = int(binfo["grad_mb_count"])
+                    weight_sq = float(_scalar_vals[idx_w])
                     wg_mean = (
-                        float(binfo["wg_sum"].item()) / float(_v41_util_mb_count)
+                        float(_scalar_vals[idx_wg]) / float(_v41_util_mb_count)
                         if has_grad
                         else 0.0
                     )
                     grad_l2 = (
                         math.sqrt(
-                            max(0.0, float(binfo["grad_sq_sum"].item()) / float(grad_mb_cnt))
+                            max(0.0, float(_scalar_vals[idx_gsq]) / float(grad_mb_cnt))
                         )
                         if grad_mb_cnt > 0
                         else 0.0
@@ -5489,6 +5572,9 @@ def run_critic(
             flush=True,
         )
 
+        prev_critic_warmup_done = _resolve_critic_warmup_updates_done(
+            prev_online_state=online_state
+        )
         online_state = {
             "stage": "critic",
             "critic_cycle": cycle_global + 1,
@@ -5503,6 +5589,8 @@ def run_critic(
             },
             **reset_meta,
         }
+        if prev_critic_warmup_done > 0:
+            online_state["critic_warmup_updates_done"] = prev_critic_warmup_done
         if warm_start_meta:
             online_state["warm_start"] = warm_start_meta
         if critic_value_transition_meta:
@@ -8237,7 +8325,10 @@ def run_ppo(
                     )
                 )
                 critic_warmup_done_now = int(
-                    critic_warmup_total - critic_warmup_remaining
+                    max(
+                        critic_warmup_done,
+                        critic_warmup_total - critic_warmup_remaining,
+                    )
                 )
                 if isinstance(online_state, dict):
                     online_state["critic_warmup_updates_done"] = critic_warmup_done_now
@@ -8429,6 +8520,7 @@ def run_ppo(
                         6,
                     )
                     async_ring_info_w["async_ring_wait_ratio"] = async_ring_wait_ratio
+            mps_mem_stats = _mps_memory_stats_mb(device)
             record = {
                 "stage": "ppo",
                 "cycle": cycle_global + 1,
@@ -8475,6 +8567,7 @@ def run_ppo(
                     if device.type == "cuda"
                     else None
                 ),
+                **mps_mem_stats,
             }
             if pointer_mode:
                 record["type_entropy"] = float(
@@ -8575,13 +8668,13 @@ def run_ppo(
                 p_rss = rollout_info.get("producer_rss_mb", -1.0)
                 p_drv = rollout_info.get("producer_mps_drv_mb", -1.0)
                 mps_cur = (
-                    torch.mps.current_allocated_memory() / (1024.0 * 1024.0)
-                    if device.type == "mps"
+                    float(mps_mem_stats["mps_allocated_mb"])
+                    if mps_mem_stats["mps_allocated_mb"] is not None
                     else 0.0
                 )
                 mps_drv = (
-                    torch.mps.driver_allocated_memory() / (1024.0 * 1024.0)
-                    if device.type == "mps"
+                    float(mps_mem_stats["mps_driver_allocated_mb"])
+                    if mps_mem_stats["mps_driver_allocated_mb"] is not None
                     else 0.0
                 )
                 print(
@@ -8830,6 +8923,11 @@ def run_ppo(
                     "new_feature_block_utilization"
                 ),
             }
+            prev_critic_warmup_done = (
+                int(online_state.get("critic_warmup_updates_done", 0) or 0)
+                if isinstance(online_state, dict)
+                else 0
+            )
             online_state = {
                 "stage": "ppo",
                 "critic_cycle": critic_cycle,
@@ -8860,10 +8958,20 @@ def run_ppo(
                 online_state["kl_kickstart_steps_done"] = int(kl_kickstart_steps_done)
             if critic_warmup_total > 0:
                 online_state["critic_warmup_updates_done"] = int(
-                    critic_warmup_total - critic_warmup_remaining
+                    max(
+                        prev_critic_warmup_done,
+                        critic_warmup_done,
+                        critic_warmup_total - critic_warmup_remaining,
+                    )
                 )
             elif critic_warmup_done > 0:
-                online_state["critic_warmup_updates_done"] = int(critic_warmup_done)
+                online_state["critic_warmup_updates_done"] = int(
+                    max(prev_critic_warmup_done, critic_warmup_done)
+                )
+            elif prev_critic_warmup_done > 0:
+                online_state["critic_warmup_updates_done"] = int(
+                    prev_critic_warmup_done
+                )
             if v42_sp_last_meta is not None:
                 online_state["v42_asymmetric_sp_last"] = dict(v42_sp_last_meta)
             if shop_ent_target > 0.0:
@@ -8960,6 +9068,7 @@ def run_ppo(
     macro_trunk_hash_after_all = hashes_prev["macro_trunk"]
     subset_hash_after_all = hashes_prev["subset"]
     macro_trunk_hash_changed = macro_trunk_hash_before_all != macro_trunk_hash_after_all
+    mps_mem_summary = _mps_memory_stats_mb(device)
     summary = {
         "stage": "ppo",
         "runtime_config": runtime_cfg,
@@ -9042,10 +9151,11 @@ def run_ppo(
         "calibration_heads_reset": list(reset_meta["calibration_heads_reset"]),
         "critic_warmup_updates": int(critic_warmup_total),
         "critic_warmup_updates_done": int(
-            (critic_warmup_total - critic_warmup_remaining)
+            max(critic_warmup_done, critic_warmup_total - critic_warmup_remaining)
             if critic_warmup_total > 0
             else critic_warmup_done
         ),
+        **mps_mem_summary,
         "value_v_min": float(cfg.get("value_v_min", getattr(model, "critic_vmin", 0.0))),
         "value_v_max": float(cfg.get("value_v_max", getattr(model, "critic_vmax", 1.0))),
         "detach_value_trunk": bool(getattr(model, "detach_value_trunk", False)),

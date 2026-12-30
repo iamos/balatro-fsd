@@ -1049,7 +1049,7 @@ def sample_subset_selection(
         c = torch.as_tensor(counts_np[rows], dtype=torch.long)
         valid = torch.arange(m).unsqueeze(0) < c.unsqueeze(1)
         row_logits = logits[rows].masked_fill(~valid, -1.0e9)
-        dist = torch.distributions.Categorical(logits=row_logits)
+        dist = torch.distributions.Categorical(logits=row_logits, validate_args=False)
         sampled = torch.multinomial(dist.probs, num_samples=1, generator=generator).squeeze(1)
         idx[rows] = sampled.numpy().astype(np.int64, copy=False)
         logp[rows] = dist.log_prob(sampled).detach().float().cpu()
@@ -2449,7 +2449,7 @@ def _score_and_select_active_subsets(
             c = torch.as_tensor(counts_np[rows], dtype=torch.long)
             valid = torch.arange(m).unsqueeze(0) < c.unsqueeze(1)
             row_logits = logits_cpu.masked_fill(~valid, -1.0e9)
-            dist = torch.distributions.Categorical(logits=row_logits)
+            dist = torch.distributions.Categorical(logits=row_logits, validate_args=False)
             sampled = torch.multinomial(
                 dist.probs, num_samples=1, generator=generator
             ).squeeze(1)
