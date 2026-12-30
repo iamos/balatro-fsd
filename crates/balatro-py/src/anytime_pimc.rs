@@ -117,6 +117,21 @@ impl AnytimePimcResult {
     }
 
     #[getter]
+    fn world_init_ms(&self) -> f64 {
+        self.inner.world_init_ms
+    }
+
+    #[getter]
+    fn eval_ms(&self) -> f64 {
+        self.inner.eval_ms
+    }
+
+    #[getter]
+    fn early_stop_check_ms(&self) -> f64 {
+        self.inner.early_stop_check_ms
+    }
+
+    #[getter]
     fn chunks_this_call(&self) -> usize {
         self.inner.chunks_this_call
     }

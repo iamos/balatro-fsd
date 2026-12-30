@@ -304,6 +304,8 @@ pub struct StepReport {
     pub guard_overrides: usize,
     pub initialized: usize,
     pub active_slots: usize,
+    pub init_ms: f64,
+    pub step_ms: f64,
 }
 
 pub struct SlotObsRowMut<'a> {
@@ -617,6 +619,7 @@ impl ClosedLoopPool {
         {
             return Err("closed-loop pool p_win must be finite and in [0, 1]".to_string());
         }
+        let t_step = Instant::now();
         let version = self.config.obs_version;
         let mut slots = std::mem::take(&mut self.slots);
         let mut outcomes = std::mem::take(&mut self.step_outcomes);
@@ -674,6 +677,7 @@ impl ClosedLoopPool {
         }
         self.freed_scratch = freed_scratch;
         self.active_slots = self.slots.len() - self.free_slots.len();
+        report.step_ms += t_step.elapsed().as_secs_f64() * 1000.0;
 
         self.fill_free_slots(rows, report);
         report.active_slots = self.active_slots;
@@ -681,6 +685,7 @@ impl ClosedLoopPool {
     }
 
     fn fill_free_slots(&mut self, rows: &mut [SlotObsRowMut<'_>], report: &mut StepReport) {
+        let t_init = Instant::now();
         let version = self.config.obs_version;
         loop {
             if self.free_slots.is_empty() || self.pending.is_empty() {
@@ -750,6 +755,7 @@ impl ClosedLoopPool {
             }
         }
         self.active_slots = self.slots.len() - self.free_slots.len();
+        report.init_ms += t_init.elapsed().as_secs_f64() * 1000.0;
     }
 }
 
@@ -1486,6 +1492,11 @@ mod tests {
         let mut finish_report = StepReport::default();
         pool.step_and_refill(&mut rows, finish_actions, &mut finish_report)
             .expect("finish");
+        assert!(report.init_ms.is_finite() && report.init_ms >= 0.0);
+        assert!(step_report.step_ms.is_finite() && step_report.step_ms >= 0.0);
+        assert!(step_report.init_ms.is_finite() && step_report.init_ms >= 0.0);
+        assert!(finish_report.step_ms.is_finite() && finish_report.step_ms >= 0.0);
+        assert!(finish_report.init_ms.is_finite() && finish_report.init_ms >= 0.0);
         assert_eq!(finish_report.completed.len(), 1);
         assert_eq!(finish_report.completed[0].status, CL_STATUS_ABORTED);
         assert!((finish_report.completed[0].score - 0.42).abs() < 1e-6);

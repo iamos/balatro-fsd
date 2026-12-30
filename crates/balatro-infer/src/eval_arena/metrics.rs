@@ -134,6 +134,9 @@ pub(super) struct ArenaMetrics {
     pub(super) hand_score_sum: f64,
     pub(super) hand_score_count: usize,
     pub(super) upstream_panic_resets: usize,
+    // Additive latency breakdown accumulators (ms).
+    pub(super) encode_ms: f64,
+    pub(super) step_physics_ms: f64,
 }
 
 /// Telemetry key prefix classification for Jokers and consumables. Prefix alone is not
@@ -397,6 +400,8 @@ impl ArenaMetrics {
         self.hand_score_sum += o.hand_score_sum;
         self.hand_score_count += o.hand_score_count;
         self.upstream_panic_resets += o.upstream_panic_resets;
+        self.encode_ms += o.encode_ms;
+        self.step_physics_ms += o.step_physics_ms;
         self.outcomes.extend(o.outcomes);
     }
 }
@@ -432,5 +437,22 @@ mod tests {
         add_count_map(&mut map, "Pair", 2);
         bump_count_map(&mut map, "Pair");
         assert_eq!(map.get("Pair").copied(), Some(6));
+    }
+
+    #[test]
+    fn latency_breakdown_merges_additively() {
+        let mut a = ArenaMetrics {
+            encode_ms: 1.25,
+            step_physics_ms: 3.5,
+            ..ArenaMetrics::default()
+        };
+        let b = ArenaMetrics {
+            encode_ms: 0.75,
+            step_physics_ms: 1.5,
+            ..ArenaMetrics::default()
+        };
+        a.merge_from(b);
+        assert!(a.encode_ms.is_finite() && (a.encode_ms - 2.0).abs() < 1e-12);
+        assert!(a.step_physics_ms.is_finite() && (a.step_physics_ms - 5.0).abs() < 1e-12);
     }
 }

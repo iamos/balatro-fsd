@@ -4,6 +4,8 @@ use super::*;
 use crate::{
     MAX_CLOSED_LOOP_WORLDS, MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE, MAX_LOOKAHEAD_CANDIDATES,
 };
+use std::sync::atomic::AtomicU64;
+
 use balatro_core::public_reseed::{DEFAULT_VIEW_KEY, PublicSnapshot};
 
 pub(super) fn percentile_u32(sorted: &[u32], p: f64) -> u32 {
@@ -44,6 +46,10 @@ pub struct NativeEvalArenaCore {
     pub(super) token_version: TokenVersion,
     pub(super) n_threads: usize,
     pub(super) latencies_ms: Vec<f64>,
+    pub(super) encode_ns_total: AtomicU64,
+    pub(super) encode_calls: AtomicU64,
+    pub(super) step_physics_ns_total: AtomicU64,
+    pub(super) step_physics_calls: AtomicU64,
     pub(super) t0: Instant,
 }
 
@@ -210,6 +216,10 @@ impl NativeEvalArenaCore {
             token_version,
             n_threads,
             latencies_ms: Vec::with_capacity(2048),
+            encode_ns_total: AtomicU64::new(0),
+            encode_calls: AtomicU64::new(0),
+            step_physics_ns_total: AtomicU64::new(0),
+            step_physics_calls: AtomicU64::new(0),
             t0: Instant::now(),
         };
 
@@ -749,6 +759,7 @@ impl NativeEvalArenaCore {
         obs_out: &mut [f32],
         mask_out: &mut [u8],
     ) -> Result<usize, String> {
+        let t_enc = Instant::now();
         let k = self.active_slot_indices.len();
         if obs_out.len() < k * HYBRID_OBS_DIM || mask_out.len() < k * self.num_macro_actions {
             return Err("eval arena output buffer too small".to_string());
@@ -765,6 +776,10 @@ impl NativeEvalArenaCore {
                 *d = u8::from(val);
             }
         }
+        let elapsed_ns = t_enc.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.encode_ns_total
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.encode_calls.fetch_add(1, Ordering::Relaxed);
         Ok(k)
     }
 
@@ -775,6 +790,7 @@ impl NativeEvalArenaCore {
         cat_out: &mut [i64],
         pad_out: &mut [u8],
     ) -> Result<usize, String> {
+        let t_enc = Instant::now();
         let k = self.active_slot_indices.len();
         let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
         let version = self.token_version;
@@ -796,6 +812,10 @@ impl NativeEvalArenaCore {
             pad_out[row * TOKEN_SEQ_LEN..(row + 1) * TOKEN_SEQ_LEN]
                 .copy_from_slice(&slot.token.pad_mask);
         }
+        let elapsed_ns = t_enc.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.encode_ns_total
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.encode_calls.fetch_add(1, Ordering::Relaxed);
         Ok(k)
     }
 
@@ -1046,6 +1066,7 @@ impl NativeEvalArenaCore {
             stop_on_win: self.stop_on_win,
         };
 
+        let t_step = Instant::now();
         std::thread::scope(|s| -> Result<(), String> {
             let mut handles = Vec::with_capacity(n_threads);
             for (slot_chunk, act_chunk) in slots
@@ -1077,6 +1098,10 @@ impl NativeEvalArenaCore {
             }
             Ok(())
         })?;
+        let step_elapsed_ns = t_step.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.step_physics_ns_total
+            .fetch_add(step_elapsed_ns, Ordering::Relaxed);
+        self.step_physics_calls.fetch_add(1, Ordering::Relaxed);
         self.refresh_active_indices();
         Ok(self.active_slot_indices.len())
     }
@@ -1181,6 +1206,7 @@ impl NativeEvalArenaCore {
             stop_on_win: self.stop_on_win,
         };
 
+        let t_step = Instant::now();
         std::thread::scope(|s| -> Result<(), String> {
             let mut handles = Vec::with_capacity(n_threads);
             for (((slot_chunk, act_chunk), card_chunk), follow_chunk) in slots
@@ -1221,6 +1247,10 @@ impl NativeEvalArenaCore {
             }
             Ok(())
         })?;
+        let step_elapsed_ns = t_step.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.step_physics_ns_total
+            .fetch_add(step_elapsed_ns, Ordering::Relaxed);
+        self.step_physics_calls.fetch_add(1, Ordering::Relaxed);
 
         self.refresh_active_indices();
         Ok(self.active_slot_indices.len())
@@ -1240,6 +1270,22 @@ impl NativeEvalArenaCore {
             0.0
         } else {
             sorted_lat.iter().sum::<f64>() / (sorted_lat.len() as f64)
+        };
+        let encode_total_ms =
+            agg.encode_ms + (self.encode_ns_total.load(Ordering::Relaxed) as f64) / 1_000_000.0;
+        let encode_calls = self.encode_calls.load(Ordering::Relaxed);
+        let encode_mean_ms = if encode_calls > 0 {
+            encode_total_ms / (encode_calls as f64)
+        } else {
+            0.0
+        };
+        let step_physics_total_ms = agg.step_physics_ms
+            + (self.step_physics_ns_total.load(Ordering::Relaxed) as f64) / 1_000_000.0;
+        let step_physics_calls = self.step_physics_calls.load(Ordering::Relaxed);
+        let step_physics_mean_ms = if step_physics_calls > 0 {
+            step_physics_total_ms / (step_physics_calls as f64)
+        } else {
+            0.0
         };
 
         let boss_deaths_by_name: BTreeMap<String, usize> =
@@ -1586,6 +1632,11 @@ impl NativeEvalArenaCore {
             "http_calls": agg.decisions,
             "outcomes": outcomes_json,
             "mean_decision_latency_ms": latency_mean_ms,
+            "mean_batch_latency_ms": latency_mean_ms,
+            "encode_ms": encode_total_ms,
+            "encode_mean_ms": encode_mean_ms,
+            "step_physics_ms": step_physics_total_ms,
+            "step_physics_mean_ms": step_physics_mean_ms,
             "latency_p50_ms": latency_p50_ms,
             "latency_p95_ms": latency_p95_ms,
             "latency_p99_ms": latency_p99_ms,
@@ -1593,5 +1644,48 @@ impl NativeEvalArenaCore {
             "elapsed_s": elapsed,
         });
         serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    #[test]
+    fn summary_json_reports_additive_latency_buckets_finite_nonneg() {
+        let mut arena = NativeEvalArenaCore::new_with_order(
+            1,
+            0,
+            "LATENCY_UNIT_".to_string(),
+            1,
+            1,
+            1,
+            10,
+            36,
+            true,
+            false,
+            TokenVersion::V9AllDeck,
+        )
+        .expect("arena init");
+        let mut obs = vec![0.0f32; HYBRID_OBS_DIM];
+        let mut masks = vec![0u8; 36];
+        let k = arena.write_batch_into(&mut obs, &mut masks).expect("write");
+        assert_eq!(k, 1);
+        let action = masks.iter().position(|&b| b != 0).unwrap_or(0);
+        arena.step_batch(&[action], 1.25).expect("step");
+        let summary: Value = serde_json::from_str(&arena.summary_json()).expect("summary json");
+        let mean_dec = summary["mean_decision_latency_ms"].as_f64().unwrap();
+        let mean_batch = summary["mean_batch_latency_ms"].as_f64().unwrap();
+        assert_eq!(mean_dec.to_bits(), mean_batch.to_bits());
+        assert!((mean_dec - 1.25).abs() < 1e-12);
+        for key in [
+            "encode_ms",
+            "encode_mean_ms",
+            "step_physics_ms",
+            "step_physics_mean_ms",
+        ] {
+            let v = summary[key].as_f64().expect("additive latency key");
+            assert!(v.is_finite() && v >= 0.0, "{key}={v}");
+        }
     }
 }

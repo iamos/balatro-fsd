@@ -84,6 +84,9 @@ pub struct AnytimePimcResult {
     pub rollouts_done: usize,
     pub elapsed_ms: f64,
     pub call_elapsed_ms: f64,
+    pub world_init_ms: f64,
+    pub eval_ms: f64,
+    pub early_stop_check_ms: f64,
     pub chunks_this_call: usize,
     pub rollouts_this_call: usize,
     pub early_stopped: bool,
@@ -169,10 +172,22 @@ struct ActiveSearch {
     chunks_done: usize,
     rollouts_done: usize,
     elapsed_ms: f64,
+    world_init_ms: f64,
+    eval_ms: f64,
+    early_stop_check_ms: f64,
     guard_overrides: usize,
     early_stopped: bool,
     early_stop_reason: Option<String>,
     forced_best: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TimingSummary {
+    call_elapsed_ms: f64,
+    elapsed_ms: f64,
+    world_init_ms: f64,
+    eval_ms: f64,
+    early_stop_check_ms: f64,
 }
 
 impl ActiveSearch {
@@ -203,6 +218,9 @@ impl ActiveSearch {
             chunks_done: 0,
             rollouts_done: 0,
             elapsed_ms: 0.0,
+            world_init_ms: 0.0,
+            eval_ms: 0.0,
+            early_stop_check_ms: 0.0,
             guard_overrides: 0,
             early_stopped: false,
             early_stop_reason: None,
@@ -289,10 +307,9 @@ impl ActiveSearch {
     fn build_result(
         &self,
         cancelled: bool,
-        call_elapsed_ms: f64,
         chunks_this_call: usize,
         rollouts_this_call: usize,
-        elapsed_ms: f64,
+        timings: TimingSummary,
     ) -> AnytimePimcResult {
         let (q, best_idx, margin, _) = self.compute_stats();
         let best_action = best_idx as usize;
@@ -313,8 +330,11 @@ impl ActiveSearch {
             valid_rollout_counts,
             chunks_done: self.chunks_done,
             rollouts_done: self.rollouts_done,
-            elapsed_ms,
-            call_elapsed_ms,
+            elapsed_ms: timings.elapsed_ms,
+            call_elapsed_ms: timings.call_elapsed_ms,
+            world_init_ms: timings.world_init_ms,
+            eval_ms: timings.eval_ms,
+            early_stop_check_ms: timings.early_stop_check_ms,
             chunks_this_call,
             rollouts_this_call,
             early_stopped: self.early_stopped,
@@ -482,6 +502,9 @@ impl AnytimePimcSession {
         let mut cancelled = cancel_ref.is_some_and(|c| c.is_cancelled());
         let mut chunks_this_call = 0usize;
         let mut rollouts_this_call = 0usize;
+        let mut world_init_ns = 0u128;
+        let mut eval_ns = 0u128;
+        let mut early_stop_check_ns = 0u128;
         let version = self.version;
 
         {
@@ -518,6 +541,7 @@ impl AnytimePimcSession {
                     if outcomes.capacity() < units_budget {
                         outcomes.reserve(units_budget - outcomes.capacity());
                     }
+                    let t_init = Instant::now();
                     pool.install(|| {
                         (0..units_budget)
                             .into_par_iter()
@@ -575,8 +599,10 @@ impl AnytimePimcSession {
                             )
                             .collect_into_vec(&mut outcomes);
                     });
+                    world_init_ns += t_init.elapsed().as_nanos();
                     // Reduce in exact world-major ascending order for bit-identical parity
                     // with single-threaded execution and contiguous cancel prefix semantics.
+                    let t_eval = Instant::now();
                     for outcome in &outcomes {
                         if !outcome.executed {
                             cancelled = true;
@@ -585,6 +611,7 @@ impl AnytimePimcSession {
                         apply_outcome(active, *outcome);
                         rollouts_this_call += 1;
                     }
+                    eval_ns += t_eval.elapsed().as_nanos();
                     self.chunk_outcomes = outcomes;
                 } else {
                     let mut executed = 0usize;
@@ -600,6 +627,7 @@ impl AnytimePimcSession {
                         } else {
                             Instant::now()
                         };
+                        let t_init = Instant::now();
                         init_rollout_world_into(
                             &mut self.world_scratch,
                             &active.base,
@@ -617,6 +645,8 @@ impl AnytimePimcSession {
                             &mut self.leaf_scratch,
                             false,
                         );
+                        world_init_ns += t_init.elapsed().as_nanos();
+                        let t_eval = Instant::now();
                         let status = self.world_scratch.status;
                         let score = if status == CL_STATUS_INVALID {
                             0.0
@@ -633,6 +663,7 @@ impl AnytimePimcSession {
                                 score,
                             },
                         );
+                        eval_ns += t_eval.elapsed().as_nanos();
                         executed += 1;
                         rollouts_this_call += 1;
                     }
@@ -647,7 +678,9 @@ impl AnytimePimcSession {
                     cancelled = true;
                     break;
                 }
+                let t_es = Instant::now();
                 active.evaluate_early_stop(early_stop_margin);
+                early_stop_check_ns += t_es.elapsed().as_nanos();
                 if active.early_stopped || active.next_unit >= active.total_units {
                     break;
                 }
@@ -660,18 +693,26 @@ impl AnytimePimcSession {
             .as_ref()
             .ok_or_else(|| "anytime PIMC active search missing".to_string())?;
         let elapsed_ms = active.elapsed_ms + call_elapsed_ms;
-        let result = active.build_result(
-            cancelled,
+        let world_init_ms = active.world_init_ms + (world_init_ns as f64) / 1_000_000.0;
+        let eval_ms = active.eval_ms + (eval_ns as f64) / 1_000_000.0;
+        let early_stop_check_ms =
+            active.early_stop_check_ms + (early_stop_check_ns as f64) / 1_000_000.0;
+        let timings = TimingSummary {
             call_elapsed_ms,
-            chunks_this_call,
-            rollouts_this_call,
             elapsed_ms,
-        );
+            world_init_ms,
+            eval_ms,
+            early_stop_check_ms,
+        };
+        let result = active.build_result(cancelled, chunks_this_call, rollouts_this_call, timings);
         let active = self
             .active
             .as_mut()
             .ok_or_else(|| "anytime PIMC active search missing".to_string())?;
         active.elapsed_ms = elapsed_ms;
+        active.world_init_ms = world_init_ms;
+        active.eval_ms = eval_ms;
+        active.early_stop_check_ms = early_stop_check_ms;
         Ok(result)
     }
 }
@@ -1684,5 +1725,10 @@ mod tests {
         );
         assert_eq!(r_st.rollout_counts, r_mt.rollout_counts);
         assert_eq!(r_st.valid_rollout_counts, r_mt.valid_rollout_counts);
+        for res in [&r_st, &r_mt] {
+            assert!(res.world_init_ms.is_finite() && res.world_init_ms >= 0.0);
+            assert!(res.eval_ms.is_finite() && res.eval_ms >= 0.0);
+            assert!(res.early_stop_check_ms.is_finite() && res.early_stop_check_ms >= 0.0);
+        }
     }
 }
