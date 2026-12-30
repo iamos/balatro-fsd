@@ -937,6 +937,9 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
     by_deck_stake = student.get("by_deck_stake")
     if by_deck_stake is not None and not isinstance(by_deck_stake, dict):
         by_deck_stake = None
+    telemetry_sanity = student.get("telemetry_sanity")
+    if telemetry_sanity is not None and not isinstance(telemetry_sanity, dict):
+        telemetry_sanity = None
     return {
         "win_rate_pct": win_rate,
         "mean_ante": mean_ante,
@@ -964,6 +967,7 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
         "diagnostic_flags": diag_flags,
         "v42_readout_gate_stats": v42_gate_stats,
         "by_deck_stake": by_deck_stake,
+        "telemetry_sanity": telemetry_sanity,
     }
 
 
@@ -1008,6 +1012,7 @@ def summary_from_eval_json(path: Path | str) -> dict[str, Any]:
         "diagnostic_flags": summary["diagnostic_flags"],
         "v42_readout_gate_stats": summary["v42_readout_gate_stats"],
         "by_deck_stake": summary["by_deck_stake"],
+        "telemetry_sanity": summary["telemetry_sanity"],
     }
 
 

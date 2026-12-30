@@ -118,6 +118,11 @@
 - [ ] [Python-only | train] `V42-R1`: **L0–L3 Multi-Layer Multi-Query PMA** (Layer-Fused Set Transformer Pooling):
   - **Background**: existing `use_post_readout_queries` is L3-only and inherits `L3 ffn_delta` collapse (`e90: 15->7`); fusing high-rank `L0–L2` (`e90=22–25`) with `L3` context addresses the root bottleneck.
   - **Recommended design (Layer-Fused PMA)**: apply per-layer `F.layer_norm` to `encoder.layers[0..3]` tokens, combine via learnable `layer-mix` weighted sum into a unified `L0..L3` token sequence, then run Cross-Attention with `K=4–8` learnable readout queries (strict padding/token masks; existing L3-only and `legacy` paths stay 0-ULP non-regressed).
+
+## Next Rust Rebuild Cycle
+
+- [ ] [Rust-rebuild | core-infer] Telemetry `generated` counter for card-generation paths: `consumables used > picks` and `j_blackboard picks > offers` are legitimate card-generation paths (not pick/offer accounting bugs); queue explicit `generated` counters in the next Rust rebuild cycle.
+- [ ] [Ops | cleanup] Post-`task-848` orphaned idle `multiprocessing` worker (`1.85 GB` RSS) cleanup reminder before launching the next long training run.
   - **Integration with `V42-R3`**: design query groups / projections so Policy and Value can use separate query groups or decoupled projections when combined with `V42-R3`.
   - **Cost & compatibility target**: opt-in flag, V40/V41 checkpoint load compatibility preserved, added inference latency `+0.2–0.5 ms` (`Arena p95 <= 100 ms` SLA).
   - **Activation triggers**:

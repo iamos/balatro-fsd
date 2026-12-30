@@ -30,10 +30,12 @@ from balatro_fsd._native import (
 
 from balatro_fsd.diagnostics.repr_health import (
     build_truncation_eval_telemetry,
+    v42_readout_branch_norms,
 )
 from balatro_fsd.diagnostics.strategic_diversity import (
     compute_strategic_diversity_scorecard,
 )
+from balatro_fsd.diagnostics.telemetry_sanity import telemetry_sanity_check
 from balatro_fsd.review.postmortem import (
     build_postmortem_record,
     validate_postmortem_seed,
@@ -704,6 +706,7 @@ def _run_student_native(
         inf_count=int(result.get("inf_count", 0)),
     )
     result["strategic_diversity"] = compute_strategic_diversity_scorecard(result)
+    result["telemetry_sanity"] = telemetry_sanity_check(result, kind="eval")
     return result
 
 
@@ -1208,6 +1211,8 @@ def _run_student_pointer_native(
     save_postmortem = getattr(args, "save_postmortem", None)
     effort_metrics_enabled = bool(getattr(args, "effort_metrics", True))
     capture_effort = effort_metrics_enabled or bool(save_postmortem)
+    v42_branch_norms: dict[str, Any] | None = None
+    v42_branch_norms_attempted = False
     # Effort capture reuses the loss-only postmortem snapshot hook with compact
     # per-episode records drained incrementally each batch (no action/trajectory
     # buffering unless --save-postmortem is set), keeping 500-game overhead bounded.
@@ -1345,6 +1350,19 @@ def _run_student_pointer_native(
             device=device,
             obs_version=requested_version,
         )
+        if not v42_branch_norms_attempted and k > 0:
+            v42_branch_norms_attempted = True
+            n_b = min(32, k)
+            try:
+                v42_branch_norms = v42_readout_branch_norms(
+                    model,
+                    g_t[:n_b],
+                    grp_t[:n_b],
+                    cat_t[:n_b],
+                    pad_t[:n_b],
+                )
+            except Exception:
+                v42_branch_norms = None
         subset_kwargs = {
             "play_masks": torch.from_numpy(
                 np.ascontiguousarray(play_m[:k], dtype=np.int64)
@@ -1677,6 +1695,10 @@ def _run_student_pointer_native(
             )
         if skip_l2_ratios:
             repr_health["skip_l2_ratios"] = skip_l2_ratios
+    if v42_branch_norms is not None:
+        if repr_health is None:
+            repr_health = {}
+        repr_health["v42_readout_branch_norms"] = v42_branch_norms
     diagnostic_flags = compute_eval_diagnostic_flags(
         games=int(summary.get("games", args.games)),
         missed_oneshot_audit=missed_oneshot_audit,
@@ -1890,6 +1912,7 @@ def _run_student_pointer_native(
             "lost_records": int(pm_written),
         }
     result["strategic_diversity"] = compute_strategic_diversity_scorecard(result)
+    result["telemetry_sanity"] = telemetry_sanity_check(result, kind="eval")
     return result
 
 

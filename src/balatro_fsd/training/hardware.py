@@ -84,7 +84,22 @@ def resolve_auto_hw_profile(profile: dict[str, Any]) -> dict[str, Any]:
     )
     cuda_available = bool(profile.get("cuda_available", False))
     if system == "darwin" and machine in ("arm64", "aarch64") and mps_available:
-        n_threads = int(min(20, max(ncpu - 10, 8)))
+        raw_apple_max = os.environ.get("BFSD_APPLE_MAX_THREADS")
+        if raw_apple_max is not None and raw_apple_max.strip() != "":
+            try:
+                parsed_max = int(raw_apple_max.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"BFSD_APPLE_MAX_THREADS must be an integer, got {raw_apple_max!r}"
+                ) from exc
+            n_threads = int(max(8, min(ncpu, parsed_max)))
+            formula = f"clamp(BFSD_APPLE_MAX_THREADS={parsed_max}, 8, {ncpu})"
+        elif ncpu >= 24:
+            n_threads = int(min(24, max(ncpu - 6, 8)))
+            formula = "min(24, max(hw.ncpu - 6, 8))"
+        else:
+            n_threads = int(min(20, max(ncpu - 10, 8)))
+            formula = "min(20, max(hw.ncpu - 10, 8))"
         return {
             "mode": "apple_silicon",
             "device": "mps",
@@ -92,7 +107,7 @@ def resolve_auto_hw_profile(profile: dict[str, Any]) -> dict[str, Any]:
             "torch_threads": 2,
             "pin_memory": False,
             "n_threads": n_threads,
-            "formula": "min(20, max(hw.ncpu - 10, 8))",
+            "formula": formula,
         }
     if cuda_available:
         n_threads = int(min(max(cpu_count - 4, 8), 64))

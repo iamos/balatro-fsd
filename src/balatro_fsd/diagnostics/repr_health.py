@@ -2173,6 +2173,14 @@ def v42_readout_branch_norms(
     import torch
 
     mode = str(getattr(model, "v42_readout_mode", "legacy"))
+    if int(global_feats.shape[0]) == 0:
+        return {
+            "mode": mode,
+            "cls_l3_norm": 0.0,
+            "pooled_norm": 0.0,
+            "final_cls_norm": 0.0,
+            "pooled_to_cls_ratio": 0.0,
+        }
     captured: dict[str, torch.Tensor] = {}
     hooks: list[Any] = []
 
