@@ -700,6 +700,7 @@ class LiveStateSource:
         self.suppressed_nonterminal_game_over_count = 0
         self.fallback_count = 0
         self.exporter_count = 0
+        self.last_recv_timing: dict[str, Any] = {}
         if self.state_source == STATE_SOURCE_EXPORTER:
             self._start_exporter_receiver()
 
@@ -961,6 +962,26 @@ class LiveStateSource:
             ),
         )
         idle_block_reason: str | None = None
+        recv_wait_ms = 0.0
+        json_parse_ms = 0.0
+        resync_ms = 0.0
+        translate_ms = 0.0
+
+        def _capture_receiver_timing(elapsed_ms: float) -> None:
+            nonlocal recv_wait_ms, json_parse_ms
+            rt = getattr(self._receiver, "last_recv_timing", None)
+            if isinstance(rt, Mapping):
+                rw = rt.get("recv_wait_ms")
+                jp = rt.get("json_parse_ms")
+                if isinstance(rw, (int, float)) and not isinstance(rw, bool):
+                    recv_wait_ms += max(0.0, float(rw))
+                else:
+                    recv_wait_ms += max(0.0, elapsed_ms)
+                if isinstance(jp, (int, float)) and not isinstance(jp, bool):
+                    json_parse_ms += max(0.0, float(jp))
+            else:
+                recv_wait_ms += max(0.0, elapsed_ms)
+
         try:
             if can_replay_cached:
                 # Idle reuse for active phases: the exporter is change-driven
@@ -971,14 +992,18 @@ class LiveStateSource:
                 # and its latest frame is recent. Post-action transitions and
                 # inconsistent/disconnected states take the fresh-wait/resync
                 # path instead, preserving watchdog and stale-view rejection.
+                t_r0 = time.perf_counter()
                 view = self._receiver.receive(timeout=0.0)
+                _capture_receiver_timing((time.perf_counter() - t_r0) * 1000.0)
                 if view is None:
                     grace = min(
                         max(0.0, effective_receive_timeout),
                         EXPORTER_ROUND_EVAL_FAST_POLL_S,
                     )
                     if grace > 0.0:
+                        t_r1 = time.perf_counter()
                         view = self._receiver.receive(timeout=grace)
+                        _capture_receiver_timing((time.perf_counter() - t_r1) * 1000.0)
                 if view is None:
                     if not self._receiver_client_alive():
                         idle_block_reason = (
@@ -1000,10 +1025,26 @@ class LiveStateSource:
                             view = copy.deepcopy(dict(cached_view))
                             replay_cached_view = True
             else:
+                t_r0 = time.perf_counter()
                 view = self._receiver.receive(timeout=effective_receive_timeout)
+                _capture_receiver_timing((time.perf_counter() - t_r0) * 1000.0)
         except Exception as exc:  # noqa: BLE001
+            self.last_recv_timing = {
+                "recv_wait_ms": round(recv_wait_ms, 3),
+                "json_parse_ms": round(json_parse_ms, 3),
+                "translate_ms": 0.0,
+                "resync_ms": 0.0,
+                "source": "error",
+            }
             return None, f"{type(exc).__name__}: {exc}", None
         if view is None:
+            self.last_recv_timing = {
+                "recv_wait_ms": round(recv_wait_ms, 3),
+                "json_parse_ms": round(json_parse_ms, 3),
+                "translate_ms": 0.0,
+                "resync_ms": 0.0,
+                "source": "timeout",
+            }
             return None, idle_block_reason or "no new PlayerView received before timeout", None
         source_kind = getattr(self._receiver, "last_source", None)
         if replay_cached_view:
@@ -1022,10 +1063,19 @@ class LiveStateSource:
             self._latest_player_view = None
             self._latest_view_source = None
             self._latest_view_accepted_at = None
+            t_resync0 = time.perf_counter()
             resynced, resync_source_kind, resync_reason = (
                 self._resync_inconsistent_transition(view, inconsistency)
             )
+            resync_ms = max(0.0, (time.perf_counter() - t_resync0) * 1000.0)
             if resynced is None:
+                self.last_recv_timing = {
+                    "recv_wait_ms": round(recv_wait_ms, 3),
+                    "json_parse_ms": round(json_parse_ms, 3),
+                    "translate_ms": 0.0,
+                    "resync_ms": round(resync_ms, 3),
+                    "source": str(resync_source_kind or "unknown"),
+                }
                 return None, resync_reason, resync_source_kind
             view = resynced
             source_kind = resync_source_kind
@@ -1037,10 +1087,27 @@ class LiveStateSource:
             repaired_view["phase"] = fallback_phase
             self.suppressed_nonterminal_game_over_count += 1
             view = repaired_view
+        t_tr0 = time.perf_counter()
         try:
             snapshot, mask = self._adapter.translate(view)
         except Exception as exc:  # noqa: BLE001
+            translate_ms = max(0.0, (time.perf_counter() - t_tr0) * 1000.0)
+            self.last_recv_timing = {
+                "recv_wait_ms": round(recv_wait_ms, 3),
+                "json_parse_ms": round(json_parse_ms, 3),
+                "translate_ms": round(translate_ms, 3),
+                "resync_ms": round(resync_ms, 3),
+                "source": str(source_kind),
+            }
             return None, f"PlayerView translation failed: {type(exc).__name__}: {exc}", source_kind
+        translate_ms = max(0.0, (time.perf_counter() - t_tr0) * 1000.0)
+        self.last_recv_timing = {
+            "recv_wait_ms": round(recv_wait_ms, 3),
+            "json_parse_ms": round(json_parse_ms, 3),
+            "translate_ms": round(translate_ms, 3),
+            "resync_ms": round(resync_ms, 3),
+            "source": "cached_replay" if replay_cached_view else str(source_kind),
+        }
         gamestate = exporter_view_to_gamestate(view, snapshot)
         view_copy = dict(view) if isinstance(view, Mapping) else {}
         fsd_meta = extract_fsd_meta(view_copy)
@@ -1072,6 +1139,7 @@ class LiveStateSource:
         gamestate: Mapping[str, Any] | None = None,
         from_cache: bool = False,
     ) -> LiveStateSample:
+        rpc_wait_ms = 0.0
         if gamestate is not None:
             state_obj: Any = gamestate
         else:
@@ -1079,8 +1147,17 @@ class LiveStateSource:
                 raise LiveStateUnavailableError(
                     "balatrobot client is required for RPC state source/fallback"
                 )
+            t_rpc0 = time.perf_counter()
             state_obj = self.client.gamestate()
+            rpc_wait_ms = max(0.0, (time.perf_counter() - t_rpc0) * 1000.0)
             from_cache = False
+        self.last_recv_timing = {
+            "recv_wait_ms": round(rpc_wait_ms, 3),
+            "json_parse_ms": 0.0,
+            "translate_ms": 0.0,
+            "resync_ms": 0.0,
+            "source": "rpc_cache" if from_cache else "rpc",
+        }
         if not isinstance(state_obj, Mapping):
             raise LiveStateError("BalatroBot gamestate did not return a JSON object")
         state_dict = dict(state_obj)

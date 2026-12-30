@@ -202,6 +202,34 @@ def parse_steering_report(path: str | Path) -> dict[str, Any]:
     return out
 
 
+def _summarize_latency_tiers_advisory(
+    baseline: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Build warn-only additive summary when ``latency_tiers`` is present."""
+    entries: dict[str, dict[str, Any]] = {}
+    for side_name, side in (("baseline", baseline), ("candidate", candidate)):
+        tiers = side.get("latency_tiers")
+        if not isinstance(tiers, Mapping):
+            continue
+        mode = str(tiers.get("mode") or "unknown")
+        warns: list[str] = []
+        budget = tiers.get("budget_checks_warn_only")
+        if isinstance(budget, Mapping):
+            for bk, bv in budget.items():
+                if isinstance(bv, Mapping) and str(bv.get("status", "")).upper() == "WARN":
+                    warns.append(str(bk))
+        entries[side_name] = {
+            "mode": mode,
+            "t1_rpc_p95_ms": _finite(tiers.get("t1_rpc_p95_ms")),
+            "t2_policy_p95_ms": _finite(tiers.get("t2_policy_p95_ms")),
+            "t3_pimc_stall_p95_ms": _finite(tiers.get("t3_pimc_stall_p95_ms")),
+            "t4_blind_boundary_p95_ms": _finite(tiers.get("t4_blind_boundary_p95_ms")),
+            "budget_warnings": warns,
+        }
+    return entries or None
+
+
 def evaluate_promotion_gate(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
@@ -886,7 +914,7 @@ def evaluate_promotion_gate(
         for check in axis["checks"]
         if str(check.get("status")) == "DIAGNOSTIC"
     ]
-    return {
+    out: dict[str, Any] = {
         "verdict": verdict,
         "active_checks": len(active_statuses),
         "diagnostic_checks": len(diagnostic_reasons),
@@ -903,6 +931,10 @@ def evaluate_promotion_gate(
             for k in sorted(thr)
         },
     }
+    advisory = _summarize_latency_tiers_advisory(baseline, candidate)
+    if advisory is not None:
+        out["latency_tiers_advisory"] = advisory
+    return out
 
 
 def format_promotion_gate(gate: dict[str, Any]) -> str:
@@ -920,6 +952,26 @@ def format_promotion_gate(gate: dict[str, Any]) -> str:
         )
         for item in gate.get("diagnostic_reasons") or []:
             lines.append(f"  - diagnostic: {item}")
+    advisory = gate.get("latency_tiers_advisory")
+    if isinstance(advisory, Mapping) and advisory:
+        parts: list[str] = []
+        for side_name, info in advisory.items():
+            if not isinstance(info, Mapping):
+                continue
+            warns = list(info.get("budget_warnings") or [])
+            warn_str = f", warns={','.join(warns)}" if warns else ""
+            parts.append(
+                f"{side_name}(mode={info.get('mode')}, "
+                f"t1={_fmt_num(info.get('t1_rpc_p95_ms'))}ms, "
+                f"t2={_fmt_num(info.get('t2_policy_p95_ms'))}ms, "
+                f"t3_stall={_fmt_num(info.get('t3_pimc_stall_p95_ms'))}ms, "
+                f"t4_bb={_fmt_num(info.get('t4_blind_boundary_p95_ms'))}ms"
+                f"{warn_str})"
+            )
+        if parts:
+            lines.append(
+                "- Latency tiers (warn-only, non-blocking): " + "; ".join(parts)
+            )
     stats = gate.get("statistics") or {}
     if isinstance(stats, Mapping) and stats:
         lines.extend(

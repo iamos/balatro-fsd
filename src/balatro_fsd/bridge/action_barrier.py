@@ -666,6 +666,10 @@ class ActionBarrierFSM:
         self._pending_transition_kind: str | None = None
         self._refusal_key: tuple[int | None, str | None, str | None] | None = None
         self._same_epoch_refusals: int = 0
+        self.last_timing: dict[str, Any] = {}
+        self._last_commit_ms: float | None = None
+        self._last_pre_dispatch_hold_ms: float = 0.0
+        self._last_debounce_sleep_ms: float = 0.0
 
     @property
     def is_ready(self) -> bool:
@@ -782,7 +786,14 @@ class ActionBarrierFSM:
                 reason=f"pre_dispatch_hold:{reason}",
             )
             self._pre_dispatch_last_log_at = t_now
-        return max(0.0, t_now - self.pre_dispatch_hold_started_at)
+        held_s = max(0.0, t_now - self.pre_dispatch_hold_started_at)
+        self._last_pre_dispatch_hold_ms = held_s * 1000.0
+        return held_s
+
+    def record_debounce_sleep(self, sleep_ms: float) -> None:
+        """Record bounded pre-dispatch debounce sleep duration for the next action."""
+        if sleep_ms > 0.0:
+            self._last_debounce_sleep_ms += float(sleep_ms)
 
     def clear_pre_dispatch_hold(self) -> None:
         self.pre_dispatch_hold_reason = None
@@ -810,11 +821,17 @@ class ActionBarrierFSM:
             )
         t_now = float(self._clock() if now is None else now)
         info = _extract_observation(obs, fsd_meta)
+        pre_hold_ms = self._last_pre_dispatch_hold_ms
+        debounce_ms = self._last_debounce_sleep_ms
+        self._last_pre_dispatch_hold_ms = 0.0
+        self._last_debounce_sleep_ms = 0.0
+        self._last_commit_ms = None
         self.clear_pre_dispatch_hold()
         self.action_seq += 1
+        kind_str = str(action_kind or "")
         anchor = BarrierAnchor(
             action_seq=self.action_seq,
-            action_kind=str(action_kind or ""),
+            action_kind=kind_str,
             started_at=t_now,
             pre_phase=info["phase"],
             pre_state_epoch=info["state_epoch"],
@@ -834,6 +851,16 @@ class ActionBarrierFSM:
         self.anchor = anchor
         self.recovery_attempts = 0
         self._settle_started_at = None
+        self.last_timing = {
+            "action_seq": int(self.action_seq),
+            "action_kind": kind_str,
+            "is_blind_boundary": kind_str in BLIND_BOUNDARY_ACTION_KINDS,
+            "pre_dispatch_hold_ms": round(max(0.0, float(pre_hold_ms)), 3),
+            "debounce_sleep_ms": round(max(0.0, float(debounce_ms)), 3),
+            "commit_ms": None,
+            "settle_ms": None,
+            "total_tempo_ms": None,
+        }
         self.state = BarrierState.DISPATCHING
         return anchor
 
@@ -856,6 +883,9 @@ class ActionBarrierFSM:
         self.anchor = None
         self.recovery_attempts = 0
         self._settle_started_at = None
+        self._last_commit_ms = None
+        self._last_pre_dispatch_hold_ms = 0.0
+        self._last_debounce_sleep_ms = 0.0
         self.clear_pre_dispatch_hold()
         self.state = BarrierState.IDLE_READY
 
@@ -1087,6 +1117,10 @@ class ActionBarrierFSM:
 
         if self.state is BarrierState.AWAITING_COMMIT:
             if (t_now - anchor.started_at) >= self.commit_timeout_s:
+                if self.last_timing:
+                    elapsed_ms = max(0.0, (t_now - anchor.started_at) * 1000.0)
+                    self.last_timing["commit_ms"] = round(elapsed_ms, 3)
+                    self.last_timing["total_tempo_ms"] = round(elapsed_ms, 3)
                 self.state = BarrierState.RECOVERING
                 self._emit_diagnostic(
                     obs, fsd_meta, source=source, now=t_now, reason="commit_timeout"
@@ -1119,23 +1153,36 @@ class ActionBarrierFSM:
             if not _commit_satisfied(anchor, info):
                 return self.state
 
+            self._last_commit_ms = max(0.0, (t_now - anchor.started_at) * 1000.0)
+            if self.last_timing:
+                self.last_timing["commit_ms"] = round(self._last_commit_ms, 3)
             self.state = BarrierState.AWAITING_SETTLE
             self._settle_started_at = t_now
 
         if self.state is BarrierState.AWAITING_SETTLE:
+            settle_start = (
+                self._settle_started_at
+                if self._settle_started_at is not None
+                else anchor.started_at
+            )
             if _settle_satisfied(anchor, info):
+                settle_ms = max(0.0, (t_now - settle_start) * 1000.0)
+                total_tempo_ms = max(0.0, (t_now - anchor.started_at) * 1000.0)
+                if self.last_timing:
+                    self.last_timing["settle_ms"] = round(settle_ms, 3)
+                    self.last_timing["total_tempo_ms"] = round(total_tempo_ms, 3)
                 self.anchor = None
                 self.recovery_attempts = 0
                 self._settle_started_at = None
                 self.reset_readiness()
                 self.state = BarrierState.IDLE_READY
                 return self.state
-            settle_start = (
-                self._settle_started_at
-                if self._settle_started_at is not None
-                else anchor.started_at
-            )
             if (t_now - settle_start) >= self.settle_timeout_s:
+                if self.last_timing:
+                    settle_ms = max(0.0, (t_now - settle_start) * 1000.0)
+                    total_tempo_ms = max(0.0, (t_now - anchor.started_at) * 1000.0)
+                    self.last_timing["settle_ms"] = round(settle_ms, 3)
+                    self.last_timing["total_tempo_ms"] = round(total_tempo_ms, 3)
                 self.state = BarrierState.RECOVERING
                 self._emit_diagnostic(
                     obs, fsd_meta, source=source, now=t_now, reason="settle_timeout"

@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1777,6 +1778,11 @@ def _overlap_decision_telemetry(
             "overlap_pimc_fingerprint_mismatch": False,
             "overlap_pimc_rollouts": 0,
             "overlap_pimc_join_wait_ms": 0.0,
+            "overlap_pimc_compute_ms": 0.0,
+            "overlap_pimc_call_ms": 0.0,
+            "overlap_pimc_lock_wait_ms": 0.0,
+            "overlap_pimc_unhidden_stall_ms": 0.0,
+            "overlap_pimc_pending_elapsed_ms": 0.0,
         }
     pacing = normalize_pacing_mode(getattr(scheduler_decision, "pacing_mode", None))
     extra = getattr(scheduler_decision, "extra", None)
@@ -1809,6 +1815,21 @@ def _overlap_decision_telemetry(
         "overlap_pimc_join_wait_ms": round(
             _safe_nonneg_ms(getattr(scheduler_decision, "join_wait_ms", 0.0)), 3
         ),
+        "overlap_pimc_compute_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "compute_elapsed_ms", 0.0)), 3
+        ),
+        "overlap_pimc_call_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "call_elapsed_ms", 0.0)), 3
+        ),
+        "overlap_pimc_lock_wait_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "lock_wait_ms", 0.0)), 3
+        ),
+        "overlap_pimc_unhidden_stall_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "unhidden_stall_ms", 0.0)), 3
+        ),
+        "overlap_pimc_pending_elapsed_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "pending_elapsed_ms", 0.0)), 3
+        ),
     }
     fingerprint = getattr(scheduler_decision, "fingerprint", None)
     if isinstance(fingerprint, str) and fingerprint:
@@ -1840,6 +1861,214 @@ def _safe_nonneg_ms(value: Any) -> float:
     except (TypeError, ValueError, OverflowError):
         return 0.0
     return out if math.isfinite(out) and out >= 0.0 else 0.0
+
+
+def _opt_nonneg_ms(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(out) or out < 0.0:
+        return None
+    return round(out, 3)
+
+
+def _latency_percentile_ms(samples: Any, q: float) -> float | None:
+    clean = sorted(
+        float(v)
+        for v in samples
+        if isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(float(v))
+        and float(v) >= 0.0
+    )
+    if not clean:
+        return None
+    if len(clean) == 1:
+        return round(clean[0], 4)
+    pos = max(0.0, min(1.0, float(q))) * (len(clean) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(clean) - 1, lo + 1)
+    frac = pos - lo
+    return round(clean[lo] * (1.0 - frac) + clean[hi] * frac, 4)
+
+
+def _budget_status(p95_ms: float | None, limit_ms: float, n: int) -> str:
+    if p95_ms is None or n <= 0:
+        return "SKIP"
+    return "WARN" if p95_ms > limit_ms else "PASS"
+
+
+class LatencyTierCollector:
+    """Bounded rolling collector emitting Section 3 additive ``latency_tiers``."""
+
+    def __init__(self, *, window: int = 2048) -> None:
+        cap = max(1, int(window))
+        self._samples: dict[str, deque[float]] = {
+            key: deque(maxlen=cap)
+            for key in (
+                "t1_rpc",
+                "t1_lua_export",
+                "t1_recv_wait",
+                "t1_json_parse",
+                "t1_translate",
+                "t1_poll_sleep",
+                "t2_policy",
+                "t2_encode",
+                "t2_model",
+                "t2_mask",
+                "t3_compute",
+                "t3_stall",
+                "t3_lock_wait",
+                "t3_dwell_pad",
+                "t4_normal",
+                "t4_blind_boundary",
+                "t4_pre_hold",
+                "t4_debounce_sleep",
+                "t4_rpc_ack",
+                "t4_commit_settle",
+                "t4_ui_retry",
+            )
+        }
+        self.t3_fallback_count = 0
+        self.t3_deadline_exceeded_count = 0
+
+    def _add(self, bucket: str, value: Any) -> None:
+        val = _opt_nonneg_ms(value)
+        if val is not None:
+            self._samples[bucket].append(val)
+
+    def record_step(self, fields: Mapping[str, Any]) -> None:
+        self._add("t1_rpc", fields.get("t1_rpc_ms"))
+        self._add("t1_lua_export", fields.get("t1_lua_export_ms"))
+        self._add("t1_recv_wait", fields.get("t1_recv_wait_ms"))
+        self._add("t1_json_parse", fields.get("t1_json_parse_ms"))
+        self._add("t1_translate", fields.get("t1_adapter_translate_ms"))
+        self._add("t1_poll_sleep", fields.get("t1_poll_sleep_ms"))
+        self._add("t2_policy", fields.get("t2_policy_ms"))
+        self._add("t2_encode", fields.get("t2_encode_ms"))
+        self._add("t2_model", fields.get("t2_model_ms"))
+        self._add("t2_mask", fields.get("t2_mask_ms"))
+        self._add("t3_compute", fields.get("t3_pimc_compute_ms"))
+        self._add("t3_stall", fields.get("t3_pimc_stall_ms"))
+        self._add("t3_lock_wait", fields.get("t3_pimc_lock_wait_ms"))
+        self._add("t3_dwell_pad", fields.get("t3_pimc_dwell_pad_ms"))
+        if bool(fields.get("t3_pimc_fallback")):
+            self.t3_fallback_count += 1
+        if bool(fields.get("t3_pimc_deadline_exceeded")):
+            self.t3_deadline_exceeded_count += 1
+        is_bb = bool(fields.get("t4_is_blind_boundary"))
+        tempo = fields.get("t4_total_tempo_ms")
+        if tempo is None:
+            tempo = fields.get("t4_rpc_ack_ms")
+        if is_bb:
+            self._add("t4_blind_boundary", tempo)
+        else:
+            self._add("t4_normal", tempo)
+        self._add("t4_pre_hold", fields.get("t4_pre_dispatch_hold_ms"))
+        self._add("t4_debounce_sleep", fields.get("t4_debounce_sleep_ms"))
+        self._add("t4_rpc_ack", fields.get("t4_rpc_ack_ms"))
+        commit_ms = _opt_nonneg_ms(fields.get("t4_commit_ms"))
+        settle_ms = _opt_nonneg_ms(fields.get("t4_settle_ms"))
+        if commit_ms is not None or settle_ms is not None:
+            self._samples["t4_commit_settle"].append(
+                (commit_ms or 0.0) + (settle_ms or 0.0)
+            )
+        self._add("t4_ui_retry", fields.get("t4_ui_retry_wait_ms"))
+
+    def rollup(self) -> dict[str, Any]:
+        s = self._samples
+        t1_n = len(s["t1_rpc"])
+        t2_n = len(s["t2_policy"])
+        t3_cn = len(s["t3_compute"])
+        t3_sn = len(s["t3_stall"])
+        t4_nn = len(s["t4_normal"])
+        t4_bn = len(s["t4_blind_boundary"])
+        t1_p95 = _latency_percentile_ms(s["t1_rpc"], 0.95)
+        t2_p95 = _latency_percentile_ms(s["t2_policy"], 0.95)
+        t3_sp95 = _latency_percentile_ms(s["t3_stall"], 0.95)
+        t4_bp95 = _latency_percentile_ms(s["t4_blind_boundary"], 0.95)
+        denom = max(t3_cn, t3_sn)
+        fb_cnt = min(self.t3_fallback_count, denom) if denom > 0 else 0
+        fb_rate = round(fb_cnt / denom, 6) if denom > 0 else 0.0
+        return {
+            "schema_version": "1.0.0",
+            "unit": "ms",
+            "mode": "live",
+            "batch_size_mean": 1.0,
+            "t1_rpc_p50_ms": _latency_percentile_ms(s["t1_rpc"], 0.50),
+            "t1_rpc_p95_ms": t1_p95,
+            "t1_rpc_p99_ms": _latency_percentile_ms(s["t1_rpc"], 0.99),
+            "t1_rpc_n": t1_n,
+            "t1_rpc_breakdown_p95_ms": {
+                "lua_export_ms": _latency_percentile_ms(s["t1_lua_export"], 0.95),
+                "recv_wait_ms": _latency_percentile_ms(s["t1_recv_wait"], 0.95),
+                "json_parse_ms": _latency_percentile_ms(s["t1_json_parse"], 0.95),
+                "adapter_translate_ms": _latency_percentile_ms(s["t1_translate"], 0.95),
+                "poll_sleep_excluded_ms": _latency_percentile_ms(s["t1_poll_sleep"], 0.95),
+            },
+            "t2_policy_p50_ms": _latency_percentile_ms(s["t2_policy"], 0.50),
+            "t2_policy_p95_ms": t2_p95,
+            "t2_policy_p99_ms": _latency_percentile_ms(s["t2_policy"], 0.99),
+            "t2_policy_n": t2_n,
+            "t2_policy_synced": False,
+            "t2_policy_breakdown_p95_ms": {
+                "native_encode_ms": _latency_percentile_ms(s["t2_encode"], 0.95),
+                "h2d_ms": None,
+                "model_forward_ms": _latency_percentile_ms(s["t2_model"], 0.95),
+                "mask_decode_ms": _latency_percentile_ms(s["t2_mask"], 0.95),
+                "diag_overhead_excluded_ms": None,
+            },
+            "t3_pimc_compute_p50_ms": _latency_percentile_ms(s["t3_compute"], 0.50),
+            "t3_pimc_compute_p95_ms": _latency_percentile_ms(s["t3_compute"], 0.95),
+            "t3_pimc_compute_p99_ms": _latency_percentile_ms(s["t3_compute"], 0.99),
+            "t3_pimc_compute_n": t3_cn,
+            "t3_pimc_stall_p50_ms": _latency_percentile_ms(s["t3_stall"], 0.50),
+            "t3_pimc_stall_p95_ms": t3_sp95,
+            "t3_pimc_stall_p99_ms": _latency_percentile_ms(s["t3_stall"], 0.99),
+            "t3_pimc_stall_n": t3_sn,
+            "t3_pimc_fallback_count": fb_cnt,
+            "t3_pimc_fallback_rate": fb_rate,
+            "t3_pimc_deadline_exceeded_count": int(self.t3_deadline_exceeded_count),
+            "t3_pimc_lock_wait_p95_ms": _latency_percentile_ms(s["t3_lock_wait"], 0.95),
+            "t3_pimc_dwell_pad_p95_ms": _latency_percentile_ms(s["t3_dwell_pad"], 0.95),
+            "t4_action_tempo_normal_p50_ms": _latency_percentile_ms(s["t4_normal"], 0.50),
+            "t4_action_tempo_normal_p95_ms": _latency_percentile_ms(s["t4_normal"], 0.95),
+            "t4_action_tempo_normal_p99_ms": _latency_percentile_ms(s["t4_normal"], 0.99),
+            "t4_action_tempo_normal_n": t4_nn,
+            "t4_blind_boundary_p50_ms": _latency_percentile_ms(s["t4_blind_boundary"], 0.50),
+            "t4_blind_boundary_p95_ms": t4_bp95,
+            "t4_blind_boundary_p99_ms": _latency_percentile_ms(s["t4_blind_boundary"], 0.99),
+            "t4_blind_boundary_n": t4_bn,
+            "t4_barrier_breakdown_p95_ms": {
+                "pre_dispatch_hold_ms": _latency_percentile_ms(s["t4_pre_hold"], 0.95),
+                "debounce_sleep_ms": _latency_percentile_ms(s["t4_debounce_sleep"], 0.95),
+                "rpc_ack_ms": _latency_percentile_ms(s["t4_rpc_ack"], 0.95),
+                "commit_to_settle_ms": _latency_percentile_ms(s["t4_commit_settle"], 0.95),
+                "ui_retry_wait_ms": _latency_percentile_ms(s["t4_ui_retry"], 0.95),
+            },
+            "budget_checks_warn_only": {
+                "t1_rpc_p95_ms": {
+                    "limit_ms": 5.0,
+                    "status": _budget_status(t1_p95, 5.0, t1_n),
+                },
+                "t2_policy_p95_ms": {
+                    "limit_ms": 20.0,
+                    "hard_limit_ms": 100.0,
+                    "status": _budget_status(t2_p95, 20.0, t2_n),
+                },
+                "t3_pimc_stall_p95_ms": {
+                    "limit_ms": 30.0,
+                    "status": _budget_status(t3_sp95, 30.0, t3_sn),
+                },
+                "t4_blind_boundary_p95_ms": {
+                    "limit_ms": 80.0,
+                    "status": _budget_status(t4_bp95, 80.0, t4_bn),
+                },
+            },
+        }
 
 
 def _state_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -3522,6 +3751,8 @@ def _run_agent_locked(
         "joker_reorders_failed": 0,
         "joker_reorders_noop": 0,
     }
+    latency_tier_collector = LatencyTierCollector()
+    last_poll_sleep_ms = 0.0
     last_reorder_state_fp: str | None = None
     reordered_this_state = False
     no_blind_resync_count = 0
@@ -4150,7 +4381,8 @@ def _run_agent_locked(
         return 0.0
 
     def _pace_auto_state_poll() -> None:
-        nonlocal last_gamestate_poll_at
+        nonlocal last_gamestate_poll_at, last_poll_sleep_ms
+        last_poll_sleep_ms = 0.0
         if args.mode != "auto" or _is_turbo_pacing():
             return
         now_mono = time.monotonic()
@@ -4159,7 +4391,11 @@ def _run_agent_locked(
                 now_mono - last_gamestate_poll_at
             )
             if remaining > 0.0:
+                t_sl0 = time.perf_counter()
                 time.sleep(remaining)
+                last_poll_sleep_ms = _safe_nonneg_ms(
+                    (time.perf_counter() - t_sl0) * 1000.0
+                )
         last_gamestate_poll_at = time.monotonic()
 
     def _sleep_with_heartbeat(seconds: float) -> None:
@@ -5299,10 +5535,11 @@ def _run_agent_locked(
         gamestate_rpc_ms: Any = None,
         action_rpc_ms: Any = None,
         step_total_ms: Any = None,
+        extra_fields: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         snap = snapshot or {}
         summ = summary or {}
-        return {
+        rec: dict[str, Any] = {
             "step": step,
             "state_source": str(
                 getattr(live_state_source, "state_source", "balatrobot")
@@ -5333,6 +5570,9 @@ def _run_agent_locked(
             "chips": snap.get("chips"),
             "blind_chips": snap.get("blind_chips"),
         }
+        if isinstance(extra_fields, Mapping):
+            rec.update(extra_fields)
+        return rec
 
     if hud_state_path is not None or _get_duplex_receiver() is not None:
         hud_heartbeat_thread = threading.Thread(
@@ -7442,7 +7682,12 @@ def _run_agent_locked(
                         )
                         if debounce_rem_s > 0.0:
                             _set_hud_busy_status(None)
+                            t_deb0 = time.perf_counter()
                             time.sleep(min(debounce_rem_s, 0.25))
+                            deb_ms = _safe_nonneg_ms(
+                                (time.perf_counter() - t_deb0) * 1000.0
+                            )
+                            action_barrier.record_debounce_sleep(deb_ms)
                             now_mono = time.monotonic()
                         if not action_barrier.check_pre_dispatch(
                             snapshot,
@@ -8222,6 +8467,144 @@ def _run_agent_locked(
                             else None
                         ),
                     }
+                recv_timing = getattr(live_state_source, "last_recv_timing", None)
+                rt_map = recv_timing if isinstance(recv_timing, Mapping) else {}
+                fsd_meta_map = (
+                    state_fsd_meta if isinstance(state_fsd_meta, Mapping) else {}
+                )
+                t1_recv_wait = _opt_nonneg_ms(rt_map.get("recv_wait_ms"))
+                t1_json_parse = _opt_nonneg_ms(rt_map.get("json_parse_ms"))
+                t1_translate = _opt_nonneg_ms(rt_map.get("translate_ms"))
+                t1_resync = _opt_nonneg_ms(rt_map.get("resync_ms"))
+                if any(
+                    v is not None
+                    for v in (t1_recv_wait, t1_json_parse, t1_translate, t1_resync)
+                ):
+                    t1_rpc_pure = round(
+                        (t1_recv_wait or 0.0)
+                        + (t1_json_parse or 0.0)
+                        + (t1_translate or 0.0)
+                        + (t1_resync or 0.0),
+                        3,
+                    )
+                else:
+                    t1_rpc_pure = _opt_nonneg_ms(
+                        max(0.0, gamestate_rpc_ms - last_poll_sleep_ms)
+                    )
+                pt_map: Mapping[str, Any] = (
+                    policy_timing if isinstance(policy_timing, Mapping) else {}
+                )
+                if not pt_map and isinstance(overlap_payload_cache, Mapping):
+                    cached_pt = overlap_payload_cache.get("policy_timing")
+                    if isinstance(cached_pt, Mapping):
+                        pt_map = cached_pt
+                t2_encode = _opt_nonneg_ms(pt_map.get("encode_ms"))
+                t2_mask = _opt_nonneg_ms(pt_map.get("mask_ms"))
+                t2_boss = _opt_nonneg_ms(pt_map.get("boss_impact_ms"))
+                t2_cand = _opt_nonneg_ms(pt_map.get("candidate_extract_ms"))
+                t2_model = _opt_nonneg_ms(model_ms)
+                t2_policy_pure = round(
+                    _safe_nonneg_ms(probe_ms)
+                    + _safe_nonneg_ms(subset_ms)
+                    + (t2_boss or 0.0)
+                    + (t2_encode or 0.0)
+                    + (t2_mask or 0.0)
+                    + (t2_model or 0.0),
+                    3,
+                )
+                t3_compute = _opt_nonneg_ms(
+                    last_overlap_extra.get("overlap_pimc_compute_ms")
+                    if last_overlap_extra
+                    else (pimc_ms if live_pimc_enabled else None)
+                )
+                t3_call = _opt_nonneg_ms(
+                    last_overlap_extra.get("overlap_pimc_call_ms")
+                )
+                t3_stall = _opt_nonneg_ms(
+                    last_overlap_extra.get("overlap_pimc_unhidden_stall_ms")
+                    if "overlap_pimc_unhidden_stall_ms" in last_overlap_extra
+                    else (
+                        last_overlap_extra.get("overlap_pimc_join_wait_ms")
+                        if last_overlap_extra
+                        else None
+                    )
+                )
+                t3_lock_wait = _opt_nonneg_ms(
+                    last_overlap_extra.get("overlap_pimc_lock_wait_ms")
+                )
+                t3_pending = _opt_nonneg_ms(
+                    last_overlap_extra.get("overlap_pimc_pending_elapsed_ms")
+                )
+                t3_fb_reason = str(
+                    last_overlap_extra.get("overlap_pimc_fallback_reason") or ""
+                )
+                t3_is_fb = bool(
+                    t3_fb_reason
+                    or str(last_overlap_pimc_status).startswith("fallback")
+                )
+                t3_is_deadline = any(
+                    tok in t3_fb_reason
+                    for tok in ("timeout", "exhausted", "deadline")
+                )
+                barrier_t = getattr(action_barrier, "last_timing", None)
+                bt_map = barrier_t if isinstance(barrier_t, Mapping) else {}
+                ui_wait_val = (
+                    float(ui_retry_telemetry.get("wait_ms", ui_retry_wait_ms))
+                    if ui_retry_telemetry is not None
+                    else 0.0
+                )
+                t4_rpc_ack = round(max(0.0, action_rpc_ms - ui_wait_val), 3)
+                tier_fields: dict[str, Any] = {
+                    "t1_rpc_ms": t1_rpc_pure,
+                    "t1_lua_export_ms": _opt_nonneg_ms(fsd_meta_map.get("export_ms")),
+                    "t1_lua_send_ms": _opt_nonneg_ms(fsd_meta_map.get("send_ms")),
+                    "t1_recv_wait_ms": t1_recv_wait,
+                    "t1_json_parse_ms": t1_json_parse,
+                    "t1_adapter_translate_ms": t1_translate,
+                    "t1_resync_ms": t1_resync,
+                    "t1_poll_sleep_ms": round(last_poll_sleep_ms, 3),
+                    "t1_source": str(rt_map.get("source") or sample_src),
+                    "t2_policy_ms": t2_policy_pure,
+                    "t2_encode_ms": t2_encode,
+                    "t2_model_ms": t2_model,
+                    "t2_mask_ms": t2_mask,
+                    "t2_boss_impact_ms": t2_boss,
+                    "t2_candidate_extract_ms": t2_cand,
+                    "t3_pimc_compute_ms": t3_compute,
+                    "t3_pimc_call_ms": t3_call,
+                    "t3_pimc_stall_ms": t3_stall,
+                    "t3_pimc_lock_wait_ms": t3_lock_wait,
+                    "t3_pimc_dwell_pad_ms": round(
+                        _safe_nonneg_ms(last_dwell_pad_ms), 3
+                    ),
+                    "t3_pimc_pending_elapsed_ms": t3_pending,
+                    "t3_pimc_fallback": t3_is_fb,
+                    "t3_pimc_deadline_exceeded": t3_is_deadline,
+                    "t4_is_blind_boundary": bool(
+                        bt_map.get(
+                            "is_blind_boundary",
+                            bool(
+                                chosen_action
+                                and str(chosen_action[0])
+                                in ("SelectBlind", "SkipBlind")
+                            ),
+                        )
+                    ),
+                    "t4_pre_dispatch_hold_ms": _opt_nonneg_ms(
+                        bt_map.get("pre_dispatch_hold_ms")
+                    ),
+                    "t4_debounce_sleep_ms": _opt_nonneg_ms(
+                        bt_map.get("debounce_sleep_ms")
+                    ),
+                    "t4_rpc_ack_ms": t4_rpc_ack,
+                    "t4_commit_ms": _opt_nonneg_ms(bt_map.get("commit_ms")),
+                    "t4_settle_ms": _opt_nonneg_ms(bt_map.get("settle_ms")),
+                    "t4_total_tempo_ms": _opt_nonneg_ms(
+                        bt_map.get("total_tempo_ms")
+                    ),
+                    "t4_ui_retry_wait_ms": round(max(0.0, ui_wait_val), 3),
+                }
+                latency_tier_collector.record_step(tier_fields)
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -8261,6 +8644,7 @@ def _run_agent_locked(
                         "step_total_ms": _rounded_ms_or_none(
                             _elapsed_ms(t_step0)
                         ),
+                        **tier_fields,
                         "dry_run": False,
                         "fallback": used_fallback,
                         "fallback_note": note,
@@ -8331,6 +8715,7 @@ def _run_agent_locked(
                         gamestate_rpc_ms=gamestate_rpc_ms,
                         action_rpc_ms=action_rpc_ms,
                         step_total_ms=_elapsed_ms(t_step0),
+                        extra_fields=tier_fields,
                     )
                     last_live_state = live_fields
                     if refusal_error is not None:
@@ -8769,6 +9154,15 @@ def _run_agent_locked(
         print(
             "[JOKER_REORDER_SUMMARY] "
             + json.dumps(joker_reorder_stats, sort_keys=True, separators=(",", ":")),
+            flush=True,
+        )
+        print(
+            "[LATENCY_TIERS_SUMMARY] "
+            + json.dumps(
+                latency_tier_collector.rollup(),
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
             flush=True,
         )
     return exit_code
