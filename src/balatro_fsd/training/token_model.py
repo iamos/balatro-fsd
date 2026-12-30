@@ -1662,33 +1662,56 @@ class BalatroEntityTokenTransformer(nn.Module):
         dtype = encoded.dtype
         token_valid = ~full_pad_mask[:, 1:].to(dtype=torch.bool)
         if token_valid.shape[1] <= 0:
-            zeros = torch.zeros(
+            pooled = torch.zeros(
                 encoded.shape[0],
                 int(self.v41_cls_readout_proj.in_features),
-                dtype=dtype,
+                dtype=torch.float32,
                 device=encoded.device,
             )
-            return self.v41_cls_readout_proj(self.v41_cls_readout_ln(zeros))
-        valid_f = token_valid.to(dtype=dtype).unsqueeze(-1)
-        denom = valid_f.sum(dim=1).clamp(min=1.0)
-        has_valid = token_valid.any(dim=1, keepdim=True)
-        pool_parts: list[torch.Tensor] = []
-        for hidden in [*tap_hidden, encoded]:
-            ent = hidden[:, 1:, :].to(dtype=dtype)
-            mean_pool = (ent * valid_f).sum(dim=1) / denom
-            max_pool = ent.masked_fill(~token_valid.unsqueeze(-1), -1.0e9).amax(
-                dim=1
+        else:
+            valid_f = token_valid.to(dtype=torch.float32).unsqueeze(-1)
+            denom = valid_f.sum(dim=1).clamp(min=1.0)
+            has_valid = token_valid.any(dim=1, keepdim=True)
+            pool_parts: list[torch.Tensor] = []
+            for hidden in [*tap_hidden, encoded]:
+                ent = hidden[:, 1:, :].float()
+                mean_pool = (ent * valid_f).sum(dim=1) / denom
+                max_pool = ent.masked_fill(~token_valid.unsqueeze(-1), -1.0e9).amax(
+                    dim=1
+                )
+                max_pool = torch.where(has_valid, max_pool, torch.zeros_like(max_pool))
+                if normalize_branches:
+                    mean_pool = F.layer_norm(mean_pool, (mean_pool.shape[-1],))
+                    max_pool = F.layer_norm(max_pool, (max_pool.shape[-1],))
+                pool_parts.append(mean_pool)
+                pool_parts.append(max_pool)
+            pooled = torch.cat(pool_parts, dim=-1)
+        ln_norm_shape = tuple(int(d) for d in self.v41_cls_readout_ln.normalized_shape)
+        ln_eps = float(self.v41_cls_readout_ln.eps)
+        # Keep LayerNorm + projection in fp32 even under outer bf16 autocast.
+        with torch.amp.autocast(device_type=encoded.device.type, enabled=False):
+            ln_w = (
+                self.v41_cls_readout_ln.weight.float()
+                if self.v41_cls_readout_ln.weight is not None
+                else None
             )
-            max_pool = torch.where(has_valid, max_pool, torch.zeros_like(max_pool))
-            if normalize_branches:
-                mean_pool = F.layer_norm(mean_pool, (mean_pool.shape[-1],))
-                max_pool = F.layer_norm(max_pool, (max_pool.shape[-1],))
-            pool_parts.append(mean_pool)
-            pool_parts.append(max_pool)
-        pooled = torch.cat(pool_parts, dim=-1).to(dtype=dtype)
-        return self.v41_cls_readout_proj(
-            self.v41_cls_readout_ln(pooled)
-        )
+            ln_b = (
+                self.v41_cls_readout_ln.bias.float()
+                if self.v41_cls_readout_ln.bias is not None
+                else None
+            )
+            ln_out = F.layer_norm(pooled, ln_norm_shape, ln_w, ln_b, ln_eps)
+            proj_b = (
+                self.v41_cls_readout_proj.bias.float()
+                if self.v41_cls_readout_proj.bias is not None
+                else None
+            )
+            proj_out = F.linear(
+                ln_out,
+                self.v41_cls_readout_proj.weight.float(),
+                proj_b,
+            )
+        return proj_out.to(dtype=dtype)
 
     def _encode_sequence_with_readout(
         self,

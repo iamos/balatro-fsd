@@ -18,6 +18,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from balatro_fsd.eval.promotion_stats import (
+    compute_promotion_statistics,
+    wilson_confidence_interval,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_AB_START_CHECKPOINT = "artifacts/v41_run/main/entity_token_v41_main_seg6.pt"
@@ -441,10 +446,44 @@ def _get_nested(data: dict[str, Any], *keys: str) -> Any:
     return cur
 
 
+def _safe_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int(value) if value >= 0 else None
+
+
+def _compute_wilson_safe(wins: int | None, games: int | None) -> dict[str, Any] | None:
+    if wins is None or games is None or games <= 0 or wins < 0 or wins > games:
+        return None
+    return wilson_confidence_interval(wins, games)
+
+
+def holm_bonferroni_adjust(p_values: list[float]) -> list[float]:
+    """Holm-Bonferroni step-down adjusted p-values preserving input order."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(
+        (
+            max(0.0, min(1.0, float(p))),
+            i,
+        )
+        for i, p in enumerate(p_values)
+    )
+    adjusted = [0.0] * m
+    running_max = 0.0
+    for rank, (p_val, orig_idx) in enumerate(indexed):
+        scaled = float(m - rank) * p_val
+        if scaled > running_max:
+            running_max = scaled
+        adjusted[orig_idx] = min(1.0, running_max)
+    return adjusted
+
+
 def _extract_segment_metrics(
     gold_path: Path,
     white_path: Path | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     gold_raw = json.loads(gold_path.read_text(encoding="utf-8"))
     gs = _get_nested(gold_raw, "results", "student") or {}
     ws: dict[str, Any] = {}
@@ -498,7 +537,14 @@ def _extract_segment_metrics(
     if hl1_fatal is None:
         hl1_fatal = combat_audit.get("hl1_fatal")
 
-    return {
+    gold_wins = _safe_nonneg_int(gs.get("wins"))
+    gold_games = _safe_nonneg_int(gs.get("games"))
+    white_wins = _safe_nonneg_int(ws.get("wins"))
+    white_games = _safe_nonneg_int(ws.get("games"))
+    gold_wilson_95 = _compute_wilson_safe(gold_wins, gold_games)
+    white_wilson_95 = _compute_wilson_safe(white_wins, white_games)
+
+    metrics = {
         "readout_e90": _safe_float(
             repr_h.get("readout_e90", gs.get("readout_e90"))
         ),
@@ -519,7 +565,13 @@ def _extract_segment_metrics(
         ),
         "v42_readout_gate_mean": _safe_float(gate_stats.get("mean")),
         "gold_win_pct": _safe_float(gs.get("win_rate_pct")),
+        "gold_wins": gold_wins,
+        "gold_games": gold_games,
+        "gold_wilson_95": gold_wilson_95,
         "white_win_pct": _safe_float(ws.get("win_rate_pct")),
+        "white_wins": white_wins,
+        "white_games": white_games,
+        "white_wilson_95": white_wilson_95,
         "mean_ante": _safe_float(gs.get("mean_ante")),
         "d1_3": d13,
         "val_ece_pwin_g": _safe_float(val_ece_pwin_g),
@@ -532,20 +584,41 @@ def _extract_segment_metrics(
         "nan_count": int(gs.get("nan_count", 0) or 0),
         "inf_count": int(gs.get("inf_count", 0) or 0),
     }
+    raw_outcomes = {
+        "gold": {
+            "games": gold_games,
+            "wins": gold_wins,
+            "win_rate_pct": metrics["gold_win_pct"],
+            "seed_outcomes": gs.get("seed_outcomes"),
+            "outcomes": gs.get("outcomes"),
+        },
+        "white": {
+            "games": white_games,
+            "wins": white_wins,
+            "win_rate_pct": metrics["white_win_pct"],
+            "seed_outcomes": ws.get("seed_outcomes"),
+            "outcomes": ws.get("outcomes"),
+        },
+    }
+    return metrics, raw_outcomes
 
 
-def _find_arm_segments(arm_dir: Path, arm: str, segments: int) -> list[dict[str, Any]]:
+def _find_arm_segments(
+    arm_dir: Path, arm: str, segments: int
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
     prefix = f"entity_token_v42_{arm}"
     rows: list[dict[str, Any]] = []
+    outcomes_by_seg: dict[int, dict[str, Any]] = {}
     for seg in range(1, max(1, int(segments)) + 1):
         gold_path = arm_dir / f"eval_{prefix}_seg{seg}_gold500.json"
         white_path = arm_dir / f"eval_{prefix}_seg{seg}_white100.json"
         if not gold_path.exists():
             continue
-        metrics = _extract_segment_metrics(gold_path, white_path)
+        metrics, raw_outcomes = _extract_segment_metrics(gold_path, white_path)
         metrics["segment"] = seg
         rows.append(metrics)
-    return rows
+        outcomes_by_seg[seg] = raw_outcomes
+    return rows, outcomes_by_seg
 
 
 def _structural_cleared(m: dict[str, Any]) -> bool:
@@ -700,16 +773,73 @@ def _fmt_cell(val: Any, fmt: str = "") -> str:
     return str(val)
 
 
+def _fmt_rate_with_ci(rate: float | None, ci: dict[str, Any] | None) -> str:
+    if rate is None:
+        return "-"
+    if ci is None:
+        return f"{rate:.2f}"
+    return f"{rate:.2f} [{ci['low_pct']:.1f}, {ci['high_pct']:.1f}]"
+
+
+def _compute_paired_comparisons(
+    arm_outcomes: dict[str, dict[int, dict[str, Any]]],
+    *,
+    baseline_arm: str = ARM_DIRECT_POOL_REPLACE,
+    candidate_arm: str = ARM_BALANCE_GATE,
+) -> list[dict[str, Any]]:
+    base_segs = arm_outcomes.get(baseline_arm) or {}
+    cand_segs = arm_outcomes.get(candidate_arm) or {}
+    common_segs = sorted(set(base_segs) & set(cand_segs))
+    entries: list[dict[str, Any]] = []
+    p_indices: list[int] = []
+    p_values: list[float] = []
+    for seg in common_segs:
+        for bench in ("gold", "white"):
+            b_data = base_segs[seg].get(bench) or {}
+            c_data = cand_segs[seg].get(bench) or {}
+            if b_data.get("games") is None and c_data.get("games") is None:
+                continue
+            stats = compute_promotion_statistics(b_data, c_data, min_games=1)
+            mcn = stats.get("paired_mcnemar") or {}
+            w95 = stats.get("wilson_95") or {}
+            entry: dict[str, Any] = {
+                "segment": seg,
+                "benchmark": bench,
+                "baseline_arm": baseline_arm,
+                "candidate_arm": candidate_arm,
+                "available": bool(mcn.get("available")),
+                "reason": mcn.get("reason"),
+                "paired_mcnemar": mcn,
+                "wilson_95": w95,
+                "holm_p_value": None,
+                "holm_significant_0_05": None,
+            }
+            if mcn.get("available") and mcn.get("exact_p_value") is not None:
+                p_indices.append(len(entries))
+                p_values.append(float(mcn["exact_p_value"]))
+            entries.append(entry)
+    if p_values:
+        adj = holm_bonferroni_adjust(p_values)
+        for entry_idx, adj_p in zip(p_indices, adj, strict=True):
+            entries[entry_idx]["holm_p_value"] = round(float(adj_p), 12)
+            entries[entry_idx]["holm_significant_0_05"] = bool(adj_p < 0.05)
+    return entries
+
+
 def render_comparison_markdown(
     out_dir: Path,
     *,
     segments: int,
 ) -> tuple[str, dict[str, Any]]:
     """Load arm eval JSONs under ``out_dir`` and render Markdown table + verdict."""
-    arm_rows: dict[str, list[dict[str, Any]]] = {
-        arm: _find_arm_segments(out_dir / arm, arm, segments) for arm in ARMS
-    }
+    arm_rows: dict[str, list[dict[str, Any]]] = {}
+    arm_outcomes: dict[str, dict[int, dict[str, Any]]] = {}
+    for arm in ARMS:
+        rows, outcomes = _find_arm_segments(out_dir / arm, arm, segments)
+        arm_rows[arm] = rows
+        arm_outcomes[arm] = outcomes
     decision = decide_readout_ab_winner(arm_rows)
+    paired_tests = _compute_paired_comparisons(arm_outcomes)
     headers = [
         "arm",
         "seg",
@@ -718,8 +848,8 @@ def render_comparison_markdown(
         "cls_to_pool_ratio",
         "blind_shop_cos",
         "v42_readout_gate_mean",
-        "GOLD_BENCH Win%",
-        "WHITE_100",
+        "GOLD_BENCH Win% (95% CI)",
+        "WHITE_100 (95% CI)",
         "mean_ante",
         "D1–3",
         "val_ece_pwin_g",
@@ -755,8 +885,8 @@ def render_comparison_markdown(
                 _fmt_cell(m.get("cls_to_pool_ratio"), ".4f"),
                 _fmt_cell(m.get("blind_shop_cos"), ".4f"),
                 _fmt_cell(m.get("v42_readout_gate_mean"), ".4f"),
-                _fmt_cell(m.get("gold_win_pct"), ".2f"),
-                _fmt_cell(m.get("white_win_pct"), ".2f"),
+                _fmt_rate_with_ci(m.get("gold_win_pct"), m.get("gold_wilson_95")),
+                _fmt_rate_with_ci(m.get("white_win_pct"), m.get("white_wilson_95")),
                 _fmt_cell(m.get("mean_ante"), ".3f"),
                 _fmt_cell(m.get("d1_3")),
                 _fmt_cell(m.get("val_ece_pwin_g"), ".4f"),
@@ -768,6 +898,42 @@ def render_comparison_markdown(
                 _fmt_cell(m.get("sla_passed")),
             ]
             lines.append("| " + " | ".join(cells) + " |")
+    paired_available = [t for t in paired_tests if t.get("available")]
+    lines.extend(["", "## Paired Tests (McNemar Exact & Holm-Bonferroni)", ""])
+    if paired_available:
+        p_headers = [
+            "seg",
+            "bench",
+            "delta_pp",
+            "newcombe_95_ci_pp",
+            "b/c",
+            "mcnemar_p",
+            "holm_p",
+            "sig_0_05",
+        ]
+        lines.append("| " + " | ".join(p_headers) + " |")
+        lines.append("| " + " | ".join("---" for _ in p_headers) + " |")
+        for t in paired_available:
+            mcn = t["paired_mcnemar"]
+            delta_ci = (t.get("wilson_95") or {}).get("paired_delta") or {}
+            ci_str = (
+                f"[{delta_ci['low_pp']:+.2f}, {delta_ci['high_pp']:+.2f}]"
+                if "low_pp" in delta_ci and "high_pp" in delta_ci
+                else "-"
+            )
+            cells = [
+                str(t["segment"]),
+                str(t["benchmark"]),
+                f"{mcn['delta_pp']:+.2f}",
+                ci_str,
+                f"{mcn['discordant_b']}/{mcn['discordant_c']}",
+                f"{mcn['exact_p_value']:.4g}",
+                f"{t['holm_p_value']:.4g}",
+                str(bool(t["holm_significant_0_05"])),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    else:
+        lines.append("Paired per-seed outcomes unavailable for McNemar/Newcombe tests.")
     lines.extend(
         [
             "",
@@ -777,7 +943,11 @@ def render_comparison_markdown(
             "",
         ]
     )
-    return "\n".join(lines), {"arms": arm_rows, "decision": decision}
+    return "\n".join(lines), {
+        "arms": arm_rows,
+        "paired_tests": paired_tests,
+        "decision": decision,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:

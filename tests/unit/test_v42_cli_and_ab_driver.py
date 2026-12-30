@@ -525,8 +525,143 @@ class TestRunV42Driver(unittest.TestCase):
             md, payload = v42_mod.render_comparison_markdown(out_dir, segments=2)
             self.assertIn("readout/pol/val e90", md)
             self.assertIn("v42_readout_gate_mean", md)
-            self.assertIn("GOLD_BENCH Win%", md)
+            self.assertIn("GOLD_BENCH Win% (95% CI)", md)
             self.assertEqual(payload["decision"]["verdict"], "PROMOTE direct_pool_replace")
+
+    def test_compare_wilson_mcnemar_newcombe_and_holm_stats(self) -> None:
+        v42_mod = _load_script_module("_test_run_v42_stats", "scripts/run_v42.py")
+
+        # Holm-Bonferroni monotonicity, bounds, and exact step-down values.
+        self.assertEqual(v42_mod.holm_bonferroni_adjust([]), [])
+        self.assertEqual(v42_mod.holm_bonferroni_adjust([0.03]), [0.03])
+        raw_ps = [0.04, 0.01, 0.03, 0.20]
+        adj_ps = v42_mod.holm_bonferroni_adjust(raw_ps)
+        self.assertAlmostEqual(adj_ps[1], 0.04, places=12)  # 4 * 0.01
+        self.assertAlmostEqual(adj_ps[2], 0.09, places=12)  # 3 * 0.03
+        self.assertAlmostEqual(adj_ps[0], 0.09, places=12)  # max(0.09, 2 * 0.04)
+        self.assertAlmostEqual(adj_ps[3], 0.20, places=12)  # 1 * 0.20
+        for r, a in zip(raw_ps, adj_ps, strict=True):
+            self.assertGreaterEqual(a, r)
+            self.assertLessEqual(a, 1.0)
+        order = sorted(range(len(raw_ps)), key=lambda i: raw_ps[i])
+        for i in range(len(order) - 1):
+            self.assertLessEqual(adj_ps[order[i]], adj_ps[order[i + 1]])
+
+        def _make_outcomes(prefix: str, n: int, wins: int) -> list[dict[str, Any]]:
+            return [
+                {"seed": f"{prefix}{i}", "won": i < wins}
+                for i in range(n)
+            ]
+
+        def _write_eval_with_outcomes(
+            path: Path,
+            *,
+            wins: int,
+            games: int,
+            seed_prefix: str,
+            gate_mean: float | None = None,
+        ) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            student: dict[str, Any] = {
+                "win_rate_pct": round(100.0 * wins / games, 2),
+                "mean_ante": 5.2,
+                "wins": wins,
+                "games": games,
+                "outcomes": _make_outcomes(seed_prefix, games, wins),
+                "refused_actions": 0,
+                "softlocks": 0,
+                "nan_count": 0,
+                "inf_count": 0,
+                "repr_health": {
+                    "readout_e90": 30.0,
+                    "policy_head_in_e90": 28.0,
+                    "value_head_in_e90": 26.0,
+                    "final_cls_e90": 24.0,
+                    "cls_to_pool_ratio": 0.78,
+                    "blind_shop_cos": 0.80,
+                },
+                "strategic_diversity": {
+                    "winning_hands": {"available": True},
+                    "spectral_used": 10,
+                    "unclassified_keys": 0,
+                },
+                "sla": {"passed": True},
+            }
+            if gate_mean is not None:
+                student["v42_readout_gate_stats"] = {
+                    "enabled": True,
+                    "mode": "balance_gate",
+                    "mean": gate_mean,
+                }
+            path.write_text(
+                json.dumps({"results": {"student": student}}),
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            for seg, (gw_a, gw_b, ww_a, ww_b) in (
+                (1, (10, 22, 16, 18)),
+                (2, (12, 15, 17, 17)),
+            ):
+                _write_eval_with_outcomes(
+                    out_dir
+                    / "direct_pool_replace"
+                    / f"eval_entity_token_v42_direct_pool_replace_seg{seg}_gold500.json",
+                    wins=gw_a,
+                    games=40,
+                    seed_prefix="GOLD_BENCH_",
+                )
+                _write_eval_with_outcomes(
+                    out_dir
+                    / "balance_gate"
+                    / f"eval_entity_token_v42_balance_gate_seg{seg}_gold500.json",
+                    wins=gw_b,
+                    games=40,
+                    seed_prefix="GOLD_BENCH_",
+                    gate_mean=0.45,
+                )
+                _write_eval_with_outcomes(
+                    out_dir
+                    / "direct_pool_replace"
+                    / f"eval_entity_token_v42_direct_pool_replace_seg{seg}_white100.json",
+                    wins=ww_a,
+                    games=20,
+                    seed_prefix="DIAG_PROBE_W_",
+                )
+                _write_eval_with_outcomes(
+                    out_dir
+                    / "balance_gate"
+                    / f"eval_entity_token_v42_balance_gate_seg{seg}_white100.json",
+                    wins=ww_b,
+                    games=20,
+                    seed_prefix="DIAG_PROBE_W_",
+                    gate_mean=0.45,
+                )
+            md, payload = v42_mod.render_comparison_markdown(out_dir, segments=2)
+            # Wilson 95% CIs computed for both arms on GOLD and WHITE.
+            for arm in ("direct_pool_replace", "balance_gate"):
+                for row in payload["arms"][arm]:
+                    self.assertIsNotNone(row["gold_wilson_95"])
+                    self.assertIsNotNone(row["white_wilson_95"])
+                    self.assertLessEqual(
+                        row["gold_wilson_95"]["low_pct"],
+                        row["gold_wilson_95"]["high_pct"],
+                    )
+            self.assertIn("[", md)
+            self.assertIn("mcnemar_p", md)
+            self.assertIn("holm_p", md)
+            self.assertIn("newcombe_95_ci_pp", md)
+            paired = [t for t in payload["paired_tests"] if t["available"]]
+            self.assertEqual(len(paired), 4)
+            for t in paired:
+                self.assertIn("exact_p_value", t["paired_mcnemar"])
+                self.assertIn("paired_delta", t["wilson_95"])
+                self.assertIsNotNone(t["holm_p_value"])
+                self.assertGreaterEqual(
+                    t["holm_p_value"], t["paired_mcnemar"]["exact_p_value"]
+                )
+                self.assertLessEqual(t["holm_p_value"], 1.0)
 
 
 if __name__ == "__main__":

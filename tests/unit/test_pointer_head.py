@@ -707,6 +707,47 @@ class PointerHeadUnitTest(unittest.TestCase):
                     self.assertIsNotNone(p.grad, f"{name} parameter has no grad")
                     self.assertTrue(bool(torch.isfinite(p.grad).all().item()))
 
+    def test_all_pointer_stages_illegal_prob_exact_zero_extreme_and_bf16(self) -> None:
+        import torch
+
+        from balatro_fsd.training.policy_math import masked_distribution
+
+        stages: tuple[tuple[str, tuple[int, ...], list[list[int]]], ...] = (
+            ("action_type", (4, 17), [[0, 3, 15], [4, 11], [9], [16]]),
+            ("entity", (4, 49), [[27, 29], [39, 41, 42], [18], [30]]),
+            ("card_target", (4, 17), [[0, 2, 16], [1, 3], [0], [16]]),
+            ("play_subset", (4, 32), [[0, 5, 31], [1, 2, 3], [0], [10, 20]]),
+            ("disc_subset", (4, 32), [[0, 1, 7], [2, 4, 30], [15], [0, 31]]),
+        )
+        gen = torch.Generator(device="cpu").manual_seed(123)
+        for stage_name, shape, valid_rows in stages:
+            mask = torch.zeros(shape, dtype=torch.bool)
+            for row, valid_idx in enumerate(valid_rows):
+                for col in valid_idx:
+                    mask[row, col] = True
+            # Extreme ±1e4 logits in both fp32 and bfloat16 (promoted to fp32).
+            extreme = (torch.randint(0, 2, shape, generator=gen).float() * 2.0 - 1.0) * 1.0e4
+            for dtype_label, logits in (
+                ("fp32", extreme),
+                ("bf16", extreme.to(torch.bfloat16)),
+            ):
+                with self.subTest(stage=stage_name, dtype=dtype_label):
+                    log_probs, probs = masked_distribution(logits, mask)
+                    assert probs is not None
+                    self.assertEqual(probs.dtype, torch.float32)
+                    self.assertTrue(bool(torch.isfinite(log_probs).all().item()))
+                    self.assertTrue(bool(torch.isfinite(probs).all().item()))
+                    self.assertTrue(bool((probs[~mask] == 0.0).all().item()))
+                    row_err = (probs.sum(dim=-1) - 1.0).abs().max().item()
+                    self.assertLess(row_err, 1e-6)
+
+            # All-masked row safety: no NaN/Inf.
+            all_masked = torch.zeros((1, shape[1]), dtype=torch.bool)
+            log_p_empty, probs_empty = masked_distribution(extreme[:1], all_masked)
+            assert probs_empty is not None
+            self.assertTrue(bool(torch.isfinite(log_p_empty).all().item()))
+            self.assertTrue(bool(torch.isfinite(probs_empty).all().item()))
+
 
 if __name__ == "__main__":
     unittest.main()
