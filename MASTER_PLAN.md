@@ -259,3 +259,16 @@
 - **Phase 3 (엔진 자립 & 진실 검증)**: `vendor/jackdaw-balatro` 고정 커밋 스냅샷 이관 완료(upstream 바이트 불변; merge: a2f5610); 동결 LuaJIT 오라클 fast/full 게이트 추가 (`scripts/verify_luajit_oracles.py`; pinned SHA-256 manifest 15종; merge: 2035d51), CI 워크플로우 배선은 후속; Engine↔Model Zero-Drop 감사 결과 등록(P1 4건·P2 F4~F26, 프로덕션 수정 미적용 — 상단 감사 섹션 참조); `verify_sim2sim_diff.py`는 full PlayerView snapshot 기반 자동 차분 검증으로 구현 대기.
 - **Phase 4 선행**: PublicView `from_player_view` reseed + FDR hidden-state 누수 봉합 + `PublicSnapshotRing<3>` 프리미티브 완료 (merge: 2035d51); 데이터 경로·통신·원클릭 배포 방향 확정(상단 확정 섹션 참조), Tier 2 라이브 PIMC 본 구현 대기.
 - **Main 기준선**: `origin/main` `9a1813e` (v39c 사전 게이트 P1 수정 `f0f1a1c` 머지·push 완료); Step 2-1 통합(`332b750`) 단일 PGO native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes), bit-exact 20/20 / solver signoff / R1–R2 / H3 parity / Python 677 OK (skipped=1).
+
+## 8. V42 · Standalone 배포 현황 & Architecture / Audit Index
+
+- **V42 트랙**: `Readout A/B -> Tier-1 Multi-Deck + PLR -> Tier-2 15-Deck` (조건부 후속 `V42-R1`/`R2`/`R3` 및 최적화·텔레메트리 백로그는 [`docs/BACKLOG.md`](docs/BACKLOG.md) 추적).
+- **Standalone 배포 트랙**: **Verdict B** (`S2 Pure Lovely + S3 TCP Action Dispatcher -> S4 inference lightweighting / one-click launcher`; 구현 상세는 [`docs/BACKLOG.md`](docs/BACKLOG.md) 및 아래 디커플링 감사 문서 참조).
+
+### Architecture & Audit Reports Index
+- [`ACADEMIC_RIGOR_AND_DESIGN_AUDIT.md`](docs/architecture/ACADEMIC_RIGOR_AND_DESIGN_AUDIT.md) — 학술 정합성 및 설계 감사
+- [`HARDWARE_UTILIZATION_PROFILE.md`](docs/architecture/HARDWARE_UTILIZATION_PROFILE.md) — 하드웨어 활용률 프로파일 및 순수 시스템 최적화 후보
+- [`LIVE_BRIDGE_DECOUPLING_AUDIT.md`](docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md) — 라이브 브릿지 디커플링 및 Standalone 배포 감사 (S2→S3→S4)
+- [`MATH_AND_LIBRARY_AUDIT.md`](docs/architecture/MATH_AND_LIBRARY_AUDIT.md) — 수식 정합성 및 라이브러리/동기화 감사
+- [`MODEL_AND_TRAINING_DEEP_DIVE.md`](docs/architecture/MODEL_AND_TRAINING_DEEP_DIVE.md) — 모델·학습 파이프라인 심층 분석
+- [`TELEMETRY_INTEGRITY_AUDIT.md`](docs/architecture/TELEMETRY_INTEGRITY_AUDIT.md) — 텔레메트리 무결성 감사 및 `<1s` 검증기 스펙

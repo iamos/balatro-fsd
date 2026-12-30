@@ -173,3 +173,21 @@
 - [ ] [Python-only | train] V41 block-util telemetry sync consolidation.
 - [ ] [Python-only | train] Collector D2H `.astype(copy=True)` redundant copy reduction.
 - [ ] [Python-only | train] Shared-memory staging copy consolidation.
+
+## Hardware Utilization Optimization (Pure-System, No RL-Math Change)
+
+> Source: [`docs/architecture/HARDWARE_UTILIZATION_PROFILE.md`](architecture/HARDWARE_UTILIZATION_PROFILE.md).
+
+- [ ] [Python-only | train] `hardware.py:86-94`: M5 Ultra `--auto-hw` Rayon thread cap sweep (`20 -> 24–28`, expected `+5–12%` SPS, caps `~16%` when producer matches learner `8.84s`).
+- [ ] [Python-only | train] `native_collector.py:868-915, 959-964, 1024-1052`: remove redundant per-step `np.ascontiguousarray` copies & fuse producer D2H syncs (`+2–6%` SPS).
+- [ ] [Python-only | train] `ppo_trainer.py:6831, 7290-7299` / `shared_ring.py:125-141`: 1-cycle `--profile-collector` sub-timer breakdown + `write_state_dict_to_shared` copy trim + clean up orphaned idle `mp` worker (`1.85 GB` RSS).
+
+## Telemetry Integrity Hardening
+
+> Source: [`docs/architecture/TELEMETRY_INTEGRITY_AUDIT.md`](architecture/TELEMETRY_INTEGRITY_AUDIT.md).
+
+- [ ] [Python-only | train-review] Fix/diagnose `metrics_post.overall.kl_t1` `87.2M` stale-reference anomaly (`v41_pilot_seg2` cycle 900).
+- [ ] [Python-only | train-review] Emit `fresh_episodes` / `fresh_wins` / `fresh_win_rate_pct` alongside combined FDR-mixed win rate (`-1.38%p` to `-6.69%p` distortion).
+- [ ] [Python-only | train-review] Wire `repr_health.v42_readout_branch_norms` (currently 0 callers), serialize `value_loss` pub/priv split, `ppo_update_s`, `async_ring_wait_ratio`, MPS memory JSON, `critic_warmup_updates_done`, and investigate `ppo.pwin_calib_ece=null` during training.
+- [ ] [Rust-rebuild | core-infer] Investigate `j_blackboard` `picks > offers` (7 White-100 evals) alongside `c_base` telemetry cleanup.
+- [ ] [Python-only | test] Add lightweight `<1s` `telemetry_sanity_check` validator per `docs/architecture/TELEMETRY_INTEGRITY_AUDIT.md` §4.

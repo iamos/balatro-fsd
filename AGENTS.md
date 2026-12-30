@@ -50,6 +50,7 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
   - Use long-running background processes with completion wakeups instead of `tmux`.
   - Avoid shell `sleep` polling or periodic crons; rely on completion/notification wakeups.
   - **Never rebuild or overwrite `src/balatro_fsd/_native.abi3.so` while training or evaluation is running.**
+  - **Pre-Run Readiness Gate**: Before launching any long training run, verify hardware utilization saturation, clean up orphaned idle `multiprocessing` workers, and run telemetry integrity checks (no NaN/Inf, split fresh vs replay counts, finite KL/ECE).
   - macOS PyO3 release build flags (required for clean dynamic loading):
     ```bash
     RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" cargo build --release -p balatro-py --features pyo3/extension-module
