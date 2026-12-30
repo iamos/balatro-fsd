@@ -2719,6 +2719,7 @@ def ppo_update(
     device: torch.device,
     non_blocking_staging: bool = False,
     critic_warmup_updates_remaining: int = 0,
+    critic_warmup_updates_done_before: int = 0,
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
     shop_ent_mult_override: float | None = None,
@@ -2838,6 +2839,8 @@ def ppo_update(
     )
     policy_losses: list[float] = []
     value_losses: list[float] = []
+    value_losses_priv: list[float] = []
+    value_losses_pub: list[float] = []
     val_calib_losses: list[float] = []
     aux_surv_losses: list[float] = []
     p_win_losses: list[float] = []
@@ -2991,80 +2994,117 @@ def ppo_update(
     mc_pwin_adv_enabled = False
     pwin_calib_ece: float | None = None
     pwin_calib_valid = 0
-    if use_mc_pwin_adv and p_win_targets_t is not None and p_win_valid_t is not None:
-        if (
-            pre_p_win_probs is not None
-            and int(pre_p_win_probs.numel()) == int(n)
-        ):
-            p_win_probs_t = pre_p_win_probs.detach().to(
-                device=device, dtype=torch.float32
-            ).reshape(n)
+    if (
+        (p_win_active or use_mc_pwin_adv)
+        and p_win_targets_t is not None
+        and p_win_valid_t is not None
+    ):
+        pw_targets_np = p_win_targets_t.detach().float().cpu().numpy()
+        pw_valid_np = p_win_valid_t.detach().float().cpu().numpy() > 0.5
+        if pwin_fdr_mask_enabled and pwin_fdr_weights_t is not None:
+            pw_fdr_w_np = (
+                pwin_fdr_weights_t.detach().float().cpu().numpy().reshape(-1)
+            )
+            pw_valid_tel_np = pw_valid_np & (pw_fdr_w_np > 0.0)
         else:
-            pw_parts: list[torch.Tensor] = []
-            was_train_pw = bool(model.training)
-            model.eval()
-            bs_pw = max(1, int(getattr(args, "eval_batch_size", 4096) or 4096))
-            try:
-                with torch.inference_mode():
-                    for s_pw in range(0, n, bs_pw):
-                        e_pw = min(n, s_pw + bs_pw)
-                        if staged is not None:
-                            b_pw = slice_staged_batch_contiguous(staged, s_pw, e_pw)
-                        else:
-                            idx_pw = np.arange(s_pw, e_pw, dtype=np.int64)
-                            b_pw = buffer.batch_tensors(
-                                idx_pw,
-                                device=device,
-                                include_subsets=False,
-                                include_pointer=False,
-                                include_privileged=False,
-                                include_action_mask=False,
+            pw_valid_tel_np = pw_valid_np
+        need_pw_probs = bool(use_mc_pwin_adv or pw_valid_tel_np.any())
+        p_win_probs_t: torch.Tensor | None = None
+        if need_pw_probs:
+            if (
+                pre_p_win_probs is not None
+                and int(pre_p_win_probs.numel()) == int(n)
+            ):
+                p_win_probs_t = pre_p_win_probs.detach().to(
+                    device=device, dtype=torch.float32
+                ).reshape(n)
+            else:
+                pw_parts: list[torch.Tensor] = []
+                was_train_pw = bool(model.training)
+                model.eval()
+                bs_pw = max(1, int(getattr(args, "eval_batch_size", 4096) or 4096))
+                try:
+                    with torch.inference_mode():
+                        for s_pw in range(0, n, bs_pw):
+                            e_pw = min(n, s_pw + bs_pw)
+                            if staged is not None:
+                                b_pw = slice_staged_batch_contiguous(staged, s_pw, e_pw)
+                            else:
+                                idx_pw = np.arange(s_pw, e_pw, dtype=np.int64)
+                                b_pw = buffer.batch_tensors(
+                                    idx_pw,
+                                    device=device,
+                                    include_subsets=False,
+                                    include_pointer=False,
+                                    include_privileged=False,
+                                    include_action_mask=False,
+                                )
+                            fw_kw_pw: dict[str, Any] = {
+                                "compute_pointer_entity": False,
+                                "compute_aux_heads": False,
+                            }
+                            if bool(getattr(model, "use_physics_skip", False)):
+                                fw_kw_pw["physics_summary"] = b_pw["physics_summary"]
+                            out_pw = model(
+                                b_pw["global"],
+                                b_pw["groups"],
+                                b_pw["cat_ids"],
+                                b_pw["pad_mask"],
+                                privileged=None,
+                                **fw_kw_pw,
                             )
-                        fw_kw_pw: dict[str, Any] = {
-                            "compute_pointer_entity": False,
-                            "compute_aux_heads": False,
-                        }
-                        if bool(getattr(model, "use_physics_skip", False)):
-                            fw_kw_pw["physics_summary"] = b_pw["physics_summary"]
-                        out_pw = model(
-                            b_pw["global"],
-                            b_pw["groups"],
-                            b_pw["cat_ids"],
-                            b_pw["pad_mask"],
-                            privileged=None,
-                            **fw_kw_pw,
-                        )
-                        pw_parts.append(out_pw["p_win_prob"].detach().float().reshape(-1))
-            finally:
-                if was_train_pw:
-                    model.train()
-            p_win_probs_t = torch.cat(pw_parts, dim=0)
-        calib = binary_calibration_metrics(
-            p_win_probs_t.detach().float().cpu().numpy(),
-            p_win_targets_t.detach().float().cpu().numpy(),
-            valid_mask=(p_win_valid_t.detach().float().cpu().numpy() > 0.5),
-            num_bins=10,
-        )
-        pwin_calib_ece = calib["ece"]
-        pwin_calib_valid = int(calib["n_valid"])
-        _thr_raw = getattr(args, "mc_pwin_adv_max_ece", None)
-        _gate_threshold = (
-            PWIN_CALIB_HIGH_ECE_THRESHOLD if _thr_raw is None else float(_thr_raw)
-        )
-        _min_valid_raw = getattr(args, "mc_pwin_adv_min_valid", None)
-        _min_valid = 1 if _min_valid_raw is None else int(_min_valid_raw)
-        if pwin_advantage_gate_passed(
-            pwin_calib_ece,
-            threshold=_gate_threshold,
-            n_valid=pwin_calib_valid,
-            min_valid=_min_valid,
-        ):
-            # Phantom-free undiscounted MC advantage: strictly <= 0 on losing runs, 0 on tails.
-            mc_adv_valid_t = p_win_valid_t.float()
-            adv_t = (
-                p_win_targets_t.float() - p_win_probs_t.detach().float().clamp(0.0, 1.0)
-            ) * mc_adv_valid_t
-            mc_pwin_adv_enabled = True
+                            pw_parts.append(
+                                out_pw["p_win_prob"].detach().float().reshape(-1)
+                            )
+                finally:
+                    if was_train_pw:
+                        model.train()
+                p_win_probs_t = torch.cat(pw_parts, dim=0)
+        if p_win_probs_t is not None:
+            pw_probs_np = p_win_probs_t.detach().float().cpu().numpy()
+            # Calibration telemetry excludes FDR hard-replay rows when FDR masking
+            # is enabled so pwin_calib_ece tracks the natural episode distribution.
+            calib_tel = binary_calibration_metrics(
+                pw_probs_np,
+                pw_targets_np,
+                valid_mask=pw_valid_tel_np,
+                num_bins=10,
+            )
+            pwin_calib_ece = calib_tel["ece"]
+            pwin_calib_valid = int(calib_tel["n_valid"])
+            if use_mc_pwin_adv:
+                # Preserve exact pre-existing MC advantage gate mask (zero RL-math change).
+                calib_gate = (
+                    binary_calibration_metrics(
+                        pw_probs_np,
+                        pw_targets_np,
+                        valid_mask=pw_valid_np,
+                        num_bins=10,
+                    )
+                    if (pwin_fdr_mask_enabled and pwin_fdr_weights_t is not None)
+                    else calib_tel
+                )
+                _thr_raw = getattr(args, "mc_pwin_adv_max_ece", None)
+                _gate_threshold = (
+                    PWIN_CALIB_HIGH_ECE_THRESHOLD
+                    if _thr_raw is None
+                    else float(_thr_raw)
+                )
+                _min_valid_raw = getattr(args, "mc_pwin_adv_min_valid", None)
+                _min_valid = 1 if _min_valid_raw is None else int(_min_valid_raw)
+                if pwin_advantage_gate_passed(
+                    calib_gate["ece"],
+                    threshold=_gate_threshold,
+                    n_valid=int(calib_gate["n_valid"]),
+                    min_valid=_min_valid,
+                ):
+                    # Phantom-free undiscounted MC advantage: strictly <= 0 on losing runs, 0 on tails.
+                    mc_adv_valid_t = p_win_valid_t.float()
+                    adv_t = (
+                        p_win_targets_t.float()
+                        - p_win_probs_t.detach().float().clamp(0.0, 1.0)
+                    ) * mc_adv_valid_t
+                    mc_pwin_adv_enabled = True
     cur_ema_warmup_step = int(ema_warmup_step)
     if (
         ema_update_plan is None
@@ -3075,7 +3115,8 @@ def ppo_update(
             ema_state_dict, model, warmup_keys=ema_warmup_keys
         )
     freeze_policy_encoder = bool(getattr(args, "freeze_policy_encoder", False))
-    critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
+    critic_warmup_start_remaining = max(0, int(critic_warmup_updates_remaining))
+    critic_warmup_remaining = critic_warmup_start_remaining
     critic_warmup_frozen_now = False
     ran_any_minibatch = False
     p_win_replay_batch_device: dict[str, Any] | None = None
@@ -3386,6 +3427,8 @@ def ppo_update(
                     getattr(args, "public_private_consistency_coef", 0.0) or 0.0
                 )
                 val_calib_loss = values.new_zeros(())
+                vf_loss_priv_log = values.new_zeros(())
+                has_dual_vf_log = values.new_zeros(())
                 if hl_targets_all is not None:
                     if (
                         "value_logits_priv" in out
@@ -3403,6 +3446,9 @@ def ppo_update(
                         vf_loss_pub = -(
                             hl_targets_all[sub_idx] * log_probs_pub
                         ).sum(dim=-1).mean()
+                        vf_loss_priv_log = vf_loss_priv.detach()
+                        vf_loss_pub_log = vf_loss_pub.detach()
+                        has_dual_vf_log = values.new_ones(())
                         value_loss = vf_loss_priv + vf_loss_pub
                         if val_calib_coef > 0.0:
                             ret_f = returns_t[sub_idx].float().reshape(-1)
@@ -3435,18 +3481,24 @@ def ppo_update(
                                 values, ret_f, beta=0.5
                             )
                             value_loss = value_loss + val_calib_coef * val_calib_loss
+                        vf_loss_pub_log = value_loss.detach()
                 elif "value_priv" in out and "value_pub" in out:
-                    value_loss = clipped_value_loss(
+                    vf_loss_priv = clipped_value_loss(
                         out["value_priv"].float().reshape(-1),
                         old_values_t[sub_idx],
                         returns_t[sub_idx],
                         float(getattr(args, "value_clip", 0.0)),
-                    ) + clipped_value_loss(
+                    )
+                    vf_loss_pub = clipped_value_loss(
                         out["value_pub"].float().reshape(-1),
                         old_values_t[sub_idx],
                         returns_t[sub_idx],
                         float(getattr(args, "value_clip", 0.0)),
                     )
+                    vf_loss_priv_log = vf_loss_priv.detach()
+                    vf_loss_pub_log = vf_loss_pub.detach()
+                    has_dual_vf_log = values.new_ones(())
+                    value_loss = vf_loss_priv + vf_loss_pub
                     if consistency_coef > 0.0:
                         consistency_loss = public_private_consistency_loss(
                             out["value_priv"], out["value_pub"]
@@ -3460,6 +3512,7 @@ def ppo_update(
                         returns_t[sub_idx],
                         float(getattr(args, "value_clip", 0.0)),
                     )
+                    vf_loss_pub_log = value_loss.detach()
 
                 type_entropy = -(probs * log_probs).sum(dim=-1)
                 if pointer_mode:
@@ -3724,6 +3777,9 @@ def ppo_update(
                 micro_stats: dict[str, torch.Tensor] = {
                     "policy": policy_loss.detach(),
                     "value": value_loss.detach(),
+                    "value_priv": vf_loss_priv_log,
+                    "value_pub": vf_loss_pub_log,
+                    "has_dual_vf": has_dual_vf_log,
                     "val_calib": val_calib_loss.detach(),
                     "aux_surv": aux_surv_loss.detach(),
                     "p_win": p_win_loss.detach(),
@@ -3938,6 +3994,9 @@ def ppo_update(
                     exit_row_ce.float(),
                     exit_row_acc.float(),
                     exit_row_present.float(),
+                    stat_sums.get("value_priv", zero_s).float(),
+                    stat_sums.get("value_pub", zero_s).float(),
+                    stat_sums.get("has_dual_vf", zero_s).float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
@@ -3959,6 +4018,9 @@ def ppo_update(
             exit_ce_np = packed_np[:, 19]
             exit_acc_np = packed_np[:, 20]
             exit_present_np = packed_np[:, 21]
+            vf_priv_np = packed_np[:, 22]
+            vf_pub_np = packed_np[:, 23]
+            has_dual_vf_np = packed_np[:, 24]
             gnorms_np = packed_np[:, -2]
             finite_ok = bool((packed_np[:, -1] > 0.5).all())
             if not finite_ok:
@@ -3967,6 +4029,9 @@ def ppo_update(
             for row_i, r in enumerate(stats_np):
                 policy_losses.append(float(r[0]))
                 value_losses.append(float(r[1]))
+                value_losses_pub.append(float(vf_pub_np[row_i]))
+                if float(has_dual_vf_np[row_i]) > 0.5:
+                    value_losses_priv.append(float(vf_priv_np[row_i]))
                 entropy_losses.append(float(r[2]))
                 macro_entropies.append(float(r[3]))
                 if pointer_mode:
@@ -4117,11 +4182,22 @@ def ppo_update(
         else:
             _rw_np = np.asarray(_rw, dtype=np.float32).reshape(-1)
         pwin_replay_zero_rows = int((_rw_np <= 0.0).sum())
+    critic_warmup_done_out = int(
+        max(0, int(critic_warmup_updates_done_before))
+        + max(0, critic_warmup_start_remaining - critic_warmup_remaining)
+    )
     result = {
         "epochs_run": epochs_run,
         "critic_warmup_updates_remaining": int(critic_warmup_remaining),
+        "critic_warmup_updates_done": critic_warmup_done_out,
         "policy_loss": _mean(policy_losses),
         "value_loss": _mean(value_losses),
+        "value_loss_priv": (
+            _mean(value_losses_priv) if value_losses_priv else None
+        ),
+        "value_loss_pub": (
+            _mean(value_losses_pub) if value_losses_pub else None
+        ),
         "val_calib_loss": _mean(val_calib_losses),
         "aux_survival_loss": _mean(aux_surv_losses),
         "p_win_loss": _mean(p_win_losses),
@@ -4189,8 +4265,15 @@ def eval_pre_and_staleness(
     has_teacher: bool = True,
     returns_t: torch.Tensor | None = None,
     old_log_probs_t: torch.Tensor | None = None,
+    compute_staleness: bool = True,
 ) -> tuple[dict[str, Any], dict[str, float]]:
-    """Fused single-pass pre-eval (`metrics_pre`) + sparse staleness KL."""
+    """Fused single-pass pre-eval (`metrics_pre`) + optional sparse staleness KL.
+
+    When ``compute_staleness=False`` (e.g. ``metrics_post`` or non-async
+    ``metrics_pre``), skips pointer-entity/subset forward work and dual-priv
+    ``pre_ev_*`` keys while keeping ``has_teacher`` gating and
+    ``_safe_masked_teacher_kl`` active.
+    """
     n = int(buffer.size)
     if n <= 0:
         empty_metrics = PhaseMetrics().metrics(value_std=value_std)
@@ -4203,8 +4286,10 @@ def eval_pre_and_staleness(
             "staleness_clip_fraction": 0.0,
             "staleness_rows": 0,
         }
+    want_staleness = bool(compute_staleness)
     use_subset = bool(
-        getattr(args, "enable_subset_scorer", False)
+        want_staleness
+        and getattr(args, "enable_subset_scorer", False)
         and getattr(model, "enable_subset_scorer", False)
     )
     use_priv = model_uses_privileged_inputs(model)
@@ -4214,7 +4299,7 @@ def eval_pre_and_staleness(
     )
     ent_active_mask_all: np.ndarray | None = None
     card_active_mask_all: np.ndarray | None = None
-    if pointer_mode:
+    if pointer_mode and want_staleness:
         ent_active_mask_all, card_active_mask_all = _precompute_pointer_active_masks(
             buffer.actions[:n],
             buffer.card_active[:n],
@@ -4222,7 +4307,9 @@ def eval_pre_and_staleness(
         )
     metrics = PhaseMetrics()
     use_dual_priv_eval = bool(
-        getattr(model, "use_dual_privileged_critic", False) and use_priv
+        want_staleness
+        and getattr(model, "use_dual_privileged_critic", False)
+        and use_priv
     )
     collect_pwin_eval = getattr(model, "p_win_calib_head", None) is not None
     pwin_parts: list[torch.Tensor] = []
@@ -4256,30 +4343,34 @@ def eval_pre_and_staleness(
                 model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
                 if bool(getattr(model, "use_physics_skip", False)):
                     model_forward_kwargs["physics_summary"] = batch["physics_summary"]
+                ent_active_idx: torch.Tensor | None = None
                 if pointer_mode:
-                    assert ent_active_mask_all is not None and card_active_mask_all is not None
-                    ent_active_idx = torch.from_numpy(
-                        np.nonzero(ent_active_mask_all[idx])[0].astype(np.int64, copy=False)
-                    ).to(device=device, dtype=torch.long)
-                    card_active_idx = torch.from_numpy(
-                        np.nonzero(card_active_mask_all[idx])[0].astype(np.int64, copy=False)
-                    ).to(device=device, dtype=torch.long)
-                    model_forward_kwargs.update(
-                        {
-                            "entity_mask": batch["entity_mask"],
-                            "chosen_action_type": actions,
-                            "chosen_entity_slot": batch["pointer_entity_slots"],
-                            "target_hand_mask": batch["pointer_card_targets"],
-                            "card_active": batch["card_active"],
-                            "card_min": batch["card_min"],
-                            "card_max": batch["card_max"],
-                            "card_allowed": batch["card_allowed"],
-                            "card_forced": batch["card_forced"],
-                            "sparse_pointer_entity": True,
-                            "pointer_entity_active_idx": ent_active_idx,
-                            "card_active_idx": card_active_idx,
-                        }
-                    )
+                    if want_staleness:
+                        assert ent_active_mask_all is not None and card_active_mask_all is not None
+                        ent_active_idx = torch.from_numpy(
+                            np.nonzero(ent_active_mask_all[idx])[0].astype(np.int64, copy=False)
+                        ).to(device=device, dtype=torch.long)
+                        card_active_idx = torch.from_numpy(
+                            np.nonzero(card_active_mask_all[idx])[0].astype(np.int64, copy=False)
+                        ).to(device=device, dtype=torch.long)
+                        model_forward_kwargs.update(
+                            {
+                                "entity_mask": batch["entity_mask"],
+                                "chosen_action_type": actions,
+                                "chosen_entity_slot": batch["pointer_entity_slots"],
+                                "target_hand_mask": batch["pointer_card_targets"],
+                                "card_active": batch["card_active"],
+                                "card_min": batch["card_min"],
+                                "card_max": batch["card_max"],
+                                "card_allowed": batch["card_allowed"],
+                                "card_forced": batch["card_forced"],
+                                "sparse_pointer_entity": True,
+                                "pointer_entity_active_idx": ent_active_idx,
+                                "card_active_idx": card_active_idx,
+                            }
+                        )
+                    elif getattr(model, "policy_head_mode", "") == "pointer_v1":
+                        model_forward_kwargs["compute_pointer_entity"] = False
                 if use_subset:
                     if staged is not None and "_subset_meta" in staged:
                         sub_act = slice_staged_subsets(
@@ -4339,23 +4430,26 @@ def eval_pre_and_staleness(
                     action_mask = batch["action_type_mask"]
                     log_probs, probs = masked_distribution(logits_f, action_mask)
                     assert probs is not None
-                    type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
-                    ent_logits_in = out.get("pointer_entity_selected_logits")
-                    if ent_logits_in is None:
-                        ent_logits_in = out["pointer_entity_logits"]
-                    ent_lp, _ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
-                        ent_logits_in,
-                        batch["entity_mask"],
-                        actions,
-                        batch["pointer_entity_slots"],
-                        active_idx=ent_active_idx,
-                    )
-                    card_lp = out.get("card_target_log_prob")
-                    if card_lp is None:
-                        raise RuntimeError(
-                            "pointer_v1 forward did not return card-target terms"
+                    if want_staleness:
+                        type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                        ent_logits_in = out.get("pointer_entity_selected_logits")
+                        if ent_logits_in is None:
+                            ent_logits_in = out["pointer_entity_logits"]
+                        ent_lp, _ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
+                            ent_logits_in,
+                            batch["entity_mask"],
+                            actions,
+                            batch["pointer_entity_slots"],
+                            active_idx=ent_active_idx,
                         )
-                    logp_macro = type_logp + ent_lp + card_lp.float()
+                        card_lp = out.get("card_target_log_prob")
+                        if card_lp is None:
+                            raise RuntimeError(
+                                "pointer_v1 forward did not return card-target terms"
+                            )
+                        logp_macro = type_logp + ent_lp + card_lp.float()
+                    else:
+                        logp_macro = None
                     s_ent = -(probs * log_probs).sum(dim=-1)
                     if has_teacher:
                         teacher_log_probs = (
@@ -4379,18 +4473,32 @@ def eval_pre_and_staleness(
                             temperature=eval_temp,
                             is_log_probs=True,
                         )
+                        t_has_valid = action_mask.any(dim=-1)
+                        t_lp_in = teacher_log_probs.to(device=device, dtype=torch.float32)
                         t_logp = F.log_softmax(
-                            teacher_log_probs.float().masked_fill(~action_mask, -1e9),
+                            torch.where(
+                                action_mask,
+                                t_lp_in,
+                                torch.full_like(t_lp_in, -1e9),
+                            ),
                             dim=-1,
                         )
-                        t_ent = -(t_logp.exp() * t_logp).sum(dim=-1)
-                        s_argmax = logits_f.masked_fill(~action_mask, -1e9).argmax(
-                            dim=-1
+                        t_ent = torch.where(
+                            t_has_valid,
+                            -(t_logp.exp() * t_logp).sum(dim=-1),
+                            torch.zeros_like(s_ent),
                         )
-                        t_argmax = teacher_log_probs.masked_fill(
-                            ~action_mask, -1e9
+                        s_argmax = torch.where(
+                            action_mask, logits_f, torch.full_like(logits_f, -1e9)
                         ).argmax(dim=-1)
-                        top1 = (s_argmax == t_argmax).float()
+                        t_argmax = torch.where(
+                            action_mask, t_lp_in, torch.full_like(t_lp_in, -1e9)
+                        ).argmax(dim=-1)
+                        top1 = torch.where(
+                            t_has_valid,
+                            (s_argmax == t_argmax).float(),
+                            torch.zeros_like(s_ent),
+                        )
                     else:
                         z = logits_f.new_zeros(logits_f.shape[0])
                         kl1 = z
@@ -4401,7 +4509,11 @@ def eval_pre_and_staleness(
                     action_mask = batch["action_mask"]
                     log_probs, probs = masked_distribution(logits_f, action_mask)
                     assert probs is not None
-                    logp_macro = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    logp_macro = (
+                        log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                        if want_staleness
+                        else None
+                    )
                     s_ent = -(probs * log_probs).sum(dim=-1)
                     if has_teacher:
                         teacher_logits = (
@@ -4424,29 +4536,36 @@ def eval_pre_and_staleness(
                             is_log_probs=False,
                         )
                         t_ent = masked_entropy(teacher_logits, action_mask)
-                        s_argmax = logits_f.masked_fill(~action_mask, -1e9).argmax(
-                            dim=-1
-                        )
-                        t_argmax = teacher_logits.masked_fill(
-                            ~action_mask, -1e9
+                        t_l_in = teacher_logits.to(device=device, dtype=torch.float32)
+                        s_argmax = torch.where(
+                            action_mask, logits_f, torch.full_like(logits_f, -1e9)
                         ).argmax(dim=-1)
-                        top1 = (s_argmax == t_argmax).float()
+                        t_argmax = torch.where(
+                            action_mask, t_l_in, torch.full_like(t_l_in, -1e9)
+                        ).argmax(dim=-1)
+                        top1 = torch.where(
+                            action_mask.any(dim=-1),
+                            (s_argmax == t_argmax).float(),
+                            torch.zeros_like(s_ent),
+                        )
                     else:
                         z = logits_f.new_zeros(logits_f.shape[0])
                         kl1 = z
                         kl15 = z
                         t_ent = z
                         top1 = z
-                logp_act = logp_macro + subset_lp if use_subset else logp_macro
-                old = (
-                    old_log_probs_t[start:end]
-                    if old_log_probs_t is not None
-                    else torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(
-                        device
+                if want_staleness:
+                    assert logp_macro is not None
+                    logp_act = logp_macro + subset_lp if use_subset else logp_macro
+                    old = (
+                        old_log_probs_t[start:end]
+                        if old_log_probs_t is not None
+                        else torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(
+                            device
+                        )
                     )
-                )
-                logp_parts.append(logp_act.detach().float())
-                old_parts.append(old.detach().float())
+                    logp_parts.append(logp_act.detach().float())
+                    old_parts.append(old.detach().float())
 
                 values = out["value"].reshape(-1)
                 target_t = (
@@ -4499,17 +4618,31 @@ def eval_pre_and_staleness(
         target_value=stacked_all[:, 6],
         pred_value=stacked_all[:, 5],
     )
-    logp_all = torch.cat(logp_parts)
-    old_all = torch.cat(old_parts)
-    log_ratio = logp_all - old_all
-    clip_range = float(getattr(args, "clip_range", 0.2))
-    staleness_stacked = torch.stack(
-        [
-            ((torch.exp(log_ratio) - 1.0) - log_ratio).mean().float(),
-            log_ratio.abs().max().float(),
-            (torch.abs(torch.exp(log_ratio) - 1.0) > clip_range).float().mean(),
-        ]
-    ).cpu()
+    if want_staleness:
+        logp_all = torch.cat(logp_parts)
+        old_all = torch.cat(old_parts)
+        log_ratio = logp_all - old_all
+        clip_range = float(getattr(args, "clip_range", 0.2))
+        staleness_stacked = torch.stack(
+            [
+                ((torch.exp(log_ratio) - 1.0) - log_ratio).mean().float(),
+                log_ratio.abs().max().float(),
+                (torch.abs(torch.exp(log_ratio) - 1.0) > clip_range).float().mean(),
+            ]
+        ).cpu()
+        staleness = {
+            "staleness_kl": float(staleness_stacked[0].item()),
+            "staleness_max_abs_logp_diff": float(staleness_stacked[1].item()),
+            "staleness_clip_fraction": float(staleness_stacked[2].item()),
+            "staleness_rows": int(n),
+        }
+    else:
+        staleness = {
+            "staleness_kl": 0.0,
+            "staleness_max_abs_logp_diff": 0.0,
+            "staleness_clip_fraction": 0.0,
+            "staleness_rows": 0,
+        }
     result = metrics.metrics(value_std=value_std)
     result["value_buckets"] = buckets.metrics(value_std=value_std, min_cell_count=50)
     if use_dual_priv_eval and stacked_pub_parts:
@@ -4536,12 +4669,6 @@ def eval_pre_and_staleness(
         result["pre_ev_shop_pub"] = _ev_masked(shop_mask, pred_pub_np)
     if collect_pwin_eval and pwin_parts:
         result["pre_p_win_probs"] = torch.cat(pwin_parts, dim=0)
-    staleness = {
-        "staleness_kl": float(staleness_stacked[0].item()),
-        "staleness_max_abs_logp_diff": float(staleness_stacked[1].item()),
-        "staleness_clip_fraction": float(staleness_stacked[2].item()),
-        "staleness_rows": int(n),
-    }
     return result, staleness
 
 
@@ -7979,14 +8106,19 @@ def run_ppo(
                     flush=True,
                 )
             else:
-                metrics_pre = evaluate_buffer(
+                metrics_pre, _ = eval_pre_and_staleness(
                     model,
                     buffer,
                     returns,
                     value_std=value_std,
                     device=device,
-                    batch_size=args.eval_batch_size,
+                    args=args,
+                    batch_size=int(args.eval_batch_size),
                     staged=staged_cycle,
+                    has_teacher=has_teacher_cycle,
+                    returns_t=returns_t_cycle,
+                    old_log_probs_t=old_lp_t_cycle,
+                    compute_staleness=False,
                 )
             pre_p_win_probs_cycle = metrics_pre.pop("pre_p_win_probs", None)
             p_win_targets_override: torch.Tensor | None = None
@@ -8102,6 +8234,11 @@ def run_ppo(
                 device=device,
                 non_blocking_staging=bool(runtime_cfg["non_blocking_staging"]),
                 critic_warmup_updates_remaining=critic_warmup_remaining,
+                critic_warmup_updates_done_before=(
+                    int(critic_warmup_total - critic_warmup_remaining)
+                    if critic_warmup_total > 0
+                    else int(critic_warmup_done)
+                ),
                 amp_bf16=bool(runtime_cfg.get("bf16_autocast", False)),
                 staged=staged_cycle,
                 shop_ent_mult_override=(
@@ -8134,10 +8271,14 @@ def run_ppo(
                         "critic_warmup_updates_remaining", critic_warmup_remaining
                     )
                 )
+                critic_warmup_done_now = int(
+                    critic_warmup_total - critic_warmup_remaining
+                )
                 if isinstance(online_state, dict):
-                    online_state["critic_warmup_updates_done"] = int(
-                        critic_warmup_total - critic_warmup_remaining
-                    )
+                    online_state["critic_warmup_updates_done"] = critic_warmup_done_now
+            else:
+                critic_warmup_done_now = int(critic_warmup_done)
+            ppo_stats["critic_warmup_updates_done"] = critic_warmup_done_now
             if exit_dataset is not None:
                 exit_cycle_idx += 1
                 prev_exit_acc = float(ppo_stats.get("exit_acc", 0.0))
@@ -8181,18 +8322,25 @@ def run_ppo(
                 or local_cycle == int(effective_cycles) - 1
             )
             metrics_post = (
-                evaluate_buffer(
+                eval_pre_and_staleness(
                     model,
                     buffer,
                     returns,
                     value_std=value_std,
                     device=device,
-                    batch_size=args.eval_batch_size,
+                    args=args,
+                    batch_size=int(args.eval_batch_size),
                     staged=staged_cycle,
-                )
+                    has_teacher=has_teacher_cycle,
+                    returns_t=returns_t_cycle,
+                    old_log_probs_t=old_lp_t_cycle,
+                    compute_staleness=False,
+                )[0]
                 if run_post_eval
                 else None
             )
+            if metrics_post is not None:
+                metrics_post.pop("pre_p_win_probs", None)
             del staged_cycle
             finite_keys = [
                 "policy_loss",
@@ -8304,14 +8452,15 @@ def run_ppo(
             subset_hash_changed_cycle = subset_before_cycle != subset_after_cycle
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
-            cycle_elapsed_s = round(time.monotonic() - cycle_t0, 2)
+            cycle_elapsed_exact_s = max(0.0, float(time.monotonic() - cycle_t0))
+            cycle_elapsed_s = round(cycle_elapsed_exact_s, 2)
             async_ring_wait_ratio: float | None = None
             if async_active:
                 async_ring_info_w = rollout_info.get("async_ring")
                 if isinstance(async_ring_info_w, dict):
                     lws = float(async_ring_info_w.get("learner_wait_s", 0.0) or 0.0)
                     async_ring_wait_ratio = round(
-                        max(0.0, min(1.0, lws / max(float(cycle_elapsed_s), 1.0e-9))),
+                        max(0.0, min(1.0, lws / max(cycle_elapsed_exact_s, 1.0e-9))),
                         6,
                     )
                     async_ring_info_w["async_ring_wait_ratio"] = async_ring_wait_ratio
@@ -8321,6 +8470,9 @@ def run_ppo(
                 "progress": round(progress, 6),
                 "beta": round(float(beta), 8),
                 "lr": round(lr_now, 10),
+                "ppo_update_s": ppo_update_s,
+                "critic_warmup_updates_done": int(critic_warmup_done_now),
+                "critic_warmup_updates_remaining": int(critic_warmup_remaining),
                 "asymmetric_macro_kl_only": bool(asymmetric_macro_kl_only),
                 "reward_mode": reward_mode,
                 "shop_ent_mult": round(float(effective_shop_ent_mult), 6),
@@ -8371,6 +8523,8 @@ def run_ppo(
                 )
             if async_active:
                 record["async_ring"] = dict(rollout_info.get("async_ring") or {})
+                if async_ring_wait_ratio is not None:
+                    record["async_ring_wait_ratio"] = async_ring_wait_ratio
                 record["staleness_kl"] = (
                     float(staleness_stats["staleness_kl"])
                     if staleness_stats is not None
@@ -8922,6 +9076,11 @@ def run_ppo(
         "critic_heads_reset": list(reset_meta["critic_heads_reset"]),
         "calibration_heads_reset": list(reset_meta["calibration_heads_reset"]),
         "critic_warmup_updates": int(critic_warmup_total),
+        "critic_warmup_updates_done": int(
+            (critic_warmup_total - critic_warmup_remaining)
+            if critic_warmup_total > 0
+            else critic_warmup_done
+        ),
         "value_v_min": float(cfg.get("value_v_min", getattr(model, "critic_vmin", 0.0))),
         "value_v_max": float(cfg.get("value_v_max", getattr(model, "critic_vmax", 1.0))),
         "detach_value_trunk": bool(getattr(model, "detach_value_trunk", False)),
