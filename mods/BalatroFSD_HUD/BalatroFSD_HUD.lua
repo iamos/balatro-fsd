@@ -10,6 +10,11 @@
 --   Space : Confirm Top-1 action in Auto Pilot mode (HIGHLIGHT_OWNED only)
 --   Drag panel header with mouse to reposition (persisted in fsd_hud_control.json)
 
+if _G._BALATRO_FSD_HUD_LOADED then
+    return _G.BalatroFSD_HUD
+end
+_G._BALATRO_FSD_HUD_LOADED = true
+
 BalatroFSD_HUD = BalatroFSD_HUD or {}
 local HUD = BalatroFSD_HUD
 
@@ -506,15 +511,21 @@ local function resolve_mod_dir()
     end
     local dir = nil
     pcall(function()
-        if SMODS and SMODS.current_mod and SMODS.current_mod.path then
-            dir = SMODS.current_mod.path
+        local appdata = os.getenv and os.getenv("APPDATA")
+        if appdata and #appdata > 0 then
+            dir = appdata .. "\\Balatro\\Mods\\BalatroFSD_HUD\\"
         end
     end)
     if not dir then
         pcall(function()
-            local appdata = os.getenv and os.getenv("APPDATA")
-            if appdata and #appdata > 0 then
-                dir = appdata .. "\\Balatro\\Mods\\BalatroFSD_HUD\\"
+            if type(love) == "table"
+                and type(love.filesystem) == "table"
+                and type(love.filesystem.getSaveDirectory) == "function"
+            then
+                local save_dir = love.filesystem.getSaveDirectory()
+                if type(save_dir) == "string" and #save_dir > 0 then
+                    dir = save_dir .. "/Mods/BalatroFSD_HUD/"
+                end
             end
         end)
     end
@@ -5769,3 +5780,5 @@ pcall(resolve_mod_dir)
 install_hooks()
 pcall(install_balatrobot_viewed_back_compat)
 pcall(maybe_launch_auto_sync)
+
+return HUD

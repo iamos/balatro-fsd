@@ -61,6 +61,7 @@ from balatro_fsd.training.obs_versions import (
 from balatro_fsd.training.policy_math import (
     POINTER_ENTITY_ACTION_TYPES,
     sample_pointer_policy,
+    slice_token_inputs_for_model,
 )
 from balatro_fsd.training.token_encoder import (
     PHYSICS_SUMMARY_H3_START,
@@ -71,7 +72,6 @@ from balatro_fsd.training.token_model import (
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
 )
-from balatro_fsd.training.token_online import slice_token_inputs_for_model
 
 _POINTER_ACTION_LABELS: tuple[str, ...] = (
     "Select Blind",

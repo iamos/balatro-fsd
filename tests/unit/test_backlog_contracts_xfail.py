@@ -137,9 +137,8 @@ class TestBacklogContractsXfail(unittest.TestCase):
             'arena.rs JSON output must emit "generated" alongside "picks" and "used"',
         )
 
-    @unittest.expectedFailure
     def test_standalone_s2_no_smods_hard_dep_and_lovely_toml(self) -> None:
-        """BACKLOG-XFAIL-3: Remove SMODS hard deps and add lovely.toml manifests.
+        """BACKLOG-XFAIL-3 (promoted): No SMODS hard deps and lovely.toml present.
 
         Pass condition:
             - Neither ``mods/BalatroFSD_Exporter/BalatroFSD_Exporter.lua`` nor
@@ -147,15 +146,6 @@ class TestBacklogContractsXfail(unittest.TestCase):
               ``SMODS.`` references.
             - Both mod directories include a ``lovely.toml`` manifest for
               SMODS-free standalone loading.
-
-        Current gaps (verified lines):
-            - ``mods/BalatroFSD_Exporter/BalatroFSD_Exporter.lua:3956-3957``
-              (``SMODS.current_mod.path``).
-            - ``mods/BalatroFSD_HUD/BalatroFSD_HUD.lua:509-510``
-              (``SMODS.current_mod.path``).
-            - Missing ``mods/BalatroFSD_Exporter/lovely.toml`` and
-              ``mods/BalatroFSD_HUD/lovely.toml``.
-            - Reference: ``docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md:13-16,52-63``.
         """
         mod_specs = (
             ("mods/BalatroFSD_Exporter/BalatroFSD_Exporter.lua", "mods/BalatroFSD_Exporter/lovely.toml"),

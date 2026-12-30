@@ -16,6 +16,11 @@
 --   E.install_hooks()               chain love.update safely
 --   E.encode_json(value)            deterministic JSON encoder (explicit null)
 
+if _G._BALATRO_FSD_EXPORTER_LOADED then
+    return _G.BalatroFSD_Exporter
+end
+_G._BALATRO_FSD_EXPORTER_LOADED = true
+
 BalatroFSD_Exporter = BalatroFSD_Exporter or {}
 local E = BalatroFSD_Exporter
 
@@ -3970,15 +3975,21 @@ resolve_mod_dir = function()
     end
     local dir = nil
     pcall(function()
-        if SMODS and SMODS.current_mod and SMODS.current_mod.path then
-            dir = SMODS.current_mod.path
+        local appdata = os.getenv and os.getenv("APPDATA")
+        if appdata and #appdata > 0 then
+            dir = appdata .. "\\Balatro\\Mods\\BalatroFSD_Exporter\\"
         end
     end)
     if not dir then
         pcall(function()
-            local appdata = os.getenv and os.getenv("APPDATA")
-            if appdata and #appdata > 0 then
-                dir = appdata .. "\\Balatro\\Mods\\BalatroFSD_Exporter\\"
+            if type(love) == "table"
+                and type(love.filesystem) == "table"
+                and type(love.filesystem.getSaveDirectory) == "function"
+            then
+                local save_dir = love.filesystem.getSaveDirectory()
+                if type(save_dir) == "string" and #save_dir > 0 then
+                    dir = save_dir .. "/Mods/BalatroFSD_Exporter/"
+                end
             end
         end)
     end
