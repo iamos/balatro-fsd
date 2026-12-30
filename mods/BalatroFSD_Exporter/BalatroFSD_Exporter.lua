@@ -1339,7 +1339,11 @@ local function build_blind(g)
     end
     out.boss = is_boss
     out.disabled = b.disabled == true
-    local eye_raw = b.eye_hands or b.triggered_hands or game.current_round and game.current_round.eye_hands
+    -- Vanilla The Eye stores played hand types on `G.GAME.blind.hands` as a
+    -- hand-name -> bool map (blind.lua `self.hands`); sim PlayerView exposes
+    -- the true entries as `eye_hands`. Accept all public spellings.
+    local eye_raw = b.eye_hands or b.triggered_hands or b.hands
+        or (is_table(game.current_round) and game.current_round.eye_hands)
     out.eye_hands = sorted_eye_hands(eye_raw)
     local mouth = b.mouth_hand or b.only_hand or (is_table(game.current_round) and game.current_round.mouth_hand)
     mouth = normalize_hand_name(mouth)
