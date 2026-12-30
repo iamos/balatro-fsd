@@ -117,6 +117,140 @@ def _masked_log_softmax_1d(logits: Any, valid_mask: Any) -> Any:
     return _shared_masked_log_softmax_1d(logits, valid_mask)
 
 
+_LIVE_FRAME_REQUIRED_KEYS: tuple[str, ...] = (
+    "obs_version",
+    "has_live_game",
+    "global",
+    "group_feats",
+    "cat_ids",
+    "pad_mask",
+    "truncation",
+    "physics_summary",
+    "physics_summary_version",
+    "boss_impact",
+    "pointer_mask",
+    "combat",
+    "joker_reorder",
+)
+
+
+def _resolve_native_encode_live_frame_json() -> Any | None:
+    """Return ``balatro_fsd._native.encode_live_frame_json`` if exported, else ``None``."""
+    try:
+        from balatro_fsd import _native
+    except Exception:
+        return None
+    fn = getattr(_native, "encode_live_frame_json", None)
+    return fn if callable(fn) else None
+
+
+def validate_live_frame_json_payload(
+    payload: Any,
+    *,
+    obs_version: str,
+    expected_physics_summary_version: int | None = None,
+) -> bool:
+    """Validate decoded ``encode_live_frame_json`` output schema and parity invariants."""
+    if not isinstance(payload, dict):
+        return False
+    for key in _LIVE_FRAME_REQUIRED_KEYS:
+        if key not in payload:
+            return False
+    if str(payload.get("obs_version")) != str(obs_version):
+        return False
+    if not isinstance(payload.get("has_live_game"), bool):
+        return False
+    ps_version = payload.get("physics_summary_version")
+    if isinstance(ps_version, bool) or not isinstance(ps_version, int) or ps_version < 0:
+        return False
+    if (
+        expected_physics_summary_version is not None
+        and ps_version != int(expected_physics_summary_version)
+    ):
+        return False
+    for seq_key in (
+        "global",
+        "group_feats",
+        "cat_ids",
+        "pad_mask",
+        "truncation",
+        "physics_summary",
+    ):
+        if not isinstance(payload.get(seq_key), list):
+            return False
+    boss_impact = payload.get("boss_impact")
+    if not isinstance(boss_impact, dict):
+        return False
+    for bkey in ("boss_score_ratio", "boss_expected_hands_ratio"):
+        raw = boss_impact.get(bkey)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return False
+        if not math.isfinite(float(raw)):
+            return False
+    for opt_key in ("pointer_mask", "combat", "joker_reorder"):
+        val = payload.get(opt_key)
+        if val is not None and not isinstance(val, dict):
+            return False
+    return True
+
+
+def encode_live_frame_json_native(
+    snapshot: dict[str, Any],
+    *,
+    obs_version: str = "v9_all_deck",
+    combat: dict[str, Any] | None = None,
+    boss_impact: dict[str, Any] | None = None,
+    physics_hint: dict[str, Any] | None = None,
+    include_joker_reorder: bool = True,
+    include_physics_probe: bool = True,
+    enabled: bool = False,
+    expected_physics_summary_version: int | None = None,
+    native_fn: Any | None = None,
+) -> dict[str, Any] | None:
+    """Call native ``encode_live_frame_json`` with safe auto-fallback on any failure.
+
+    Matches ``crates/balatro-py/src/json_api.rs::encode_live_frame_json`` signature:
+    ``(snapshot_json, obs_version="v9_all_deck", combat_json=None,
+       boss_impact_json=None, physics_json=None, include_joker_reorder=True,
+       include_physics_probe=True)``.
+
+    Returns ``None`` (triggering caller fallback) when disabled, when the native
+    symbol is unavailable, when invocation/JSON decoding raises, or when the
+    decoded frame fails :func:`validate_live_frame_json_payload`.
+    """
+    if not enabled:
+        return None
+    fn = native_fn if native_fn is not None else _resolve_native_encode_live_frame_json()
+    if not callable(fn):
+        return None
+    try:
+        snapshot_json = json.dumps(snapshot)
+        combat_json = json.dumps(combat) if combat is not None else None
+        boss_impact_json = json.dumps(boss_impact) if boss_impact is not None else None
+        physics_json = json.dumps(physics_hint) if physics_hint is not None else None
+        raw = fn(
+            snapshot_json,
+            obs_version=obs_version,
+            combat_json=combat_json,
+            boss_impact_json=boss_impact_json,
+            physics_json=physics_json,
+            include_joker_reorder=bool(include_joker_reorder),
+            include_physics_probe=bool(include_physics_probe),
+        )
+        if not isinstance(raw, str):
+            return None
+        payload = json.loads(raw)
+        if not validate_live_frame_json_payload(
+            payload,
+            obs_version=obs_version,
+            expected_physics_summary_version=expected_physics_summary_version,
+        ):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
 def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
     try:
         from balatro_fsd._native import estimate_boss_impact_json
@@ -496,6 +630,7 @@ class TokenTransformerPolicy:
         use_l2_readout_skip: bool | None = None,
         use_dual_privileged_critic: bool | None = None,
         disable_bf16_autocast: bool = True,
+        use_native_live_frame_json: bool = False,
     ) -> None:
         if device is None:
             device = "cpu"
@@ -602,6 +737,8 @@ class TokenTransformerPolicy:
         self.last_card_target_info: dict[str, Any] = {}
         self.last_reroll_guard_info: dict[str, Any] = {}
         self.last_timing_info: dict[str, float] = {}
+        self.use_native_live_frame_json: bool = bool(use_native_live_frame_json)
+        self.last_native_live_frame_used: bool = False
         self.rerolls_this_shop: int = 0
         self._last_phase: str = ""
         self._last_shop_key: tuple[Any, ...] | None = None
@@ -850,6 +987,7 @@ class TokenTransformerPolicy:
         self.last_card_target_info = {}
         self.last_reroll_guard_info = {}
         self.last_timing_info = {}
+        self.last_native_live_frame_used = False
         probe_ms = 0.0
         subset_ms = 0.0
         model_ms = 0.0
@@ -896,6 +1034,29 @@ class TokenTransformerPolicy:
 
         t_boss0 = time.perf_counter()
         boss_detail: dict[str, float] | None = None
+        native_live_frame = encode_live_frame_json_native(
+            snapshot,
+            obs_version=self.obs_version,
+            combat=combat,
+            boss_impact=boss_impact,
+            physics_hint=physics_hint,
+            include_joker_reorder=False,
+            include_physics_probe=bool(self.use_physics_skip and physics_summary is None),
+            enabled=self.use_native_live_frame_json,
+            expected_physics_summary_version=(
+                self.physics_summary_version if self.use_physics_skip else None
+            ),
+        )
+        if native_live_frame is not None:
+            self.last_native_live_frame_used = True
+            if boss_impact is None:
+                boss_impact = native_live_frame["boss_impact"]
+            if combat is None and native_live_frame.get("combat") is not None:
+                combat = native_live_frame["combat"]
+            if self.use_physics_skip and physics_summary is None:
+                ps_native = native_live_frame.get("physics_summary")
+                if isinstance(ps_native, list) and len(ps_native) >= self.physics_skip_dim:
+                    physics_summary = ps_native
         if boss_impact is None:
             boss_impact = _boss_impact_for_snapshot(snapshot)
         if self.use_physics_skip and physics_summary is None:
