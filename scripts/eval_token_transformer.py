@@ -30,7 +30,7 @@ from balatro_fsd._native import (
 
 from balatro_fsd.diagnostics.repr_health import (
     build_truncation_eval_telemetry,
-    v42_readout_branch_norms,
+    v42_readout_branch_norms_for_batch,
 )
 from balatro_fsd.diagnostics.strategic_diversity import (
     compute_strategic_diversity_scorecard,
@@ -1034,6 +1034,18 @@ def run_counterfactual_dye_probe(
     return (cf_tv if (len(cf_tv) > 1) else None), gate
 
 
+def attach_v42_branch_norms(
+    repr_health: dict[str, Any] | None,
+    v42_branch_norms: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Attach branch norm diagnostics to ``repr_health`` when available."""
+    if v42_branch_norms is not None:
+        if repr_health is None:
+            repr_health = {}
+        repr_health["v42_readout_branch_norms"] = v42_branch_norms
+    return repr_health
+
+
 def _run_student_pointer_native(
     *,
     model: BalatroEntityTokenTransformer,
@@ -1352,14 +1364,14 @@ def _run_student_pointer_native(
         )
         if not v42_branch_norms_attempted and k > 0:
             v42_branch_norms_attempted = True
-            n_b = min(32, k)
             try:
-                v42_branch_norms = v42_readout_branch_norms(
+                v42_branch_norms = v42_readout_branch_norms_for_batch(
                     model,
-                    g_t[:n_b],
-                    grp_t[:n_b],
-                    cat_t[:n_b],
-                    pad_t[:n_b],
+                    g_t,
+                    grp_t,
+                    cat_t,
+                    pad_t,
+                    max_batch=32,
                 )
             except Exception:
                 v42_branch_norms = None
@@ -1695,10 +1707,7 @@ def _run_student_pointer_native(
             )
         if skip_l2_ratios:
             repr_health["skip_l2_ratios"] = skip_l2_ratios
-    if v42_branch_norms is not None:
-        if repr_health is None:
-            repr_health = {}
-        repr_health["v42_readout_branch_norms"] = v42_branch_norms
+    repr_health = attach_v42_branch_norms(repr_health, v42_branch_norms)
     diagnostic_flags = compute_eval_diagnostic_flags(
         games=int(summary.get("games", args.games)),
         missed_oneshot_audit=missed_oneshot_audit,

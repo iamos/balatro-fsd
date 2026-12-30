@@ -59,6 +59,7 @@ from balatro_fsd.training.ppo_trainer import (
     _sparse_subset_log_prob_and_entropy,
     validate_async_prefetch_args,
     validate_public_baseline_source_args,
+    validate_v42_gate_lr_arg,
     validate_weight_decay_arg,
     validate_wth_cli_args,
 )
@@ -386,6 +387,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Optimizer LR multiplier for policy/subset/value head parameters "
             "(must be finite and > 0.0; default 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--v42-gate-lr",
+        type=float,
+        default=None,
+        help=(
+            "Opt-in absolute AdamW LR for V42 readout gate parameters "
+            "(v42_readout_gate / v42_pol_readout_gate / v42_val_readout_gate) "
+            "in a dedicated weight-decay=0 group; default None keeps gates in "
+            "the existing v41_adapter group (non-regressive)."
         ),
     )
     parser.add_argument(
@@ -1361,6 +1373,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_async_prefetch_args(args)
         validate_public_baseline_source_args(args)
+        validate_v42_gate_lr_arg(args)
         validate_weight_decay_arg(args)
         validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
     except ValueError as exc:
