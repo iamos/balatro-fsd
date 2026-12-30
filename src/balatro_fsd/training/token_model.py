@@ -1800,26 +1800,10 @@ class BalatroEntityTokenTransformer(nn.Module):
                 else None
             )
             ln_out = F.layer_norm(pooled, ln_norm_shape, ln_w, ln_b, ln_eps)
-            pol_b = (
-                self.pol_readout_proj.bias.float()
-                if self.pol_readout_proj.bias is not None
-                else None
-            )
-            pol_out = F.linear(
-                ln_out,
-                self.pol_readout_proj.weight.float(),
-                pol_b,
-            )
-            val_b = (
-                self.val_readout_proj.bias.float()
-                if self.val_readout_proj.bias is not None
-                else None
-            )
-            val_out = F.linear(
-                ln_out,
-                self.val_readout_proj.weight.float(),
-                val_b,
-            )
+            # Invoke the nn.Linear modules directly so forward hooks (telemetry:
+            # v42_readout_branch_norms) observe the actual projected branch outputs.
+            pol_out = self.pol_readout_proj(ln_out)
+            val_out = self.val_readout_proj(ln_out)
         return pol_out.to(dtype=dtype), val_out.to(dtype=dtype)
 
     def _encode_sequence_with_readouts(
@@ -3334,6 +3318,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             # ``features`` is the policy readout CLS (documented decoupled contract
             # when use_v42_decoupled_readout=True; value readout is ``val_head_in``).
             "features": pol_cls_out,
+            "val_features": val_cls_out,
             "head_in": head_in,
             "pol_head_in": pol_head_in,
             "val_head_in": val_head_in,

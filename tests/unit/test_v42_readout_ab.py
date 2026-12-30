@@ -1048,6 +1048,76 @@ class TestV42DecoupledReadout(unittest.TestCase):
             self.assertTrue(math.isfinite(val), f"{key}={val}")
             self.assertGreater(val, 0.0, f"{key}={val}")
 
+    def test_decoupled_branch_norms_capture_actual_projection_hooks(self) -> None:
+        model = _build_model(self._decoupled_cfg(), seed=281).eval()
+        assert model.pol_readout_proj is not None
+        assert model.val_readout_proj is not None
+        with torch.no_grad():
+            model.pol_readout_proj.weight.mul_(0.25)
+            model.val_readout_proj.weight.mul_(4.0)
+        inp = _inputs(model, batch_size=4, seed=283)
+        captured: dict[str, torch.Tensor] = {}
+        counts = {"pol": 0, "val": 0}
+
+        def _make_hook(key: str):
+            def _hook(_mod: object, _inp: object, out: torch.Tensor) -> None:
+                counts[key] += 1
+                captured[key] = out.detach().float()
+
+            return _hook
+
+        h_pol = model.pol_readout_proj.register_forward_hook(_make_hook("pol"))
+        h_val = model.val_readout_proj.register_forward_hook(_make_hook("val"))
+        try:
+            norms = v42_readout_branch_norms(
+                model,
+                inp["global_feats"],
+                inp["group_feats"],
+                inp["cat_ids"],
+                inp["pad_mask"],
+            )
+        finally:
+            h_pol.remove()
+            h_val.remove()
+
+        self.assertGreaterEqual(counts["pol"], 1)
+        self.assertGreaterEqual(counts["val"], 1)
+        expected_pol = float(captured["pol"].norm(dim=-1).mean().item())
+        expected_val = float(captured["val"].norm(dim=-1).mean().item())
+        self.assertAlmostEqual(
+            float(norms["pol_pooled_norm"]), expected_pol, delta=1e-6
+        )
+        self.assertAlmostEqual(
+            float(norms["val_pooled_norm"]), expected_val, delta=1e-6
+        )
+        self.assertNotEqual(
+            float(norms["pol_pooled_norm"]),
+            float(norms["val_pooled_norm"]),
+        )
+
+    def test_val_features_output_key_legacy_and_decoupled(self) -> None:
+        legacy = _build_model(_base_cfg(v42_readout_mode="balance_gate"), seed=287).eval()
+        inp_legacy = _inputs(legacy, batch_size=3, seed=289)
+        with torch.no_grad():
+            out_legacy = legacy(**inp_legacy, compute_aux_heads=False)
+        self.assertIn("val_features", out_legacy)
+        self.assertTrue(
+            torch.equal(out_legacy["val_features"], out_legacy["features"])
+        )
+
+        decoupled = _build_model(self._decoupled_cfg(), seed=291).eval()
+        assert decoupled.pol_readout_proj is not None
+        assert decoupled.val_readout_proj is not None
+        with torch.no_grad():
+            decoupled.pol_readout_proj.weight.mul_(0.25)
+            decoupled.val_readout_proj.weight.mul_(4.0)
+        inp = _inputs(decoupled, batch_size=3, seed=293)
+        with torch.no_grad():
+            out = decoupled(**inp, compute_aux_heads=False)
+        self.assertIn("val_features", out)
+        self.assertFalse(torch.equal(out["val_features"], out["features"]))
+        self.assertTrue(torch.equal(out["val_features"], out["val_head_in"]))
+
     def test_decoupled_checkpoint_rejects_non_bool_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             model = _build_model(self._decoupled_cfg(), seed=277)

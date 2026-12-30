@@ -498,8 +498,11 @@ def _public_values(model: Any, out: dict[str, torch.Tensor], critic_source: str)
     if critic_source == "critic_base":
         critic = getattr(model, "critic_mlp", None)
         base = getattr(critic, "base", None) if critic is not None else None
-        if base is not None and "features" in out:
-            values = base(out["features"]).squeeze(-1)
+        features = out.get("val_features")
+        if features is None:
+            features = out.get("features")
+        if base is not None and features is not None:
+            values = base(features).squeeze(-1)
             return values.detach().float().cpu().numpy()
     return out["value"].detach().float().cpu().numpy()
 
