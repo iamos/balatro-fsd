@@ -126,6 +126,174 @@ class TestV42DifferentialLrAndClassify(unittest.TestCase):
         self.assertEqual(frozen_group[0]["lr"], 0.0)
         self.assertEqual(frozen_group[0]["weight_decay"], 0.0)
 
+    def test_weight_decay_excludes_layernorm_bias_and_embeddings(self) -> None:
+        model = _small_v11_model(mode="balance_gate")
+        no_wd_module_ids: set[int] = set()
+        for mod in model.modules():
+            if isinstance(mod, (torch.nn.LayerNorm, torch.nn.Embedding)):
+                for p in mod.parameters(recurse=False):
+                    no_wd_module_ids.add(id(p))
+
+        for kwargs in (
+            {"base_weight_decay": 1e-4},
+            {
+                "base_weight_decay": 1e-4,
+                "v41_adapter_lr_mult": 5.0,
+                "v42_backbone_lr_mult": 0.25,
+                "v42_head_lr_mult": 2.0,
+            },
+        ):
+            opt = build_ppo_optimizer(
+                model,
+                lr=1e-4,
+                device=torch.device("cpu"),
+                **kwargs,
+            )
+            wd_by_id: dict[int, float] = {}
+            seen: list[int] = []
+            for g in opt.param_groups:
+                for p in g["params"]:
+                    seen.append(id(p))
+                    wd_by_id[id(p)] = float(g["weight_decay"])
+            self.assertEqual(len(seen), len(set(seen)))
+            total_trainable = sum(1 for p in model.parameters() if p.requires_grad)
+            self.assertEqual(len(seen), total_trainable)
+            # First group must stay decay group so existing callers/tests hold.
+            self.assertEqual(float(opt.param_groups[0]["weight_decay"]), 1e-4)
+
+            for name, p in model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                lower = name.lower()
+                tokens = [tok for part in lower.split(".") for tok in part.split("_")]
+                is_excluded = (
+                    id(p) in no_wd_module_ids
+                    or p.ndim < 2
+                    or lower.endswith(".bias")
+                    or any(tok in ("norm", "ln", "emb", "embed", "embedding") for tok in tokens)
+                )
+                expected = 0.0 if is_excluded else 1e-4
+                if kwargs.get("v42_backbone_lr_mult", 1.0) == 0.25 and name.startswith(
+                    ("encoder.", "global_proj.", "entity_proj.")
+                ):
+                    expected = 0.0 if is_excluded else 1e-4
+                self.assertEqual(
+                    wd_by_id[id(p)],
+                    expected,
+                    msg=f"param={name} ndim={p.ndim} kwargs={kwargs}",
+                )
+
+    def test_async_ring_set_fdr_priority_and_producer_dispatch(self) -> None:
+        import inspect
+        import multiprocessing as mp
+
+        from balatro_fsd.training import shared_ring
+
+        parent_conn, child_conn = mp.Pipe(duplex=True)
+        try:
+            class _AliveProc:
+                def is_alive(self) -> bool:
+                    return True
+
+            sess = object.__new__(shared_ring.AsyncRingSession)
+            sess._parent_conn = parent_conn
+            sess.process = _AliveProc()
+            sess.set_fdr_priority(1.75, deck="b_plasma")
+            sess.set_fdr_priority(1.25)
+            self.assertEqual(
+                child_conn.recv(),
+                ("set_fdr_priority", 1.75, "b_plasma"),
+            )
+            self.assertEqual(
+                child_conn.recv(),
+                ("set_fdr_priority", 1.25, None),
+            )
+        finally:
+            parent_conn.close()
+            child_conn.close()
+
+        producer_src = inspect.getsource(shared_ring.async_producer_process)
+        self.assertIn('if msg[0] == "set_fdr_priority":', producer_src)
+        self.assertIn('set_prio_fn(float(prio_val), deck=deck_key)', producer_src)
+
+        ppo_src = (ROOT / "src/balatro_fsd/training/ppo_trainer.py").read_text(encoding="utf-8")
+        self.assertIn("else async_session", ppo_src)
+
+    def test_critic_warmup_updates_done_preserved_in_online_state(self) -> None:
+        ppo_src = (ROOT / "src/balatro_fsd/training/ppo_trainer.py").read_text(encoding="utf-8")
+        idx_build = ppo_src.index('"ppo_last_metrics": ppo_last_metrics,')
+        idx_save = ppo_src.index("_save_cycle_checkpoint(", idx_build)
+        block = ppo_src[idx_build:idx_save]
+        self.assertIn('online_state["critic_warmup_updates_done"]', block)
+        self.assertIn("critic_warmup_total - critic_warmup_remaining", block)
+        self.assertIn("elif critic_warmup_done > 0:", block)
+
+    def test_segment_runner_reinit_v42_readout_only_on_start_segment(self) -> None:
+        from balatro_fsd.training.segment_runner import (
+            SegmentSpec,
+            build_eval_cmd,
+            build_train_cmd,
+        )
+
+        converge_mod = _load_script_module("_test_v32a_reinit", "scripts/run_v32a_converge.py")
+        train_mod = _load_script_module("_test_train_reinit", "scripts/train_token_ppo.py")
+        train_args = train_mod.build_parser().parse_args(["--reinit-v42-readout"])
+        self.assertTrue(train_args.reinit_v42_readout)
+        train_default = train_mod.build_parser().parse_args([])
+        self.assertFalse(train_default.reinit_v42_readout)
+
+        conv_args = converge_mod.build_parser().parse_args(
+            [
+                "--start-segment",
+                "1",
+                "--end-segment",
+                "2",
+                "--reinit-v42-readout",
+            ]
+        )
+        self.assertTrue(conv_args.reinit_v42_readout)
+        conv_src = (ROOT / "scripts/run_v32a_converge.py").read_text(encoding="utf-8")
+        self.assertIn(
+            'bool(getattr(args, "reinit_v42_readout", False))',
+            conv_src,
+        )
+        self.assertIn("and int(seg_num) == int(args.start_segment)", conv_src)
+
+        base_kwargs: dict[str, Any] = {
+            "segment_index": 1,
+            "checkpoint_in": ROOT / "artifacts/in.pt",
+            "checkpoint_out": ROOT / "artifacts/out.pt",
+            "summary_out": ROOT / "artifacts/sum.json",
+            "steering_out": ROOT / "artifacts/steer.jsonl",
+            "train_log": ROOT / "artifacts/train.log",
+            "eval_white_out": ROOT / "artifacts/w.json",
+            "eval_white_log": ROOT / "artifacts/w.log",
+            "eval_gold_out": ROOT / "artifacts/g.json",
+            "eval_gold_log": ROOT / "artifacts/g.log",
+            "cycles": 100,
+            "ppo_total_cycles": 1000,
+            "lr": 1.5e-6,
+            "lr_min_frac": 1.0,
+            "reward_mode": "pure_win",
+            "stake_mix": "8:1.0",
+            "obs_version": "v11_zero_drop_p2",
+            "deck": "b_red",
+            "back": None,
+            "policy_head_mode": "pointer_v1",
+            "enable_subset_scorer": True,
+            "optimize_order": False,
+        }
+        cmd_seg1 = build_train_cmd(SegmentSpec(**base_kwargs, reinit_v42_readout=True), root=ROOT)
+        cmd_seg2 = build_train_cmd(SegmentSpec(**base_kwargs, reinit_v42_readout=False), root=ROOT)
+        eval_cmd = build_eval_cmd(
+            SegmentSpec(**base_kwargs, reinit_v42_readout=True),
+            which="gold",
+            root=ROOT,
+        )
+        self.assertIn("--reinit-v42-readout", cmd_seg1)
+        self.assertNotIn("--reinit-v42-readout", cmd_seg2)
+        self.assertNotIn("--reinit-v42-readout", eval_cmd)
+
     def test_differential_lr_validation_rejects_bad_values(self) -> None:
         model = _small_v11_model(mode="replace")
         for bad in (-0.1, float("nan"), float("inf"), True):
@@ -209,6 +377,7 @@ class TestRunV42Driver(unittest.TestCase):
         )
         ab_plan = json.loads(proc_ab.stdout)
         self.assertEqual(set(ab_plan["arms"].keys()), {"direct_pool_replace", "balance_gate"})
+        seed_prefixes: set[str] = set()
         for arm_name, meta in ab_plan["arms"].items():
             cmd = meta["command"]
             argv = cmd[3:]  # strip python -u scripts/run_v32a_converge.py
@@ -217,6 +386,24 @@ class TestRunV42Driver(unittest.TestCase):
                 train_parser, list(parsed.extra_train_flag or [])
             )
             self.assertEqual(parsed.v42_readout_mode, arm_name)
+            self.assertEqual(parsed.preset, "v39c-mps")
+            self.assertAlmostEqual(parsed.base_lr, 1.5e-6)
+            self.assertAlmostEqual(parsed.lr_min_frac, 1.0)
+            self.assertAlmostEqual(parsed.target_kl, 0.03)
+            self.assertTrue(parsed.use_v41_new_feature_adapter)
+            self.assertAlmostEqual(parsed.v41_new_feature_init_std, 0.02)
+            self.assertTrue(parsed.reinit_v42_readout)
+            self.assertEqual(parsed.async_prefetch_mode, "lag1")
+            self.assertEqual(parsed.public_baseline_source, "collector")
+            self.assertFalse(parsed.start_checkpoint_use_ema)
+            extra = list(parsed.extra_train_flag or [])
+            self.assertIn("--fdr-mix-ratio", extra)
+            self.assertEqual(extra[extra.index("--fdr-mix-ratio") + 1], "0.25")
+            self.assertIn("--clip-range", extra)
+            self.assertEqual(extra[extra.index("--clip-range") + 1], "0.2")
+            self.assertIn("--pwin-calib-mask-fdr-replay", extra)
+            seed_prefixes.add(parsed.seed_prefix)
+        self.assertEqual(len(seed_prefixes), 1, "A/B arms must share identical seed_prefix")
 
         # main --dry-run
         proc_main = subprocess.run(
@@ -244,9 +431,14 @@ class TestRunV42Driver(unittest.TestCase):
         converge_mod._validate_extra_train_flag_tokens(
             train_parser, list(parsed_main.extra_train_flag or [])
         )
+        self.assertEqual(parsed_main.preset, "v39c-mps")
+        self.assertAlmostEqual(parsed_main.base_lr, 1.5e-6)
+        self.assertAlmostEqual(parsed_main.lr_min_frac, 1.0)
+        self.assertAlmostEqual(parsed_main.target_kl, 0.03)
         self.assertEqual(parsed_main.neural_gate_mode, "block")
         self.assertTrue(parsed_main.fdr_weighted_selection)
         self.assertEqual(parsed_main.deck_mixture, "b_red:0.4,b_blue:0.3,b_yellow:0.3")
+        self.assertFalse(parsed_main.reinit_v42_readout)
 
     def test_compare_renders_table_and_applies_winner_rule(self) -> None:
         v42_mod = _load_script_module("_test_run_v42", "scripts/run_v42.py")

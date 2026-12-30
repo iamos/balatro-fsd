@@ -526,6 +526,7 @@ class SegmentSpec:
     v41_new_feature_init_std: float | None = None
     v42_readout_mode: str | None = None
     v42_readout_gate_init: float | None = None
+    reinit_v42_readout: bool = False
     v42_backbone_lr_mult: float | None = None
     v42_head_lr_mult: float | None = None
     deck_mixture: str | None = None
@@ -675,6 +676,8 @@ def build_train_cmd(
         cmd.extend(
             ["--v42-readout-gate-init", repr(float(spec.v42_readout_gate_init))]
         )
+    if spec.reinit_v42_readout:
+        cmd.append("--reinit-v42-readout")
     if spec.v42_backbone_lr_mult is not None:
         cmd.extend(
             ["--v42-backbone-lr-mult", repr(float(spec.v42_backbone_lr_mult))]

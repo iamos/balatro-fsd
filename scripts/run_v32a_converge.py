@@ -2493,6 +2493,10 @@ def build_v32a_segment_spec(
         v41_new_feature_init_std=getattr(args, "v41_new_feature_init_std", None),
         v42_readout_mode=getattr(args, "v42_readout_mode", None),
         v42_readout_gate_init=getattr(args, "v42_readout_gate_init", None),
+        reinit_v42_readout=(
+            bool(getattr(args, "reinit_v42_readout", False))
+            and int(seg_num) == int(args.start_segment)
+        ),
         v42_backbone_lr_mult=getattr(args, "v42_backbone_lr_mult", None),
         v42_head_lr_mult=getattr(args, "v42_head_lr_mult", None),
         deck_mixture=getattr(args, "deck_mixture", None),
@@ -2843,6 +2847,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     p.add_argument("--v42-readout-gate-init", type=float, default=None)
+    p.add_argument("--reinit-v42-readout", action="store_true", default=False)
     p.add_argument("--v42-backbone-lr-mult", type=float, default=None)
     p.add_argument("--v42-head-lr-mult", type=float, default=None)
     p.add_argument("--deck-mixture", type=str, default=None)
