@@ -2,20 +2,21 @@
 
 > Scope: documentation summary derived from `docs/plans/V42_MULTIDECK_AUDIT.md`.
 > This document does **not** change any Rust/Python encoder, fixtures, `_native.abi3.so`,
-> or checkpoints. v11 (`v11_zero_drop_p2`) remains the default layout until the
-> v12 Rust rebuild + parity/signoff gates are completed in Phase 1.
+> or checkpoints. In code, `DEFAULT_OBS_VERSION` remains `v7` (`obs_versions.py:25`),
+> while active v41–v43 training runs pass `--obs-version v11_zero_drop_p2` explicitly.
+> `v12` remains unimplemented until the Rust rebuild + parity/signoff gates complete.
 
 ## 1. Current v11 Baseline (Frozen Reference)
 
 - `GLOBAL_TOKEN_DIM_V11 = 252`, `GROUP_FLAT_DIM_V11 = 1497`.
-- Group layout (`TOKEN_GROUPS`): `jokers(16) -> consumables(4) -> shop(8) -> pack(5)
+- Group layout (`TOKEN_GROUPS`): `hand(16) -> jokers(10) -> consumables(4) -> shop(8) -> pack(5)
   -> boss(1) -> hand_levels(1) -> deck_summary(1) -> vouchers(1) -> tags(1)` with
   group flat offsets `[0, 128, 558, 562, 914, 1154, 1232, 1316, 1416, 1449, 1497]`.
 - 15-deck one-hot `GLOBAL[190..205]` (`V9_DECK_KEYS`) and 6 deck-rule scalars
   `GLOBAL[205..211]` (`no_interest`, `ante_scaling/2`, `money_per_hand/2`,
   `money_per_discard`, `spectral_rate/2`, plasma flag).
-- Stake scalar `GLOBAL[8]` + stake flags `GLOBAL[181..185]`
-  (`no_blind_reward_small`, `stake_scaling/2`, `enable_eternals_in_shop`,
+- Stake scalar `GLOBAL[8]` + stake flags `GLOBAL[181..186]` (`181..=185`:
+  `no_blind_reward_small`, `stake_scaling/3`, `enable_eternals_in_shop`,
   `enable_perishables_in_shop`, `enable_rentals_in_shop`).
 - v11 additions: `GLOBAL[211..252]` = F6 round/usage scalars (+7) +
   F10 `last_tarot_planet` canonical one-hot (22 Tarot + 12 Planet = 34).
@@ -99,7 +100,7 @@ v11 and are not silently reused.
   - Painted Deck hand `> 16` → u16 subset bitmask limit (solver/combat).
   - Black Deck + Negative jokers `> 10` → joker tokens/pointer slots lost.
   - Magic Deck / Perkeo consumables `> 4` → consumable tokens lost.
-  - `GLOBAL`/group truncation is currently silent in most paths.
+  - Per-group `EntityTokens.truncation: [u32; TOKEN_GROUPS]` is already implemented and wired through PyO3/env/eval (`token_encoder.rs:314-315`, `hybrid_env/single.rs:1538`, `eval_arena/slot.rs:517`).
 
 ### 3.2 v12 proposed policy
 
@@ -107,7 +108,7 @@ v11 and are not silently reused.
    `shop_items -> shop_vouchers -> shop_boosters` unless Phase 1 explicitly
    changes the spec. Do not reorder v11 tokens; any v12 priority change must be
    version-gated and parity-tested.
-2. **Explicit truncation telemetry**: when `len(shop_items)+len(vouchers)+
+2. **Explicit truncation telemetry (already wired for per-group counts; expand for v12 hard checks)**: when `len(shop_items)+len(vouchers)+
    len(boosters) > 8` (or any group count exceeds `GROUP_MAX_SLOTS`), increment
    a public telemetry counter (`token_truncation_total` / per-group counts)
    and emit a warning/assert in dev+training. Never silently hide overflow in

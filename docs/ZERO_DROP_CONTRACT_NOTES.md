@@ -209,7 +209,7 @@ the SSOT and accept `v11_zero_drop_p2` automatically.
 ### P2 allowlist closure (`public_field_allowlist.json` / `unrepresentable_actions.json`)
 
 - Sealed/mapped: F1, F2, F3, F6, F8, F10.
-- `EXPLICIT_EXCLUDE` closed with `mapped`/`intentional_omit` statuses + rationale (no f_tag):
+- `EXPLICIT_EXCLUDE` closed with `mapped`/`intentional_omit` statuses + rationale (`public_field_allowlist.json` closed leaves use `"f_tag": null` / `"id"`; `unrepresentable_actions.json` entries `F18..F26` retain `"f_tag"`):
   - Field allowlist (`explicit_exclude_registry`): **F4** (intentional_omit), **F9**
     (intentional_omit), **F11** (mapped), **F13** (intentional_omit), **F14**
     (intentional_omit), **F15** (intentional_omit). Corresponding `player_view_leaves`
@@ -218,8 +218,10 @@ the SSOT and accept `v11_zero_drop_p2` automatically.
     new 7 schema fields -> `mapped`).
   - Pointer manifest (`unrepresentable_actions.json`): **F18, F19, F20, F21, F22, F23, F24,
     F25, F26** marked `status: intentional_omit` + rationale (behavior contract-pinned).
-- OPTIONAL_LOW remaining known gaps (`known_gap_registry` with `priority: OPTIONAL_LOW`):
-  **F5, F7, F12, F16, F17**.
+- Remaining known gaps (`known_gap_registry` with `priority: OPTIONAL_LOW`):
+  **F5, F7, F12, F16, F17**. Later `v41/v12` manifest additions in `public_field_allowlist.json`
+  also record `strategic_missing_registry` (`F4, F5, F7, F12, F16, F17, blind.dollars, blinds.*.chips`)
+  and `structural_dead_slot_notes` (`v11_global_213_round_cash_out`).
 - **F24** (shop-overflow Rust/Python pointer action-type mask divergence) is **resolved**:
   overwhelmed entity slots beyond the 8 shop token cap expose neither action bit nor entity
   slot in both Rust and Python, and the pointer known-gap allowlist is empty (exception

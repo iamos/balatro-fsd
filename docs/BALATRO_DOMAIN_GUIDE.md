@@ -12,8 +12,8 @@
   - **Ante 3~4 (전환 벽 — 현재 최다 탈락 구간)**: 요구 칩이 가파르게 올라 단순 $+Mult$ 조커만 5장 채워서는 컷을 못 넘김. **초반용 약한 조커를 매각하고 $\times Mult$ 조커·스케일링 조커(Green Joker, Ride the Bus, Constellation, Hologram 등)로 갈아타야 하는 시점.**
   - **Ante 5~8 (지수 스케일링 구간)**: $\times Mult$ 다중 곱연산(예: $\times 1.5 \sim \times 3.0$ 이상), 행성 레벨링된 주력 족보(칩 $\times$ 배수 동시 상승), 덱 내 Steel/Glass/Red Seal 카드가 승패를 가름.
 - **엔지니어링 시사점**:
-  - Rust 솔버(`balatro-solver`)는 매 핸드 조커 순서(`+Mult` 왼쪽 → `×Mult` 오른쪽)까지 자동 최적화함.
-  - 전략 신경망은 **현재 보유 총 `xMult` 합계 및 조커 개별 기능(`obs_v2.1`)**을 보고 Ante 3~4 벽 이전에 반드시 $\times Mult$ 확보로 전환하도록 보상을 설계해야 함.
+  - Rust 솔버(`balatro-solver`)는 `--optimize-order` opt-in(기본 `False`) 시 조커 순서(`+Mult` 왼쪽 → `×Mult` 오른쪽) 최적화를 제공함.
+  - 현행 v3.0 전략 신경망은 **엔티티 토큰 관측(`v7` / `v8_physics` / `v9_all_deck` / `v10_zero_drop` / `v11_zero_drop_p2`)**을 보고 순수 RL(Ante 8 승리 보상)로 $\times Mult$ 확보·전환을 학습함(`obs_v2.1`은 레거시 평면 인코더 호환용).
 
 ---
 
@@ -24,20 +24,20 @@
 3. **×Mult 조커** (예: Cavendish, Card Sharp, Blackboard, Constellation, Hologram, Blueprint/Brainstorm): **오른쪽**에 배치해 후반 지수 성장을 담당. Negative 에디션이 아닌 한 Ante 4 전후로 최소 1~2개 필수.
 4. **경제/유틸리티 조커** (예: Golden Joker, Cloud 9, Rocket, Mail-In Rebate, Egg, Riff-Raff): 초반 자금 회전용이며, 후반 컷이 빡빡하면 매각(`SellCard`)해 전투용 $\times Mult$로 치환.
 
-- **튜닝 체크포인트**:
-  - `mean_jokers_held_ante4`가 ~4.98인데 Ante 4 탈락이 많다면 "슬롯은 찼으나 약한 초반 조커를 안 팔고 버티는 상태". 상점에서 더 높은 티어/$\times Mult$ 조커 구매 직전/직후 약한 조커 매각 보상을 점검.
+- **튜닝 체크포인트 (진단용)**:
+  - `mean_jokers_held_ante4`가 ~4.98인데 Ante 4 탈락이 많다면 "슬롯은 찼으나 약한 초반 조커를 안 팔고 버티는 상태". 보상 셰이핑을 추가하는 대신 Pure-RL 신용 할당과 상점/전투 가치 학습 상태를 점검.
 
 ---
 
 ## 3. 포커 족보, 행성 카드(Planet) 및 덱 압축(Deck Thinning)
 - **족보 집중 전략**: 12종 족보를 골고루 올리는 것보다 **주력 1~2개 족보**(예: Pair/Two Pair, Flush, Full House, Straight)에 행성 카드를 몰아주는 편이 기댓값이 훨씬 높음.
-  - `obs_v2.1`에서 `poker_hands` 12종 `log(chips * mult)` 및 9종 레벨을 제공하므로, 정책망이 주력 족보와 일치하는 행성 카드(`Jupiter`, `Mercury`, `Uranus` 등)를 우선 집도록 학습 가능.
+  - 현행 `v7..v11_zero_drop_p2` 엔티티 토큰 관측이 핸드 레벨·족보 정보를 제공함(`obs_v2.1`은 레거시 평면 인코더 호환용).
 - **타로(Tarot) & 스펙트럼(Spectral) 활용 (`View Deck` 정보 활용)**:
   - **덱 압축 (`The Hanged Man`)**: 약한 저랭크 비강화 카드를 지워 주력 족보 드로우 확률을 상승시킴.
   - **고효율 복제 (`Death`)**: 우측 카드 효과를 좌측 카드에 덮어쓰므로 Red Seal / Glass / Steel / Polychrome 카드를 불려 기댓값 극대화.
   - **강화 & 씰**: `Steel Card`(손에 들고 있으면 $\times 1.5$), `Glass Card`($\times 2$), `Gold Card`(라운드 종료 +$3), `Blue Seal`(라운드 종료 행성 생성), `Purple Seal`(디스카드 시 타로 생성).
-- **미래 전술 솔버 확장 포인트**:
-  - 현재 Rust 솔버는 "무조건 최고점 핸드"만 제출하므로, 1방 클리어가 아니거나 이미 클리어 가능한 턴에 **Steel/Blue/Gold Seal 카드를 손에 남기는 플레이**나 **Scaling 조커 파밍용 저점 핸드 추가 플레이**가 불가능함 → Phase 3C 차기 전술 액션 후보.
+- **서브셋 선택 아키텍처 (구현 완료)**:
+  - 현행 `pointer_v1 + SubsetScorerHead`는 최고점 핸드 1개에 고정되지 않고 합법적인 Play/Discard 서브셋 전체에서 신경망 정책이 직접 선택할 수 있음(Steel/Blue/Gold Seal 보존 및 Scaling 조커 파밍 플레이 가능).
 
 ---
 
@@ -65,12 +65,14 @@
 | **The Manacle** | 핸드 크기 `-1` | 5장 족보(Flush/Straight/Full House) 성립이 급감 → Pair/High Card 백업 또는 덱 압축 중요 |
 | **The Water** | **Discard 0회**로 시작 | 첫 8장 패 안에서 바로 족보가 나와야 함 → 핸드 크기/낮은 난이도 족보/강화 카드 유리 |
 | **The Club / The Head / The Goad / The Window** | 특정 문양 카드 전체 무효화(디버프) | 단색 Flush 몰빵 시 직격탄. 2개 이상 문양 균형 또는 족보 다변화·조커 매각/보스 리롤 대응 |
-| **Verdant Leaf** | **조커 1장 팔 때까지** 모든 카드 무효화 | `macro_v2`에서 활성 Verdant Leaf 중 `SELL_JOKER_0..4` 해금 완료 |
-| **Cerulean Bell** | 매 턴 강제 선택 카드 1장 고정 | `balatro-solver` 및 `smart_discard` / `choose_consumable_targets`에서 강제 포함 처리 완료 |
+| **Verdant Leaf** | **조커 1장 팔 때까지** 모든 카드 무효화 | 현행 `pointer_v1`의 `POINTER_ACT_SELL_JOKER`(최대 10 조커 슬롯)로 처리(`macro_v2` `SELL_JOKER_0..4`는 레거시 호환) |
+| **Cerulean Bell** | 매 턴 강제 선택 카드 1장 고정 | `PointerMask::card_forced_mask` 및 `smart_discard_indices`에서 강제 포함 처리 완료(`choose_consumable_targets`는 `legacy-heuristic` 전용) |
 
 ---
 
-## 6. 텔레메트리(`failure_telemetry_blind_500`) → 튜닝 의사결정 규칙
+## 6. 텔레메트리(`failure_telemetry_blind_500`) → 튜닝 의사결정 규칙 **[아카이브 / 폐기 — Phase 1–2 레거시]**
+
+> **현행 Pure-RL 원칙 (`AGENTS.md §3, §8`)**: 아래 표의 보상 셰이핑 보너스/페널티(`early_joker_bonus`, `zero_discard_penalty`, `cSell` 페널티 등) 및 `ent_coef` 하드 상한(`0.020`)은 **Phase 1–2 레거시로 폐기**되었다. 현행 학습은 **순수 Ante 8 승리(`+1.0`) + 전략적 플레이 다양성 + 표현 건강성**을 최적화하며, 튜닝 의사결정은 [`docs/RL_METHODOLOGY_PLAYBOOK.md`](RL_METHODOLOGY_PLAYBOOK.md)를 따른다.
 
 | 관측된 텔레메트리 징후 | 원인 해석 (도메인 관점) | 우선 적용할 튜닝 액션 |
 | :--- | :--- | :--- |

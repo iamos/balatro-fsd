@@ -2,7 +2,7 @@
 
 - **Status**: Pilot Design (Single-Variable Architecture A/B)
 - **Pilot Runner**: `scripts/run_v42.py --mode readout-ab` (orchestrating `scripts/run_v32a_converge.py` / `scripts/train_token_ppo.py` / `scripts/eval_token_transformer.py`)
-- **Base Commit Reference**: `main` `5fb0fa2` (Stage 2 eval telemetry merged; `c_base` `offers`/`picks` `unclassified_keys=1` deferred to next Rust rebuild cycle)
+- **Base Commit Reference**: `main` `5fb0fa2` (Stage 2 eval telemetry merged; `c_base` `offers`/`picks` exclusion subsequently fixed in `0834f0c`, `metrics.rs:145-158`)
 - **Obs / Physics Layout**: `v11_zero_drop_p2` + `physics_summary_version=2` (`GLOBAL_TOKEN_DIM_V11=252`, `GROUP_FLAT_DIM_V11=1497`)
 - **Rule Compliance**: Zero-Heuristic Pure-RL, Public-State-Only inference, Fighting-Spirit Standard Defaults ON, repo-relative paths only, Python interpreter via `$TORCH_PY`.
 
@@ -35,7 +35,7 @@ In V41, `v41_cls_readout` was wired as an **additive residual** on top of the ex
 2. **Gradient Shadowing Over 800 Cycles**: Because downstream `policy_head` and `value_head` weights were already co-adapted to the low-rank `L3[0]` manifold, the critic and policy gradients immediately reinforced `L3[0]` directions. Meanwhile, the additive branch could only inject small orthogonal perturbations without down-weighting `L3[0]`.
 3. **No Convex Attenuation Mechanism**: In an additive form `cls_out = L3[0] + pooled_delta`, removing variance from `L3[0]` requires `pooled_delta` to actively *cancel* `L3[0]` coordinates across all channels under a small RL LR (`1.5e-6`). Across 800 cycles this never shifted representation authority away from `L3[0]` (`final_cls_e90=9`, `cls_to_pool_ratio=0.4399`).
 
-### 1.3 Telemetry & Eval Contract Readiness (Stage 2 / Deferred `c_base` Cleanup)
+### 1.3 Telemetry & Eval Contract Readiness (Stage 2 / `c_base` Cleanup)
 
 Before executing the V42 readout pilot, evaluation observability defects have been resolved:
 
@@ -43,8 +43,8 @@ Before executing the V42 readout pilot, evaluation observability defects have be
   - `winning_hands` producer wired and verified (`available=True`).
   - Direct-use `c_*` Spectral telemetry records consumed cards rather than passive sightings (`used > 0`; `c_base used=0` already fixed on `5fb0fa2`).
   - Eval SLA contract emitted and verified (`sla.passed=True`).
-- **Deferred to Next Rust Rebuild Cycle (`c_base` `offers`/`picks`)**:
-  - The remaining `c_base` `offers`/`picks` classification entry (`unclassified_keys=1` in `metrics.rs:is_card_telemetry_key`) is intentionally deferred to the next Rust cycle to avoid an extra PGO rebuild before the readout pilot.
+- **`c_base` `offers`/`picks` Cleanup (Resolved in `0834f0c`)**:
+  - Fixed via `is_card_telemetry_set(card_set)` (`Joker|Tarot|Planet|Spectral` allowlist) in `crates/balatro-infer/src/eval_arena/metrics.rs:145-158` (verified in `eval_arena/tests.rs:2056-2063`).
 
 ---
 
@@ -159,13 +159,12 @@ PYTHONPATH=src "$TORCH_PY" scripts/run_v42.py \
   --segments 2 \
   --out-dir artifacts/v42_readout_ab
 
-# 3. Run both arms sequentially and emit side-by-side comparison report
+# 3. Run both arms sequentially (emits side-by-side comparison report automatically on completion; do NOT pass --compare, which short-circuits without training)
 PYTHONPATH=src "$TORCH_PY" scripts/run_v42.py \
   --mode readout-ab \
   --arm both \
   --segments 2 \
-  --out-dir artifacts/v42_readout_ab \
-  --compare
+  --out-dir artifacts/v42_readout_ab
 
 # 4. Re-generate comparison report from existing arm outputs without retraining
 PYTHONPATH=src "$TORCH_PY" scripts/run_v42.py \
@@ -189,8 +188,10 @@ All targets are locked **before** launching the pilot. Evaluation uses developme
 | `policy_head_in_e90` | `13` | `>= 25` | `< 16` |
 | `final_cls_e90` | `9` | `>= 20` | `<= 16` (`CLS_COLLAPSE`) |
 | `cls_to_pool_ratio` | `0.4399` | `>= 0.70` | `< 0.60` (`CLS_COLLAPSE`) |
-| `blind_shop_cos` | `0.9103` | `< 0.85` | `>= 0.90` |
+| `blind_shop_cos` | `0.9103` | `< 0.85` *(진단 목표)* | `>= 0.90` |
 | `v42_readout_gate_mean` *(Arm B only)* | `N/A` | `> 0.30` | `<= 0.15` (gate stuck at init) |
+
+> Note: `blind_shop_cos < 0.85` is a **pilot diagnostic target**, not a hard `6L+` scaling blocker (`AGENTS.md §8.3` governs scaling eligibility).
 
 ### 4.2 Performance, Calibration & Safety Targets
 
@@ -204,7 +205,7 @@ All targets are locked **before** launching the pilot. Evaluation uses developme
 | `val_ece_pwin_g` | `< 0.08` | Game-weighted undiscounted `p_win_calib_head` ECE |
 | `strategic_diversity.winning_hands` | `available == True` | Verified Stage 2 producer contract |
 | `strategic_diversity` Spectral `c_*` | `used > 0` | Direct-use consumption telemetry (not passive offers) |
-| `strategic_diversity.unclassified_keys` | `<= 1` *(known `c_base` entry deferred; `== 0` after next Rust cycle)* | `c_base` `offers`/`picks` in `metrics.rs:is_card_telemetry_key` deferred to avoid extra PGO rebuild |
+| `strategic_diversity.unclassified_keys` | `== 0` *(resolved in `0834f0c`)* | `c_base` excluded via `is_card_telemetry_set` allowlist (`metrics.rs:145-158`) |
 | `sla.passed` | `True` | `softlocks == 0`, `refused_actions == 0`, `max_logit_diff == 0.0`, `latency_p95_ms <= 100.0` |
 | Numerical integrity | `NaN == 0`, `Inf == 0` | Required across all 200 cycles and eval passes |
 
@@ -250,9 +251,9 @@ PYTHONPATH=src "$TORCH_PY" scripts/run_v42.py \
   --fdr-weighted-selection \
   --fdr-min-ante 1 \
   --fdr-max-ante 5 \
-  --fdr-mix-ratio 0.25 \
-  --pwin-calib-mask-fdr-replay
+  --fdr-mix-ratio 0.25
 ```
+> Note: `--pwin-calib-mask-fdr-replay` is trainer-only (`scripts/train_token_ppo.py:551`) and is injected automatically by `scripts/run_v42.py:197,478` via `--extra-train-flag` (do **not** pass it directly on `run_v42.py` CLI).
 
 ### 5.3 Mandatory Per-Segment Report Requirements
 

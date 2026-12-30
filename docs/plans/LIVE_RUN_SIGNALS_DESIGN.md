@@ -1,5 +1,7 @@
 # Live Run Lifecycle Signals & HUD Design Spec
 
+> **Implementation Status (`main @ affc762`)**: The full lifecycle signal stack (`run_generation`, `run_start_kind`, `run_digest`, `run_public_id`, `overlay_open`, `overlay_kind`, `settings_paused`, `endless`, `win_screen`, HUD `lifecycle`) is **implemented in `main`**. Additionally, S3 (`16a384c` / `4da2cd8`) added `mods/BalatroFSD_ActionDispatcher/`, `src/balatro_fsd/bridge/action_dispatcher.py`, `src/balatro_fsd/bridge/live_runner.py`, and `scripts/run_balatrobot_agent.py --action-backend {balatrobot,lua}`. Line-number citations below reflect the pre-implementation design snapshot.
+>
 > Derived from Subagent 1 (`LIVE-RUN-SIGNALS-RESEARCH`, read-only).
 > Scope: Exporter -> Python background state management -> HUD (Mini 3-Zone + Full).
 > Naming note: the lifecycle digest field is **`run_digest`** (renamed from the research draft's seed-hash field) so that `test_lua_companion_exporter.py`'s `"seed"` non-leak assertions remain intact. Semantics stay the same: raw seed/RNG is never emitted; only an irreversible digest is exposed via `fsd_meta`.

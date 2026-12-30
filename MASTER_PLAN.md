@@ -42,8 +42,8 @@
    - `configs/v15*`, `configs/v16*` 및 과거 마일스톤 체크포인트 보존. 모든 리포트·코드·문서 내 개인 절대경로, 사용자명, 호스트명, IP **0건** 유지.
 
 ### 자가개선 설계 원칙 4가지 (Self-Improvement Design Principles)
-1. **사전식 최적화(Lexicographic Optimization) 및 동률 구간 차등 설계**: 1순위 목적함수는 순수 Ante 8 승리(`+1.0`)로 유지해 탐사의 순수성을 지킨다. 단, 무한 탐사로도 유일해가 결정되지 않는 동률 구간(특히 `P(Win)=0` 패배 구간)에는 2순위 tie-breaker를 명시적으로 설계해 자폭/패닉 매도를 차단한다. 모든 2순위 tie-breaker는 (a) 지배성 불변(`ε << 1`), (b) 할인율(`gamma`) 방향 일치(조기 사망 유인 0인 음수 패널티 우선), (c) 비해킹성(분모 축소 착시 불가) 3조건을 모두 충족해야 한다.
-2. **지표·보상 레드팀 규칙(분모 축소 / 보상 해킹 사전 검증)**: 새 보조 지표·보상을 도입하기 전에 봇이 직전 행동(조커 매도 등)으로 분모를 줄여 `1.0` 착시를 만들 수 있는지 먼저 검증한다. 전투 노력 진단은 `effort_current` 단독 사용을 금지하고, 블라인드 진입 스냅샷 기준 `final_hand_effort_retained` + `joker_count_drop` + `final_blind_score_ratio`를 함께 오프라인 지표로 확인한다. 학습 보상에는 라운드 전체 비율 기반 음수 패널티 `-coef * (1 - clamp(chips/required, 0, 1))`만 사용한다.
+1. **사전식 최적화(Lexicographic Optimization) 및 동률 구간 차등 설계**: 1순위 목적함수는 순수 Ante 8 승리(`+1.0`)로 유지해 탐사의 순수성을 지킨다. 단, 무한 탐사로도 유일해가 결정되지 않는 동률 구간(특히 `P(Win)=0` 패배 구간)에는 2순위 tie-breaker를 명시적으로 설계해 자폭/패닉 매도를 차단한다. 모든 2순위 tie-breaker는 (a) 지배성 불변(`ε << 1`), (b) 할인율(`gamma`) 방향 일치(조기 사망 유인 0인 음수 패널티 우선), (c) 비해킹성(분모 축소 착시 불가) 3조건을 모두 충족해야 한다. **순수 RL `cSell` 역할**: 학습 보상에는 `cSell` 페널티를 두지 않는다(보상 항 0) — Verdant Leaf/Luchador/Diet Cola/Invisible Joker 등 정당한 전투 매각이 억제되지 않도록 한다.
+2. **지표·보상 레드팀 규칙(분모 축소 / 보상 해킹 사전 검증)**: 새 보조 지표·보상을 도입하기 전에 봇이 직전 행동(조커 매도 등)으로 분모를 줄여 `1.0` 착시를 만들 수 있는지 먼저 검증한다. 전투 노력 진단은 `effort_current` 단독 사용을 금지하고, 블라인드 진입 스냅샷 기준 `final_hand_effort_retained` + `joker_count_drop` + `final_blind_score_ratio`를 함께 오프라인 지표로 확인한다. 학습 보상에는 라운드 전체 비율 기반 음수 패널티 `-coef * (1 - clamp(chips/required, 0, 1))`만 사용한다. `cSell`/`dignity_guard`는 승격 차단기(blunt `block`)가 아닌 **읽기 전용 진단 청진기(`warn` 권장)**로만 운용한다.
 3. **이론 우선 및 안전 마이그레이션 원칙**: 기존 코드 제약(예: HL-Gauss `v_min=0.0`, 레거시 heuristic 혼재) 때문에 이론적으로 덜 깔끔한 우회안(양수 패배 보너스, 문서 스코프 축소 등)으로 타협하지 않는다. 이론에 맞게 코드를 수정하되 체크포인트 메타데이터 명시, 안전 전환(`reproject_hl_gauss_value_head`, Cargo feature 격리), 수치 단위 테스트를 항상 세트로 구현한다.
 4. **검증 완료 플래그 기본값 승격 원칙**: 신규 실험 플래그는 1세대 실전 검증 전까지만 opt-in으로 두고, 우위가 증명되면 즉시 표준 기본값(`STANDARD_DEFAULTS`)으로 승격하며 사장된 구세대 플래그는 과감히 제거한다.
 
@@ -51,27 +51,27 @@
 
 ### Rust 워크스페이스 (`crates/`)
 - **`balatro-core`**:
-  - `rules.rs` (stake/boss target/interest `f64` 단일 진실 공급원), `action_map.rs` (macro/pointer 공통 해석 및 `validated_pointer_card_targets`), `encoder.rs`, `token_encoder.rs` (`v7` / `v8_physics` / `v9_all_deck`), `extract.rs` (face-down/Stone 마스킹, `BlindView.mouth_hand`/`eye_hands`), `pointer.rs`, `privileged.rs`, `schema.rs`.
-  - 통합 회귀: `tests/all_deck_core_regressions.rs` (9 tests).
+  - `rules.rs` (stake/boss target/interest `f64` 단일 진실 공급원), `action_map.rs` (macro/pointer 공통 해석 및 `validated_pointer_card_targets`), `encoder.rs`, `token_encoder.rs` (`v7` / `v8_physics` / `v9_all_deck` / `v10_zero_drop` / `v11_zero_drop_p2`), `extract.rs` (face-down/Stone 마스킹, `BlindView.mouth_hand`/`eye_hands`), `pointer.rs`, `privileged.rs`, `physics_summary.rs`, `public_reseed.rs`, `vocab.rs`, `schema.rs`.
+  - 통합 회귀: `tests/` 6개 테스트 모듈 (`all_deck_core_regressions.rs`, `luajit_oracles.rs`, `public_field_contract.rs` 등).
 - **`balatro-solver`** (구 단일 `lib.rs` 5,415줄 분리 완료):
-  - `lib.rs` (얇은 facade, `pub use` 재수출), `types.rs`, `combat.rs` (조커·카드 순서 탐색, `solve_combat_with_subsets_opt`, 단위 테스트 28개), `discard.rs` (5-field 히스토그램 + `Five of a Kind`), `boss.rs` (Flint/Crimson Heart/Needle+Burglar 프록시), `physics_probe.rs` (`back` 포함 thread-local LRU + shared plan cache), `fallback.rs` (Eye/Mouth 필터).
+  - `lib.rs` (얇은 facade, `pub use` 재수출), `types.rs`, `combat.rs` (조커·카드 순서 탐색, `solve_combat_with_subsets_opt`, 단위 테스트 `combat_tests.rs`), `discard.rs` (5-field 히스토그램 + `Five of a Kind`), `boss.rs` (Flint/Crimson Heart/Needle+Burglar 프록시), `physics_probe.rs` (`back` 포함 thread-local LRU + shared plan cache), `fallback.rs` (Eye/Mouth 필터), `order_opt.rs`.
   - 통합 회귀: `tests/oracle_signoff.rs` (**5/5 PASS**), `tests/all_deck_solver_regressions.rs` (8/8 PASS).
 - **`balatro-infer`**:
-  - `lookahead.rs` (락프리 Zero-Copy Combat Phase 0 + 결정론적 1~2-ply Shop/Pack Lookahead, successor별 fresh `PhysicsProbeCache`), `eval_arena.rs`, `hybrid_env.rs` (15개 표준 덱 `deck`/`back`, `step_pointer` 미사용 `CombatCandidates` 생략), `server.rs`, `main.rs`.
-  - 통합 회귀: `tests/fixtures_parity.rs` (1 test).
+  - `lookahead.rs` (락프리 Zero-Copy Combat Phase 0 + 결정론적 1~2-ply Shop/Pack Lookahead, successor별 fresh `PhysicsProbeCache`), `eval_arena/` (디렉터리 모듈), `hybrid_env/` (디렉터리 모듈, 15개 표준 덱 `deck`/`back`, `step_pointer` 미사용 `CombatCandidates` 생략), `anytime_pimc.rs`, `closed_loop.rs`, `closed_loop_pool.rs`, `discard_subsets.rs`, `live_order.rs`, `action_helpers.rs`, `heuristic.rs` (`legacy-heuristic` feature), `server.rs`, `main.rs`.
+  - 통합 회귀: `tests/fixtures_parity.rs`, `tests/order5_integrity_contracts.rs`.
 - **`balatro-py`**: PyO3 zero-copy bindings (`NativeHybridVecEnv`, `NativeEvalArena`, `write_shop_lookahead_into`, `step_batch_with_cards_followups_i64`, `deck`/`back` 옵션).
 
 ### Python 모델·학습 스택 (`src/balatro_fsd/`, `scripts/`, `tests/unit/`)
-- **모델 & 학습 코어**:
-  - `token_model.py`: `4.4M (4,403,222 params)` `4L d=256 EntityTokenTransformer` + `pointer_v1` (17-way Action Type + 49-token Entity Pointer + Autoregressive Card-Target Pointer) + `SubsetScorerHead` (`10-dim` 순수 물리 + `play_score_prior`). 상수 인덱스/스케일 버퍼 `persistent=False`, `_pointer_card_target_terms` 활성 행 슬라이싱 및 zero-sync `scatter_`.
-  - `token_encoder.py` (`v7 186/666`, `v8_physics 190/825`, `v9_all_deck 211/825`: 15-deck one-hot `[190..205]` + 6개 덱 물리 규칙 스칼라 `[205..211]`), `token_online.py` (atomic save, `optimizer_state_dict`/`rng_state` 저장·복원), `segment_runner.py` (공용 수렴 드라이버·process group 종료·crash-safe partial resume), `shared_ring.py` (2-slot async ring buffer, `deck`/`back` 전달).
-- **현행 `scripts/` (레거시 42개 제거 후 12개 유지)**:
-  - 학습/드라이버: `train_token_ppo.py`, `run_v31c_converge.py`, `pbt_auto_loop.py`, `self_improve_loop.py`, `telemetry_auto_loop.py`.
-  - 평가/감사: `eval_token_transformer.py`, `eval_shop_search.py`, `audit_gold_losses.py`, `audit_resolver_ceiling_pointer.py`.
-  - 검증: `verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`.
+- **모델 & 학습 코어 (`src/balatro_fsd/training/`)**:
+  - `token_model.py`: `4L d=256 EntityTokenTransformer` + `pointer_v1` (17-way Action Type + 49-token Entity Pointer + Autoregressive Card-Target Pointer) + `SubsetScorerHead` (`10-dim` 순수 물리 + `play_score_prior`) + 선택 모듈(`aux_survival_head`, `p_win_calib_head`, physics-skip, V42 `use_v42_layer_fused_pma`, V43 `v43_val_l3_grad_scale`/`use_v43_phase_routed_pma`/`use_v43_combat_macro_gate`). 상수 인덱스/스케일 버퍼 `persistent=False`, `_pointer_card_target_terms` 활성 행 슬라이싱 및 zero-sync `scatter_`.
+  - `token_encoder.py` (`v7 186/666`, `v8_physics 190/825`, `v9_all_deck 211/825`, `v10_zero_drop 211/1497`, `v11_zero_drop_p2 252/1497`), `token_online.py` (atomic save, `optimizer_state_dict`/`rng_state` 저장·복원), `segment_runner.py` (공용 수렴 드라이버·process group 종료·crash-safe partial resume), `shared_ring.py` (2-slot async ring buffer, `deck`/`back` 전달).
+- **현행 `scripts/` (30개 Python 스크립트)**:
+  - 학습/드라이버: `train_token_ppo.py`, `run_v32a_converge.py`, `run_v38_pipeline.py`, `run_v41.py`, `run_v42.py`, `run_v31c_converge.py` (레거시).
+  - 평가/감사/GRVC/운영: `eval_token_transformer.py`, `eval_shop_search.py`, `eval_closed_loop_search.py`, `compare_checkpoints.py`, `calibrate_pwin_grvc.py`, `review_lost_games.py`, `review_pure_rl.py`, `audit_*`, `inspect_postmortem.py`, `probe_postmortem_solvability.py`, `run_balatrobot_agent.py`, `run_companion_receiver.py`.
+  - 검증/CI: `verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`, `verify_bit_exact_256x128.py`, `verify_luajit_oracles.py`, `verify_sim2sim_diff.py`, `ci_lint_changed_lines.py`.
 - **현행 주요 CLI 옵션**:
-  - `--obs-version {v7,v8_physics,v9_all_deck}`, `--deck`/`--back` (기본 `b_red`), `--allow-v8-to-v9-warmstart`, `--resume-partial`, `--milestone-interval-sec`, `--milestone-interval-cycles`, `--milestone-keep`.
-- **테스트 (`tests/unit/`, 24개 모듈)**:
+  - `--obs-version {v7,v8_physics,v9_all_deck,v10_zero_drop,v11_zero_drop_p2}`, `--deck`/`--back` (기본 `b_red`), `--allow-v8-to-v9-warmstart`, `--resume-partial`, `--milestone-interval-sec`, `--milestone-interval-cycles`, `--milestone-keep`.
+- **테스트 (`tests/unit/`, 167개 `test_*.py` 모듈)**:
   - 핵심 신규: `test_bit_exact_hotpath_opt.py`, `test_python_p0_refactor.py`, `test_r2_shop_lookahead_and_decks.py`, `test_all_deck_regressions.py`, `test_pointer_head.py`, `test_v8_physics.py`, `test_play_score_prior.py`, `test_token_online.py` 등.
 
 ### 완료된 엔지니어링 마일스톤 (DONE)
@@ -147,7 +147,8 @@
 - **필수 포함 지표**:
   - `GOLD_BENCH 500`, `DIAG_PROBE_W 100`, `STAKE_DIAG 100` (Stakes 4–8) 승률 및 평균 Ante.
   - 사망 Ante 분포(`A1–A8`), `A7 도달 → 승리 전환율`, Lookahead 3-way 비교(`OFF` / `Combat ON` / `Combat + 2-ply Shop ON`).
-  - 경제·전투 감사: `xMult0`, `mean_dollars_at_death`, `mean_rerolls_per_run`, `clear_miss`, `Steel NP`, `Blue Seal NP`.
+  - 전략적 플레이 다양성(`strategic_diversity`: 조커/핸드/소모품/덱 활용 다양성 및 엔트로피 건강성).
+  - 경제·전투 감사(진단 전용): `xMult0`, `mean_dollars_at_death`, `mean_rerolls_per_run`, `clear_miss`, `Steel NP`, `Blue Seal NP`.
   - 안전성·SLA: `nan_count`, `inf_count`, `refused_actions`, `softlocks`, `truncated_games`, `max_logit_diff`, `latency_p50_ms`, `latency_p95_ms`.
 
 ## 6. 현행 마일스톤(v31c → v36b) 및 30.4% → 50%+ 연구 로드맵 (2026-12-26)
@@ -241,7 +242,7 @@
 
 ### 운영 원칙 (Operating Principles)
 1. 공식 승격·릴리즈 판정은 100판 대신 완전 미사용 Unseen 500판(SE ±2.2%)과 시드 창 완전 격리를 기준으로 삼는다.
-2. 모델 아키텍처(4L x d=256)는 Red Deck Gold 단일 구간에서 고정하며, 확장은 (a) v39c에서 Teacher Gap 잔존 상태의 학생 포화 실측 또는 (b) Phase 5 15x8 동시 학습 용량 병목 실측 시에만 검토한다.
+2. 모델 아키텍처는 `AGENTS.md §8.3` 표현·보정 건강성 게이트(`clsR >= 0.70`, `polE90 >= 30`, `val_ece_pwin_g < 0.08`, `dorm% < 5%`, `update_ratio >= 1e-5`)를 충족하면 `6L × d=256` 이상으로 확장할 수 있다(고정 4L 상한 없음).
 3. 컴퓨트 우선순위: 관측 정밀도 -> 교사 신호 순도 -> 추론 시 탐색(PIMC) 순서를 따른다.
 
 ### Engine↔Model Zero-Drop 감사 등록 (Phase 3/4)
@@ -260,20 +261,20 @@
 - **Phase 4 선행**: PublicView `from_player_view` reseed + FDR hidden-state 누수 봉합 + `PublicSnapshotRing<3>` 프리미티브 완료 (merge: 2035d51); 데이터 경로·통신·원클릭 배포 방향 확정(상단 확정 섹션 참조), Tier 2 라이브 PIMC 본 구현 대기.
 - **Main 기준선**: `origin/main` `9a1813e` (v39c 사전 게이트 P1 수정 `f0f1a1c` 머지·push 완료); Step 2-1 통합(`332b750`) 단일 PGO native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes), bit-exact 20/20 / solver signoff / R1–R2 / H3 parity / Python 677 OK (skipped=1).
 
-## 8. V42 · Standalone 배포 현황 & Architecture / Audit Index
+## 8. V42 / V43 · Standalone 배포 현황 & Architecture / Audit Index
 
-- **현재 기준선 (2026-12-30)**:
-  - **PGO 네이티브 (`_native.abi3.so`)**: `ab7daa0` 빌드, SHA-256 `76fb679622f01559523843229c5ebf3544be2d9e468a696df4f1bbeee930405b` (미재빌드 불변).
+- **현재 기준선 (`main @ affc762`, 2026-12-31)**:
+  - **PGO 네이티브 (`_native.abi3.so`)**: Cycle-1 리빌드(`9ee5990`), SHA-256 `1369742e0f4a177abca517fe2aaef3275e2794d3d3d7fd25417e5ddf0bf7a2da` (`bitexact_cycle1.json` 20/20 exact match).
   - **최신 V41/V42 지표**: `v41_main_seg6` Gold-500 `27.2%` / White-100 `91.0%` (`val_ece_pwin_g=0.0387`), `v42_highlr` s2 Gold-500 `29.0%` / White-100 `84.0%`, `v42_r1_pma` s2 Gold-500 `26.6%` / White-100 `92.0%` (`val_ece_pwin_g=0.0162`).
-  - **V42 트랙**: `deck_mixture` + additive PLR(`fdr.rs`) + `V42-R1`/`R2`/`R3` opt-in 구현 머지 완료; `balance_gate` 고정(`sigmoid(-2.0)≈0.12`)으로 인한 Readout Collapse 해소를 위해 `gate_free_2seg` 검증 진행 중 (`AGENTS.md §8.3` 통과 후 `6L × d=256` A/B 허용).
-  - **5트랙 엔지니어링 병합 완료**: Sim2Live `combat_physics`(`4ecd57a`), 테스트/경합(`3f598ee`), S2 Pure Lovely 코드·Lua·테스트(`ee348ec` + `b5f6cc0`), Telemetry `kl_t1`/`pwin_calib_ece` 무결성(`c0cbbc0`), Eval/Postmortem 세분화 진단(`9fcebc9`).
-  - **Standalone 배포 트랙 (Verdict B)**: `S2 Pure Lovely`(코드/Lua/테스트 완료, Windows installer/preflight 프로필 분리 잔여) → `S3 TCP Action Dispatcher`(16액션, `BACKLOG-XFAIL-4`) → `S4-short` 경량 패키징 / `S4-long` ONNX·Rust 추론.
-  - **차기 P0 우선순위** (상세 Top-16 로드맵·기술부채는 [`docs/BACKLOG.md`](docs/BACKLOG.md)): ① 교정 `p_win_calib_head`(`val_ece_pwin_g <= 0.039`) 기반 Tier-2/3 탐색 Gold-500 해금, ② `MACRO_MISS`(`Discard` 78.5–83%)/비-Verdant `cSell`/Spectral `0%` 사용 원인 감사·수정, ③ V42 gate-free Readout 해소, ④ `policy_math.py` `_safe_masked_teacher_kl` 단일화, ⑤ 테스트/계약 위생 sweep, ⑥ `TimeLimit.truncated` Python 부트스트랩 연결. F5 상점 overflow(`>8`)는 실측 eval `0/164,200`판·학습 `<=0.00342%` 에피소드로 확인되어 `v12` 스펙으로 보류.
+  - **V42/V43 트랙**: `deck_mixture` + additive PLR(`fdr.rs`) + `V42-R1`/`R2`/`R3` opt-in 및 **V43 근본 수정(`affc762`: L3 critic gradient 격리, phase-routed PMA, combat macro gate, `truncated_values` end-to-end)** 머지 완료 (`AGENTS.md §8.3` 통과 후 `6L × d=256+` 확장 허용).
+  - **병합 완료 엔지니어링 트랙**: Sim2Live `combat_physics`(`4ecd57a`), 테스트/경합(`3f598ee`), S2 Pure Lovely 코드·Lua·테스트(`ee348ec` + `b5f6cc0`), Telemetry `kl_t1`/`pwin_calib_ece` 무결성(`c0cbbc0`), Eval/Postmortem 세분화 진단(`9fcebc9`), Shop Search `p_win_prob`(`8f55d64`), Safe Teacher KL 단일화(`61af3ed`), 테스트 위생·`XFAIL-2` 승격(`ec739f4`), 공용 `bridge/rules.py`+`encode_live_frame_json`(`889e1af` + `0aa0997`), Cycle 1A `TimeLimit.truncated`(`f4c52de` + `affc762`), Cycle 1B Latency Phase B(`c8bbdf7`), `Python P2-LibOpt`(`04366a2`), S2 Windows standalone 마무리(`66e18e3`), S3 TCP Action Dispatcher 16액션·`XFAIL-4` 승격(`16a384c` + `4da2cd8`).
+  - **Standalone 배포 트랙 (Verdict B)**: `S2 Pure Lovely`(standalone installer/preflight·anchor validator 머지 완료; `uninstall.ps1`·실기 Steam 검증 잔여) → `S3 TCP Action Dispatcher`(16액션, `16a384c` 머지 완료) → `S4-short` 경량 패키징 / `S4-long` ONNX·Rust 추론.
+  - **잔여 우선순위** (상세 Top-16 로드맵·기술부채는 [`docs/BACKLOG.md`](docs/BACKLOG.md)): ① 교정 `p_win_calib_head`(`val_ece_pwin_g <= 0.039`) 기반 Tier-2/3 탐색 Gold-500 실측 A/B(`eval_shop_search.py` 배선은 `8f55d64` 완료), ② `MACRO_MISS`(`Discard` 78.5–83%) 및 비-Verdant `cSell` 원인 감사(진단 전용 — 보상 페널티/승격 차단기 비사용; Spectral `0%`는 과거 회계 아티팩트로 종결 완료), ③ V43 실험·후속(상세 [`docs/RL_METHODOLOGY_PLAYBOOK.md`](docs/RL_METHODOLOGY_PLAYBOOK.md)). (#4 `61af3ed`, #5 `ec739f4`, #6 `f4c52de`+`affc762`, #9 `16a384c`는 모두 `main` 머지 완료.) F5 상점 overflow(`>8`)는 실측 eval `0/164,200`판·학습 `<=0.00342%` 에피소드로 확인되어 `v12` 스펙으로 보류.
 
 ### Architecture & Audit Reports Index
 - [`ACADEMIC_RIGOR_AND_DESIGN_AUDIT.md`](docs/architecture/ACADEMIC_RIGOR_AND_DESIGN_AUDIT.md) — 학술 정합성 및 설계 감사
 - [`HARDWARE_UTILIZATION_PROFILE.md`](docs/architecture/HARDWARE_UTILIZATION_PROFILE.md) — 하드웨어 활용률 프로파일 및 순수 시스템 최적화 후보
-- [`LATENCY_SLA_4TIER_AUDIT.md`](docs/architecture/LATENCY_SLA_4TIER_AUDIT.md) — 4계층 지연 SLA 감사 및 additive 스키마 설계 (Phase A 완료 / Phase B 예정)
+- [`LATENCY_SLA_4TIER_AUDIT.md`](docs/architecture/LATENCY_SLA_4TIER_AUDIT.md) — 4계층 지연 SLA 감사 및 additive 스키마 설계 (Phase A·B 완료, `c8bbdf7`)
 - [`LIVE_BRIDGE_DECOUPLING_AUDIT.md`](docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md) — 라이브 브릿지 디커플링 및 Standalone 배포 감사 (S2→S3→S4)
 - [`MATH_AND_LIBRARY_AUDIT.md`](docs/architecture/MATH_AND_LIBRARY_AUDIT.md) — 수식 정합성 및 라이브러리/동기화 감사
 - [`MODEL_AND_TRAINING_DEEP_DIVE.md`](docs/architecture/MODEL_AND_TRAINING_DEEP_DIVE.md) — 모델·학습 파이프라인 심층 분석

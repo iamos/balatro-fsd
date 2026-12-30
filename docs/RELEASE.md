@@ -18,8 +18,9 @@ release-only native workflow (`.github/workflows/release-native.yml`).
   ### Required Release Note Fields
 
   Every checkpoint release note must record: `main` commit hash, file SHA-256 and
-  size (MB), `GOLD_BENCH_0..499` and `WHITE_100` win rates/mean Ante, key flags,
-  and Public-State-Only/EMA inference compatibility (`privileged=None`).
+  size (MB), `GOLD_BENCH_0..499` and `WHITE_100` win rates/mean Ante, Strategic
+  Play Diversity summary (`strategic_diversity`), key flags, and
+  Public-State-Only/EMA inference compatibility (`privileged=None`).
 
   The companion `<checkpoint>.sha256` file uses standard `sha256sum` format:
 

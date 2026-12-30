@@ -8,10 +8,11 @@ Never install packages into system/global Python or modify vendored upstream fil
 - **`.gitignore` Hygiene**: Keep `.venv/`, `.cache/`, `data/`, `artifacts/`, `reports/`, `.opencode/`, `.agents/`, `/target/` untracked.
 
 ## 2. Canonical Schema Parity Contract & Unified FSD Core
-The following three locations share `SCHEMA_VERSION = "1.0.0"` and MUST stay 1:1 synchronized:
+The following locations share `SCHEMA_VERSION = "1.0.0"` and MUST stay 1:1 synchronized:
 1. Rust: `crates/balatro-core/src/schema.rs` & `extract.rs`
 2. Python: `src/balatro_fsd/schema.py`
-3. Steamodded Lua Bridge: `mods/balatro_fsd_bridge/BalatroFSD.lua`
+3. Steamodded Lua Bridge (legacy): `mods/balatro_fsd_bridge/BalatroFSD.lua`
+4. Standalone Pure Lovely Lua Mods (S2/S3): `mods/BalatroFSD_Exporter/BalatroFSD_Exporter.lua`, `mods/BalatroFSD_ActionDispatcher/BalatroFSD_ActionDispatcher.lua`
 
 Any field addition or rename requires regenerating `tests/fixtures/*.json` (`cargo run -p balatro-infer --features legacy-heuristic -- --export-fixtures tests/fixtures`) and passing `fixtures_parity` (`--features legacy-heuristic`), `test_schema_fixtures.py`, and `test_lua_schema_parity.py`.
 
@@ -25,18 +26,18 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
   - `jackdaw-balatro` (vendored path snapshot at `vendor/jackdaw-balatro`, pinned commit `8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975`): read-only game engine & scoring calculator (**0 lines modified; upstream bytes immutable**). Any future modification or upgrade of vendored crates requires a separate feature-specific commit with physics/bit-exact validation (`scripts/verify_solver_signoff.py`, `scripts/verify_bit_exact_256x128.py`).
   - Rust solver/RL pure paths (`crates/balatro-solver`, `lookahead.rs`, `live_order.rs`, `hybrid_env/*`, `closed_loop*`): pure physics (218-subset scoring, `optimize_order`, `K=4` deck probe, Combat Phase 0 & 1–2-ply Shop Lookahead, PLR reset queues). **0 strategy heuristics** in this scope (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`, expanded to scan `live_order.rs`, `closed_loop*.rs`, and `hybrid_env/*` production files; `bl_flint` state-hash checks allowed in `hybrid_env/single.rs`).
   - Legacy HTTP sidecar/CLI strategy: `crates/balatro-infer/src/heuristic.rs` (`HeuristicStrategy`, shop/joker/voucher heuristics) is isolated behind Cargo feature `legacy-heuristic` (default OFF for `_native`; `fixtures_parity.rs` and legacy sidecar/CLI tests run with `--features legacy-heuristic`). Shared `action_helpers.rs` remains unconditional because pointer_v1 physics observations (`enrich_combat_features` `best_discard_ev`/`discard_upgrade_prob`), discard candidate slot 0, and shop lookahead depend on `smart_discard_indices`/`choose_consumable_targets`/`choose_pack_card_targets` for bit-exact parity; `env_common.rs` pointer resolution invokes `smart_discard_indices` on every pointer_v1 Discard action resolution (fallback candidate; invalid/empty card masks use it directly) and uses `resolve_pointer_action` validated target masks for consumables/packs, not the legacy strategy.
-  - Neural model: **`4L d=256 EntityTokenTransformer + pointer_v1 + SubsetScorerHead`** (`state_dict` keys invariant for legacy v31/v32 scalar config: `165` when `play_score_prior_init=0.0`, `166` when `>0.0`; optional v36b/v37a/v38 heads such as `aux_survival_head`, `p_win_calib_head`, and physics-skip add keys only when enabled; constant buffers `persistent=False`).
+  - Neural model: **`4L d=256 EntityTokenTransformer + pointer_v1 + SubsetScorerHead`** (`state_dict` keys invariant for legacy v31/v32 scalar config: `165` when `play_score_prior_init=0.0`, `166` when `>0.0`; optional heads/modules — v36b/v37a/v38 `aux_survival_head`, `p_win_calib_head`, physics-skip, plus v42/v43 `use_v42_layer_fused_pma`, `use_v43_phase_routed_pma`, `v43_val_l3_grad_scale`, `use_v43_combat_macro_gate` — add keys/behavior only when enabled; constant buffers `persistent=False`).
 - **Current Milestone & Active Run**:
-  - Current branch baseline: `v38g` learning line with `caba9ce` (fighting-spirit opt-in flags + HL-Gauss `v_min` transition + postmortem physical effort metrics) and `0bb36f9` (dead-code cleanup).
-  - Historical verified release: **`v36a-seg6`** (`GOLD_BENCH_0..499` EMA **`30.4%`, `152/500`**, Ante `5.132`, White-100 `89.0%` / `8.09`; `64d` nonlinear physics-skip residual MLP). `v36b` (Context-Conditioned Physics-Skip FiLM MLP + Auxiliary Survival Head) is retained as prior baseline.
+  - Current `main` baseline: **`affc762`** (`v43` line: L3 critic gradient isolation, phase-routed PMA, combat macro gate, end-to-end `truncated_values`, S2/S3 standalone Pure Lovely & TCP Action Dispatcher merged; see `MASTER_PLAN.md` §8 and `docs/RL_METHODOLOGY_PLAYBOOK.md`).
+  - Historical verified releases/baselines: **`v36a-seg6`** (`GOLD_BENCH_0..499` EMA **`30.4%`, `152/500`**, Ante `5.132`, White-100 `89.0%` / `8.09`), `v36b` (FiLM MLP + aux survival), `v38g`/`v38h` (fighting-spirit promoted).
   - **Fighting-spirit standard defaults (v38h-promoted)**: after v38h seg7 `PROMOTE` over `v38g_seg11`, `FIGHTING_SPIRIT_DEFAULTS` is now the standard ON mapping: `--loss-terminal-score-coef=0.01`, `--value-v-min=-0.1` (checkpoint support transitions require metadata-checked safe reprojection), `--critic-warmup-updates=2`, `--score-ratio-tie-tau=0.03`. Explicit CLI flags can still override each numeric value (e.g. `--loss-terminal-score-coef 0.0`, `--value-v-min 0.0`, `--critic-warmup-updates 0`, `--score-ratio-tie-tau 0.15`).
 - **Self-Improvement Design Principles (Mandatory)**:
-  1. **Lexicographic Optimization & Tie-Breaker**: primary objective stays pure Ante 8 win (`+1.0`) to preserve exploration purity. For tie regions where even infinite exploration cannot determine a unique solution (especially `P(Win)=0` losing states), define an explicit 2nd-tier tie-breaker to block self-destruction / panic selling. Every tie-breaker must satisfy: (a) dominance invariance (`ε << 1`), (b) gamma-direction consistency (prefer negative penalty with zero incentive for early death), (c) non-hackability (no denominator-shrinking illusion).
-  2. **Metric/Reward Red-Team Rule**: before adding any auxiliary metric or reward, check whether the bot can shrink the denominator via the immediately preceding action (e.g. selling a joker) to manufacture a fake `1.0`. Combat-effort diagnostics must never use `effort_current` alone; offline diagnostics must jointly report `final_hand_effort_retained` + `joker_count_drop` + `final_blind_score_ratio` from the blind-entry snapshot. Training rewards may only use a full-round ratio negative penalty: `-coef * (1 - clamp(chips/required, 0, 1))`.
+  1. **Lexicographic Optimization & Tie-Breaker**: primary objective stays pure Ante 8 win (`+1.0`) to preserve exploration purity. For tie regions where even infinite exploration cannot determine a unique solution (especially `P(Win)=0` losing states), define an explicit 2nd-tier tie-breaker to block self-destruction / panic selling. Every tie-breaker must satisfy: (a) dominance invariance (`ε << 1`), (b) gamma-direction consistency (prefer negative penalty with zero incentive for early death), (c) non-hackability (no denominator-shrinking illusion). **Pure-RL `cSell` Role**: keep **zero `cSell` penalty in RL reward** so legitimate combat sells (Verdant Leaf, Luchador, Diet Cola, Invisible Joker, Campfire/slot clearing) are never suppressed.
+  2. **Metric/Reward Red-Team Rule**: before adding any auxiliary metric or reward, check whether the bot can shrink the denominator via the immediately preceding action (e.g. selling a joker) to manufacture a fake `1.0`. Combat-effort diagnostics must never use `effort_current` alone; offline diagnostics must jointly report `final_hand_effort_retained` + `joker_count_drop` + `final_blind_score_ratio` from the blind-entry snapshot. Training rewards may only use a full-round ratio negative penalty: `-coef * (1 - clamp(chips/required, 0, 1))`. Treat `cSell` / `dignity_guard` strictly as a **read-only diagnostic stethoscope** (`--dignity-guard-mode warn` recommended over blanket `block` so legitimate combat sells are never blocked from promotion).
   3. **Theory-First & Safe Migration**: do not compromise theory for legacy code constraints (e.g. HL-Gauss `v_min=0.0`, mixed legacy heuristic) via hacks such as positive loss bonuses or narrowed doc scope. Fix code to match theory, always paired with checkpoint metadata, safe migration (`reproject_hl_gauss_value_head`, Cargo feature isolation), and numerical unit tests.
   4. **Promote Validated Flags to Default**: new experimental flags stay opt-in only until one-generation live validation; once an advantage is proven, immediately promote them to standard defaults (single source of truth: `STANDARD_DEFAULTS`) and aggressively remove retired legacy flags.
 - **Observation Versions**:
-  - `v7 (186/666)`, `v8_physics (190/825)`, `v9_all_deck (211/825)` — all kept 1:1 Rust↔Python bit-exact (`max_abs_diff == 0.0`).
+  - `v7 (186/666)`, `v8_physics (190/825)`, `v9_all_deck (211/825)`, `v10_zero_drop (211/1497)`, `v11_zero_drop_p2 (252/1497)` — all kept 1:1 Rust↔Python bit-exact (`max_abs_diff == 0.0`).
 - **Sealed Holdout Hygiene**:
   - `GOLD_HOLDOUT1_0..999` and `SEALED_HOLDOUT2` are strictly reserved for final Stage D evaluation only.
   - `SEALED_HOLDOUT*` / `GOLD_HOLDOUT*` seed prefixes are blocked in `postmortem.py` (`build_postmortem_record` / `write_postmortem_record`) and `eval_token_transformer.py --save-postmortem`; `FSD_BENCH_`, `GOLD_BENCH_`, `EXIT_TRAIN_`, `TEST_*` flows remain allowed.
@@ -60,11 +61,11 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
 ## 5. Standard v3.0 Training & Evaluation Workflow
 - **Online Async PPO**: `scripts/train_token_ppo.py` (`--async-ring-buffer --auto-hw --policy-head-mode pointer_v1 --enable-subset-scorer`).
 - **Convergence Drivers**:
-  - Active segment driver: `scripts/run_v32a_converge.py` built on `src/balatro_fsd/training/segment_runner.py` (LR ladder, White-100 guard, crash-safe partial resume, steering reports).
+  - Active segment/experiment drivers: `scripts/run_v32a_converge.py` built on `src/balatro_fsd/training/segment_runner.py` (LR ladder, White-100 guard, crash-safe partial resume, steering reports), plus orchestrators `scripts/run_v41.py` and `scripts/run_v42.py`.
   - End-to-end v38 pipeline: `scripts/run_v38_pipeline.py` (GRVC -> `review_lost_games.py` -> `train_token_ppo.py`). Supports `--seeds-start`, `--num-seeds`, `--exit-seed-max-index` with dynamic GRVC/review artifact names (default 0..1999 compatible), resolves interpreter via `TORCH_PY`/`sys.executable`, propagates `--preset` consistently to all stages, and enforces `audit_exit_dataset` `must_pass: true` as a `status == "PASS"` gate (`--fail-on-warn`).
   - Legacy driver: `scripts/run_v31c_converge.py` remains for compatibility/tests.
 - **GRVC / Exit Review**: `scripts/calibrate_pwin_grvc.py collect|train` (EXIT_TRAIN seed validation), `scripts/review_lost_games.py`, `scripts/audit_exit_dataset.py`.
-- **Evaluation**: `scripts/eval_token_transformer.py` (native batched `NativeEvalArena`, `--obs-version {v7,v8_physics,v9_all_deck}`; pointer_v1 can opt into `--save-postmortem` diagnostic sidecar).
+- **Evaluation**: `scripts/eval_token_transformer.py` (native batched `NativeEvalArena`, `--obs-version {v7,v8_physics,v9_all_deck,v10_zero_drop,v11_zero_drop_p2}`; pointer_v1 can opt into `--save-postmortem` diagnostic sidecar).
 - **Postmortem Diagnostics (offline, diagnostic-only)**: `scripts/eval_token_transformer.py --policy-head-mode pointer_v1 --save-postmortem <path>.jsonl.gz`, then `scripts/inspect_postmortem.py` (`--verify-replay`, `--diff`) or `scripts/probe_postmortem_solvability.py`. Sidecar is never read by model/search/training; sealed holdout seed prefixes are rejected.
 - **Configs**: Preserve `configs/v15*`, `configs/v16*`, `configs/v17*`, `configs/v18*`, and all milestone checkpoints (`artifacts/entity_token_v*.pt`).
 - **Privacy Rule**: Zero personal absolute paths, usernames, hostnames, or IPs in code, docs, or reports.
@@ -85,6 +86,8 @@ PYTHONPATH=src "$TORCH_PY" -m unittest discover -s tests/unit -p "test_*.py" -v
 # Physics, parity, and solver sign-off audits (expanded STATIC_GATE)
 PYTHONPATH=src "$TORCH_PY" scripts/verify_r1_r2_audit.py
 PYTHONPATH=src "$TORCH_PY" scripts/verify_solver_signoff.py
+PYTHONPATH=src "$TORCH_PY" scripts/verify_luajit_oracles.py --mode fast
+PYTHONPATH=src "$TORCH_PY" scripts/verify_sim2sim_diff.py
 
 # Rust bit-exact 20-buffer SHA-256 gate (256 envs x 128 steps)
 PYTHONPATH=src "$TORCH_PY" scripts/verify_bit_exact_256x128.py --so src/balatro_fsd/_native.abi3.so --out artifacts/bitexact.json
@@ -111,8 +114,8 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 7. **Live Training Non-Interference**: While any training process is alive, ONLY a separate git worktree + `CARGO_BUILD_JOBS=8` + CPU-only validation is allowed. Main merge, `_native.abi3.so` replacement, and GPU/MPS benchmarks MUST wait until the training segment ends. Never `git push`.
 
 ### 7.1 Rejected Optimizations & Closed Dead Ends (Do Not Re-Propose Unless HW or Major PyTorch/Rust Version Changes)
-1. --producer-pingpong (128+128): Measured slower on M5 Ultra PyTorch 2.16 MPS (9.06s -> 11.66s/cyc). Keep default=False.
-2. --producer-compile (torch.compile on MPS): Measured slower than eager on M5 Ultra PyTorch 2.16 MPS. Keep default=False.
+1. --producer-pingpong (128+128): Measured slower on M5 Ultra PyTorch 2.16 MPS (9.06s -> 11.66s/cyc). Removed from `train_token_ppo.py` (do not re-introduce).
+2. --producer-compile (torch.compile on MPS): Measured slower than eager on M5 Ultra PyTorch 2.16 MPS. Removed from `train_token_ppo.py` (do not re-introduce).
 3. mimalloc 3.7.3 (libmimalloc-sys 3.7.3): Measured +2.38% slower on 256x128 24T CPU bench (2069.70ms -> 2118.89ms vs 0.1.52/v3.3.2). Keep 0.1.52.
 4. Python PLRBatchManager (plr.py): Forces async ring OFF (+1.5~3.0s/cyc regression). Replaced by Rust-native async-compatible FDR (fdr.rs, +0.003s/cyc).
 5. FIXED_BUCKETS intermediate buckets: Rejected due to MPSGraph shape-cache leak risk.
@@ -120,7 +123,7 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 7. minibatch_size=8192: Rejected (alters RL optimization math).
 8. Continuous Batching: Rejected (introduces Ante 1-2 PPO Speed Bias).
 9. &Game direct token encoder rewrite: Rejected (<0.01s/cyc gain vs large maintenance surface).
-10. Blind d_model scaling (d=256 -> 384+) while L0..L3 E90 << 160 and dorm% < 5%: Rejected; fix readout/credit assignment/search first (cf. SpireNet 4L d=224 79.7% vs 8L d=384 81.6%).
+10. Blind d_model scaling (d=256 -> 384+) while readout collapse or credit-assignment bottlenecks are unresolved and dorm% < 5%: Rejected; fix readout/credit assignment/search first (cf. SpireNet 4L d=224 79.7% vs 8L d=384 81.6%).
 11. 1~2-ply Shop Lookahead default ON while valECE > 0.12: Tested on v32b_seg16 (24.6% -> 23.0~24.2%) and v33b_seg6 (28.0% -> 27.4~27.8%); keep OFF by default until valECE < 0.08 or multi-turn Closed-loop Rollout is built.
 12. v35b 1-round shop_combat closed-loop rollout (v34_seg6 GOLD_BENCH_0..499: 28.80% -> 23.20%, -5.60%p): 미교정 Value Head(valECE 0.14~0.18) + 1라운드 근시안 편향으로 장기 스케일링·이자 과소평가.
    - combat_hl1_only 핀포인트 롤아웃 추가 검증 (v35a_ext_seg6 GOLD_BENCH_0..499: 29.60% -> 29.20%, -0.40%p, hl1F 235 -> 220, Arena p95 9.85ms -> 215.96ms): 미교정 valECE 0.1638 하에서는 핀포인트 롤아웃도 기본 OFF 유지.
@@ -131,7 +134,8 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
    - **Combat Decision Audit**: `missed_oneshot_total` decomposed into Macro (`Discard` / `SellJoker` / `Other`) vs `Subset`, plus `hands_left==1` fatal count (`hl1_fatal`)
    - **Representation, Layer & Plasticity Health**: `final_cls` vs `mean_pool` Activation Effective Rank (centered/uncentered), `E90` dimension, `cls_to_pool_ratio`, `cos(Blind, Shop)`, per-layer `layer_eff_ranks` / `layer_e90`, FFN `dormant_pct_per_layer` / `dormant_pct_mean`, and 5-group `module_grad_norms` / `module_update_ratios` (`encoder`, `readout`, `macro_head`, `subset_head`, `value_head`)
    - **Policy & Critic Health**: `macro_ent`, `sub_ent`, `shop_ent`, `pack_ent`, `pre_ev`, `pre_ev_blind`, `pre_ev_shop`, `val_ece` (10-bin HL-Gauss ECE), `trainer_lr`, `staleness_kl`
-   - **Postmortem Physical Effort Metrics (opt-in diagnostic sidecar)**: `final_blind_score_ratio`, `final_hand_effort_current`, `final_hand_effort_retained`, `joker_count_drop`, plus `effort_gap_summary`/distributions via `inspect_postmortem.py`; diagnostic-only, never model/search input.
+   - **Strategic Play Diversity**: `strategic_diversity` (joker/hand/consumable/deck usage diversity alongside entropy health) — evaluated jointly with Pure Win% as a primary quality signal so single-meta collapse is detected early.
+   - **Postmortem Physical Effort Metrics (opt-in diagnostic sidecar)**: `final_blind_score_ratio`, `final_hand_effort_current`, `final_hand_effort_retained`, `joker_count_drop`, plus `effort_gap_summary`/distributions via `inspect_postmortem.py`; diagnostic-only, never model/search input or hard promotion blocker.
 2. **Mandatory Red-Flag & Escalation Rules**:
    - **`CLS_COLLAPSE`** (`final_cls_e90 <= 16` or `cls_to_pool_ratio < 0.60`): Do NOT blindly scale `d_model`; inspect/fix readout pooling or head separation first.
    - **`MACRO_MISS`** (`missed_oneshot_total >= 20` and `macro_miss_share >= 0.70`) or **`HL1_FATAL`**: Diagnose macro head / credit assignment (Two-timescale GAE, phase separation) before blaming subset scorer.
@@ -139,10 +143,10 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
    - **`DORMANT_HIGH`** (`dormant_pct_mean >= 0.20`): Plasticity loss / dead FFN neurons — investigate LR/reset/ReDo before scaling width.
    - **`FREEZE_WARN`** (`readout` or `macro_head` `update_ratio < 1e-5`): Stalled parameter group — diagnose gradient starvation or LR decay before declaring convergence.
 3. **Capacity Saturation vs Fake Convergence Verdict Rule**:
-   - **Scaling Eligibility (`6L × d=256` depth scaling A/B)**: `cls_to_pool_ratio >= 0.70` AND `policy_head_in_e90 >= 30` AND `val_ece < 0.08` AND `dormant_pct_mean < 5%` AND `update_ratio >= 1e-5`. Once these representation/calibration gates are cleared alongside a Win% plateau, `6L × d=256` depth scaling A/B is permitted (note: the earlier `L0..L3 & mean_pool E90 > 160` requirement is retired as unrealistic for well-formed low-rank Transformers).
+   - **Scaling Eligibility (`6L × d=256` depth scaling A/B — next step, not final ceiling)**: `cls_to_pool_ratio >= 0.70` AND `policy_head_in_e90 >= 30` AND `val_ece_pwin_g < 0.08` (undiscounted calibrated head per §8.5; discounted `val_ece` retains a structural ~0.12–0.16 floor) AND `dormant_pct_mean < 5%` AND `update_ratio >= 1e-5`. Once these representation/calibration gates are cleared alongside a Win% plateau, `6L × d=256` depth scaling A/B (and further scaling if health holds) is permitted. Extra diagnostic metrics (`bsCos`, `MACRO_MISS`, `cSell`) do not act as hard scaling blockers (note: the earlier `L0..L3 & mean_pool E90 > 160` requirement is retired as unrealistic for well-formed low-rank Transformers).
    - **Fake Convergence**: `dormant_pct_mean >= 20%` OR `final_cls_e90 <= 16` OR `update_ratio < 1e-5` (`readout`/`macro_head`). Do NOT scale model size; fix readout, plasticity, or credit assignment first.
 4. **Mandatory Report Format for All Training, Eval, and Architecture Audits**:
-   - Every training milestone, eval summary, or architecture recommendation report MUST include: (a) Win & Death-Bucket table, (b) Macro vs Subset `missed_oneshot` + `hl1_fatal` breakdown, (c) Representation/Layer/Plasticity Health metrics (`final_cls` `E90`, `cls/pool` ratio, Blind-Shop cosine, `L0..L3 E90`, `dorm%`, `evB/evS`, `valECE`), (d) Active Flags and root-cause verdict.
+   - Every training milestone, eval summary, or architecture recommendation report MUST include: (a) Win & Death-Bucket table, (b) Strategic Play Diversity summary (joker/hand/consumable/deck diversity + entropy health), (c) Macro vs Subset `missed_oneshot` + `hl1_fatal` breakdown (diagnostic), (d) Representation/Layer/Plasticity Health metrics (`final_cls` `E90`, `cls/pool` ratio, Blind-Shop cosine, `L0..L3 E90`, `dorm%`, `evB/evS`, `valECE`, `valECEp`), (e) Active Flags and root-cause verdict.
    - Never conclude "model capacity ceiling" from Win% plateau alone without citing Weight Rank, Activation Effective Rank / `E90`, and `dormant_pct`.
 5. **Discounted `V(s)` vs. Undiscounted `val_ece` Structural Gap (Critical Interpretation Rule)**:
    - `ValueCalibrationTracker` compares `gamma=0.996` discounted HL-Gauss `V(s)` (`E[gamma^(T-t) * win]`, typically `0.25–0.35` on mid-run winning trajectories) against **undiscounted** binary `{0, 1}` episode win outcomes.
@@ -158,7 +162,7 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 - **Required Release Note Fields**: Every checkpoint release note MUST record:
   1. `main` commit hash
   2. File SHA-256 and size (MB)
-  3. `GOLD_BENCH_0..499` and `WHITE_100` win rates, mean Ante, and key flags
+  3. `GOLD_BENCH_0..499` and `WHITE_100` win rates, mean Ante, Strategic Play Diversity summary, and key flags
   4. Public-State-Only / EMA inference compatibility (`privileged=None` at inference)
 
 ## 10. Backlog Tracker & Parallel Worktree Operations

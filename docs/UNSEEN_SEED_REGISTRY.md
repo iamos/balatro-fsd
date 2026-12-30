@@ -11,7 +11,7 @@ Official promotion evaluations use the dedicated `UNSEEN_` seed namespace
 - Minimum promotion sample per checkpoint: `500` games (`UNSEEN_PROMOTION_MIN_GAMES=500`)
 - Module: `balatro_fsd.review.seed_registry` (also re-exported from `balatro_fsd.review`)
 - Registry entries (`DEFAULT_SEED_WINDOWS`):
-  - all reserved/used `EXIT_TRAIN_` generation windows `0..19999`,
+  - all reserved/used `EXIT_TRAIN_` generation windows `0..19999` plus `v39d_exit_train` (`EXIT_TRAIN_22000..23999`, `reserved`),
   - historical unseen window `EXIT_TRAIN_16000..16499` marked `retired`,
   - `GOLD_BENCH_0..499`, `WHITE_BENCH_0..99`, `DIAG_PROBE_W_0..99`, `STAKE_DIAG_0..99`,
     `FSD_BENCH_0..499`,
@@ -54,9 +54,15 @@ $TORCH_PY scripts/compare_checkpoints.py \
 
 For `scripts/eval_token_transformer.py`, use `$TORCH_PY` with
 `--seed-prefix UNSEEN_ --seed-start 20000 --games 500` for the same unseen window.
+Official promotion evaluation prioritizes **Pure Win Rate (`UNSEEN_500`) +
+Strategic Play Diversity (`strategic_diversity`) + Hard Integrity/SLA**.
 Pointer_v1 evaluation collects loss-only effort/dignity metrics by default in eval
 JSON (bounded compact per-episode capture, no action/trajectory buffering unless
-`--save-postmortem` is set); pass `--no-effort-metrics` to opt out.
+`--save-postmortem` is set). Note: `scripts/compare_checkpoints.py --promotion-gate`
+still enforces dignity/effort checks strictly by default; pass
+`--pure-win-promotion` to downgrade dignity/effort checks to **diagnostic-only**
+warnings (matching the Pure-RL policy so legitimate combat sells are not blocked).
+Pass `--no-effort-metrics` to `eval_token_transformer.py` to opt out of collection.
 
 ## Persistent registry state (no silent repo mutation)
 
@@ -98,7 +104,7 @@ reserve_unseen_window_in_state(
 - `validate_unseen_window(start, count, ...)` (bounds + registry overlap checks)
 - `reserve_unseen_window(name, start, count, ...)`
 - `lookup_seed_window(name)` / `find_window_for_seed(seed)` / `list_seed_windows()`
-- `next_unseen_window(count=500)` / `mark_seed_window_used(name)`
+- `next_unseen_window(num_seeds=500)` / `mark_seed_window_used(name)`
 - `load_registry_state(path)` / `save_registry_state(path, registry)`
 - `reserve_unseen_window_in_state(path, name, start, count, ...)`
 - `record_unseen_window_used_in_state(path, seeds_start=..., num_seeds=...)`
