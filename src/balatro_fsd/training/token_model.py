@@ -594,6 +594,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
         v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
         use_v42_decoupled_readout: bool = False,
+        use_v42_layer_fused_pma: bool = False,
+        v42_pma_pol_queries: int = 4,
+        v42_pma_val_queries: int = 4,
     ) -> None:
         super().__init__()
         layout = obs_layout_for_version(obs_version)
@@ -1338,11 +1341,34 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.v42_readout_mode = mode_v42
         self.v42_readout_gate_init = gate_init_v42
         self.use_v42_decoupled_readout = bool(use_v42_decoupled_readout)
+        self.use_v42_layer_fused_pma = bool(use_v42_layer_fused_pma)
+        self.v42_pma_pol_queries = int(v42_pma_pol_queries)
+        self.v42_pma_val_queries = int(v42_pma_val_queries)
+        if self.use_v42_layer_fused_pma:
+            if (
+                isinstance(v42_pma_pol_queries, bool)
+                or self.v42_pma_pol_queries < 1
+            ):
+                raise ValueError(
+                    "v42_pma_pol_queries must be >= 1 when use_v42_layer_fused_pma=True, "
+                    f"got {v42_pma_pol_queries!r}"
+                )
+            if (
+                isinstance(v42_pma_val_queries, bool)
+                or self.v42_pma_val_queries < 1
+            ):
+                raise ValueError(
+                    "v42_pma_val_queries must be >= 1 when use_v42_layer_fused_pma=True, "
+                    f"got {v42_pma_val_queries!r}"
+                )
         # Decoupled readout reuses the V41 multi-layer pooled branch; auto-enable
         # the V41 readout taps when decoupled so the model never silently drops it.
         self.use_v41_cls_readout = (
             bool(use_v41_cls_readout)
-            or (self.v42_readout_mode != "legacy")
+            or (
+                (self.v42_readout_mode != "legacy")
+                and not self.use_v42_layer_fused_pma
+            )
             or self.use_v42_decoupled_readout
         )
         self.v41_cls_readout_init_std = float(v41_cls_readout_init_std)
@@ -1400,11 +1426,59 @@ class BalatroEntityTokenTransformer(nn.Module):
             self._v41_cls_readout_levels = 0
             self.v41_cls_readout_ln = None
             self.v41_cls_readout_proj = None
+        self.v42_layer_mix_logits: nn.Parameter | None = None
+        self.v42_pol_pma_queries: nn.Parameter | None = None
+        self.v42_pol_pma_attn: nn.MultiheadAttention | None = None
+        self.v42_pol_pma_norm: nn.LayerNorm | None = None
+        self.v42_pol_pma_proj: nn.Linear | None = None
+        self.v42_val_pma_queries: nn.Parameter | None = None
+        self.v42_val_pma_attn: nn.MultiheadAttention | None = None
+        self.v42_val_pma_norm: nn.LayerNorm | None = None
+        self.v42_val_pma_proj: nn.Linear | None = None
+        if self.use_v42_layer_fused_pma:
+            k_pol = self.v42_pma_pol_queries
+            k_val = self.v42_pma_val_queries
+            self.v42_layer_mix_logits = nn.Parameter(
+                torch.zeros(self.num_layers, dtype=torch.float32)
+            )
+            self.v42_pol_pma_queries = nn.Parameter(
+                torch.randn(1, k_pol, d_model) * 0.02
+            )
+            self.v42_pol_pma_attn = nn.MultiheadAttention(
+                embed_dim=d_model,
+                num_heads=nhead,
+                dropout=0.0,
+                batch_first=True,
+            )
+            self.v42_pol_pma_norm = nn.LayerNorm(d_model)
+            self.v42_pol_pma_proj = nn.Linear(k_pol * d_model, d_model)
+            self.v42_val_pma_queries = nn.Parameter(
+                torch.randn(1, k_val, d_model) * 0.02
+            )
+            self.v42_val_pma_attn = nn.MultiheadAttention(
+                embed_dim=d_model,
+                num_heads=nhead,
+                dropout=0.0,
+                batch_first=True,
+            )
+            self.v42_val_pma_norm = nn.LayerNorm(d_model)
+            self.v42_val_pma_proj = nn.Linear(k_val * d_model, d_model)
+
+            def _init_v42_pma_proj(proj: nn.Linear) -> None:
+                if self.v42_readout_mode == "balance_gate":
+                    nn.init.normal_(proj.weight, mean=0.0, std=0.02)
+                else:
+                    nn.init.xavier_normal_(proj.weight, gain=0.5)
+                nn.init.zeros_(proj.bias)
+
+            _init_v42_pma_proj(self.v42_pol_pma_proj)
+            _init_v42_pma_proj(self.v42_val_pma_proj)
+
         self.v42_readout_gate: nn.Parameter | None = None
         self.v42_pol_readout_gate: nn.Parameter | None = None
         self.v42_val_readout_gate: nn.Parameter | None = None
         if self.v42_readout_mode == "balance_gate":
-            if self.use_v42_decoupled_readout:
+            if self.use_v42_decoupled_readout or self.use_v42_layer_fused_pma:
                 self.v42_pol_readout_gate = nn.Parameter(
                     torch.full(
                         (int(d_model),),
@@ -1806,6 +1880,77 @@ class BalatroEntityTokenTransformer(nn.Module):
             val_out = self.val_readout_proj(ln_out)
         return pol_out.to(dtype=dtype), val_out.to(dtype=dtype)
 
+    def _compute_v42_layer_fused_pma(
+        self,
+        layer_outputs: list[torch.Tensor],
+        full_pad_mask: torch.Tensor,
+        *,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Layer-fused entity tokens -> decoupled Policy & Value PMA readouts (fp32)."""
+        assert (
+            self.v42_layer_mix_logits is not None
+            and self.v42_pol_pma_queries is not None
+            and self.v42_pol_pma_attn is not None
+            and self.v42_pol_pma_norm is not None
+            and self.v42_pol_pma_proj is not None
+            and self.v42_val_pma_queries is not None
+            and self.v42_val_pma_attn is not None
+            and self.v42_val_pma_norm is not None
+            and self.v42_val_pma_proj is not None
+        )
+        if len(layer_outputs) != self.num_layers:
+            raise ValueError(
+                f"Expected {self.num_layers} layer outputs, got {len(layer_outputs)}"
+            )
+        bsz = int(full_pad_mask.shape[0])
+        device = full_pad_mask.device
+        kpm = full_pad_mask[:, 1:].to(dtype=torch.bool)
+        if kpm.shape[1] <= 0:
+            zeros = torch.zeros(bsz, self.d_model, dtype=out_dtype, device=device)
+            return zeros, zeros.clone()
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            weights = F.softmax(self.v42_layer_mix_logits.float(), dim=0)
+            h_fused = torch.zeros(
+                bsz,
+                kpm.shape[1],
+                self.d_model,
+                dtype=torch.float32,
+                device=device,
+            )
+            for li, h_l in enumerate(layer_outputs):
+                ent_norm = F.layer_norm(h_l[:, 1:, :].float(), (self.d_model,))
+                h_fused = h_fused + weights[li] * ent_norm
+            valid_f = (~kpm).to(dtype=torch.float32).unsqueeze(-1)
+            h_fused = h_fused * valid_f
+            all_pad = kpm.all(dim=1)
+            arange = torch.arange(kpm.shape[1], device=device).unsqueeze(0)
+            kpm_safe = torch.where(
+                all_pad.unsqueeze(1) & (arange == 0),
+                torch.zeros_like(kpm),
+                kpm,
+            )
+            q_pol = self.v42_pol_pma_queries.float().expand(bsz, -1, -1)
+            q_val = self.v42_val_pma_queries.float().expand(bsz, -1, -1)
+            pol_attn_out, _ = self.v42_pol_pma_attn(
+                q_pol, h_fused, h_fused, key_padding_mask=kpm_safe, need_weights=False
+            )
+            val_attn_out, _ = self.v42_val_pma_attn(
+                q_val, h_fused, h_fused, key_padding_mask=kpm_safe, need_weights=False
+            )
+            zero_mask = all_pad.view(-1, 1, 1)
+            pol_attn_out = torch.where(
+                zero_mask, torch.zeros_like(pol_attn_out), pol_attn_out
+            )
+            val_attn_out = torch.where(
+                zero_mask, torch.zeros_like(val_attn_out), val_attn_out
+            )
+            pol_flat = self.v42_pol_pma_norm(pol_attn_out).reshape(bsz, -1)
+            val_flat = self.v42_val_pma_norm(val_attn_out).reshape(bsz, -1)
+            pol_out = self.v42_pol_pma_proj(pol_flat)
+            val_out = self.v42_val_pma_proj(val_flat)
+        return pol_out.to(dtype=out_dtype), val_out.to(dtype=out_dtype)
+
     def _encode_sequence_with_readouts(
         self,
         global_feats: torch.Tensor,
@@ -1843,20 +1988,21 @@ class BalatroEntityTokenTransformer(nn.Module):
             global_feats, group_feats, cat_ids, pad_mask
         )
         query_readout: torch.Tensor | None = None
+        is_decoupled = self.use_v42_decoupled_readout or self.use_v42_layer_fused_pma
         if self.use_post_readout_queries:
             query_readout = self._compute_post_readout_queries(
                 encoded, full_pad_mask
             ).to(dtype=pol_cls.dtype)
             if self.readout_fuse_mode == "concat":
                 pol_head_in = torch.cat([pol_cls, query_readout], dim=-1)
-                if self.use_v42_decoupled_readout:
+                if is_decoupled:
                     val_head_in = torch.cat([val_cls, query_readout], dim=-1)
                 else:
                     val_head_in = pol_head_in
             else:
                 pol_cls = pol_cls + query_readout
                 pol_head_in = pol_cls
-                if self.use_v42_decoupled_readout:
+                if is_decoupled:
                     val_cls = val_cls + query_readout
                     val_head_in = val_cls
                 else:
@@ -1864,7 +2010,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                     val_head_in = pol_cls
         else:
             pol_head_in = pol_cls
-            if self.use_v42_decoupled_readout:
+            if is_decoupled:
                 val_head_in = val_cls
             else:
                 val_cls = pol_cls
@@ -2036,11 +2182,13 @@ class BalatroEntityTokenTransformer(nn.Module):
         )
         l2_encoded: torch.Tensor | None = None
         v41_taps: list[torch.Tensor] = []
+        layer_outputs: list[torch.Tensor] = []
         tap_l2_idx = min(2, len(self.encoder.layers) - 1)
         need_layer_loop = (
             self.use_l2_readout_skip
             or self.use_phase_readout_adapter
             or self.use_v41_cls_readout
+            or self.use_v42_layer_fused_pma
         )
         if use_bf16:
             with torch.autocast(device_type=seq.device.type, dtype=torch.bfloat16):
@@ -2050,6 +2198,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                         h = layer(
                             h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
                         )
+                        if self.use_v42_layer_fused_pma:
+                            layer_outputs.append(h)
                         if li in self._v41_cls_readout_tap_indices:
                             v41_taps.append(h)
                         if li == tap_l2_idx:
@@ -2063,6 +2213,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             if l2_encoded is not None:
                 l2_encoded = l2_encoded.float()
             v41_taps = [t.float() for t in v41_taps]
+            if self.use_v42_layer_fused_pma:
+                layer_outputs = [t.float() for t in layer_outputs]
         else:
             if need_layer_loop:
                 h = seq
@@ -2070,6 +2222,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                     h = layer(
                         h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
                     )
+                    if self.use_v42_layer_fused_pma:
+                        layer_outputs.append(h)
                     if li in self._v41_cls_readout_tap_indices:
                         v41_taps.append(h)
                     if li == tap_l2_idx:
@@ -2096,7 +2250,47 @@ class BalatroEntityTokenTransformer(nn.Module):
                 encoded.dtype
             )
         norm_branches = self.v42_readout_mode != "legacy"
-        if self.use_v42_decoupled_readout:
+        if self.use_v42_layer_fused_pma:
+            pol_pma_out, val_pma_out = self._compute_v42_layer_fused_pma(
+                layer_outputs,
+                full_pad_mask,
+                out_dtype=encoded.dtype,
+            )
+            if self.v42_readout_mode == "replace":
+                pol_cls = F.layer_norm(pol_pma_out, (self.d_model,))
+                val_cls = F.layer_norm(val_pma_out, (self.d_model,))
+                if ctx_fuse_res is not None:
+                    ctx_norm = F.layer_norm(ctx_fuse_res, (self.d_model,))
+                    pol_cls = pol_cls + ctx_norm
+                    val_cls = val_cls + ctx_norm
+            elif self.v42_readout_mode == "balance_gate":
+                assert (
+                    self.v42_pol_readout_gate is not None
+                    and self.v42_val_readout_gate is not None
+                )
+                base_cls = encoded[:, 0, :]
+                if ctx_fuse_res is not None:
+                    base_cls = base_cls + ctx_fuse_res
+                cls_norm = F.layer_norm(base_cls, (self.d_model,))
+                pol_pool_norm = F.layer_norm(pol_pma_out, (self.d_model,))
+                val_pool_norm = F.layer_norm(val_pma_out, (self.d_model,))
+                g_pol = torch.sigmoid(self.v42_pol_readout_gate).to(
+                    dtype=encoded.dtype
+                )
+                g_val = torch.sigmoid(self.v42_val_readout_gate).to(
+                    dtype=encoded.dtype
+                )
+                pol_cls = (1.0 - g_pol) * cls_norm + g_pol * pol_pool_norm
+                val_cls = (1.0 - g_val) * cls_norm + g_val * val_pool_norm
+            else:
+                base_cls = encoded[:, 0, :]
+                if ctx_fuse_res is not None:
+                    base_cls = base_cls + ctx_fuse_res
+                pol_cls = base_cls + pol_pma_out
+                val_cls = base_cls + val_pma_out
+            cls_out = self.norm(pol_cls)
+            val_cls_out = self.norm(val_cls)
+        elif self.use_v42_decoupled_readout:
             pol_pooled, val_pooled = self._compute_v41_decoupled_readouts(
                 v41_taps,
                 encoded,
@@ -3543,6 +3737,11 @@ def model_kwargs_from_config(
         "use_v42_decoupled_readout": bool(
             cfg.get("use_v42_decoupled_readout", False)
         ),
+        "use_v42_layer_fused_pma": bool(
+            cfg.get("use_v42_layer_fused_pma", False)
+        ),
+        "v42_pma_pol_queries": int(cfg.get("v42_pma_pol_queries", 4)),
+        "v42_pma_val_queries": int(cfg.get("v42_pma_val_queries", 4)),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))

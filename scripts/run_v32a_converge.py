@@ -43,6 +43,7 @@ from balatro_fsd.training.obs_versions import (  # noqa: E402
     OBS_VERSION_V9,
 )
 from balatro_fsd.training.segment_runner import (  # noqa: E402
+    V42_SP_MODES,
     CommandTimeoutError,
     SegmentSpec,
     atomic_write_json,
@@ -51,6 +52,7 @@ from balatro_fsd.training.segment_runner import (  # noqa: E402
     ensure_eval,
     rel_path,
     run_train_segment,
+    should_trigger_v42_asymmetric_sp,
     summary_from_eval_json,
 )
 from balatro_fsd.util.atomic_io import atomic_write_text  # noqa: E402
@@ -2417,6 +2419,7 @@ def build_v32a_segment_spec(
     lr: float,
     lr_min_frac: float,
     segments_dir: Path,
+    v42_apply_asymmetric_sp: bool = False,
 ) -> SegmentSpec:
     prefix = str(args.artifact_prefix)
     segments_dir.mkdir(parents=True, exist_ok=True)
@@ -2496,6 +2499,19 @@ def build_v32a_segment_spec(
         use_v42_decoupled_readout=bool(
             getattr(args, "v42_decoupled_readout", False)
         ),
+        use_v42_layer_fused_pma=bool(
+            getattr(args, "use_v42_layer_fused_pma", False)
+        ),
+        v42_pma_pol_queries=(
+            int(getattr(args, "v42_pma_pol_queries", 4))
+            if getattr(args, "use_v42_layer_fused_pma", False)
+            else None
+        ),
+        v42_pma_val_queries=(
+            int(getattr(args, "v42_pma_val_queries", 4))
+            if getattr(args, "use_v42_layer_fused_pma", False)
+            else None
+        ),
         reinit_v42_readout=(
             bool(getattr(args, "reinit_v42_readout", False))
             and int(seg_num) == int(args.start_segment)
@@ -2503,6 +2519,27 @@ def build_v32a_segment_spec(
         v42_backbone_lr_mult=getattr(args, "v42_backbone_lr_mult", None),
         v42_head_lr_mult=getattr(args, "v42_head_lr_mult", None),
         v42_gate_lr=getattr(args, "v42_gate_lr", None),
+        v42_apply_asymmetric_sp=bool(v42_apply_asymmetric_sp),
+        v42_sp_l0_2_lambda=(
+            float(getattr(args, "v42_sp_l0_2_lambda", 1.0))
+            if v42_apply_asymmetric_sp
+            else None
+        ),
+        v42_sp_l3_val_lambda=(
+            float(getattr(args, "v42_sp_l3_val_lambda", 0.75))
+            if v42_apply_asymmetric_sp
+            else None
+        ),
+        v42_sp_pol_lambda=(
+            float(getattr(args, "v42_sp_pol_lambda", 0.95))
+            if v42_apply_asymmetric_sp
+            else None
+        ),
+        v42_sp_seed=(
+            int(getattr(args, "v42_sp_seed", 0))
+            if v42_apply_asymmetric_sp
+            else None
+        ),
         deck_mixture=getattr(args, "deck_mixture", None),
         fdr_weighted_selection=bool(
             getattr(args, "fdr_weighted_selection", False)
@@ -2690,12 +2727,28 @@ def run_driver(
         conv["lr"] = seg_lr
         conv["effective_lr_min_frac"] = seg_min_frac
 
+        sp_mode = str(getattr(args, "v42_sp_mode", "off") or "off")
+        sp_history = list(progress.get("v42_sp_history") or [])
+        trigger_sp, sp_reason = should_trigger_v42_asymmetric_sp(
+            sp_mode,
+            seg_num=seg_num,
+            start_segment=int(args.start_segment),
+            segments_history=progress.get("segments") or {},
+            sp_history=sp_history,
+            cooldown=int(getattr(args, "v42_sp_cooldown", 4)),
+        )
+        if trigger_sp:
+            log(
+                f"[v42-sp] triggering asymmetric S&P at seg{seg_num} "
+                f"mode={sp_mode} reason={sp_reason}"
+            )
         seg_spec = build_v32a_segment_spec(
             args,
             seg_num=seg_num,
             lr=seg_lr,
             lr_min_frac=seg_min_frac,
             segments_dir=segments_dir,
+            v42_apply_asymmetric_sp=trigger_sp,
         )
         if seg_spec.checkpoint_in is not None and not seg_spec.checkpoint_in.exists():
             raise FileNotFoundError(
@@ -2788,6 +2841,19 @@ def run_driver(
             **diag,
             "complete": True,
         }
+        if trigger_sp:
+            sp_entry = {
+                "segment": int(seg_num),
+                "mode": sp_mode,
+                "reason": sp_reason,
+                "l0_2_lambda": float(getattr(args, "v42_sp_l0_2_lambda", 1.0)),
+                "l3_val_lambda": float(getattr(args, "v42_sp_l3_val_lambda", 0.75)),
+                "pol_lambda": float(getattr(args, "v42_sp_pol_lambda", 0.95)),
+                "seed": int(getattr(args, "v42_sp_seed", 0)),
+            }
+            progress.setdefault("v42_sp_history", []).append(sp_entry)
+            progress["segments"][f"seg{seg_num}"]["v42_asymmetric_sp_triggered"] = True
+            progress["segments"][f"seg{seg_num}"]["v42_asymmetric_sp_reason"] = sp_reason
         progress["next_segment"] = seg_num + 1
         progress["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
         atomic_write_json(progress_path, progress)
@@ -2852,10 +2918,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--v42-readout-gate-init", type=float, default=None)
     p.add_argument("--v42-decoupled-readout", action="store_true", default=False)
+    p.add_argument("--use-v42-layer-fused-pma", action="store_true", default=False)
+    p.add_argument("--v42-pma-pol-queries", type=int, default=4)
+    p.add_argument("--v42-pma-val-queries", type=int, default=4)
     p.add_argument("--reinit-v42-readout", action="store_true", default=False)
     p.add_argument("--v42-backbone-lr-mult", type=float, default=None)
     p.add_argument("--v42-head-lr-mult", type=float, default=None)
     p.add_argument("--v42-gate-lr", type=float, default=None)
+    p.add_argument("--v42-sp-mode", choices=V42_SP_MODES, default="off")
+    p.add_argument("--v42-sp-l0-2-lambda", type=float, default=1.0)
+    p.add_argument("--v42-sp-l3-val-lambda", type=float, default=0.75)
+    p.add_argument("--v42-sp-pol-lambda", type=float, default=0.95)
+    p.add_argument("--v42-sp-cooldown", type=int, default=4)
+    p.add_argument("--v42-sp-seed", type=int, default=0)
     p.add_argument("--deck-mixture", type=str, default=None)
     p.add_argument("--fdr-weighted-selection", action="store_true", default=False)
     p.add_argument(
