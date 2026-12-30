@@ -253,6 +253,28 @@ pub(super) fn physics_summary_buffer_check(n: usize, summary: &PyBuffer<f32>) ->
     Ok(())
 }
 
+fn terminal_token_obs_to_pydict<'py>(
+    py: Python<'py>,
+    tok: &balatro_infer::hybrid_env::TerminalTokenObs,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("obs_version", tok.obs_version.as_str())?;
+    d.set_item("global_dim", tok.obs_version.global_dim())?;
+    d.set_item("group_flat_dim", tok.obs_version.group_flat_dim())?;
+    d.set_item("global", f32_slice_to_pybytes(py, &tok.global)?)?;
+    d.set_item("group_feats", f32_slice_to_pybytes(py, &tok.group_feats)?)?;
+    d.set_item("cat_ids", i64_slice_to_pybytes(py, &tok.cat_ids)?)?;
+    d.set_item("pad_mask", u8_slice_to_pybytes(py, &tok.pad_mask)?)?;
+    d.set_item(
+        "physics_summary",
+        f32_slice_to_pybytes(py, &tok.physics_summary)?,
+    )?;
+    if let Some(ref priv_vec) = tok.privileged {
+        d.set_item("privileged", f32_slice_to_pybytes(py, priv_vec)?)?;
+    }
+    Ok(d)
+}
+
 pub(super) type StepInfos<'py> = (Vec<f32>, Vec<bool>, Vec<Bound<'py, PyDict>>);
 
 pub(super) fn build_infos<'py>(
@@ -298,6 +320,12 @@ pub(super) fn build_infos<'py>(
                 if let Some(ref term) = out.terminal_obs {
                     let term_bytes = f32_slice_to_pybytes(py, term.as_slice())?;
                     info.set_item("terminal_observation", term_bytes)?;
+                }
+                if out.truncated
+                    && !out.done
+                    && let Some(ref tok) = out.terminal_token_obs
+                {
+                    info.set_item("terminal_token_obs", terminal_token_obs_to_pydict(py, tok)?)?;
                 }
             }
         }
@@ -352,6 +380,12 @@ pub(super) fn build_infos_zero_copy<'py>(
                 if let Some(ref term) = out.terminal_obs {
                     let term_bytes = f32_slice_to_pybytes(py, term.as_slice())?;
                     info.set_item("terminal_observation", term_bytes)?;
+                }
+                if out.truncated
+                    && !out.done
+                    && let Some(ref tok) = out.terminal_token_obs
+                {
+                    info.set_item("terminal_token_obs", terminal_token_obs_to_pydict(py, tok)?)?;
                 }
             }
             infos.push(info);
