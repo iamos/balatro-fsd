@@ -16,6 +16,76 @@ use crate::schema::{
     PokerHandView, SCHEMA_VERSION, ShopItemView, StateSnapshot, TargetedActionChoice,
 };
 
+/// Safe `f64::round() as i64` helper: non-finite inputs map to 0, out-of-range finite
+/// values saturate at the integer bounds instead of relying on cast clamping.
+#[inline]
+fn finite_round_i64(value: f64) -> i64 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let rounded = value.round();
+    if rounded <= i64::MIN as f64 {
+        i64::MIN
+    } else if rounded >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        rounded as i64
+    }
+}
+
+/// Safe `f64::round() as i32` helper: non-finite inputs map to 0, out-of-range values saturate.
+#[inline]
+fn finite_round_i32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let rounded = value.round();
+    if rounded <= i32::MIN as f64 {
+        i32::MIN
+    } else if rounded >= i32::MAX as f64 {
+        i32::MAX
+    } else {
+        rounded as i32
+    }
+}
+
+/// Safe non-negative truncating `as u32` helper: NaN/<=0 map to 0, +inf saturates,
+/// finite valid values preserve the original truncation bit-exactly.
+#[inline]
+fn finite_trunc_u32(value: f64) -> u32 {
+    if value.is_nan() || value <= 0.0 {
+        0
+    } else if value.is_infinite() || value >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        value as u32
+    }
+}
+
+/// Safe non-negative truncating `as u8` helper.
+#[inline]
+fn finite_trunc_u8(value: f64) -> u8 {
+    if value.is_nan() || value <= 0.0 {
+        0
+    } else if value.is_infinite() || value >= u8::MAX as f64 {
+        u8::MAX
+    } else {
+        value as u8
+    }
+}
+
+/// Safe non-negative truncating `as usize` helper.
+#[inline]
+fn finite_trunc_usize(value: f64) -> usize {
+    if value.is_nan() || value <= 0.0 {
+        0
+    } else if value.is_infinite() || value >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        value as usize
+    }
+}
+
 fn suit_to_index(suit: Suit) -> usize {
     match suit {
         Suit::Hearts => 0,
@@ -316,7 +386,7 @@ fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
         key: std::borrow::Cow::Borrowed(card.center.key()),
         name: std::borrow::Cow::Borrowed(card.name()),
         set: std::borrow::Cow::Borrowed(card.set().name()),
-        cost: card.cost.round() as i64,
+        cost: finite_round_i64(card.cost),
         edition: card
             .edition
             .map(|e| std::borrow::Cow::Borrowed(e.kind.name())),
@@ -615,7 +685,7 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
             key: Cow::Borrowed(card.center.key()),
             name: Cow::Borrowed(card.name()),
             edition: card.edition.map(|e| Cow::Borrowed(e.kind.name())),
-            sell_cost: card.sell_cost.round() as i64,
+            sell_cost: finite_round_i64(card.sell_cost),
             eternal: card.ability.eternal,
             perishable: card.ability.perishable,
             rental: card.ability.rental,
@@ -663,7 +733,7 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
             key: Cow::Borrowed(card.center.key()),
             name: Cow::Borrowed(card.name()),
             set: Cow::Borrowed(card.set().name()),
-            sell_cost: card.sell_cost.round() as i64,
+            sell_cost: finite_round_i64(card.sell_cost),
         });
     }
 
@@ -751,10 +821,10 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
         let st = &gs.hands[h.index()];
         dst.poker_hands.push(PokerHandView {
             name: Cow::Borrowed(h.name()),
-            level: st.level.max(1.0) as u32,
+            level: finite_trunc_u32(st.level.max(1.0)),
             chips: st.chips,
             mult: st.mult,
-            played: st.played.max(0.0) as u32,
+            played: finite_trunc_u32(st.played.max(0.0)),
         });
     }
 
@@ -818,28 +888,28 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
 
     dst.schema_version = Cow::Borrowed(SCHEMA_VERSION);
     dst.phase = phase;
-    dst.ante = gs.round_resets.ante.max(1.0) as u32;
-    dst.round = gs.round.max(0.0) as u32;
-    dst.stake = gs.stake.max(1.0) as u8;
+    dst.ante = finite_trunc_u32(gs.round_resets.ante.max(1.0));
+    dst.round = finite_trunc_u32(gs.round.max(0.0));
+    dst.stake = finite_trunc_u8(gs.stake.max(1.0));
     dst.won = is_true_win(gs);
-    dst.dollars = gs.dollars.round() as i64;
-    dst.interest_cap = gs.interest_cap.round() as i64;
-    dst.reroll_cost = gs.current_round.reroll_cost.round() as i64;
-    dst.hands_left = gs.current_round.hands_left.max(0.0) as u32;
-    dst.discards_left = gs.current_round.discards_left.max(0.0) as u32;
+    dst.dollars = finite_round_i64(gs.dollars);
+    dst.interest_cap = finite_round_i64(gs.interest_cap);
+    dst.reroll_cost = finite_round_i64(gs.current_round.reroll_cost);
+    dst.hands_left = finite_trunc_u32(gs.current_round.hands_left.max(0.0));
+    dst.discards_left = finite_trunc_u32(gs.current_round.discards_left.max(0.0));
     dst.chips = gs.chips;
     dst.blind_chips = blind_chips;
-    dst.joker_limit = gs.joker_slots.max(0.0) as usize;
-    dst.consumable_limit = gs.consumable_slots.max(0.0) as usize;
+    dst.joker_limit = finite_trunc_usize(gs.joker_slots.max(0.0));
+    dst.consumable_limit = finite_trunc_usize(gs.consumable_slots.max(0.0));
     dst.deck_remaining = deck_remaining;
     dst.deck_total = deck_total;
     dst.deck_summary = deck_summary;
-    dst.free_rerolls = gs.current_round.free_rerolls.max(0.0) as u32;
+    dst.free_rerolls = finite_trunc_u32(gs.current_round.free_rerolls.max(0.0));
     dst.blind_on_deck = gs.blind_on_deck.map(|s| Cow::Borrowed(s.name()));
     dst.pack_choices_left = gs
         .pack
         .as_ref()
-        .map_or(0, |p| p.choices_remaining.max(0.0) as u32);
+        .map_or(0, |p| finite_trunc_u32(p.choices_remaining.max(0.0)));
     dst.last_tarot_planet = gs.last_tarot_planet.map(|c| Cow::Borrowed(c.key()));
     dst.most_played_hand = Some(Cow::Borrowed(
         gs.current_round.most_played_poker_hand.name(),
@@ -884,11 +954,11 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
     } else {
         None
     };
-    dst.skips = gs.skips.max(0.0) as u32;
-    dst.hands_played = gs.hands_played.max(0.0) as u32;
-    dst.unused_discards = gs.unused_discards.max(0.0) as u32;
-    dst.hand_size = gs.hand_size.max(0.0) as u32;
-    dst.bankrupt_at = gs.bankrupt_at.round() as i64;
+    dst.skips = finite_trunc_u32(gs.skips.max(0.0));
+    dst.hands_played = finite_trunc_u32(gs.hands_played.max(0.0));
+    dst.unused_discards = finite_trunc_u32(gs.unused_discards.max(0.0));
+    dst.hand_size = finite_trunc_u32(gs.hand_size.max(0.0));
+    dst.bankrupt_at = finite_round_i64(gs.bankrupt_at);
     dst.shop_free = gs.sim.shop_free;
     dst.back = Cow::Borrowed(gs.back.key());
     dst.no_blind_reward_small = match gs.modifier("no_blind_reward") {
@@ -904,31 +974,31 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
     dst.enable_perishables_in_shop = gs.modifier("enable_perishables_in_shop").is_some();
     dst.enable_rentals_in_shop = gs.modifier("enable_rentals_in_shop").is_some();
     dst.no_interest = gs.modifier("no_interest").is_some();
-    dst.interest_amount = gs.interest_amount.round() as i32;
-    dst.rental_rate = gs.rental_rate.round() as i32;
+    dst.interest_amount = finite_round_i32(gs.interest_amount);
+    dst.rental_rate = finite_round_i32(gs.rental_rate);
     dst.ante_scaling = gs.starting_params.ante_scaling;
     dst.money_per_hand = gs
         .modifiers
         .get("money_per_hand")
         .and_then(LuaValue::as_num)
-        .map_or(1, |v| v.round() as i32);
+        .map_or(1, finite_round_i32);
     dst.money_per_discard = gs
         .modifiers
         .get("money_per_discard")
         .and_then(LuaValue::as_num)
-        .map_or(0, |v| v.round() as i32);
+        .map_or(0, finite_round_i32);
     dst.spectral_rate = gs.spectral_rate;
     // F6 public round/usage counters (v11_zero_drop_p2): PlayerView exposes
     // current_round.hands_played/discards_used, current_round.cash_out and the
     // consumeable_usage totals map directly from public game state.
-    dst.round_hands_played = gs.current_round.hands_played.max(0.0) as u32;
-    dst.round_discards_used = gs.current_round.discards_used.max(0.0) as u32;
+    dst.round_hands_played = finite_trunc_u32(gs.current_round.hands_played.max(0.0));
+    dst.round_discards_used = finite_trunc_u32(gs.current_round.discards_used.max(0.0));
     dst.round_cash_out = gs.sim.pending_cashout;
     let usage = &gs.consumeable_usage.totals;
-    dst.usage_tarot = usage.get("tarot").copied().unwrap_or(0.0).max(0.0) as u32;
-    dst.usage_planet = usage.get("planet").copied().unwrap_or(0.0).max(0.0) as u32;
-    dst.usage_spectral = usage.get("spectral").copied().unwrap_or(0.0).max(0.0) as u32;
-    dst.usage_all = usage.get("all").copied().unwrap_or(0.0).max(0.0) as u32;
+    dst.usage_tarot = finite_trunc_u32(usage.get("tarot").copied().unwrap_or(0.0).max(0.0));
+    dst.usage_planet = finite_trunc_u32(usage.get("planet").copied().unwrap_or(0.0).max(0.0));
+    dst.usage_spectral = finite_trunc_u32(usage.get("spectral").copied().unwrap_or(0.0).max(0.0));
+    dst.usage_all = finite_trunc_u32(usage.get("all").copied().unwrap_or(0.0).max(0.0));
 }
 
 /// Reset `mask` in place to an empty mask for `game` (reusing vector capacities).
@@ -1671,5 +1741,57 @@ mod tests {
         game.gs.phase = Phase::Shop;
         game.gs.round_resets.ante = 8.0;
         assert!(is_true_win(&game.gs));
+    }
+
+    #[test]
+    fn finite_cast_helpers_preserve_valid_values_and_guard_nonfinite() {
+        assert_eq!(finite_round_i64(2.5), 3);
+        assert_eq!(finite_round_i64(-2.5), -3);
+        assert_eq!(finite_round_i64(0.0), 0);
+        assert_eq!(finite_round_i64(f64::NAN), 0);
+        assert_eq!(finite_round_i64(f64::INFINITY), 0);
+        assert_eq!(finite_round_i64(f64::NEG_INFINITY), 0);
+        assert_eq!(finite_round_i64(1e30), i64::MAX);
+        assert_eq!(finite_round_i64(-1e30), i64::MIN);
+
+        assert_eq!(finite_round_i32(2.5), 3);
+        assert_eq!(finite_round_i32(-2.5), -3);
+        assert_eq!(finite_round_i32(f64::NAN), 0);
+        assert_eq!(finite_round_i32(f64::INFINITY), 0);
+        assert_eq!(finite_round_i32(1e30), i32::MAX);
+        assert_eq!(finite_round_i32(-1e30), i32::MIN);
+
+        assert_eq!(finite_trunc_u32(3.9), 3);
+        assert_eq!(finite_trunc_u32(0.0), 0);
+        assert_eq!(finite_trunc_u32(-4.0), 0);
+        assert_eq!(finite_trunc_u32(f64::NAN), 0);
+        assert_eq!(finite_trunc_u32(f64::NEG_INFINITY), 0);
+        assert_eq!(finite_trunc_u32(f64::INFINITY), u32::MAX);
+        assert_eq!(finite_trunc_u32(1e30), u32::MAX);
+
+        assert_eq!(finite_trunc_u8(7.9), 7);
+        assert_eq!(finite_trunc_u8(-1.0), 0);
+        assert_eq!(finite_trunc_u8(f64::NAN), 0);
+        assert_eq!(finite_trunc_u8(f64::INFINITY), u8::MAX);
+        assert_eq!(finite_trunc_u8(1e30), u8::MAX);
+
+        assert_eq!(finite_trunc_usize(5.9), 5);
+        assert_eq!(finite_trunc_usize(-1.0), 0);
+        assert_eq!(finite_trunc_usize(f64::NAN), 0);
+        assert_eq!(finite_trunc_usize(f64::INFINITY), usize::MAX);
+    }
+
+    #[test]
+    fn extract_snapshot_sanitizes_nonfinite_numeric_state() {
+        let mut game = test_run("CORE_NONFINITE_STATE");
+        game.gs.dollars = f64::NAN;
+        game.gs.interest_cap = f64::INFINITY;
+        game.gs.stake = f64::NAN;
+        game.gs.round = f64::NEG_INFINITY;
+        let snap = extract_snapshot(&game);
+        assert_eq!(snap.dollars, 0);
+        assert_eq!(snap.interest_cap, 0);
+        assert_eq!(snap.stake, 1);
+        assert_eq!(snap.round, 0);
     }
 }

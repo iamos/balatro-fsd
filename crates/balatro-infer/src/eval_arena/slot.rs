@@ -69,8 +69,8 @@ pub(super) struct EvalSlot {
     pub(super) run_reroll_boss_used: bool,
     pub(super) run_reroll_boss_available_decisions: usize,
     pub(super) run_reroll_boss_used_decisions: usize,
-    pub(super) run_held_jokers: HashSet<String>,
-    pub(super) run_held_consumables: HashSet<String>,
+    pub(super) run_held_jokers: FxHashSet<String>,
+    pub(super) run_held_consumables: FxHashSet<String>,
     pub(super) last_obs_phase: Option<PhaseKind>,
     pub(super) shop_offers_pending: bool,
     pub(super) current_seed: String,
@@ -159,8 +159,8 @@ impl EvalSlot {
             run_reroll_boss_used: false,
             run_reroll_boss_available_decisions: 0,
             run_reroll_boss_used_decisions: 0,
-            run_held_jokers: HashSet::new(),
-            run_held_consumables: HashSet::new(),
+            run_held_jokers: FxHashSet::default(),
+            run_held_consumables: FxHashSet::default(),
             last_obs_phase: None,
             shop_offers_pending: false,
             current_seed: String::new(),
@@ -1562,27 +1562,25 @@ impl EvalSlot {
             self.metrics.runs_leveled_planet += 1;
             self.metrics.total_planet_levels_gained += planet_lvls;
         }
-        let held_jokers: Vec<String> = self.run_held_jokers.iter().cloned().collect();
-        let held_consumables: Vec<String> = self.run_held_consumables.iter().cloned().collect();
-        for key in held_jokers.iter().chain(held_consumables.iter()) {
-            *self.metrics.card_seen_runs.entry(key.clone()).or_insert(0) += 1;
+        for key in self
+            .run_held_jokers
+            .iter()
+            .chain(self.run_held_consumables.iter())
+        {
+            bump_count_map(&mut self.metrics.card_seen_runs, key);
             if won {
-                *self.metrics.card_win_runs.entry(key.clone()).or_insert(0) += 1;
+                bump_count_map(&mut self.metrics.card_win_runs, key);
             }
         }
         if let Some(ref end_snap) = self.snap {
             for joker in &end_snap.jokers {
                 if is_card_telemetry_key(&joker.key) {
-                    *self
-                        .metrics
-                        .card_scaling_sum
-                        .entry(joker.key.to_string())
-                        .or_insert(0.0) += joker.scaling_counter;
-                    *self
-                        .metrics
-                        .card_scaling_runs
-                        .entry(joker.key.to_string())
-                        .or_insert(0) += 1;
+                    add_sum_map(
+                        &mut self.metrics.card_scaling_sum,
+                        &joker.key,
+                        joker.scaling_counter,
+                    );
+                    bump_count_map(&mut self.metrics.card_scaling_runs, &joker.key);
                 }
             }
         }

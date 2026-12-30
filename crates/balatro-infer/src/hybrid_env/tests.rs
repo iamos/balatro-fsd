@@ -54,6 +54,20 @@ fn stake_mixture_sampling_is_deterministic_and_weighted() {
 }
 
 #[test]
+fn unit_from_u64_uses_53_bit_mantissa_and_never_rounds_to_one() {
+    assert_eq!(super::single::unit_from_u64(0), 0.0);
+    assert_eq!(super::single::unit_from_u64(1 << 11), 2f64.powi(-53));
+    let max_unit = super::single::unit_from_u64(u64::MAX);
+    assert!(max_unit > 0.0 && max_unit < 1.0);
+    assert_eq!(max_unit, 1.0 - 2f64.powi(-53));
+    // Exact representable grid: no rounding loss for small integer multiples.
+    for k in [0u64, 1, 7, 1024, (1 << 53) - 1] {
+        let unit = super::single::unit_from_u64(k << 11);
+        assert_eq!(unit, k as f64 / 9_007_199_254_740_992.0);
+    }
+}
+
+#[test]
 fn reset_queue_uses_explicit_seed_and_stake() {
     let mut env = HybridEnvCore::new(
         1,

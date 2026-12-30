@@ -104,12 +104,19 @@ pub(super) fn loss_terminal_score_penalty(
     if !coef.is_finite() || coef <= 0.0 {
         return 0.0;
     }
-    let ratio = if blind_required > 0.0 && chips_scored > 0.0 {
+    let ratio = if blind_required.is_finite()
+        && chips_scored.is_finite()
+        && blind_required > 0.0
+        && chips_scored > 0.0
+    {
         (chips_scored / blind_required).clamp(0.0, 1.0)
     } else {
+        // Degenerate or non-finite progress (including inf/inf) has no usable ratio;
+        // fall back to zero progress instead of leaking NaN.
         0.0
     };
-    -(coef * (1.0 - ratio))
+    let penalty = -(coef * (1.0 - ratio));
+    if penalty.is_finite() { penalty } else { 0.0 }
 }
 
 #[inline]
@@ -151,4 +158,47 @@ pub(super) fn shop_item_power_score(item: &ShopItemView) -> f64 {
         item.chips_val,
         item.is_scaling,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loss_terminal_score_penalty_preserves_finite_behavior() {
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-12, "{got} != {want}");
+        close(loss_terminal_score_penalty(0.01, 100.0, 0.0), -0.01);
+        close(loss_terminal_score_penalty(0.01, 100.0, 50.0), -0.005);
+        close(loss_terminal_score_penalty(0.01, 100.0, 100.0), 0.0);
+        close(loss_terminal_score_penalty(0.01, 100.0, 250.0), 0.0);
+        close(loss_terminal_score_penalty(0.0, 100.0, 50.0), 0.0);
+        close(loss_terminal_score_penalty(f64::NAN, 100.0, 50.0), 0.0);
+        close(loss_terminal_score_penalty(f64::INFINITY, 100.0, 50.0), 0.0);
+    }
+
+    #[test]
+    fn loss_terminal_score_penalty_never_leaks_nan_for_nonfinite_progress() {
+        let cases = [
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NAN, f64::NAN),
+            (f64::INFINITY, 10.0),
+            (10.0, f64::INFINITY),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 10.0),
+            (10.0, f64::NAN),
+            (10.0, f64::NEG_INFINITY),
+            (f64::INFINITY, 0.0),
+        ];
+        for (blind_required, chips_scored) in cases {
+            let penalty = loss_terminal_score_penalty(0.01, blind_required, chips_scored);
+            assert!(
+                penalty.is_finite(),
+                "penalty must be finite for required={blind_required}, chips={chips_scored}"
+            );
+            assert!(
+                (-0.01 - 1e-12..=1e-12).contains(&penalty),
+                "penalty must stay within [-coef, 0], got {penalty}"
+            );
+        }
+    }
 }

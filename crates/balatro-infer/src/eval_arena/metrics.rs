@@ -34,7 +34,7 @@ pub(super) struct ArenaMetrics {
     pub(super) ante_dist: BTreeMap<u32, usize>,
 
     pub(super) death_by_ante: [usize; 8],
-    pub(super) boss_deaths: HashMap<String, usize>,
+    pub(super) boss_deaths: FxHashMap<String, usize>,
     pub(super) dead_runs: usize,
     pub(super) unused_consumables_at_death_sum: f64,
     pub(super) shop_exit_dollars_sum: f64,
@@ -135,8 +135,41 @@ pub(super) struct ArenaMetrics {
     pub(super) upstream_panic_resets: usize,
 }
 
+/// Telemetry key allowlist for Jokers and consumables. The Standard Pack playing-card
+/// center `c_base` shares the `c_` prefix but is not a consumable, so it is excluded.
 pub(super) fn is_card_telemetry_key(key: &str) -> bool {
-    key.starts_with("j_") || key.starts_with("c_")
+    key != "c_base" && (key.starts_with("j_") || key.starts_with("c_"))
+}
+
+/// Telemetry set allowlist for card offers/held consumables (`Joker`/`Tarot`/`Planet`/
+/// `Spectral`). Playing-card sets (`Default`, `Enhanced`) are intentionally excluded.
+pub(super) fn is_card_telemetry_set(set: &str) -> bool {
+    matches!(set, "Joker" | "Tarot" | "Planet" | "Spectral")
+}
+
+#[inline]
+pub(super) fn bump_count_map(map: &mut BTreeMap<String, usize>, key: &str) {
+    if let Some(count) = map.get_mut(key) {
+        *count += 1;
+    } else {
+        map.insert(key.to_string(), 1);
+    }
+}
+
+#[inline]
+pub(super) fn add_sum_map(map: &mut BTreeMap<String, f64>, key: &str, delta: f64) {
+    if let Some(sum) = map.get_mut(key) {
+        *sum += delta;
+    } else {
+        map.insert(key.to_string(), delta);
+    }
+}
+
+#[inline]
+fn ensure_card_name(metrics: &mut ArenaMetrics, key: &str, name: &str) {
+    if !metrics.card_names.contains_key(key) {
+        metrics.card_names.insert(key.to_string(), name.to_string());
+    }
 }
 
 pub(super) fn merge_count_maps(dst: &mut BTreeMap<String, usize>, src: BTreeMap<String, usize>) {
@@ -155,59 +188,48 @@ pub(super) fn record_card_offer(metrics: &mut ArenaMetrics, key: &str, name: &st
     if !is_card_telemetry_key(key) {
         return;
     }
-    *metrics.card_offers.entry(key.to_string()).or_insert(0) += 1;
-    metrics
-        .card_names
-        .entry(key.to_string())
-        .or_insert_with(|| name.to_string());
+    bump_count_map(&mut metrics.card_offers, key);
+    ensure_card_name(metrics, key, name);
 }
 
 pub(super) fn record_card_pick(metrics: &mut ArenaMetrics, key: &str, name: &str) {
     if !is_card_telemetry_key(key) {
         return;
     }
-    *metrics.card_picks.entry(key.to_string()).or_insert(0) += 1;
-    metrics
-        .card_names
-        .entry(key.to_string())
-        .or_insert_with(|| name.to_string());
+    bump_count_map(&mut metrics.card_picks, key);
+    ensure_card_name(metrics, key, name);
 }
 
 pub(super) fn record_card_used(metrics: &mut ArenaMetrics, key: &str, name: &str) {
     if !is_card_telemetry_key(key) {
         return;
     }
-    *metrics.card_used.entry(key.to_string()).or_insert(0) += 1;
-    metrics
-        .card_names
-        .entry(key.to_string())
-        .or_insert_with(|| name.to_string());
+    bump_count_map(&mut metrics.card_used, key);
+    ensure_card_name(metrics, key, name);
 }
 
 pub(super) fn observe_card_telemetry(
     metrics: &mut ArenaMetrics,
-    run_held_jokers: &mut HashSet<String>,
-    run_held_consumables: &mut HashSet<String>,
+    run_held_jokers: &mut FxHashSet<String>,
+    run_held_consumables: &mut FxHashSet<String>,
     last_obs_phase: &mut Option<PhaseKind>,
     shop_offers_pending: &mut bool,
     snap: &StateSnapshot,
 ) {
     for joker in &snap.jokers {
         if is_card_telemetry_key(&joker.key) {
-            metrics
-                .card_names
-                .entry(joker.key.to_string())
-                .or_insert_with(|| joker.name.to_string());
-            run_held_jokers.insert(joker.key.to_string());
+            ensure_card_name(metrics, &joker.key, &joker.name);
+            if !run_held_jokers.contains(joker.key.as_ref()) {
+                run_held_jokers.insert(joker.key.to_string());
+            }
         }
     }
     for consumable in &snap.consumables {
-        if is_card_telemetry_key(&consumable.key) {
-            metrics
-                .card_names
-                .entry(consumable.key.to_string())
-                .or_insert_with(|| consumable.name.to_string());
-            run_held_consumables.insert(consumable.key.to_string());
+        if is_card_telemetry_key(&consumable.key) && is_card_telemetry_set(&consumable.set) {
+            ensure_card_name(metrics, &consumable.key, &consumable.name);
+            if !run_held_consumables.contains(consumable.key.as_ref()) {
+                run_held_consumables.insert(consumable.key.to_string());
+            }
         }
     }
     let phase_changed = *last_obs_phase != Some(snap.phase);
@@ -217,13 +239,17 @@ pub(super) fn observe_card_telemetry(
             if phase_changed || *shop_offers_pending {
                 *shop_offers_pending = false;
                 for item in &snap.shop_items {
-                    record_card_offer(metrics, &item.key, &item.name);
+                    if is_card_telemetry_set(&item.set) {
+                        record_card_offer(metrics, &item.key, &item.name);
+                    }
                 }
             }
         }
         PhaseKind::PackOpening if phase_changed => {
             for item in &snap.pack_cards {
-                record_card_offer(metrics, &item.key, &item.name);
+                if is_card_telemetry_set(&item.set) {
+                    record_card_offer(metrics, &item.key, &item.name);
+                }
             }
         }
         _ => {}
