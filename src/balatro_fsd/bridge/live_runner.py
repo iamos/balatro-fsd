@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import importlib
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -162,12 +162,17 @@ def create_action_backend(
     max_retries: int = DEFAULT_ACTION_MAX_RETRIES,
     reconnect_backoff_s: float = DEFAULT_RECONNECT_BACKOFF_S,
     allow_non_loopback: bool = False,
+    client_factory: Callable[..., Any] | None = None,
 ) -> ActionBackend:
     """Create an :class:`ActionBackend` for ``"balatrobot"`` or ``"lua"``."""
     kind = str(backend_kind or BACKEND_BALATROBOT).strip().lower()
     if kind == BACKEND_BALATROBOT:
-        adapter_mod = importlib.import_module("balatro_fsd.bridge.balatrobot_adapter")
-        client = adapter_mod.BalatroBotRPCClient(base_url=url, timeout=timeout_s)
+        if client_factory is None:
+            adapter_mod = importlib.import_module(
+                "balatro_fsd.bridge.balatrobot_adapter"
+            )
+            client_factory = adapter_mod.BalatroBotRPCClient
+        client = client_factory(base_url=url, timeout=timeout_s)
         return BalatroBotBackend(client)
     if kind == BACKEND_LUA:
         return TcpActionDispatcher(

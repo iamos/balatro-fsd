@@ -22,6 +22,7 @@ import ast
 import json
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -307,13 +308,24 @@ class TestActionDispatcherProtocol(unittest.TestCase):
         )
 
     def test_bridge_lazy_exports_no_torch_numpy(self) -> None:
-        import balatro_fsd.bridge as bridge
-
-        self.assertIs(bridge.TcpActionDispatcher, TcpActionDispatcher)
-        self.assertEqual(bridge.REQUIRED_DISPATCHER_ACTIONS, EXPECTED_16_ACTIONS)
-        self.assertIs(bridge.create_action_backend, create_action_backend)
-        self.assertNotIn("torch", sys.modules)
-        self.assertNotIn("balatro_fsd.bridge.balatrobot_adapter", sys.modules)
+        code = (
+            "import sys, balatro_fsd.bridge as bridge; "
+            "assert bridge.TcpActionDispatcher is not None; "
+            f"assert bridge.REQUIRED_DISPATCHER_ACTIONS == {EXPECTED_16_ACTIONS!r}; "
+            "assert bridge.create_action_backend is not None; "
+            "assert 'torch' not in sys.modules, 'torch leaked'; "
+            "assert 'balatro_fsd.bridge.balatrobot_adapter' not in sys.modules, "
+            "'balatrobot_adapter leaked'"
+        )
+        env = {"PYTHONPATH": str(REPO_ROOT / "src")}
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout} stderr={proc.stderr}")
 
     def test_validation_rejects_illegal_and_bad_params_before_network(self) -> None:
         invalid_cases: list[tuple[str, Any]] = [

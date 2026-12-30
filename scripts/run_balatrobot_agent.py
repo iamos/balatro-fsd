@@ -3549,6 +3549,7 @@ def _run_agent_locked(
         timeout_s=args.timeout_s,
         dispatcher_host=dispatcher_host,
         dispatcher_port=dispatcher_port,
+        client_factory=BalatroBotRPCClient,
     )
 
     if args.dump_gamestate:
