@@ -242,6 +242,41 @@ fn timelimit_truncated_must_preserve_pre_reset_obs_for_bootstrap() {
         out.terminal_obs.is_some(),
         "ORDER5: TimeLimit.truncated pre-reset obs/tokens capture missing (got terminal_obs=None when compute_obs_v4=false, auto_reset=true)"
     );
+    let term_tok = out
+        .terminal_token_obs
+        .as_ref()
+        .expect("ORDER5: TimeLimit.truncated pre-reset terminal_token_obs capture missing");
+    assert_eq!(term_tok.obs_version, version);
+    assert_eq!(term_tok.global.len(), version.global_dim());
+    assert_eq!(term_tok.group_feats.len(), version.group_flat_dim());
+    assert_eq!(
+        term_tok.pad_mask[0], 0,
+        "GLOBAL token pad_mask[0] must be 0"
+    );
+    assert!(
+        term_tok.global.iter().all(|v| v.is_finite()),
+        "terminal_token_obs.global must be finite"
+    );
+    assert!(
+        term_tok.group_feats.iter().all(|v| v.is_finite()),
+        "terminal_token_obs.group_feats must be finite"
+    );
+    assert!(
+        term_tok.physics_summary.iter().all(|v| v.is_finite()),
+        "terminal_token_obs.physics_summary must be finite"
+    );
+    assert!(
+        term_tok.global.iter().any(|&v| v != 0.0),
+        "terminal_token_obs.global must contain non-zero state features"
+    );
+    assert!(
+        term_tok.group_feats.iter().any(|&v| v != 0.0),
+        "terminal_token_obs.group_feats must contain non-zero entity features"
+    );
+    assert!(
+        term_tok.privileged.is_some(),
+        "terminal_token_obs.privileged must be populated when compute_privileged=true"
+    );
 }
 
 /// ORDER5 `[P0-Integrity]`: Directly generated and used consumables can have

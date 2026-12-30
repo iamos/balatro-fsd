@@ -201,6 +201,20 @@ pub type StepBatchVecs = (Vec<f32>, Vec<u8>, Vec<StepOutcome>);
 
 pub const TOKEN_CAT_STRIDE: usize = ENTITY_SLOTS * NUM_CAT_FIELDS;
 
+/// Compact pre-reset entity-token payload captured exclusively on `TimeLimit.truncated`
+/// transitions (wrapped in `Option<Box<_>>` on `StepOutcome` so non-truncated steps
+/// incur zero heap allocations).
+#[derive(Clone, Debug)]
+pub struct TerminalTokenObs {
+    pub obs_version: TokenVersion,
+    pub global: Vec<f32>,
+    pub group_feats: Vec<f32>,
+    pub cat_ids: [i64; ENTITY_SLOTS * NUM_CAT_FIELDS],
+    pub pad_mask: [u8; TOKEN_SEQ_LEN],
+    pub physics_summary: [f32; PHYSICS_SUMMARY_DIM],
+    pub privileged: Option<[f32; PRIV_DIM]>,
+}
+
 /// Output of a single `HybridEnvCore::step` (with SB3 auto-reset when `done || truncated`).
 #[derive(Clone, Debug, Default)]
 pub struct StepOutcome {
@@ -215,6 +229,7 @@ pub struct StepOutcome {
     pub refused_error: Option<String>,
     pub steps: usize,
     pub terminal_obs: Option<Box<[f32; HYBRID_OBS_DIM]>>,
+    pub terminal_token_obs: Option<Box<TerminalTokenObs>>,
     pub token_truncation: [u32; TOKEN_GROUPS],
     pub steering: Option<SteeringEpisode>,
     pub card_mask_attempt: bool,
@@ -1898,7 +1913,7 @@ impl HybridEnvCore {
             None
         };
 
-        let terminal_obs = if (done || truncated) && auto_reset {
+        let (terminal_obs, terminal_token_obs) = if (done || truncated) && auto_reset {
             let term = if compute_obs_v4 {
                 Some(Box::new(self.obs))
             } else if truncated {
@@ -1921,10 +1936,27 @@ impl HybridEnvCore {
             } else {
                 None
             };
+            let term_tok = if truncated && !done {
+                Some(Box::new(TerminalTokenObs {
+                    obs_version: self.token.version,
+                    global: self.token.global_active().to_vec(),
+                    group_feats: self.token.group_active().to_vec(),
+                    cat_ids: self.token.cat_ids,
+                    pad_mask: self.token.pad_mask,
+                    physics_summary: self.physics_summary.values,
+                    privileged: if compute_privileged {
+                        Some(self.privileged)
+                    } else {
+                        None
+                    },
+                }))
+            } else {
+                None
+            };
             self.reset_inner(None, compute_obs_v4)?;
-            term
+            (term, term_tok)
         } else {
-            None
+            (None, None)
         };
 
         Ok(StepOutcome {
@@ -1939,6 +1971,7 @@ impl HybridEnvCore {
             refused_error,
             steps: steps_taken,
             terminal_obs,
+            terminal_token_obs,
             token_truncation,
             steering,
             card_mask_attempt,

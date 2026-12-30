@@ -548,6 +548,19 @@ def finalize_rollout_gae(
     if steps > 1:
         next_2d[:, :-1] = np.where(terminal_2d[:, :-1], 0.0, values_2d[:, 1:])
     next_2d[:, -1] = np.where(terminal_2d[:, -1], 0.0, boot)
+    if truncated_2d.any():
+        trunc_vals_attr = getattr(buffer, "truncated_values", None)
+        if trunc_vals_attr is not None:
+            trunc_vals = np.asarray(trunc_vals_attr[:n], dtype=np.float32)
+            if trunc_vals.shape != dones_bool.shape:
+                raise ValueError(
+                    f"truncated_values shape {trunc_vals.shape} != dones shape "
+                    f"{dones_bool.shape}"
+                )
+            trunc_vals_2d = trunc_vals.reshape(env_n, steps)
+            use_trunc_val = truncated_2d & np.isfinite(trunc_vals_2d)
+            if use_trunc_val.any():
+                next_2d = np.where(use_trunc_val, trunc_vals_2d, next_2d)
     gae_dones = dones_2d.copy()
     gae_dones[:, -1] = True
     value_std_used = float(value_std)
@@ -604,6 +617,192 @@ def finalize_rollout_gae(
         ),
     }
     return advantages, returns, stats
+
+
+def _decode_terminal_token_batch(
+    payloads: list[dict[str, Any]],
+    *,
+    obs_version: str,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    str,
+]:
+    """Decode Rust ``info["terminal_token_obs"]`` raw byte dicts into contiguous arrays."""
+    if not payloads:
+        raise ValueError("payloads must be non-empty")
+    first_ver = normalize_obs_version(payloads[0].get("obs_version", obs_version))
+    expected_g_dim = global_token_dim_for_version(first_ver)
+    expected_grp_dim = group_flat_dim_for_version(first_ver)
+    expected_cat_count = ENTITY_SLOTS * NUM_CAT_FIELDS
+
+    globals_list: list[np.ndarray] = []
+    groups_list: list[np.ndarray] = []
+    cats_list: list[np.ndarray] = []
+    pads_list: list[np.ndarray] = []
+    phys_list: list[np.ndarray] = []
+    priv_list: list[np.ndarray] = []
+    all_have_priv = True
+
+    for p in payloads:
+        ver = normalize_obs_version(p.get("obs_version", first_ver))
+        if ver != first_ver:
+            raise ValueError(
+                f"mixed terminal_token_obs versions in batch: {ver!r} != {first_ver!r}"
+            )
+        p_g_dim = int(p.get("global_dim", expected_g_dim))
+        p_grp_dim = int(p.get("group_flat_dim", expected_grp_dim))
+        if p_g_dim != expected_g_dim or p_grp_dim != expected_grp_dim:
+            raise ValueError(
+                f"terminal_token_obs dims mismatch for {first_ver!r}: "
+                f"got ({p_g_dim}, {p_grp_dim}), expected ({expected_g_dim}, {expected_grp_dim})"
+            )
+        g_arr = np.frombuffer(p["global"], dtype=np.float32)
+        if g_arr.shape != (expected_g_dim,):
+            raise ValueError(
+                f"terminal_token_obs global shape {g_arr.shape} != ({expected_g_dim},)"
+            )
+        grp_arr = np.frombuffer(p["group_feats"], dtype=np.float32)
+        if grp_arr.shape != (expected_grp_dim,):
+            raise ValueError(
+                f"terminal_token_obs group_feats shape {grp_arr.shape} != ({expected_grp_dim},)"
+            )
+        cat_arr = np.frombuffer(p["cat_ids"], dtype=np.int64)
+        if cat_arr.shape != (expected_cat_count,):
+            raise ValueError(
+                f"terminal_token_obs cat_ids shape {cat_arr.shape} != ({expected_cat_count},)"
+            )
+        pad_arr = np.frombuffer(p["pad_mask"], dtype=np.uint8)
+        if pad_arr.shape != (TOKEN_SEQ_LEN,):
+            raise ValueError(
+                f"terminal_token_obs pad_mask shape {pad_arr.shape} != ({TOKEN_SEQ_LEN},)"
+            )
+        phys_raw = p.get("physics_summary")
+        if phys_raw is None:
+            phys_arr = np.zeros((PHYSICS_SUMMARY_DIM,), dtype=np.float32)
+        else:
+            phys_arr = np.frombuffer(phys_raw, dtype=np.float32)
+            if phys_arr.shape != (PHYSICS_SUMMARY_DIM,):
+                raise ValueError(
+                    f"terminal_token_obs physics_summary shape {phys_arr.shape} "
+                    f"!= ({PHYSICS_SUMMARY_DIM},)"
+                )
+        priv_raw = p.get("privileged")
+        if priv_raw is None:
+            all_have_priv = False
+        elif all_have_priv:
+            priv_arr = np.frombuffer(priv_raw, dtype=np.float32)
+            if priv_arr.shape != (PRIV_DIM,):
+                raise ValueError(
+                    f"terminal_token_obs privileged shape {priv_arr.shape} != ({PRIV_DIM},)"
+                )
+            priv_list.append(priv_arr)
+
+        globals_list.append(g_arr)
+        groups_list.append(grp_arr)
+        cats_list.append(cat_arr.reshape(ENTITY_SLOTS, NUM_CAT_FIELDS))
+        pads_list.append(pad_arr)
+        phys_list.append(phys_arr)
+
+    return (
+        np.stack(globals_list, axis=0),
+        np.stack(groups_list, axis=0),
+        np.stack(cats_list, axis=0),
+        np.stack(pads_list, axis=0),
+        np.stack(phys_list, axis=0),
+        np.stack(priv_list, axis=0) if (all_have_priv and len(priv_list) == len(payloads)) else None,
+        first_ver,
+    )
+
+
+def _evaluate_truncated_token_values(
+    *,
+    model: nn.Module,
+    captures: list[tuple[int, dict[str, Any]]],
+    total_steps: int,
+    device: torch.device,
+    obs_version: str,
+    use_priv: bool,
+    public_value_bootstrap: bool,
+    model_use_skip: bool,
+) -> np.ndarray:
+    """Evaluate fp32 critic V(s_final_truncated) for captured pre-reset token payloads."""
+    truncated_values = np.full(int(total_steps), np.nan, dtype=np.float32)
+    if not captures:
+        return truncated_values
+    need_priv_input = bool(use_priv and not public_value_bootstrap)
+    if need_priv_input:
+        valid_captures = [
+            (row_idx, payload)
+            for row_idx, payload in captures
+            if payload.get("privileged") is not None
+        ]
+    else:
+        valid_captures = captures
+    if not valid_captures:
+        return truncated_values
+
+    row_indices = np.fromiter(
+        (row_idx for row_idx, _ in valid_captures),
+        dtype=np.int64,
+        count=len(valid_captures),
+    )
+    payloads = [payload for _, payload in valid_captures]
+    g_np, grp_np, cat_np, pad_np, phys_np, priv_np, tok_ver = (
+        _decode_terminal_token_batch(payloads, obs_version=obs_version)
+    )
+    g_t, groups_t, cats_t, pad_t = native_token_tensors(
+        g_np,
+        grp_np,
+        cat_np,
+        pad_np,
+        device=device,
+        obs_version=tok_ver,
+    )
+    kwargs: dict[str, Any] = {
+        "privileged": (
+            torch.from_numpy(np.ascontiguousarray(priv_np, dtype=np.float32)).to(device)
+            if (need_priv_input and priv_np is not None)
+            else None
+        ),
+        "compute_aux_heads": False,
+    }
+    if getattr(model, "policy_head_mode", "") == "pointer_v1":
+        kwargs["compute_pointer_entity"] = False
+    if model_use_skip:
+        kwargs["physics_summary"] = torch.from_numpy(
+            np.ascontiguousarray(phys_np, dtype=np.float32)
+        ).to(device)
+
+    was_training = bool(getattr(model, "training", False))
+    has_bf16_attr = hasattr(model, "use_bf16_autocast")
+    prev_bf16 = getattr(model, "use_bf16_autocast", None)
+    model.eval()
+    if has_bf16_attr:
+        model.use_bf16_autocast = False
+    try:
+        with torch.no_grad():
+            out = model(g_t, groups_t, cats_t, pad_t, **kwargs)
+            val_t = (
+                out.get("value_pub", out["value"])
+                if public_value_bootstrap
+                else out["value"]
+            )
+            vals_np = (
+                val_t.reshape(-1).float().detach().cpu().numpy().astype(np.float32, copy=False)
+            )
+    finally:
+        if has_bf16_attr:
+            model.use_bf16_autocast = prev_bf16
+        if was_training:
+            model.train()
+
+    truncated_values[row_indices] = vals_np
+    return truncated_values
 
 
 def _extract_public_value_for_capture(
@@ -798,6 +997,7 @@ def collect_rollout_native(
         steps_per_env, dtype=np.int64
     )[None, :]
     outcomes: list[dict[str, Any]] = []
+    truncated_captures: list[tuple[int, dict[str, Any]]] = []
     latencies_ms: list[float] = []
     refused = 0
     truncated = 0
@@ -1407,6 +1607,10 @@ def collect_rollout_native(
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
                 truncated_step[i] = is_truncated
                 truncated += 1 if is_truncated else 0
+                if is_truncated:
+                    term_tok = info.get("terminal_token_obs")
+                    if term_tok is not None:
+                        truncated_captures.append((int(idx[i]), term_tok))
                 won_episode = bool(info.get("won", False))
                 is_fdr_restart = bool(info.get("is_fdr_restart", False))
                 fdr_source_ante = int(info.get("fdr_source_ante", 0))
@@ -1510,6 +1714,20 @@ def collect_rollout_native(
                 model.train()
 
     n = buffer.size
+    if truncated_captures:
+        trunc_values_arr = _evaluate_truncated_token_values(
+            model=model,
+            captures=truncated_captures,
+            total_steps=int(n),
+            device=device,
+            obs_version=state.obs_version,
+            use_priv=use_priv,
+            public_value_bootstrap=public_value_bootstrap,
+            model_use_skip=model_use_skip,
+        )
+        setattr(buffer, "truncated_values", trunc_values_arr)
+    elif hasattr(buffer, "truncated_values"):
+        setattr(buffer, "truncated_values", None)
     dones_bool = buffer.dones[:n].astype(bool, copy=False)
     if defer_gae:
         advantages = np.zeros(0, dtype=np.float32)

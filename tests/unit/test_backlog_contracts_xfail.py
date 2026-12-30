@@ -49,45 +49,37 @@ def _read_text(rel_path: str) -> str:
 class TestBacklogContractsXfail(unittest.TestCase):
     """Expected-failure contract tests for open backlog items."""
 
-    @unittest.expectedFailure
     def test_rust_timelimit_truncated_value_capture(self) -> None:
-        """BACKLOG-XFAIL-1: Capture V(s_final_truncated) before auto-reset.
+        """BACKLOG-XFAIL-1 (promoted): Capture pre-reset entity tokens on TimeLimit.truncated.
 
         Pass condition:
             - ``StepOutcome`` in ``crates/balatro-infer/src/hybrid_env/single.rs``
-              defines a dedicated truncated final value field (``terminal_value``
-              or ``truncated_value``) populated before ``reset_inner``.
-            - ``src/balatro_fsd/training/native_collector.py`` consumes that
-              field for ``TimeLimit.truncated`` bootstrapping instead of relying
-              solely on ``terminal_obs`` or post-reset ``values_2d[:, 1:]``.
-
-        Current gaps (verified lines):
-            - ``crates/balatro-infer/src/hybrid_env/single.rs:206-235``
-              (``StepOutcome`` only exposes ``terminal_obs`` at line 217).
-            - ``crates/balatro-infer/src/hybrid_env/single.rs:1889-1925``
-              (captures only ``terminal_obs`` before ``self.reset_inner`` at
-              line 1895).
-            - ``src/balatro_fsd/training/native_collector.py:539-546``
-              (bootstraps truncated rows from post-reset ``values_2d[:, 1:]`` or
-              rollout-tail ``boot``).
+              defines ``terminal_token_obs`` (or ``terminal_value``/``truncated_value``)
+              populated before ``reset_inner``.
+            - ``src/balatro_fsd/training/native_collector.py`` consumes
+              ``terminal_token_obs`` and computes/applies ``truncated_values`` for
+              ``TimeLimit.truncated`` bootstrapping instead of relying solely on
+              post-reset ``values_2d[:, 1:]``.
         """
         single_rs = _read_text("crates/balatro-infer/src/hybrid_env/single.rs")
         collector_py = _read_text("src/balatro_fsd/training/native_collector.py")
 
         value_field_pattern = re.compile(
-            r"\bpub\s+(?:terminal_value|truncated_value)\s*:"
+            r"\bpub\s+(?:terminal_token_obs|terminal_value|truncated_value)\s*:"
         )
-        collector_pattern = re.compile(r"\b(?:terminal_value|truncated_value)\b")
+        collector_pattern = re.compile(
+            r"\b(?:terminal_token_obs|terminal_value|truncated_values?)\b"
+        )
 
         self.assertRegex(
             single_rs,
             value_field_pattern,
-            "StepOutcome must expose terminal_value or truncated_value before auto-reset",
+            "StepOutcome must expose terminal_token_obs/terminal_value/truncated_value before auto-reset",
         )
         self.assertRegex(
             collector_py,
             collector_pattern,
-            "native_collector.py must consume terminal_value/truncated_value for TimeLimit.truncated",
+            "native_collector.py must consume terminal_token_obs and truncated_value(s) for TimeLimit.truncated",
         )
 
     def test_eval_arena_generated_card_counter_identity(self) -> None:
