@@ -215,6 +215,9 @@ V41_ADAPTER_PARAM_PREFIXES: tuple[str, ...] = (
     "v41_cls_readout_proj.",
     "pol_readout_proj.",
     "val_readout_proj.",
+    "v42_layer_mix_logits",
+    "v42_pol_pma_",
+    "v42_val_pma_",
     "v42_readout_gate",
     "v42_pol_readout_gate",
     "v42_val_readout_gate",
@@ -1104,6 +1107,9 @@ def _classify_param_module(name: str) -> str:
             "v41_cls_readout_proj.",
             "pol_readout_proj.",
             "val_readout_proj.",
+            "v42_layer_mix_logits",
+            "v42_pol_pma_",
+            "v42_val_pma_",
             "v42_readout_gate",
             "v42_pol_readout_gate",
             "v42_val_readout_gate",
@@ -5511,6 +5517,9 @@ def fresh_token_config(
     v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
     v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
     use_v42_decoupled_readout: bool = False,
+    use_v42_layer_fused_pma: bool = False,
+    v42_pma_pol_queries: int = 4,
+    v42_pma_val_queries: int = 4,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     layout = obs_layout_for_version(obs_version)
@@ -5578,6 +5587,9 @@ def fresh_token_config(
         "v42_readout_mode": normalize_v42_readout_mode(v42_readout_mode),
         "v42_readout_gate_init": float(v42_readout_gate_init),
         "use_v42_decoupled_readout": bool(use_v42_decoupled_readout),
+        "use_v42_layer_fused_pma": bool(use_v42_layer_fused_pma),
+        "v42_pma_pol_queries": int(v42_pma_pol_queries),
+        "v42_pma_val_queries": int(v42_pma_val_queries),
     }
 
 
@@ -5619,6 +5631,9 @@ def init_fresh_token_model(
     v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
     v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
     use_v42_decoupled_readout: bool = False,
+    use_v42_layer_fused_pma: bool = False,
+    v42_pma_pol_queries: int = 4,
+    v42_pma_val_queries: int = 4,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -5659,6 +5674,9 @@ def init_fresh_token_model(
         v42_readout_mode=v42_readout_mode,
         v42_readout_gate_init=v42_readout_gate_init,
         use_v42_decoupled_readout=use_v42_decoupled_readout,
+        use_v42_layer_fused_pma=use_v42_layer_fused_pma,
+        v42_pma_pol_queries=v42_pma_pol_queries,
+        v42_pma_val_queries=v42_pma_val_queries,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -5726,6 +5744,15 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     )
     kwargs["use_v42_decoupled_readout"] = bool(
         getattr(model, "use_v42_decoupled_readout", False)
+    )
+    kwargs["use_v42_layer_fused_pma"] = bool(
+        getattr(model, "use_v42_layer_fused_pma", False)
+    )
+    kwargs["v42_pma_pol_queries"] = int(
+        getattr(model, "v42_pma_pol_queries", 4)
+    )
+    kwargs["v42_pma_val_queries"] = int(
+        getattr(model, "v42_pma_val_queries", 4)
     )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
@@ -6103,6 +6130,9 @@ def run_ppo(
         float(raw_v42_gate_init) if raw_v42_gate_init is not None else None
     )
     want_v42_decoupled = bool(getattr(args, "v42_decoupled_readout", False))
+    want_v42_layer_fused_pma = bool(getattr(args, "use_v42_layer_fused_pma", False))
+    want_v42_pma_pol_queries = int(getattr(args, "v42_pma_pol_queries", 4) or 4)
+    want_v42_pma_val_queries = int(getattr(args, "v42_pma_val_queries", 4) or 4)
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     v41_adapter_lr_mult = float(getattr(args, "v41_adapter_lr_mult", 1.0) or 1.0)
@@ -6192,6 +6222,9 @@ def run_ppo(
                 else V42_DEFAULT_READOUT_GATE_INIT
             ),
             use_v42_decoupled_readout=want_v42_decoupled,
+            use_v42_layer_fused_pma=want_v42_layer_fused_pma,
+            v42_pma_pol_queries=want_v42_pma_pol_queries,
+            v42_pma_val_queries=want_v42_pma_val_queries,
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -6268,6 +6301,13 @@ def run_ppo(
             v42_readout_mode=want_v42_readout_mode,
             v42_readout_gate_init=want_v42_gate_init,
             use_v42_decoupled_readout=(True if want_v42_decoupled else None),
+            use_v42_layer_fused_pma=(True if want_v42_layer_fused_pma else None),
+            v42_pma_pol_queries=(
+                want_v42_pma_pol_queries if want_v42_layer_fused_pma else None
+            ),
+            v42_pma_val_queries=(
+                want_v42_pma_val_queries if want_v42_layer_fused_pma else None
+            ),
             reinit_v42_readout=bool(getattr(args, "reinit_v42_readout", False)),
             use_dual_privileged_critic=True if want_dual_priv else None,
             value_v_min=value_v_min_arg,
@@ -6357,6 +6397,11 @@ def run_ppo(
     cfg["use_v42_decoupled_readout"] = bool(
         getattr(model, "use_v42_decoupled_readout", False)
     )
+    cfg["use_v42_layer_fused_pma"] = bool(
+        getattr(model, "use_v42_layer_fused_pma", False)
+    )
+    cfg["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
+    cfg["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
     )

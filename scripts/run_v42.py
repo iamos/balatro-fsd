@@ -159,6 +159,9 @@ def build_readout_ab_command(
     python: str | None = None,
     seed_prefix: str = "TOKEN_TRAIN_V42_AB_",
     v42_decoupled_readout: bool = False,
+    use_v42_layer_fused_pma: bool = False,
+    v42_pma_pol_queries: int = 4,
+    v42_pma_val_queries: int = 4,
     arm_subdir: str | None = None,
     artifact_prefix: str | None = None,
     v42_gate_lr: float | None = None,
@@ -268,6 +271,16 @@ def build_readout_ab_command(
     ]
     if v42_decoupled_readout:
         cmd.append("--v42-decoupled-readout")
+    if use_v42_layer_fused_pma:
+        cmd.extend(
+            [
+                "--use-v42-layer-fused-pma",
+                "--v42-pma-pol-queries",
+                str(int(v42_pma_pol_queries)),
+                "--v42-pma-val-queries",
+                str(int(v42_pma_val_queries)),
+            ]
+        )
     if v42_gate_lr is not None:
         cmd.extend(["--v42-gate-lr", repr(float(v42_gate_lr))])
     if str(v42_sp_mode or "off") != "off":
@@ -315,6 +328,9 @@ def build_readout_ab_command(
         "artifact_prefix": resolved_artifact_prefix,
         "seed_prefix": str(seed_prefix),
         "use_v42_decoupled_readout": bool(v42_decoupled_readout),
+        "use_v42_layer_fused_pma": bool(use_v42_layer_fused_pma),
+        "v42_pma_pol_queries": int(v42_pma_pol_queries),
+        "v42_pma_val_queries": int(v42_pma_val_queries),
         "v42_gate_lr": (float(v42_gate_lr) if v42_gate_lr is not None else None),
         "v42_sp_mode": str(v42_sp_mode or "off"),
         "start_checkpoint": str(start_checkpoint),
@@ -431,6 +447,9 @@ def build_main_command(
     python: str | None = None,
     seed_prefix: str = "TOKEN_TRAIN_V42_MAIN_",
     v42_decoupled_readout: bool = False,
+    use_v42_layer_fused_pma: bool = False,
+    v42_pma_pol_queries: int = 4,
+    v42_pma_val_queries: int = 4,
     v42_gate_lr: float | None = None,
     v42_sp_mode: str = "off",
     v42_sp_l0_2_lambda: float = 1.0,
@@ -521,6 +540,16 @@ def build_main_command(
     ]
     if v42_decoupled_readout:
         cmd.append("--v42-decoupled-readout")
+    if use_v42_layer_fused_pma:
+        cmd.extend(
+            [
+                "--use-v42-layer-fused-pma",
+                "--v42-pma-pol-queries",
+                str(int(v42_pma_pol_queries)),
+                "--v42-pma-val-queries",
+                str(int(v42_pma_val_queries)),
+            ]
+        )
     if v42_gate_lr is not None:
         cmd.extend(["--v42-gate-lr", repr(float(v42_gate_lr))])
     if str(v42_sp_mode or "off") != "off":
@@ -562,6 +591,9 @@ def build_main_command(
         "physics_summary_version": int(physics_summary_version),
         "v42_readout_mode": str(v42_readout_mode),
         "use_v42_decoupled_readout": bool(v42_decoupled_readout),
+        "use_v42_layer_fused_pma": bool(use_v42_layer_fused_pma),
+        "v42_pma_pol_queries": int(v42_pma_pol_queries),
+        "v42_pma_val_queries": int(v42_pma_val_queries),
         "v42_gate_lr": (float(v42_gate_lr) if v42_gate_lr is not None else None),
         "v42_sp_mode": str(v42_sp_mode or "off"),
         "deck_mixture": deck_mixture,
@@ -1156,6 +1188,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass --v42-decoupled-readout to training (readout-ab/main/r3-pilot).",
     )
     p.add_argument(
+        "--use-v42-layer-fused-pma",
+        action="store_true",
+        default=False,
+        help="Opt-in V42-R1: Layer-Fused Decoupled PMA readout (default OFF).",
+    )
+    p.add_argument("--v42-pma-pol-queries", type=int, default=4)
+    p.add_argument("--v42-pma-val-queries", type=int, default=4)
+    p.add_argument(
         "--v42-gate-lr",
         type=float,
         default=None,
@@ -1286,6 +1326,9 @@ def main(argv: list[str] | None = None) -> int:
                 cycles_per_segment=int(args.cycles_per_segment),
                 python=py,
                 v42_decoupled_readout=bool(args.v42_decoupled_readout),
+                use_v42_layer_fused_pma=bool(args.use_v42_layer_fused_pma),
+                v42_pma_pol_queries=int(args.v42_pma_pol_queries),
+                v42_pma_val_queries=int(args.v42_pma_val_queries),
                 v42_gate_lr=args.v42_gate_lr,
                 v42_sp_mode=str(args.v42_sp_mode),
                 v42_sp_l0_2_lambda=float(args.v42_sp_l0_2_lambda),
@@ -1347,6 +1390,9 @@ def main(argv: list[str] | None = None) -> int:
         physics_summary_version=int(args.physics_summary_version),
         python=py,
         v42_decoupled_readout=bool(args.v42_decoupled_readout),
+        use_v42_layer_fused_pma=bool(args.use_v42_layer_fused_pma),
+        v42_pma_pol_queries=int(args.v42_pma_pol_queries),
+        v42_pma_val_queries=int(args.v42_pma_val_queries),
         v42_gate_lr=args.v42_gate_lr,
         v42_sp_mode=str(args.v42_sp_mode),
         v42_sp_l0_2_lambda=float(args.v42_sp_l0_2_lambda),

@@ -527,6 +527,9 @@ class SegmentSpec:
     v42_readout_mode: str | None = None
     v42_readout_gate_init: float | None = None
     use_v42_decoupled_readout: bool = False
+    use_v42_layer_fused_pma: bool = False
+    v42_pma_pol_queries: int | None = None
+    v42_pma_val_queries: int | None = None
     reinit_v42_readout: bool = False
     v42_backbone_lr_mult: float | None = None
     v42_head_lr_mult: float | None = None
@@ -685,6 +688,12 @@ def build_train_cmd(
         )
     if spec.use_v42_decoupled_readout:
         cmd.append("--v42-decoupled-readout")
+    if spec.use_v42_layer_fused_pma:
+        cmd.append("--use-v42-layer-fused-pma")
+        if spec.v42_pma_pol_queries is not None:
+            cmd.extend(["--v42-pma-pol-queries", str(int(spec.v42_pma_pol_queries))])
+        if spec.v42_pma_val_queries is not None:
+            cmd.extend(["--v42-pma-val-queries", str(int(spec.v42_pma_val_queries))])
     if spec.reinit_v42_readout:
         cmd.append("--reinit-v42-readout")
     if spec.v42_backbone_lr_mult is not None:

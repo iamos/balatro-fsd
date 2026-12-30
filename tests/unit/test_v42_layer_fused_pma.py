@@ -640,6 +640,121 @@ class TestV42LayerFusedPMA(unittest.TestCase):
             )
             self.assertTrue(math.isfinite(delta_ms))
 
+    def test_optimizer_grouping_and_run_v42_cli_wiring(self) -> None:
+        import importlib.util
+        import torch
+
+        from balatro_fsd.training.ppo_trainer import (
+            _classify_param_module,
+            build_ppo_optimizer,
+        )
+
+        cfg = _base_cfg(
+            v42_readout_mode="balance_gate",
+            use_v42_layer_fused_pma=True,
+            v42_pma_pol_queries=4,
+            v42_pma_val_queries=3,
+        )
+        model = self._build_model(cfg, seed=17)
+        base_lr = 1e-5
+        adapter_mult = 5.0
+        gate_lr = 3e-3
+        opt = build_ppo_optimizer(
+            model,
+            lr=base_lr,
+            device=torch.device("cpu"),
+            v41_adapter_lr_mult=adapter_mult,
+            v42_gate_lr=gate_lr,
+            base_weight_decay=1e-4,
+        )
+        param_group_map: dict[int, dict[str, object]] = {}
+        for grp in opt.param_groups:
+            for p in grp["params"]:
+                param_group_map[id(p)] = grp
+
+        mix_p = model.v42_layer_mix_logits
+        self.assertEqual(_classify_param_module("v42_layer_mix_logits"), "readout")
+        mix_grp = param_group_map[id(mix_p)]
+        self.assertAlmostEqual(float(mix_grp["lr"]), base_lr * adapter_mult, delta=1e-12)
+        self.assertEqual(float(mix_grp["weight_decay"]), 0.0)
+
+        for name in (
+            "v42_pol_pma_queries",
+            "v42_val_pma_queries",
+            "v42_pol_pma_proj.weight",
+            "v42_val_pma_proj.weight",
+            "v42_pol_pma_attn.in_proj_weight",
+            "v42_val_pma_attn.in_proj_weight",
+        ):
+            self.assertEqual(_classify_param_module(name), "readout", name)
+
+        for p_name, p in (
+            ("v42_pol_pma_proj.weight", model.v42_pol_pma_proj.weight),
+            ("v42_val_pma_proj.weight", model.v42_val_pma_proj.weight),
+        ):
+            grp = param_group_map[id(p)]
+            self.assertAlmostEqual(
+                float(grp["lr"]), base_lr * adapter_mult, delta=1e-12, msg=p_name
+            )
+
+        for g_name, g_param in (
+            ("v42_pol_readout_gate", model.v42_pol_readout_gate),
+            ("v42_val_readout_gate", model.v42_val_readout_gate),
+        ):
+            self.assertEqual(_classify_param_module(g_name), "readout")
+            grp = param_group_map[id(g_param)]
+            self.assertAlmostEqual(float(grp["lr"]), gate_lr, delta=1e-12, msg=g_name)
+            self.assertEqual(float(grp["weight_decay"]), 0.0, msg=g_name)
+
+        run_v42_path = Path(__file__).resolve().parents[2] / "scripts" / "run_v42.py"
+        spec = importlib.util.spec_from_file_location("run_v42_pma_test", run_v42_path)
+        assert spec is not None and spec.loader is not None
+        run_v42 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run_v42)
+        cmd_ab, meta_ab = run_v42.build_readout_ab_command(
+            arm="balance_gate",
+            start_checkpoint="ckpt.pt",
+            out_dir="out_ab",
+            segments=2,
+            cycles_per_segment=10,
+            use_v42_layer_fused_pma=True,
+            v42_pma_pol_queries=4,
+            v42_pma_val_queries=3,
+        )
+        self.assertIn("--use-v42-layer-fused-pma", cmd_ab)
+        self.assertIn("--v42-pma-pol-queries", cmd_ab)
+        self.assertIn("--v42-pma-val-queries", cmd_ab)
+        self.assertTrue(meta_ab["use_v42_layer_fused_pma"])
+        self.assertEqual(meta_ab["v42_pma_val_queries"], 3)
+
+        cmd_main, meta_main = run_v42.build_main_command(
+            resume="ckpt.pt",
+            out_dir="out_main",
+            v42_readout_mode="balance_gate",
+            deck_mixture=None,
+            segments=2,
+            cycles_per_segment=10,
+            use_v42_layer_fused_pma=True,
+            v42_pma_pol_queries=5,
+            v42_pma_val_queries=2,
+        )
+        self.assertIn("--use-v42-layer-fused-pma", cmd_main)
+        self.assertIn("5", cmd_main)
+        self.assertIn("2", cmd_main)
+        self.assertTrue(meta_main["use_v42_layer_fused_pma"])
+
+        # Default OFF emits zero PMA flags.
+        cmd_off, meta_off = run_v42.build_main_command(
+            resume="ckpt.pt",
+            out_dir="out_main",
+            v42_readout_mode="balance_gate",
+            deck_mixture=None,
+            segments=2,
+            cycles_per_segment=10,
+        )
+        self.assertNotIn("--use-v42-layer-fused-pma", cmd_off)
+        self.assertFalse(meta_off["use_v42_layer_fused_pma"])
+
 
 if __name__ == "__main__":
     unittest.main()

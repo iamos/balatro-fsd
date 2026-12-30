@@ -372,6 +372,27 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--use-v42-layer-fused-pma",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in V42-R1: Learnable L0..L3 Layer-Mix + decoupled multi-query "
+            "Policy/Value PMA readout (default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--v42-pma-pol-queries",
+        type=int,
+        default=4,
+        help="Number of Policy PMA queries when --use-v42-layer-fused-pma is ON (default 4).",
+    )
+    parser.add_argument(
+        "--v42-pma-val-queries",
+        type=int,
+        default=4,
+        help="Number of Value PMA queries when --use-v42-layer-fused-pma is ON (default 4).",
+    )
+    parser.add_argument(
         "--v42-backbone-lr-mult",
         type=float,
         default=1.0,

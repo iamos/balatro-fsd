@@ -2499,6 +2499,19 @@ def build_v32a_segment_spec(
         use_v42_decoupled_readout=bool(
             getattr(args, "v42_decoupled_readout", False)
         ),
+        use_v42_layer_fused_pma=bool(
+            getattr(args, "use_v42_layer_fused_pma", False)
+        ),
+        v42_pma_pol_queries=(
+            int(getattr(args, "v42_pma_pol_queries", 4))
+            if getattr(args, "use_v42_layer_fused_pma", False)
+            else None
+        ),
+        v42_pma_val_queries=(
+            int(getattr(args, "v42_pma_val_queries", 4))
+            if getattr(args, "use_v42_layer_fused_pma", False)
+            else None
+        ),
         reinit_v42_readout=(
             bool(getattr(args, "reinit_v42_readout", False))
             and int(seg_num) == int(args.start_segment)
@@ -2905,6 +2918,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--v42-readout-gate-init", type=float, default=None)
     p.add_argument("--v42-decoupled-readout", action="store_true", default=False)
+    p.add_argument("--use-v42-layer-fused-pma", action="store_true", default=False)
+    p.add_argument("--v42-pma-pol-queries", type=int, default=4)
+    p.add_argument("--v42-pma-val-queries", type=int, default=4)
     p.add_argument("--reinit-v42-readout", action="store_true", default=False)
     p.add_argument("--v42-backbone-lr-mult", type=float, default=None)
     p.add_argument("--v42-head-lr-mult", type=float, default=None)
