@@ -139,8 +139,6 @@ love = {{
   mousereleased = function() end,
 }}
 
-SMODS = {{ current_mod = {{ path = "M:/hud/" }} }}
-
 MOCK_SOCKET_OBJ = {{
   settimeout = function(self, t) self.timeout = t end,
   connect = function(self, host, port)
@@ -236,6 +234,7 @@ BalatroFSD_Exporter.configure({
   host = "127.0.0.1",
   port = 47830,
   min_push_interval_s = 0.0,
+  mod_dir = "M:/hud/",
   fallback_path = "M:/hud/fsd_player_view.json",
   hud_control_path = "M:/hud/fsd_hud_control.json",
 })
@@ -243,6 +242,7 @@ BalatroFSD_Exporter.configure({
         )
     if load_hud:
         lua.execute(HUD_LUA.read_text(encoding="utf-8"))
+        lua.execute('BalatroFSD_HUD._mod_dir = "M:/hud/"')
     return lua
 
 

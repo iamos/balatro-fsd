@@ -163,11 +163,6 @@ def _load_hud_lua_real(mod_dir: Path):
     if LuaRuntime is None:
         raise unittest.SkipTest("lupa unavailable")
     lua = LuaRuntime(unpack_returned_tuples=True)
-    smods = lua.table()
-    current_mod = lua.table()
-    current_mod["path"] = str(mod_dir) + "/"
-    smods["current_mod"] = current_mod
-    lua.globals().SMODS = smods
     love = lua.table()
     noop = lua.eval("function() end")
     love["update"] = noop
@@ -178,6 +173,7 @@ def _load_hud_lua_real(mod_dir: Path):
     love["mousereleased"] = noop
     lua.globals().love = love
     lua.execute(HUD_LUA.read_text(encoding="utf-8"))
+    lua.globals().BalatroFSD_HUD._mod_dir = str(mod_dir) + "/"
     return lua, lua.globals().BalatroFSD_HUD
 
 

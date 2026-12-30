@@ -104,7 +104,6 @@ class _FakeLuaHarness:
         self.lua = LuaRuntime(unpack_returned_tuples=True)
         g = self.lua.globals()
         g.package.config = "\\\n;\n?\n!\n-\n"
-        g.SMODS = self.lua.table(current_mod=self.lua.table(path=mod_dir))
 
         def _py_open(path: str, mode: str = "r"):
             key = str(path)
@@ -170,6 +169,7 @@ class _FakeLuaHarness:
         )
         self.lua.execute(LUA_PATH.read_text(encoding="utf-8"))
         self.hud = g.BalatroFSD_HUD
+        self.hud._mod_dir = mod_dir
 
 
 class Win11ProcessCleanupAndWatchdogTest(unittest.TestCase):
