@@ -74,6 +74,17 @@ from balatro_fsd.bridge.connection_state_machine import (
     BridgeHealthState,
     HealthAction,
 )
+from balatro_fsd.bridge.action_dispatcher import (
+    DEFAULT_ACTION_DISPATCHER_HOST,
+    DEFAULT_ACTION_DISPATCHER_PORT,
+    ActionDispatcherError,
+)
+from balatro_fsd.bridge.live_runner import (
+    BACKEND_BALATROBOT,
+    BACKEND_LUA,
+    create_action_backend,
+    dispatch_action_command,
+)
 from balatro_fsd.bridge.live_state_source import (
     STATE_SOURCE_BALATROBOT,
     STATE_SOURCE_EXPORTER,
@@ -1210,6 +1221,32 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=40.0,
         help="Bounded short PIMC fallback timeout on fingerprint mismatch in ms (default: 40).",
+    )
+    parser.add_argument(
+        "--action-backend",
+        choices=[BACKEND_BALATROBOT, BACKEND_LUA],
+        default=BACKEND_BALATROBOT,
+        help=(
+            "Action transport backend: 'balatrobot' JSON-RPC (default) or "
+            "'lua' S3 loopback TCP NDJSON ActionDispatcher."
+        ),
+    )
+    parser.add_argument(
+        "--action-dispatcher-host",
+        default=DEFAULT_ACTION_DISPATCHER_HOST,
+        help=(
+            "Loopback host for --action-backend lua "
+            f"(default: {DEFAULT_ACTION_DISPATCHER_HOST})."
+        ),
+    )
+    parser.add_argument(
+        "--action-dispatcher-port",
+        type=int,
+        default=DEFAULT_ACTION_DISPATCHER_PORT,
+        help=(
+            "Loopback TCP port for --action-backend lua "
+            f"(default: {DEFAULT_ACTION_DISPATCHER_PORT})."
+        ),
     )
     return parser
 
@@ -2445,7 +2482,12 @@ def wait_for_server(
         try:
             client.check_health()
             return True
-        except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError):
+        except (
+            BalatroBotRPCError,
+            BalatroBotTransportError,
+            BalatroBotProtocolError,
+            ActionDispatcherError,
+        ):
             if time.monotonic() >= deadline:
                 return False
             if poll_s > 0:
@@ -3306,10 +3348,15 @@ def _pack_skip_call_timeout_s(
     return PACK_SKIP_CALL_TIMEOUT_S
 
 
-def _dump_gamestate(client: BalatroBotRPCClient, out_path: str) -> int:
+def _dump_gamestate(client: Any, out_path: str) -> int:
     try:
         gamestate = client.gamestate()
-    except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
+    except (
+        BalatroBotRPCError,
+        BalatroBotTransportError,
+        BalatroBotProtocolError,
+        ActionDispatcherError,
+    ) as exc:
         print(f"[balatrobot] gamestate dump failed: {exc}", file=sys.stderr)
         return 1
     path = Path(out_path)
@@ -3489,10 +3536,27 @@ def _run_agent_locked(
     *,
     lock: SingleInstanceLock | None = None,
 ) -> int:
-    client = BalatroBotRPCClient(base_url=args.url, timeout=args.timeout_s)
+    action_backend = str(getattr(args, "action_backend", BACKEND_BALATROBOT))
+    dispatcher_host = str(
+        getattr(args, "action_dispatcher_host", DEFAULT_ACTION_DISPATCHER_HOST)
+    )
+    dispatcher_port = int(
+        getattr(args, "action_dispatcher_port", DEFAULT_ACTION_DISPATCHER_PORT)
+    )
+    client = create_action_backend(
+        action_backend,
+        url=args.url,
+        timeout_s=args.timeout_s,
+        dispatcher_host=dispatcher_host,
+        dispatcher_port=dispatcher_port,
+    )
 
     if args.dump_gamestate:
-        return _dump_gamestate(client, args.dump_gamestate)
+        try:
+            return _dump_gamestate(client, args.dump_gamestate)
+        finally:
+            with contextlib.suppress(Exception):
+                client.close()
 
     hud_state_path, hud_control_path = resolve_hud_paths(
         hud_dir=args.hud_dir, hud_state_path=args.hud_state_path
@@ -3505,6 +3569,8 @@ def _run_agent_locked(
             poll_s=args.wait_for_server_poll_s,
         )
         if not ready:
+            with contextlib.suppress(Exception):
+                client.close()
             print(
                 f"[balatrobot] server not ready within {args.wait_for_server_timeout_s:.1f}s.",
                 file=sys.stderr,
@@ -3513,7 +3579,14 @@ def _run_agent_locked(
     else:
         try:
             client.check_health()
-        except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
+        except (
+            BalatroBotRPCError,
+            BalatroBotTransportError,
+            BalatroBotProtocolError,
+            ActionDispatcherError,
+        ) as exc:
+            with contextlib.suppress(Exception):
+                client.close()
             print(f"[balatrobot] health check failed: {exc}", file=sys.stderr)
             return 1
 
@@ -3527,13 +3600,21 @@ def _run_agent_locked(
             use_ema=bool(args.use_ema),
         )
     except Exception as exc:
+        with contextlib.suppress(Exception):
+            client.close()
         print(
             f"[balatrobot] failed to load checkpoint: {type(exc).__name__}: {exc}", file=sys.stderr
         )
         return 1
     ema_note = "ema" if getattr(policy, "used_ema", False) else "weights"
+    backend_endpoint = (
+        args.url
+        if action_backend == BACKEND_BALATROBOT
+        else f"tcp://{dispatcher_host}:{dispatcher_port}"
+    )
     print(
-        f"[balatrobot] connected url={args.url} device={resolved_device} "
+        f"[balatrobot] connected backend={action_backend} url={backend_endpoint} "
+        f"device={resolved_device} "
         f"obs_version={policy.obs_version} weights={ema_note} "
         f"timeout_s={args.timeout_s} auto_restart={bool(args.auto_restart)} "
         f"repeat_last_run={bool(getattr(args, 'repeat_last_run', False))}"
@@ -8121,12 +8202,12 @@ def _run_agent_locked(
                                 cmd.params,
                                 default_timeout_s=float(args.timeout_s),
                             )
-                            if pack_skip_timeout is not None:
-                                client.call(
-                                    cmd.method, cmd.params, timeout=pack_skip_timeout
-                                )
-                            else:
-                                client.call(cmd.method, cmd.params)
+                            dispatch_action_command(
+                                client,
+                                cmd.method,
+                                cmd.params,
+                                timeout=pack_skip_timeout,
+                            )
                         except BalatroBotRPCError as exc:
                             ui_class = classify_transient_ui_error(exc)
                             blind_transition_error = (
@@ -9146,6 +9227,8 @@ def _run_agent_locked(
             finally:
                 _clear_active_live_logger(live_log)
         live_state_source.close()
+        with contextlib.suppress(Exception):
+            client.close()
         with hud_lock:
             already_disconnected = hud_last_written_status == "DISCONNECTED"
         if not already_disconnected:

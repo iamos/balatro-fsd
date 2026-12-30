@@ -47,6 +47,13 @@ MSG_HUD_CONTROL = "hud_control"
 MSG_HUD_STATE = "hud_state"
 MSG_CONFIRM_ACK = "confirm_ack"
 MSG_UPDATE_STATUS = "update_status"
+MSG_ACTION_COMMAND = "action_command"
+MSG_ACTION_ACK = "action_ack"
+MSG_ACTION_REFUSAL = "action_refusal"
+MSG_ACTION_RESULT = "action_result"
+ACTION_DISPATCHER_MESSAGE_TYPES: frozenset[str] = frozenset(
+    {MSG_ACTION_COMMAND, MSG_ACTION_ACK, MSG_ACTION_REFUSAL, MSG_ACTION_RESULT}
+)
 INBOUND_MESSAGE_TYPES: frozenset[str] = frozenset({MSG_PLAYER_VIEW, MSG_HUD_CONTROL})
 OUTBOUND_MESSAGE_TYPES: frozenset[str] = frozenset(
     {MSG_HUD_STATE, MSG_CONFIRM_ACK, MSG_UPDATE_STATUS}
