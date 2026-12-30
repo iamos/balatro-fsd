@@ -47,9 +47,10 @@ use balatro_core::pointer::{
     POINTER_PACK_TOKEN_START, POINTER_SHOP_TOKEN_START, pointer_card_entity_index,
 };
 use balatro_core::privileged::{PRIV_DIM, privileged_vec};
+#[cfg(test)]
+use balatro_core::token_encoder::encode_entity_tokens_for;
 use balatro_core::token_encoder::{
     ENTITY_SLOTS, EntityTokens, NUM_CAT_FIELDS, TOKEN_GROUPS, TOKEN_SEQ_LEN, TokenVersion,
-    encode_entity_tokens_for,
 };
 use balatro_core::{
     ActionMask, JokerView, PhaseKind, ShopItemView, StateSnapshot, extract_snapshot,
