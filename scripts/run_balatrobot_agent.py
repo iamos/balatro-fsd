@@ -7454,6 +7454,42 @@ def _run_agent_locked(
                                     snapshot=snapshot,
                                     policy=policy,
                                 )
+                                mapped_extra = getattr(
+                                    scheduler_decision, "extra", None
+                                )
+                                if isinstance(mapped_extra, Mapping):
+                                    guard_fields = {
+                                        key: mapped_extra[key]
+                                        for key in (
+                                            "override_accepted",
+                                            "override_rejected_reason",
+                                            "override_guard_reason",
+                                            "policy_prob",
+                                            "policy_action",
+                                            "policy_action_type",
+                                            "search_action",
+                                            "search_action_type",
+                                            "search_delta",
+                                            "search_required_margin",
+                                            "valid_worlds",
+                                            "rollouts",
+                                            "search_lethal",
+                                            "search_cancelled",
+                                            "search_early_stopped",
+                                            "search_finished",
+                                        )
+                                        if key in mapped_extra
+                                    }
+                                    if guard_fields:
+                                        overlap_telemetry.update(guard_fields)
+                                        last_overlap_extra.update(guard_fields)
+                                        for key, value in guard_fields.items():
+                                            overlap_telemetry[
+                                                f"overlap_pimc_{key}"
+                                            ] = value
+                                            last_overlap_extra[
+                                                f"overlap_pimc_{key}"
+                                            ] = value
                 elif live_pimc_controller is not None:
                     explicit_player_view_path = getattr(
                         args, "live_pimc_player_view_path", None

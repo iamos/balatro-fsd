@@ -1267,7 +1267,6 @@ def _confirmed_lethal_override(
     snapshot: Mapping[str, Any] | None,
     *,
     candidate_expected_score: float | None,
-    baseline_expected_score: float | None,
     scheduler_lethal: bool,
 ) -> tuple[bool, bool]:
     """Return ``(confirmed_lethal, public_condition_met)`` for this action.
@@ -1275,7 +1274,10 @@ def _confirmed_lethal_override(
     Only a PlayHand can physically clear the current blind.  The scheduler's
     explicit lethal/clears_blind flag is honoured only for PlayHand, and the
     public snapshot condition is ``snapshot.chips + expected_score >=
-    blind_chips`` using candidate/decision expected score.
+    blind_chips`` using candidate-specific or public-snapshot expected score.
+    The baseline policy's ``expected_score`` is never used here because for a
+    discarded baseline it describes a different/best subset, not the mapped
+    PlayHand candidate.
     """
     if _action_type(mapped_action) != "PlayHand":
         return False, False
@@ -1314,8 +1316,6 @@ def _confirmed_lethal_override(
                 if blind_chips is not None:
                     break
     expected = candidate_expected_score
-    if expected is None:
-        expected = baseline_expected_score
     if expected is None:
         expected = _as_float(
             _lookup_nested(
@@ -1418,11 +1418,14 @@ def evaluate_overlap_override_guard(
     candidate_expected = _candidate_expected_score(
         mapped_action, candidates, decision
     )
+    # ``baseline_expected_score`` is intentionally not used for lethal
+    # confirmation: baseline Discard's expected_score may refer to a different
+    # (best-play) subset, not the mapped PlayHand candidate.
+    _ = baseline_expected_score
     lethal, _public_met = _confirmed_lethal_override(
         mapped_action,
         snapshot,
         candidate_expected_score=candidate_expected,
-        baseline_expected_score=baseline_expected_score,
         scheduler_lethal=_scheduler_lethal_flag(decision),
     )
 
