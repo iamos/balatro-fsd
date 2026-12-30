@@ -162,6 +162,12 @@ def build_readout_ab_command(
     arm_subdir: str | None = None,
     artifact_prefix: str | None = None,
     v42_gate_lr: float | None = None,
+    v42_sp_mode: str = "off",
+    v42_sp_l0_2_lambda: float = 1.0,
+    v42_sp_l3_val_lambda: float = 0.75,
+    v42_sp_pol_lambda: float = 0.95,
+    v42_sp_cooldown: int = 4,
+    v42_sp_seed: int = 0,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build exact ``run_v32a_converge.py`` command for one V42 Readout A/B arm."""
     cfg = _arm_config(arm)
@@ -264,6 +270,23 @@ def build_readout_ab_command(
         cmd.append("--v42-decoupled-readout")
     if v42_gate_lr is not None:
         cmd.extend(["--v42-gate-lr", repr(float(v42_gate_lr))])
+    if str(v42_sp_mode or "off") != "off":
+        cmd.extend(
+            [
+                "--v42-sp-mode",
+                str(v42_sp_mode),
+                "--v42-sp-l0-2-lambda",
+                repr(float(v42_sp_l0_2_lambda)),
+                "--v42-sp-l3-val-lambda",
+                repr(float(v42_sp_l3_val_lambda)),
+                "--v42-sp-pol-lambda",
+                repr(float(v42_sp_pol_lambda)),
+                "--v42-sp-cooldown",
+                str(int(v42_sp_cooldown)),
+                "--v42-sp-seed",
+                str(int(v42_sp_seed)),
+            ]
+        )
     cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if cfg["v41_cls_readout_init_std"] is not None:
         cmd.extend(
@@ -293,6 +316,7 @@ def build_readout_ab_command(
         "seed_prefix": str(seed_prefix),
         "use_v42_decoupled_readout": bool(v42_decoupled_readout),
         "v42_gate_lr": (float(v42_gate_lr) if v42_gate_lr is not None else None),
+        "v42_sp_mode": str(v42_sp_mode or "off"),
         "start_checkpoint": str(start_checkpoint),
         "segments": int(segments),
         "cycles_per_segment": int(cycles_per_segment),
@@ -408,6 +432,12 @@ def build_main_command(
     seed_prefix: str = "TOKEN_TRAIN_V42_MAIN_",
     v42_decoupled_readout: bool = False,
     v42_gate_lr: float | None = None,
+    v42_sp_mode: str = "off",
+    v42_sp_l0_2_lambda: float = 1.0,
+    v42_sp_l3_val_lambda: float = 0.75,
+    v42_sp_pol_lambda: float = 0.95,
+    v42_sp_cooldown: int = 4,
+    v42_sp_seed: int = 0,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build exact ``run_v32a_converge.py`` command for V42 Tier-1 multi-deck + PLR main."""
     py = python or resolve_python()
@@ -493,6 +523,23 @@ def build_main_command(
         cmd.append("--v42-decoupled-readout")
     if v42_gate_lr is not None:
         cmd.extend(["--v42-gate-lr", repr(float(v42_gate_lr))])
+    if str(v42_sp_mode or "off") != "off":
+        cmd.extend(
+            [
+                "--v42-sp-mode",
+                str(v42_sp_mode),
+                "--v42-sp-l0-2-lambda",
+                repr(float(v42_sp_l0_2_lambda)),
+                "--v42-sp-l3-val-lambda",
+                repr(float(v42_sp_l3_val_lambda)),
+                "--v42-sp-pol-lambda",
+                repr(float(v42_sp_pol_lambda)),
+                "--v42-sp-cooldown",
+                str(int(v42_sp_cooldown)),
+                "--v42-sp-seed",
+                str(int(v42_sp_seed)),
+            ]
+        )
     cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if deck_mixture:
         cmd.extend(["--deck-mixture", str(deck_mixture)])
@@ -516,6 +563,7 @@ def build_main_command(
         "v42_readout_mode": str(v42_readout_mode),
         "use_v42_decoupled_readout": bool(v42_decoupled_readout),
         "v42_gate_lr": (float(v42_gate_lr) if v42_gate_lr is not None else None),
+        "v42_sp_mode": str(v42_sp_mode or "off"),
         "deck_mixture": deck_mixture,
         "fdr_weighted_selection": bool(fdr_weighted_selection),
         "fdr_min_ante": int(fdr_min_ante),
@@ -1117,6 +1165,17 @@ def build_parser() -> argparse.ArgumentParser:
             "gate-lr-pilot defaults to 0.003)."
         ),
     )
+    p.add_argument(
+        "--v42-sp-mode",
+        choices=("off", "on_start", "adaptive"),
+        default="off",
+        help="V42-R2 asymmetric Shrink-and-Perturb mode (default: off).",
+    )
+    p.add_argument("--v42-sp-l0-2-lambda", type=float, default=1.0)
+    p.add_argument("--v42-sp-l3-val-lambda", type=float, default=0.75)
+    p.add_argument("--v42-sp-pol-lambda", type=float, default=0.95)
+    p.add_argument("--v42-sp-cooldown", type=int, default=4)
+    p.add_argument("--v42-sp-seed", type=int, default=0)
     p.add_argument("--deck-mixture", default=None)
     p.add_argument(
         "--fdr-weighted-selection",
@@ -1228,6 +1287,12 @@ def main(argv: list[str] | None = None) -> int:
                 python=py,
                 v42_decoupled_readout=bool(args.v42_decoupled_readout),
                 v42_gate_lr=args.v42_gate_lr,
+                v42_sp_mode=str(args.v42_sp_mode),
+                v42_sp_l0_2_lambda=float(args.v42_sp_l0_2_lambda),
+                v42_sp_l3_val_lambda=float(args.v42_sp_l3_val_lambda),
+                v42_sp_pol_lambda=float(args.v42_sp_pol_lambda),
+                v42_sp_cooldown=int(args.v42_sp_cooldown),
+                v42_sp_seed=int(args.v42_sp_seed),
             )
             plan["arms"][arm] = meta
             cmds.append((arm, cmd))
@@ -1283,6 +1348,12 @@ def main(argv: list[str] | None = None) -> int:
         python=py,
         v42_decoupled_readout=bool(args.v42_decoupled_readout),
         v42_gate_lr=args.v42_gate_lr,
+        v42_sp_mode=str(args.v42_sp_mode),
+        v42_sp_l0_2_lambda=float(args.v42_sp_l0_2_lambda),
+        v42_sp_l3_val_lambda=float(args.v42_sp_l3_val_lambda),
+        v42_sp_pol_lambda=float(args.v42_sp_pol_lambda),
+        v42_sp_cooldown=int(args.v42_sp_cooldown),
+        v42_sp_seed=int(args.v42_sp_seed),
     )
     if args.dry_run:
         print(json.dumps(meta, indent=2), flush=True)

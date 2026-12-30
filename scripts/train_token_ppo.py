@@ -401,6 +401,40 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--v42-apply-asymmetric-sp",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in V42-R2: apply 3-tier asymmetric Shrink-and-Perturb at "
+            "training startup with partial Adam state reset, EMA sync, and "
+            "critic warmup >= 3 updates."
+        ),
+    )
+    parser.add_argument(
+        "--v42-sp-l0-2-lambda",
+        type=float,
+        default=1.0,
+        help="V42-R2 asymmetric S&P lambda for L0..L2 & input projections [0, 1].",
+    )
+    parser.add_argument(
+        "--v42-sp-l3-val-lambda",
+        type=float,
+        default=0.75,
+        help="V42-R2 asymmetric S&P lambda for L3 & value readout/head [0, 1].",
+    )
+    parser.add_argument(
+        "--v42-sp-pol-lambda",
+        type=float,
+        default=0.95,
+        help="V42-R2 asymmetric S&P lambda for policy readout/head [0, 1].",
+    )
+    parser.add_argument(
+        "--v42-sp-seed",
+        type=int,
+        default=0,
+        help="Deterministic CPU seed for V42-R2 asymmetric S&P initialization.",
+    )
+    parser.add_argument(
         "--deck-mixture",
         type=str,
         default=None,

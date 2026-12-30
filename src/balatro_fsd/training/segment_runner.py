@@ -531,6 +531,11 @@ class SegmentSpec:
     v42_backbone_lr_mult: float | None = None
     v42_head_lr_mult: float | None = None
     v42_gate_lr: float | None = None
+    v42_apply_asymmetric_sp: bool = False
+    v42_sp_l0_2_lambda: float | None = None
+    v42_sp_l3_val_lambda: float | None = None
+    v42_sp_pol_lambda: float | None = None
+    v42_sp_seed: int | None = None
     deck_mixture: str | None = None
     fdr_weighted_selection: bool = False
     physics_summary_version: int | None = None
@@ -690,6 +695,22 @@ def build_train_cmd(
         cmd.extend(["--v42-head-lr-mult", repr(float(spec.v42_head_lr_mult))])
     if spec.v42_gate_lr is not None:
         cmd.extend(["--v42-gate-lr", repr(float(spec.v42_gate_lr))])
+    if spec.v42_apply_asymmetric_sp:
+        cmd.append("--v42-apply-asymmetric-sp")
+        if spec.v42_sp_l0_2_lambda is not None:
+            cmd.extend(
+                ["--v42-sp-l0-2-lambda", repr(float(spec.v42_sp_l0_2_lambda))]
+            )
+        if spec.v42_sp_l3_val_lambda is not None:
+            cmd.extend(
+                ["--v42-sp-l3-val-lambda", repr(float(spec.v42_sp_l3_val_lambda))]
+            )
+        if spec.v42_sp_pol_lambda is not None:
+            cmd.extend(
+                ["--v42-sp-pol-lambda", repr(float(spec.v42_sp_pol_lambda))]
+            )
+        if spec.v42_sp_seed is not None:
+            cmd.extend(["--v42-sp-seed", str(int(spec.v42_sp_seed))])
     if spec.deck_mixture:
         cmd.extend(["--deck-mixture", str(spec.deck_mixture)])
     if spec.fdr_weighted_selection:
@@ -707,6 +728,149 @@ def build_train_cmd(
         cmd.append("--stop-on-win")
     cmd.extend(extra_flags)
     return cmd
+
+
+V42_SP_MODES: tuple[str, ...] = ("off", "on_start", "adaptive")
+
+
+def _extract_finite_float(mapping: Mapping[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        raw = mapping.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        val = float(raw)
+        if val == val and abs(val) != float("inf"):
+            return val
+    return None
+
+
+def _ordered_completed_segments(
+    segments_history: Mapping[str, Any] | list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if not segments_history:
+        return []
+    items: list[dict[str, Any]] = []
+    if isinstance(segments_history, Mapping):
+        for key, value in segments_history.items():
+            if not isinstance(value, Mapping):
+                continue
+            entry = dict(value)
+            if "segment" not in entry:
+                skey = str(key)
+                if skey.startswith("seg") and skey[3:].isdigit():
+                    entry["segment"] = int(skey[3:])
+            items.append(entry)
+    else:
+        items = [dict(v) for v in segments_history if isinstance(v, Mapping)]
+    completed = [e for e in items if e.get("complete", True)]
+    completed.sort(key=lambda e: int(e.get("segment", 0)))
+    return completed
+
+
+def _extract_val_e90(seg_entry: Mapping[str, Any]) -> float | None:
+    val = _extract_finite_float(seg_entry, "value_head_in_e90")
+    if val is not None:
+        return val
+    rh = seg_entry.get("repr_health")
+    if isinstance(rh, Mapping):
+        return _extract_finite_float(rh, "value_head_in_e90")
+    return None
+
+
+def _extract_pre_ev(seg_entry: Mapping[str, Any]) -> float | None:
+    val = _extract_finite_float(seg_entry, "pre_ev", "explained_variance")
+    if val is not None:
+        return val
+    tm = seg_entry.get("train_metrics")
+    if isinstance(tm, Mapping):
+        return _extract_finite_float(tm, "pre_ev", "explained_variance")
+    return None
+
+
+def should_trigger_v42_asymmetric_sp(
+    mode: str,
+    *,
+    seg_num: int,
+    start_segment: int,
+    segments_history: Mapping[str, Any] | list[dict[str, Any]] | None,
+    sp_history: list[dict[str, Any]] | None,
+    cooldown: int = 4,
+) -> tuple[bool, str]:
+    """Pure segment-boundary decision helper for V42-R2 asymmetric S&P.
+
+    Returns ``(should_trigger, reason)``.
+    """
+    m = str(mode or "off").strip().lower()
+    if m not in V42_SP_MODES:
+        raise ValueError(
+            f"invalid v42_sp_mode {mode!r}; expected one of {V42_SP_MODES}"
+        )
+    if m == "off":
+        return False, "mode_off"
+
+    history = [e for e in (sp_history or []) if isinstance(e, Mapping)]
+    if m == "on_start":
+        if any(
+            str(e.get("mode", "")).lower() == "on_start"
+            or str(e.get("reason", "")).lower() == "on_start"
+            for e in history
+        ):
+            return False, "on_start_already_triggered"
+        if int(seg_num) == int(start_segment):
+            return True, "on_start"
+        return False, "not_start_segment"
+
+    # adaptive mode
+    last_trigger_segs = [
+        int(e["segment"])
+        for e in history
+        if e.get("segment") is not None and not isinstance(e.get("segment"), bool)
+    ]
+    if last_trigger_segs:
+        gap = int(seg_num) - max(last_trigger_segs)
+        if gap < int(cooldown):
+            return False, f"cooldown_active({gap}<{int(cooldown)})"
+
+    ordered = _ordered_completed_segments(segments_history)
+    if len(ordered) >= 2:
+        last_val = _extract_val_e90(ordered[-1])
+        prev_val = _extract_val_e90(ordered[-2])
+        prior_vals = [
+            v for v in (_extract_val_e90(e) for e in ordered[:-1]) if v is not None
+        ]
+        peak_val = max(prior_vals) if prior_vals else None
+        if last_val is not None:
+            rel_drop_prev = (
+                prev_val is not None
+                and prev_val > 0.0
+                and (prev_val - last_val) / prev_val >= 0.30
+            )
+            rel_drop_peak = (
+                peak_val is not None
+                and peak_val > 0.0
+                and (peak_val - last_val) / peak_val >= 0.30
+            )
+            drop_below_12 = last_val < 12.0 and (
+                (prev_val is not None and prev_val >= 12.0)
+                or (peak_val is not None and peak_val >= 12.0)
+            )
+            if rel_drop_prev or rel_drop_peak or drop_below_12:
+                return True, "adaptive_val_e90_drop"
+
+    if len(ordered) >= 3:
+        ev0 = _extract_pre_ev(ordered[-3])
+        ev1 = _extract_pre_ev(ordered[-2])
+        ev2 = _extract_pre_ev(ordered[-1])
+        if (
+            ev0 is not None
+            and ev1 is not None
+            and ev2 is not None
+            and abs(ev1 - ev0) < 0.005
+            and abs(ev2 - ev1) < 0.005
+        ):
+            return True, "adaptive_pre_ev_plateau"
+
+    return False, "adaptive_no_trigger"
 
 
 def build_eval_cmd(

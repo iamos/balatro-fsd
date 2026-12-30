@@ -852,6 +852,229 @@ def apply_warmstart_shrink_perturb(
     return info
 
 
+V42_SP_L0_2_PREFIXES: tuple[str, ...] = (
+    "encoder.layers.0.",
+    "encoder.layers.1.",
+    "encoder.layers.2.",
+    "global_proj.",
+    "group_projs.",
+    "new_feat_global_proj.",
+    "new_feat_group_projs.",
+)
+
+V42_SP_L3_VAL_PREFIXES: tuple[str, ...] = (
+    "encoder.layers.3.",
+    "val_readout_proj.",
+    "v42_val_pma_",
+    "value_head",
+    "value_skip_",
+    "value_priv_",
+    "critic_mlp.",
+    "mean_pool_val_skip.",
+    "l2_pool_val_skip.",
+    "phase_readout_val_",
+)
+
+V42_SP_POL_PREFIXES: tuple[str, ...] = (
+    "pol_readout_proj.",
+    "v41_cls_readout_proj.",
+    "v42_pol_pma_",
+    "readout_attn.",
+    "readout_proj.",
+    "context_fuse.",
+    "pointer_",
+    "policy_head.",
+    "blind_head.",
+    "combat_head.",
+    "shop_head.",
+    "pack_head.",
+    "action_net.",
+    "play_scorer.",
+    "disc_scorer.",
+    "subset_scorer",
+    "mean_pool_pol_skip.",
+    "l2_pool_pol_skip.",
+    "phase_readout_pol_",
+)
+
+
+def _validate_sp_lambda(value: Any, name: str) -> float:
+    lam = float(value)
+    if not math.isfinite(lam) or lam < 0.0 or lam > 1.0:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    return lam
+
+
+def apply_asymmetric_shrink_perturb(
+    model: Any,
+    *,
+    optimizer: torch.optim.Optimizer | None = None,
+    ema_state_dict: dict[str, torch.Tensor] | None = None,
+    l0_2_lambda: float = 1.0,
+    l3_val_lambda: float = 0.75,
+    pol_lambda: float = 0.95,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """V42-R2 3-tier asymmetric Shrink-and-Perturb with safety guards.
+
+    Formula: ``w <- lam * w + (1 - lam) * w_init``, where ``w_init`` is sampled
+    deterministically on CPU using standard module init distributions and cast to
+    ``(param.device, param.dtype)``.
+
+    Explicit blacklist (unconditionally ``lam=1.0``, 0 bits modified):
+      * ``nn.LayerNorm`` params & names containing ``norm`` / ``_ln`` / ``.ln``
+      * Positional/Token embeddings (``pos_embeddings``, ``type_embedding``,
+        ``cat_embeddings``, any ``nn.Embedding``, or ``"embed"`` in lowercase name)
+      * ``p_win_calib_head.``
+      * All ``.bias`` parameters
+      * All ``< 2D`` tensors (including scalar/1D gates)
+      * Non-floating-point tensors
+
+    Safety guards when any parameter is perturbed (``lam < 1.0``):
+      1. Partial Adam state reset (delete ``optimizer.state[p]`` ONLY for perturbed params)
+      2. EMA sync (re-clone all ``model.state_dict()`` tensors into ``ema_state_dict``)
+      3. Critic warmup minimum of 3 updates (returned as ``critic_warmup_min_updates``)
+    """
+    lam_l0_2 = _validate_sp_lambda(l0_2_lambda, "l0_2_lambda")
+    lam_l3_val = _validate_sp_lambda(l3_val_lambda, "l3_val_lambda")
+    lam_pol = _validate_sp_lambda(pol_lambda, "pol_lambda")
+
+    blacklist_param_ids: set[int] = set()
+    mha_in_proj_ids: set[int] = set()
+    linear_weight_ids: set[int] = set()
+    for mod in model.modules():
+        if isinstance(mod, (torch.nn.LayerNorm, torch.nn.Embedding)):
+            for p in mod.parameters(recurse=False):
+                blacklist_param_ids.add(id(p))
+        elif isinstance(mod, torch.nn.MultiheadAttention):
+            if mod.in_proj_weight is not None:
+                mha_in_proj_ids.add(id(mod.in_proj_weight))
+        elif isinstance(mod, torch.nn.Linear):
+            linear_weight_ids.add(id(mod.weight))
+
+    tier_lams: dict[str, float] = {
+        "l0_2": lam_l0_2,
+        "l3_val": lam_l3_val,
+        "pol": lam_pol,
+    }
+    tier_counts: dict[str, int] = {"l0_2": 0, "l3_val": 0, "pol": 0}
+    tier_sq_before: dict[str, float] = {"l0_2": 0.0, "l3_val": 0.0, "pol": 0.0}
+    tier_sq_after: dict[str, float] = {"l0_2": 0.0, "l3_val": 0.0, "pol": 0.0}
+
+    applied_count = 0
+    excluded_count = 0
+    blacklist_count = 0
+    preserved_count = 0
+    perturbed_params: list[torch.Tensor] = []
+
+    with torch.no_grad():
+        for idx, (name, param) in enumerate(model.named_parameters()):
+            if not param.is_floating_point():
+                excluded_count += 1
+                continue
+            lower = name.lower()
+            is_blacklisted = (
+                id(param) in blacklist_param_ids
+                or "norm" in lower
+                or "_ln" in lower
+                or ".ln" in lower
+                or "pos_embeddings" in name
+                or "type_embedding" in name
+                or "cat_embeddings" in name
+                or "embed" in lower
+                or name.startswith("p_win_calib_head.")
+                or name.endswith(".bias")
+                or param.ndim < 2
+            )
+            if is_blacklisted:
+                blacklist_count += 1
+                excluded_count += 1
+                continue
+
+            if name.startswith(V42_SP_L0_2_PREFIXES):
+                tier = "l0_2"
+            elif name.startswith(V42_SP_L3_VAL_PREFIXES):
+                tier = "l3_val"
+            elif name.startswith(V42_SP_POL_PREFIXES):
+                tier = "pol"
+            else:
+                preserved_count += 1
+                excluded_count += 1
+                continue
+
+            lam = tier_lams[tier]
+            tier_counts[tier] += 1
+            before_f = param.detach().float()
+            sq_b = float(torch.sum(before_f * before_f).item())
+            tier_sq_before[tier] += sq_b
+
+            if lam >= 1.0:
+                tier_sq_after[tier] += sq_b
+                continue
+
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(int(seed) + int(idx))
+            w_init_cpu = torch.empty(
+                tuple(param.shape),
+                dtype=torch.float32,
+                device="cpu",
+            )
+            if id(param) in mha_in_proj_ids or name.endswith("in_proj_weight"):
+                torch.nn.init.xavier_uniform_(w_init_cpu, generator=gen)
+            elif id(param) in linear_weight_ids or param.ndim == 2:
+                torch.nn.init.kaiming_uniform_(
+                    w_init_cpu, a=math.sqrt(5), generator=gen
+                )
+            else:
+                torch.nn.init.kaiming_uniform_(
+                    w_init_cpu, a=math.sqrt(5), generator=gen
+                )
+            w_init = w_init_cpu.to(device=param.device, dtype=param.dtype)
+            param.data.mul_(lam).add_(w_init, alpha=1.0 - lam)
+            after_f = param.detach().float()
+            tier_sq_after[tier] += float(torch.sum(after_f * after_f).item())
+            perturbed_params.append(param)
+            applied_count += 1
+
+    triggered = bool(applied_count > 0)
+    adam_reset_count = 0
+    if triggered and optimizer is not None:
+        for p in perturbed_params:
+            if p in optimizer.state:
+                del optimizer.state[p]
+                adam_reset_count += 1
+
+    ema_synced = False
+    if triggered and ema_state_dict is not None:
+        for k, v in model.state_dict().items():
+            target_dev = ema_state_dict[k].device if k in ema_state_dict else v.device
+            ema_state_dict[k] = (
+                v.detach().to(device=target_dev, dtype=v.dtype).clone()
+            )
+        ema_synced = True
+
+    return {
+        "triggered": triggered,
+        "applied_count": int(applied_count),
+        "excluded_count": int(excluded_count),
+        "blacklist_count": int(blacklist_count),
+        "preserved_count": int(preserved_count),
+        "adam_reset_count": int(adam_reset_count),
+        "ema_synced": bool(ema_synced),
+        "critic_warmup_min_updates": 3 if triggered else 0,
+        "seed": int(seed),
+        "tiers": {
+            tier: {
+                "count": int(tier_counts[tier]),
+                "lambda": float(tier_lams[tier]),
+                "l2_norm_before": float(math.sqrt(max(0.0, tier_sq_before[tier]))),
+                "l2_norm_after": float(math.sqrt(max(0.0, tier_sq_after[tier]))),
+            }
+            for tier in ("l0_2", "l3_val", "pol")
+        },
+    }
+
+
 def _classify_param_module(name: str) -> str:
     """Classify a parameter name into one of 5 lightweight diagnostic groups."""
     if name.startswith(
@@ -6559,6 +6782,48 @@ def run_ppo(
             ema_update_plan = _build_ema_update_plan(
                 ema_state_dict, model, warmup_keys=ema_warmup_keys
             )
+    v42_sp_summary: dict[str, Any] | None = None
+    v42_sp_last_meta: dict[str, Any] | None = (
+        dict(online_state["v42_asymmetric_sp_last"])
+        if isinstance(online_state, dict)
+        and isinstance(online_state.get("v42_asymmetric_sp_last"), dict)
+        else None
+    )
+    if bool(getattr(args, "v42_apply_asymmetric_sp", False)):
+        v42_sp_summary = apply_asymmetric_shrink_perturb(
+            model,
+            optimizer=optimizer,
+            ema_state_dict=ema_state_dict,
+            l0_2_lambda=float(getattr(args, "v42_sp_l0_2_lambda", 1.0)),
+            l3_val_lambda=float(getattr(args, "v42_sp_l3_val_lambda", 0.75)),
+            pol_lambda=float(getattr(args, "v42_sp_pol_lambda", 0.95)),
+            seed=int(getattr(args, "v42_sp_seed", 0)),
+        )
+        if v42_sp_summary["triggered"]:
+            v42_sp_last_meta = dict(v42_sp_summary)
+            online_state["v42_asymmetric_sp_last"] = v42_sp_last_meta
+            critic_warmup_min = int(v42_sp_summary["critic_warmup_min_updates"])
+            if critic_warmup_min > 0:
+                critic_warmup_total = max(int(critic_warmup_total), critic_warmup_min)
+                online_state["critic_warmup_updates_done"] = 0
+                critic_warmup_done = 0
+                critic_warmup_remaining = int(critic_warmup_total)
+            if ema_state_dict is not None:
+                ema_update_plan = _build_ema_update_plan(
+                    ema_state_dict, model, warmup_keys=ema_warmup_keys
+                )
+            print(
+                f"[v42-asymmetric-sp] triggered=True "
+                f"applied={v42_sp_summary['applied_count']} "
+                f"blacklist={v42_sp_summary['blacklist_count']} "
+                f"adam_reset={v42_sp_summary['adam_reset_count']} "
+                f"ema_synced={v42_sp_summary['ema_synced']} "
+                f"critic_warmup_total={critic_warmup_total} "
+                f"lambdas=(l0_2={v42_sp_summary['tiers']['l0_2']['lambda']},"
+                f"l3_val={v42_sp_summary['tiers']['l3_val']['lambda']},"
+                f"pol={v42_sp_summary['tiers']['pol']['lambda']})",
+                flush=True,
+            )
     exit_dataset_path = getattr(args, "exit_dataset", None)
     _exit_c0_raw = getattr(args, "exit_coef", None)
     _exit_cf_raw = getattr(args, "exit_coef_final", None)
@@ -8435,6 +8700,8 @@ def run_ppo(
                 )
             elif critic_warmup_done > 0:
                 online_state["critic_warmup_updates_done"] = int(critic_warmup_done)
+            if v42_sp_last_meta is not None:
+                online_state["v42_asymmetric_sp_last"] = dict(v42_sp_last_meta)
             if shop_ent_target > 0.0:
                 online_state["effective_shop_ent_mult"] = float(effective_shop_ent_mult)
             if sub_ent_band_active:
@@ -8635,6 +8902,8 @@ def run_ppo(
         ),
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+    if v42_sp_summary is not None:
+        summary["v42_asymmetric_sp"] = dict(v42_sp_summary)
     if async_requested:
         staleness_values = [
             float(r.get("staleness_kl", 0.0)) for r in records if "staleness_kl" in r
