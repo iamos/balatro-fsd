@@ -1897,9 +1897,9 @@ class BalatroEntityTokenTransformer(nn.Module):
                 full_pad_mask,
                 normalize_branches=norm_branches,
             ).to(dtype=encoded.dtype)
-            cls_out = pooled_out
+            cls_out = F.layer_norm(pooled_out, (self.d_model,))
             if ctx_fuse_res is not None:
-                cls_out = cls_out + ctx_fuse_res
+                cls_out = cls_out + F.layer_norm(ctx_fuse_res, (self.d_model,))
         elif self.v42_readout_mode == "balance_gate":
             assert self.v42_readout_gate is not None
             cls_out = encoded[:, 0, :]

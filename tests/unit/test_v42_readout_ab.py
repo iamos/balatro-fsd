@@ -454,6 +454,43 @@ class TestV42BranchNormalizationAndDiagnostics(unittest.TestCase):
             diff = float((o1[key] - o10[key]).abs().max().item())
             self.assertLess(diff, 1e-4, key)
 
+    def test_replace_normalizes_context_fuse_residual_scale_invariant(self) -> None:
+        cfg_replace = _base_cfg(
+            v42_readout_mode="replace",
+            v41_cls_readout_init_std=0.02,
+        )
+        model_rep = _build_model(cfg_replace, seed=109).eval()
+        self.assertIsNotNone(model_rep.context_fuse)
+        assert model_rep.context_fuse is not None
+        with torch.no_grad():
+            torch.nn.init.normal_(model_rep.context_fuse.weight, std=0.05)
+            model_rep.context_fuse.bias.zero_()
+            base_w = model_rep.context_fuse.weight.detach().clone()
+
+        inp = _inputs(model_rep, batch_size=4, seed=113)
+        with torch.no_grad():
+            cls_rep_1 = model_rep._encode_sequence_with_readout(**inp)[0]
+            model_rep.context_fuse.weight.copy_(base_w * 10.0)
+            cls_rep_10 = model_rep._encode_sequence_with_readout(**inp)[0]
+
+        rep_diff = float((cls_rep_1 - cls_rep_10).abs().max().item())
+        self.assertLess(rep_diff, 1e-4, f"replace context_fuse diff={rep_diff}")
+
+        # Legacy mode must remain unnormalized / unaffected by replace-mode fix.
+        cfg_legacy = _base_cfg(v42_readout_mode="legacy")
+        model_leg = _build_model(cfg_legacy, seed=109).eval()
+        self.assertIsNotNone(model_leg.context_fuse)
+        assert model_leg.context_fuse is not None
+        with torch.no_grad():
+            model_leg.context_fuse.weight.copy_(base_w)
+            model_leg.context_fuse.bias.zero_()
+            cls_leg_1 = model_leg._encode_sequence_with_readout(**inp)[0]
+            model_leg.context_fuse.weight.copy_(base_w * 10.0)
+            cls_leg_10 = model_leg._encode_sequence_with_readout(**inp)[0]
+
+        leg_diff = float((cls_leg_1 - cls_leg_10).abs().max().item())
+        self.assertGreater(leg_diff, 1e-2, f"legacy context_fuse diff={leg_diff}")
+
     def test_v42_readout_branch_norms_all_modes(self) -> None:
         expected_keys = {
             "mode",
