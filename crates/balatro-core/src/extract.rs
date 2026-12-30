@@ -327,7 +327,103 @@ fn extra_to_json(extra: &jackdaw_core::card::Extra) -> Option<serde_json::Value>
     }
 }
 
-fn extract_joker_ability_fields(card: &Card) -> JokerAbilityFields {
+fn f64_to_number_value(value: f64) -> serde_json::Value {
+    if value == value.trunc() && value.abs() < 9_007_199_254_740_992.0 {
+        serde_json::Value::Number(serde_json::Number::from(value as i64))
+    } else if let Some(n) = serde_json::Number::from_f64(value) {
+        serde_json::Value::Number(n)
+    } else {
+        serde_json::Value::Bool(false)
+    }
+}
+
+fn sum_extra_entries<'a>(
+    entries: impl Iterator<Item = (&'static str, &'a jackdaw_core::card::ExtraVal)>,
+) -> f64 {
+    use jackdaw_core::card::ExtraVal;
+    // Match serde_json::Map (BTreeMap) ascending key order and f64_json finite/i64 behavior
+    // so summation bits are 0-ULP identical to extra_summary(extra_to_json(...)).
+    // ExtraTable currently holds at most 3 entries (EXTRA_SLOTS = 3); fall back to BTreeMap
+    // if upstream ever enlarges it.
+    let mut stack: [(&'static str, Option<f64>); 8] = [("", None); 8];
+    let mut len = 0usize;
+    let mut overflow: Option<std::collections::BTreeMap<&'static str, Option<f64>>> = None;
+    for (key, value) in entries {
+        let num = match value {
+            ExtraVal::Num(x) if x.is_finite() => Some(if *x == 0.0 { 0.0 } else { *x }),
+            _ => None,
+        };
+        if let Some(map) = overflow.as_mut() {
+            map.insert(key, num);
+        } else if let Some(slot) = stack[..len].iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = num;
+        } else if len < stack.len() {
+            stack[len] = (key, num);
+            len += 1;
+        } else {
+            let mut map = std::collections::BTreeMap::new();
+            for &(k, v) in &stack[..len] {
+                map.insert(k, v);
+            }
+            map.insert(key, num);
+            overflow = Some(map);
+        }
+    }
+    if let Some(map) = overflow {
+        return map.into_values().flatten().sum::<f64>();
+    }
+    stack[..len].sort_unstable_by_key(|(k, _)| *k);
+    stack[..len].iter().filter_map(|&(_, v)| v).sum::<f64>()
+}
+
+/// Zero-alloc summary `Value` matching `token_encoder::extra_summary(extra_to_json(extra))`
+/// bit-for-bit (0-ULP). Intended only for the RL/rollout `extract_snapshot_into` fast path.
+fn extra_to_summary_value(extra: &jackdaw_core::card::Extra) -> Option<serde_json::Value> {
+    use jackdaw_core::card::Extra;
+    match extra {
+        Extra::Nil => None,
+        Extra::Num(x) if x.is_finite() => Some(f64_to_number_value(*x)),
+        Extra::Num(_) | Extra::Str(_) => Some(serde_json::Value::Bool(false)),
+        Extra::Table(table) => {
+            let sum = sum_extra_entries(table.entries());
+            if sum.is_finite() {
+                Some(f64_to_number_value(sum))
+            } else if sum == f64::INFINITY {
+                // `log_scale(+inf, 4.0)` clamps to `3.0`; `1e12` maps to `~6.908` -> clamped to `3.0`.
+                Some(serde_json::Value::Number(serde_json::Number::from(
+                    1_000_000_000_000_i64,
+                )))
+            } else {
+                // `NaN.max(0.0) == 0.0` and `(-inf).max(0.0) == 0.0`.
+                Some(serde_json::Value::Bool(false))
+            }
+        }
+    }
+}
+
+fn ante_static_key(ante: f64) -> Option<&'static str> {
+    if ante == 1.0 {
+        Some("1")
+    } else if ante == 2.0 {
+        Some("2")
+    } else if ante == 3.0 {
+        Some("3")
+    } else if ante == 4.0 {
+        Some("4")
+    } else if ante == 5.0 {
+        Some("5")
+    } else if ante == 6.0 {
+        Some("6")
+    } else if ante == 7.0 {
+        Some("7")
+    } else if ante == 8.0 {
+        Some("8")
+    } else {
+        None
+    }
+}
+
+fn extract_joker_ability_fields(card: &Card, include_extra_json: bool) -> JokerAbilityFields {
     // Public-State-Only: face-down cards expose no ability payload (PlayerView card() nulls it).
     if card.facing != Facing::Front {
         return JokerAbilityFields::default();
@@ -348,7 +444,11 @@ fn extract_joker_ability_fields(card: &Card) -> JokerAbilityFields {
         perma_bonus: a.perma_bonus,
         bonus: a.bonus,
         hands_played_at_create: a.hands_played_at_create,
-        extra: extra_to_json(&a.extra),
+        extra: if include_extra_json {
+            extra_to_json(&a.extra)
+        } else {
+            extra_to_summary_value(&a.extra)
+        },
         forced_selection: a.forced_selection,
         invis_rounds: a.invis_rounds.get(),
         caino_xmult: a.caino_xmult.get(),
@@ -363,7 +463,7 @@ fn extract_joker_ability_fields(card: &Card) -> JokerAbilityFields {
     }
 }
 
-fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
+fn card_shop_view(index: usize, card: &Card, include_extra_json: bool) -> ShopItemView {
     let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
         extract_joker_functional_stats(card);
     let is_playing_card = matches!(card.set(), CenterSet::Default | CenterSet::Enhanced);
@@ -380,7 +480,7 @@ fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
     } else {
         None
     };
-    let ability = extract_joker_ability_fields(card);
+    let ability = extract_joker_ability_fields(card, include_extra_json);
     ShopItemView {
         index,
         key: std::borrow::Cow::Borrowed(card.center.key()),
@@ -533,13 +633,23 @@ pub fn extract_snapshot(game: &Game) -> StateSnapshot {
         usage_spectral: 0,
         usage_all: 0,
     };
-    extract_snapshot_into(game, &mut snap);
+    extract_snapshot_into_inner(game, &mut snap, true);
     snap
 }
 
-/// Fill `dst` with the canonical observable `StateSnapshot`, reusing all `Vec` capacities
-/// and borrowing `&'static str` metadata via `Cow::Borrowed` (0 steady-state heap allocs).
+/// Fill `dst` with the observable `StateSnapshot` for RL/rollout stepping, reusing all `Vec`
+/// capacities and borrowing `&'static str` metadata via `Cow::Borrowed` (0 steady-state heap
+/// allocs).
+///
+/// Unlike [`extract_snapshot`], this fast path avoids building `serde_json::Map`/`String` trees
+/// for `ability.extra` and instead stores a zero-alloc summary `Value` (`Number`/`Bool`) whose
+/// `token_encoder::extra_summary` output is 0-ULP bit-exact. Callers that serialize snapshots
+/// to JSON/fixtures must use [`extract_snapshot`].
 pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
+    extract_snapshot_into_inner(game, dst, false);
+}
+
+fn extract_snapshot_into_inner(game: &Game, dst: &mut StateSnapshot, include_extra_json: bool) {
     use std::borrow::Cow;
     let gs = &game.gs;
     let phase = to_phase_kind(gs.phase);
@@ -678,7 +788,7 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
         }
         let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
             extract_joker_functional_stats(card);
-        let ability = extract_joker_ability_fields(card);
+        let ability = extract_joker_ability_fields(card, include_extra_json);
         dst.jokers.push(JokerView {
             index,
             sort_id: card.sort_id,
@@ -739,25 +849,30 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
 
     dst.shop_items.clear();
     for (i, c) in gs.areas.shop_jokers().iter().enumerate() {
-        dst.shop_items.push(card_shop_view(i, c));
+        dst.shop_items
+            .push(card_shop_view(i, c, include_extra_json));
     }
     dst.shop_vouchers.clear();
     for (i, c) in gs.areas.shop_vouchers().iter().enumerate() {
-        dst.shop_vouchers.push(card_shop_view(i, c));
+        dst.shop_vouchers
+            .push(card_shop_view(i, c, include_extra_json));
     }
     dst.shop_boosters.clear();
     for (i, c) in gs.areas.shop_booster().iter().enumerate() {
-        dst.shop_boosters.push(card_shop_view(i, c));
+        dst.shop_boosters
+            .push(card_shop_view(i, c, include_extra_json));
     }
     dst.pack_cards.clear();
     for (i, c) in gs.areas.pack_cards().iter().enumerate() {
-        dst.pack_cards.push(card_shop_view(i, c));
+        dst.pack_cards
+            .push(card_shop_view(i, c, include_extra_json));
     }
 
     let deck_remaining = gs.areas.deck().len();
     let mut deck_total: usize = 0;
     let mut deck_summary = DeckSummaryView::default();
     for area in AreaId::PLAYING {
+        let is_deck = area == AreaId::Deck;
         for card in gs.areas.get(area).iter() {
             deck_total += 1;
             let key = card.center.key();
@@ -765,6 +880,9 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
                 deck_summary.enhanced_cards += 1;
                 if let Some(idx) = enhancement_to_index(key) {
                     deck_summary.full_enhancement_counts[idx] += 1;
+                    if is_deck {
+                        deck_summary.remaining_enhancement_counts[idx] += 1;
+                    }
                 }
                 match key {
                     "m_steel" => deck_summary.steel_cards += 1,
@@ -775,44 +893,37 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
             }
             if let Some(ed) = card.edition {
                 deck_summary.edition_cards += 1;
-                deck_summary.full_edition_counts[edition_to_index(ed.kind)] += 1;
+                let ed_idx = edition_to_index(ed.kind);
+                deck_summary.full_edition_counts[ed_idx] += 1;
+                if is_deck {
+                    deck_summary.remaining_edition_counts[ed_idx] += 1;
+                }
             }
             if let Some(seal) = card.seal {
                 deck_summary.seal_cards += 1;
-                deck_summary.full_seal_counts[seal_to_index(seal)] += 1;
+                let seal_idx = seal_to_index(seal);
+                deck_summary.full_seal_counts[seal_idx] += 1;
+                if is_deck {
+                    deck_summary.remaining_seal_counts[seal_idx] += 1;
+                }
             }
             if key != "m_stone"
                 && let Some(ref base) = card.base
             {
                 let suit_idx = suit_to_index(base.suit);
+                let rank_idx = rank_to_index(base.value);
                 deck_summary.suit_counts[suit_idx] += 1;
-                deck_summary.full_deck_rank_counts[rank_to_index(base.value)] += 1;
+                deck_summary.full_deck_rank_counts[rank_idx] += 1;
+                if is_deck {
+                    deck_summary.remaining_suit_counts[suit_idx] += 1;
+                    deck_summary.remaining_rank_counts[rank_idx] += 1;
+                }
                 match base.value {
                     Rank::Jack | Rank::Queen | Rank::King => deck_summary.face_cards += 1,
                     Rank::Ace => deck_summary.aces += 1,
                     _ => {}
                 }
             }
-        }
-    }
-    for card in gs.areas.deck().iter() {
-        let key = card.center.key();
-        if card.set() == CenterSet::Enhanced
-            && let Some(idx) = enhancement_to_index(key)
-        {
-            deck_summary.remaining_enhancement_counts[idx] += 1;
-        }
-        if let Some(ed) = card.edition {
-            deck_summary.remaining_edition_counts[edition_to_index(ed.kind)] += 1;
-        }
-        if let Some(seal) = card.seal {
-            deck_summary.remaining_seal_counts[seal_to_index(seal)] += 1;
-        }
-        if key != "m_stone"
-            && let Some(ref base) = card.base
-        {
-            deck_summary.remaining_suit_counts[suit_to_index(base.suit)] += 1;
-            deck_summary.remaining_rank_counts[rank_to_index(base.value)] += 1;
         }
     }
 
@@ -842,28 +953,44 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
     }
     // Public-State-Only (F8): mirror PlayerView `blinds()`: orbital_hand is public for a
     // Small/Big slot only while its skip tag is `tag_orbital`; Boss has no skip tag.
-    let orbital = gs.orbital_choices.get(&gs.round_resets.ante.to_string());
-    let orbital_for = |slot: usize| -> Option<Cow<'static, str>> {
-        if slot >= 2 {
-            return None;
+    let small_is_orbital = gs
+        .round_resets
+        .blind_tags
+        .and_then(|tags| tags[0])
+        .is_some_and(|tag| tag.key() == "tag_orbital");
+    let big_is_orbital = gs
+        .round_resets
+        .blind_tags
+        .and_then(|tags| tags[1])
+        .is_some_and(|tag| tag.key() == "tag_orbital");
+    let orbital = if (small_is_orbital || big_is_orbital) && !gs.orbital_choices.is_empty() {
+        let ante = gs.round_resets.ante;
+        match ante_static_key(ante) {
+            Some(key) => gs.orbital_choices.get(key),
+            None => gs.orbital_choices.get(&ante.to_string()),
         }
-        let tag = gs.round_resets.blind_tags.and_then(|tags| tags[slot])?;
-        if tag.key() != "tag_orbital" {
-            return None;
-        }
-        orbital.map(|hands| Cow::Borrowed(hands[slot].name()))
+    } else {
+        None
     };
-    dst.orbital_hand_small = orbital_for(0);
-    dst.orbital_hand_big = orbital_for(1);
+    dst.orbital_hand_small = if small_is_orbital {
+        orbital.map(|hands| Cow::Borrowed(hands[0].name()))
+    } else {
+        None
+    };
+    dst.orbital_hand_big = if big_is_orbital {
+        orbital.map(|hands| Cow::Borrowed(hands[1].name()))
+    } else {
+        None
+    };
     dst.orbital_hand_boss = None;
     dst.used_vouchers.clear();
-    dst.used_vouchers.extend(
-        gs.sets
-            .used_vouchers
-            .sorted_keys()
-            .into_iter()
-            .map(Cow::Borrowed),
-    );
+    if !gs.sets.used_vouchers.is_empty() {
+        dst.used_vouchers
+            .extend(gs.sets.used_vouchers.iter().map(|c| Cow::Borrowed(c.key())));
+        if dst.used_vouchers.len() > 1 {
+            dst.used_vouchers.sort_unstable();
+        }
+    }
     dst.held_tags.clear();
     dst.held_tags
         .extend(gs.tags.iter().map(|t| Cow::Borrowed(t.id.key())));
@@ -1793,5 +1920,172 @@ mod tests {
         assert_eq!(snap.interest_cap, 0);
         assert_eq!(snap.stake, 1);
         assert_eq!(snap.round, 0);
+    }
+
+    #[test]
+    fn sum_extra_entries_matches_btreemap_order_and_edge_cases() {
+        use jackdaw_core::card::ExtraVal;
+
+        static LABEL: &str = "s";
+        // Non-associative cancellation: ascending key order ("a", "b", "c") gives 0.0,
+        // whereas insertion order ("a", "c", "b") would give 1.0.
+        let entries = [
+            ("a", ExtraVal::Num(1.0e16)),
+            ("c", ExtraVal::Num(-1.0e16)),
+            ("b", ExtraVal::Num(1.0)),
+        ];
+        assert_eq!(
+            sum_extra_entries(entries.iter().map(|(k, v)| (*k, v))).to_bits(),
+            0.0_f64.to_bits()
+        );
+
+        // Duplicate key overwrite (last-write-wins) including non-numeric overwrite.
+        let dup_entries = [
+            ("x", ExtraVal::Num(10.0)),
+            ("y", ExtraVal::Num(5.0)),
+            ("x", ExtraVal::Bool(true)),
+            ("z", ExtraVal::Str(&LABEL)),
+            ("n", ExtraVal::Num(f64::NAN)),
+            ("p", ExtraVal::Num(f64::INFINITY)),
+            ("m", ExtraVal::Num(-0.0)),
+        ];
+        assert_eq!(
+            sum_extra_entries(dup_entries.iter().map(|(k, v)| (*k, v))).to_bits(),
+            5.0_f64.to_bits()
+        );
+
+        // > 8 entries forces BTreeMap overflow fallback cleanly.
+        let many = [
+            ("k9", ExtraVal::Num(-1.0e16)),
+            ("k1", ExtraVal::Num(1.0e16)),
+            ("k2", ExtraVal::Num(1.0)),
+            ("k3", ExtraVal::Bool(false)),
+            ("k4", ExtraVal::Num(2.0)),
+            ("k5", ExtraVal::Str(&LABEL)),
+            ("k6", ExtraVal::Num(3.0)),
+            ("k7", ExtraVal::Num(4.0)),
+            ("k8", ExtraVal::Num(5.0)),
+            ("k0", ExtraVal::Num(6.0)),
+        ];
+        let mut expected_map = std::collections::BTreeMap::new();
+        for (k, v) in &many {
+            let num = match v {
+                ExtraVal::Num(x) if x.is_finite() => Some(if *x == 0.0 { 0.0 } else { *x }),
+                _ => None,
+            };
+            expected_map.insert(*k, num);
+        }
+        let expected_sum: f64 = expected_map.into_values().flatten().sum();
+        assert_eq!(
+            sum_extra_entries(many.iter().map(|(k, v)| (*k, v))).to_bits(),
+            expected_sum.to_bits()
+        );
+    }
+
+    #[test]
+    fn extract_snapshot_into_is_token_bit_exact_and_avoids_extra_json_maps() {
+        use crate::token_encoder::{TokenVersion, encode_entity_tokens_for};
+        use jackdaw_core::card::Extra;
+
+        let mut game = test_run("CORE_FAST_EXTRACT_0ULP");
+        game.step(&Action::SelectBlind).expect("select blind");
+        // Insert representative jokers covering Nil, Num, Str, and Table extras.
+        let ctx = jackdaw_core::card::CostContext::default();
+        let mut j_num = jackdaw_core::card::Card::new(9001, centers::J_JOKER, None, 0.0, &ctx);
+        j_num.ability.extra = Extra::Num(4.0);
+        let mut j_neg_zero = jackdaw_core::card::Card::new(9002, centers::J_JOKER, None, 0.0, &ctx);
+        j_neg_zero.ability.extra = Extra::Num(-0.0);
+        let mut j_nan = jackdaw_core::card::Card::new(9003, centers::J_JOKER, None, 0.0, &ctx);
+        j_nan.ability.extra = Extra::Num(f64::NAN);
+        let mut j_inf = jackdaw_core::card::Card::new(9004, centers::J_JOKER, None, 0.0, &ctx);
+        j_inf.ability.extra = Extra::Num(f64::INFINITY);
+        let mut j_str = jackdaw_core::card::Card::new(9005, centers::J_JOKER, None, 0.0, &ctx);
+        j_str.ability.extra = Extra::Str("hearts");
+        let j_table = jackdaw_core::card::Card::new(9006, centers::J_SQUARE, None, 0.0, &ctx);
+        let j_nil = jackdaw_core::card::Card::new(9007, centers::J_BLUEPRINT, None, 0.0, &ctx);
+        for card in [j_num, j_neg_zero, j_nan, j_inf, j_str, j_table, j_nil] {
+            game.gs.areas.push(AreaId::Jokers, card);
+        }
+
+        // Also seed vouchers & orbital state to verify sorted_keys and ante_static_key parity.
+        game.gs.sets.used_vouchers.insert(centers::V_TELESCOPE);
+        game.gs.sets.used_vouchers.insert(centers::V_OVERSTOCK_NORM);
+        game.gs.sets.used_vouchers.insert(centers::V_GRABBER);
+
+        let full = extract_snapshot(&game);
+        let mut fast = StateSnapshot::default();
+        extract_snapshot_into(&game, &mut fast);
+
+        // Full path preserves JSON maps/strings; fast path avoids Object/String allocations.
+        assert!(matches!(
+            full.jokers[5].extra,
+            Some(serde_json::Value::Object(_))
+        ));
+        assert!(matches!(
+            full.jokers[4].extra,
+            Some(serde_json::Value::String(_))
+        ));
+        assert!(fast.jokers.iter().all(|j| !matches!(
+            j.extra,
+            Some(serde_json::Value::Object(_) | serde_json::Value::String(_))
+        )));
+        assert!(fast.shop_items.iter().all(|j| !matches!(
+            j.extra,
+            Some(serde_json::Value::Object(_) | serde_json::Value::String(_))
+        )));
+
+        // Sorted vouchers match CenterBits::sorted_keys() exactly.
+        let expected_vouchers: Vec<String> = game
+            .gs
+            .sets
+            .used_vouchers
+            .sorted_keys()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let actual_vouchers: Vec<String> =
+            fast.used_vouchers.iter().map(|v| v.to_string()).collect();
+        assert_eq!(actual_vouchers, expected_vouchers);
+        assert_eq!(full.used_vouchers, fast.used_vouchers);
+
+        // Remaining deck counts match full-snapshot single-pass results.
+        assert_eq!(full.deck_summary, fast.deck_summary);
+
+        // Token encoder outputs are 0-ULP bit-exact across V11 layout.
+        let t_full = encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &full, None, None, None);
+        let t_fast = encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &fast, None, None, None);
+        for (a, b) in t_full.global.iter().zip(&t_fast.global) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in t_full.group_feats.iter().zip(&t_fast.group_feats) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(t_full.cat_ids, t_fast.cat_ids);
+        assert_eq!(t_full.pad_mask, t_fast.pad_mask);
+
+        // Verify ante_static_key covers 1..=8 identically to f64::to_string().
+        for ante in 1..=8 {
+            assert_eq!(
+                ante_static_key(ante as f64),
+                Some(ante.to_string().as_str())
+            );
+        }
+        assert_eq!(ante_static_key(0.0), None);
+        assert_eq!(ante_static_key(9.0), None);
+        assert_eq!(ante_static_key(1.5), None);
+
+        // Exercise +inf / -inf / NaN sum handling in extra_to_summary_value via real Extra::Num.
+        assert_eq!(
+            extra_to_summary_value(&Extra::Num(f64::NAN)),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            extra_to_summary_value(&Extra::Num(f64::NEG_INFINITY)),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            extra_to_summary_value(&Extra::Num(-0.0)),
+            Some(serde_json::Value::Number(serde_json::Number::from(0)))
+        );
     }
 }
