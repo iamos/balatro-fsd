@@ -1568,6 +1568,7 @@ def load_token_checkpoint(
     v41_cls_readout_init_std: float | None = None,
     v42_readout_mode: str | None = None,
     v42_readout_gate_init: float | None = None,
+    reinit_v42_readout: bool = False,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
     allow_value_support_transition: bool = False,
@@ -2144,8 +2145,43 @@ def load_token_checkpoint(
                 model.critic_mlp.base.bias.copy_(model.value_head.bias)
                 model.critic_mlp.residual[-1].weight.zero_()
                 model.critic_mlp.residual[-1].bias.zero_()
-    if (
-        getattr(model, "v42_readout_mode", "legacy") == "replace"
+    v42_mode = getattr(model, "v42_readout_mode", "legacy")
+    if reinit_v42_readout and v42_mode in ("replace", "balance_gate"):
+        with torch.no_grad():
+            if getattr(model, "v41_cls_readout_ln", None) is not None:
+                model.v41_cls_readout_ln.reset_parameters()
+            if getattr(model, "v41_cls_readout_proj", None) is not None:
+                init_std = float(
+                    getattr(model, "v41_cls_readout_init_std", 0.0) or 0.0
+                )
+                if v42_mode == "replace":
+                    if init_std > 0.0:
+                        torch.nn.init.normal_(
+                            model.v41_cls_readout_proj.weight,
+                            mean=0.0,
+                            std=init_std,
+                        )
+                    else:
+                        torch.nn.init.xavier_normal_(
+                            model.v41_cls_readout_proj.weight, gain=0.5
+                        )
+                else:
+                    torch.nn.init.normal_(
+                        model.v41_cls_readout_proj.weight,
+                        mean=0.0,
+                        std=(init_std if init_std > 0.0 else 0.02),
+                    )
+                if model.v41_cls_readout_proj.bias is not None:
+                    model.v41_cls_readout_proj.bias.zero_()
+            if (
+                v42_mode == "balance_gate"
+                and getattr(model, "v42_readout_gate", None) is not None
+            ):
+                model.v42_readout_gate.fill_(
+                    float(getattr(model, "v42_readout_gate_init", -2.0))
+                )
+    elif (
+        v42_mode == "replace"
         and getattr(model, "v41_cls_readout_proj", None) is not None
         and bool((model.v41_cls_readout_proj.weight.detach() == 0).all().item())
     ):
