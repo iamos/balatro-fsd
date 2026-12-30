@@ -113,8 +113,21 @@
 
 ## V42 Readout Follow-Up (Conditional)
 
-> Triggered only if the V42 Readout A/B pilot finishes with `policy_head_in_e90 < 20` or `blind_shop_cos >= 0.85`.
+> Triggered only if the V42 Readout A/B pilot finishes with `policy_head_in_e90 < 20` or `blind_shop_cos >= 0.85` (implementation decision deferred until `task-770` `--compare` completes).
 
-- [ ] [Python-only | train] `V42-R1`: Multi-Query Attention Pooling (Set Transformer PMA, 4–8 learnable readout queries)
-- [ ] [Python-only | train] `V42-R2`: Selective L3-Only Shrink-and-Perturb (`alpha=0.8`, preserving L0–L2 weights)
-- [ ] [Python-only | train] `V42-R3`: Policy / Value Readout Head Separation (independent pooled readout projections)
+- [ ] [Python-only | train] `V42-R1`: Multi-Query Attention Pooling (Set Transformer PMA, 4–8 learnable readout queries) — existing `use_post_readout_queries` is L3-only and inherits `L3 ffn_delta` collapse (`e90=6->7`); revisit only over **multi-layer (`L0..L3`)** tokens if `V42-R3`/`V42-R2` still saturate.
+- [ ] [Python-only | train] `V42-R2`: Selective Asymmetric Shrink-and-Perturb (`apply_warmstart_shrink_perturb` in `src/balatro_fsd/training/ppo_trainer.py`, extended with `include_prefixes`):
+  - **Whitelist**: Attention (`Wq`, `Wk`, `Wv`, `Wo`), MLP/FFN weights, Policy/Value Readout & Head linear weights.
+  - **Blacklist (explicitly excluded)**: LayerNorm (`weight`/`bias`), Positional Embedding, Token Embedding tables, `p_win_calib_head`.
+  - **3-tier asymmetric λ** (weight retention ratio via `include_prefixes`):
+    - L0–L2 backbone (`encoder.layers.0..2.`): preserve or minimal perturb (`λ = 0.95–1.0`, already healthy at `e90=22–25`).
+    - L3 block (`encoder.layers.3.`, especially `ffn_delta` collapse) + Value Readout/Head: stronger perturb (`λ = 0.6–0.8`).
+    - Policy Readout/Head: gentle perturb (`λ = 0.85–0.95`, optional `1.0` on warm-start).
+  - **Mandatory safety guards (3)**:
+    - `critic_warmup_updates >= 2–5` immediately after S&P (protect policy while Value recovers).
+    - Partial Adam optimizer state reset for perturbed parameters (especially Value/L3).
+    - EMA re-clone guard (prevent stale unperturbed disk EMA from overwriting S&P weights when `reset_online_state=False` and `init_from_ema=False`).
+- [ ] [Python-only | train] `V42-R3`: Policy / Value Decoupled Readout (**next top-priority single-variable candidate**):
+  - Reuse the already-computed `2048d` multi-layer pooled vector inside `_compute_v41_cls_readout` and split into separate `pol_readout_proj` (feeds `policy_logits`, `pointer_entity_query`, `play_scorer`/`disc_scorer`) and `val_readout_proj` (feeds `value_head*`, `p_win_calib_head`, `aux_survival_head`) — `+524.5K params`, `<0.05 ms` p95 impact.
+  - **Synergy boundary with `V42-R2`**: decoupling creates a clean structural boundary so stronger S&P on Value (`λ = 0.6–0.8`) does not propagate backward interference into the Policy readout path.
+  - Checkpoint compatibility: mirror `pol_readout_proj` / `val_readout_proj` in `checkpoint.py` allow-list and warm-start clone from `v41_cls_readout_proj`.
