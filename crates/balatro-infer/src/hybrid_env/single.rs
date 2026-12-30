@@ -1901,6 +1901,23 @@ impl HybridEnvCore {
         let terminal_obs = if (done || truncated) && auto_reset {
             let term = if compute_obs_v4 {
                 Some(Box::new(self.obs))
+            } else if truncated {
+                // Preserve a genuine pre-reset observation on TimeLimit truncation even when
+                // legacy obs_v4 computation is disabled so bootstrap callers never see `None`.
+                let obs = if self.token_version.uses_v8_layout() {
+                    [0.0f32; HYBRID_OBS_DIM]
+                } else {
+                    let hint = to_combat_hint(self.combat.as_ref());
+                    encode_env_obs_and_mask(
+                        self.token_version,
+                        &self.snapshot,
+                        &self.mask,
+                        hint.as_ref(),
+                        self.num_macro_actions,
+                    )
+                    .0
+                };
+                Some(Box::new(obs))
             } else {
                 None
             };

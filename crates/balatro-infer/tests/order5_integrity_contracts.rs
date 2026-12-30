@@ -135,12 +135,9 @@ fn collect_eval_arena_card_telemetry(seed_prefix: &str, n_games: usize) -> Value
 }
 
 /// ORDER5 `[P0-Integrity]`: When `max_steps = 0`, `compute_obs_v4 = false`,
-/// and `auto_reset = true`, `HybridEnvCore` currently clears `terminal_obs` to
-/// `None` (`single.rs:1886-1895`) because it skips pre-reset capture when
-/// `obs_v4` is disabled. Token/value bootstrap requires preserving the
-/// pre-reset observation/tokens on `TimeLimit.truncated` transitions.
+/// and `auto_reset = true`, `HybridEnvCore` preserves the pre-reset
+/// observation on `TimeLimit.truncated` transitions.
 #[test]
-#[should_panic(expected = "ORDER5: TimeLimit.truncated pre-reset obs/tokens capture missing")]
 fn timelimit_truncated_must_preserve_pre_reset_obs_for_bootstrap() {
     let version = TokenVersion::V8Physics;
     let mut vec_env = HybridVecEnvCore::new(
@@ -248,15 +245,13 @@ fn timelimit_truncated_must_preserve_pre_reset_obs_for_bootstrap() {
 }
 
 /// ORDER5 `[P0-Integrity]`: Directly generated and used consumables can have
-/// `picks == 0` while `used > 0`. `ArenaMetrics` / `summary_json()` must
-/// separate a `card_generated` (`"generated"`) counter so `used <= picks + generated`.
-/// Currently `arena.rs:1441-1485` omits `"generated"`.
+/// `picks == 0` while `used > 0`. `ArenaMetrics` / `summary_json()` separates
+/// a `card_generated` (`"generated"`) counter so `used <= picks + generated`.
 ///
 /// Note: `eval_arena::metrics::ArenaMetrics` and `record_card_used` are
 /// `pub(super)`, so this integration test checks the public `summary_json()`
 /// contract directly.
 #[test]
-#[should_panic(expected = "ORDER5: eval_arena card_generated counter missing")]
 fn eval_arena_card_used_bounded_by_picks_plus_generated() {
     let summary = collect_eval_arena_card_telemetry("ORDER5_CONS_", 4);
     let consumables = summary
@@ -293,12 +288,10 @@ fn eval_arena_card_used_bounded_by_picks_plus_generated() {
     }
 }
 
-/// ORDER5 `[P1-Parity]`: Generated jokers (e.g., Judgement/Soul) must be
-/// tracked separately in `card_generated` (`"generated"`) so
+/// ORDER5 `[P1-Parity]`: Generated jokers (e.g., Judgement/Soul) are tracked
+/// separately in `card_generated` (`"generated"`) so
 /// `picks <= offers + generated` holds for every joker entry.
-/// Currently `arena.rs:1441-1485` omits `"generated"`.
 #[test]
-#[should_panic(expected = "ORDER5: eval_arena card_generated counter missing")]
 fn eval_arena_joker_picks_bounded_by_offers_plus_generated() {
     let summary = collect_eval_arena_card_telemetry("ORDER5_JOKER_", 4);
     let jokers = summary

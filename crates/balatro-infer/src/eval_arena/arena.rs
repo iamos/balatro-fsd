@@ -1455,6 +1455,7 @@ impl NativeEvalArenaCore {
         let mut telemetry_keys: BTreeSet<String> = BTreeSet::new();
         telemetry_keys.extend(agg.card_offers.keys().cloned());
         telemetry_keys.extend(agg.card_picks.keys().cloned());
+        telemetry_keys.extend(agg.card_generated.keys().cloned());
         telemetry_keys.extend(agg.card_seen_runs.keys().cloned());
         telemetry_keys.extend(agg.card_used.keys().cloned());
         let mut joker_entries = serde_json::Map::new();
@@ -1463,6 +1464,7 @@ impl NativeEvalArenaCore {
         for key in telemetry_keys {
             let offers = agg.card_offers.get(&key).copied().unwrap_or(0);
             let picks = agg.card_picks.get(&key).copied().unwrap_or(0);
+            let generated = agg.card_generated.get(&key).copied().unwrap_or(0);
             let seen = agg.card_seen_runs.get(&key).copied().unwrap_or(0);
             let wins = agg.card_win_runs.get(&key).copied().unwrap_or(0);
             let used = agg.card_used.get(&key).copied().unwrap_or(0);
@@ -1472,6 +1474,7 @@ impl NativeEvalArenaCore {
                 "name": agg.card_names.get(&key).cloned().unwrap_or_default(),
                 "offers": offers,
                 "picks": picks,
+                "generated": generated,
                 "offer_pick_rate_pct": round2(if offers > 0 {
                     picks as f64 / offers as f64 * 100.0
                 } else {
@@ -1550,6 +1553,8 @@ impl NativeEvalArenaCore {
                 0.0
             },
         });
+        let winning_hand_type_counts: BTreeMap<String, usize> =
+            agg.winning_hand_type_counts.into_iter().collect();
         let summary = json!({
             "order_optimization": order_optimization,
             "auto_joker_swap": auto_joker_swap,
@@ -1559,7 +1564,7 @@ impl NativeEvalArenaCore {
                 "counts": token_trunc_counts,
             },
             "card_telemetry": card_telemetry,
-            "winning_hand_type_counts": agg.winning_hand_type_counts,
+            "winning_hand_type_counts": winning_hand_type_counts,
             "games": self.n_games,
             "stake": self.stake,
             "seed_prefix": self.seed_prefix,
