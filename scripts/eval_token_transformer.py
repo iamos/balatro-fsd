@@ -351,6 +351,10 @@ def check_fixture_logit_parity(
         device=device,
         obs_version=obs_version,
     )
+    rs_g = rs_g.contiguous()
+    rs_grp_t = [t.contiguous() for t in rs_grp_t]
+    rs_cat_t = rs_cat_t.contiguous()
+    rs_pad_t = rs_pad_t.contiguous()
     ps_dim = int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
     ps_t = (
         torch.zeros((n, ps_dim), dtype=torch.float32, device=device)

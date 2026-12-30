@@ -6,15 +6,19 @@ use std::sync::Mutex;
 use balatro_core::public_reseed::{DEFAULT_VIEW_KEY, PublicSnapshot, RecentAnteRing};
 
 /// Return the consumable `(key, name)` to record in `card_used` for immediate-use actions
-/// (`BuyAndUse` / `PickPackCard`) when the picked/bought offer is a `c_*` consumable.
-/// Jokers (`j_*`) and playing cards are excluded, and `UseConsumable` is handled separately
-/// to avoid double-counting.
+/// (`BuyAndUse` / `PickPackCard`) when the picked/bought offer's `set` is a consumable
+/// (`Tarot`, `Planet`, or `Spectral`).
+/// Jokers and playing cards (`Default` / `Enhanced`) are excluded, and `UseConsumable` is
+/// handled separately to avoid double-counting.
 pub(super) fn resolve_direct_use_card(
     chosen_op_str: &str,
     pick_offer: Option<&(String, String)>,
+    pick_set: Option<&str>,
 ) -> Option<(String, String)> {
-    if matches!(chosen_op_str, "BuyAndUse" | "PickPackCard") {
-        pick_offer.filter(|(key, _)| key.starts_with("c_")).cloned()
+    if matches!(chosen_op_str, "BuyAndUse" | "PickPackCard")
+        && matches!(pick_set, Some("Tarot" | "Planet" | "Spectral"))
+    {
+        pick_offer.cloned()
     } else {
         None
     }
@@ -779,23 +783,27 @@ impl EvalSlot {
         }
 
         let shop_dollars = snap.dollars;
-        let pick_offer: Option<(String, String)> = match chosen_op_str {
+        let (pick_offer, pick_set): (Option<(String, String)>, Option<String>) = match chosen_op_str
+        {
             "BuyCard" => snap
                 .shop_items
                 .iter()
                 .find(|c| c.index == macro_id - 6)
-                .map(|c| (c.key.to_string(), c.name.to_string())),
+                .map(|c| ((c.key.to_string(), c.name.to_string()), c.set.to_string()))
+                .unzip(),
             "BuyAndUse" => snap
                 .shop_items
                 .iter()
                 .find(|c| c.index == macro_id - 10)
-                .map(|c| (c.key.to_string(), c.name.to_string())),
+                .map(|c| ((c.key.to_string(), c.name.to_string()), c.set.to_string()))
+                .unzip(),
             "PickPackCard" => snap
                 .pack_cards
                 .iter()
                 .find(|c| c.index == macro_id - 20)
-                .map(|c| (c.key.to_string(), c.name.to_string())),
-            _ => None,
+                .map(|c| ((c.key.to_string(), c.name.to_string()), c.set.to_string()))
+                .unzip(),
+            _ => (None, None),
         };
         let used_card: Option<(String, String)> = if chosen_op_str == "UseConsumable" {
             snap.consumables
@@ -803,7 +811,7 @@ impl EvalSlot {
                 .find(|c| c.index == macro_id - 31)
                 .map(|c| (c.key.to_string(), c.name.to_string()))
         } else {
-            resolve_direct_use_card(chosen_op_str, pick_offer.as_ref())
+            resolve_direct_use_card(chosen_op_str, pick_offer.as_ref(), pick_set.as_deref())
         };
         self.finish_action_execution(
             action,
@@ -1047,21 +1055,24 @@ impl EvalSlot {
                 self.active = false;
                 return Ok(false);
             };
-            let pick_offer: Option<(String, String)> = match chosen_op_str {
-                "BuyCard" | "BuyAndUse" => buy_index.and_then(|idx| {
-                    snap.shop_items
-                        .iter()
-                        .find(|c| c.index == idx)
-                        .map(|c| (c.key.to_string(), c.name.to_string()))
-                }),
-                "PickPackCard" => pack_index.and_then(|idx| {
-                    snap.pack_cards
-                        .iter()
-                        .find(|c| c.index == idx)
-                        .map(|c| (c.key.to_string(), c.name.to_string()))
-                }),
-                _ => None,
-            };
+            let (pick_offer, pick_set): (Option<(String, String)>, Option<String>) =
+                match chosen_op_str {
+                    "BuyCard" | "BuyAndUse" => buy_index
+                        .and_then(|idx| {
+                            snap.shop_items.iter().find(|c| c.index == idx).map(|c| {
+                                ((c.key.to_string(), c.name.to_string()), c.set.to_string())
+                            })
+                        })
+                        .unzip(),
+                    "PickPackCard" => pack_index
+                        .and_then(|idx| {
+                            snap.pack_cards.iter().find(|c| c.index == idx).map(|c| {
+                                ((c.key.to_string(), c.name.to_string()), c.set.to_string())
+                            })
+                        })
+                        .unzip(),
+                    _ => (None, None),
+                };
             let used_card: Option<(String, String)> = if chosen_op_str == "UseConsumable" {
                 use_index.and_then(|idx| {
                     snap.consumables
@@ -1070,7 +1081,7 @@ impl EvalSlot {
                         .map(|c| (c.key.to_string(), c.name.to_string()))
                 })
             } else {
-                resolve_direct_use_card(chosen_op_str, pick_offer.as_ref())
+                resolve_direct_use_card(chosen_op_str, pick_offer.as_ref(), pick_set.as_deref())
             };
             (pick_offer, used_card)
         };

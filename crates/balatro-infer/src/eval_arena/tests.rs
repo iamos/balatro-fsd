@@ -1820,28 +1820,42 @@ fn eval_arena_direct_use_consumables_increment_card_used_without_double_count() 
     let tarot = ("c_hermit".to_string(), "The Hermit".to_string());
     let planet = ("c_mercury".to_string(), "Mercury".to_string());
     let joker = ("j_joker".to_string(), "Joker".to_string());
+    let playing_card = ("c_base".to_string(), "Default Base".to_string());
 
     assert_eq!(
-        resolve_direct_use_card("PickPackCard", Some(&spectral)),
+        resolve_direct_use_card("PickPackCard", Some(&spectral), Some("Spectral")),
         Some(spectral.clone())
     );
     assert_eq!(
-        resolve_direct_use_card("PickPackCard", Some(&wraith)),
+        resolve_direct_use_card("PickPackCard", Some(&wraith), Some("Spectral")),
         Some(wraith.clone())
     );
     assert_eq!(
-        resolve_direct_use_card("BuyAndUse", Some(&tarot)),
+        resolve_direct_use_card("BuyAndUse", Some(&tarot), Some("Tarot")),
         Some(tarot.clone())
     );
     assert_eq!(
-        resolve_direct_use_card("BuyAndUse", Some(&planet)),
+        resolve_direct_use_card("BuyAndUse", Some(&planet), Some("Planet")),
         Some(planet.clone())
     );
-    // Jokers (e.g. Buffoon pack) and playing cards are never marked as used_card.
-    assert_eq!(resolve_direct_use_card("PickPackCard", Some(&joker)), None);
-    assert_eq!(resolve_direct_use_card("BuyCard", Some(&tarot)), None);
+    // Jokers (e.g. Buffoon pack) and playing cards (e.g. Standard pack c_base) are never marked as used_card.
+    assert_eq!(
+        resolve_direct_use_card("PickPackCard", Some(&joker), Some("Joker")),
+        None
+    );
+    assert_eq!(
+        resolve_direct_use_card("PickPackCard", Some(&playing_card), Some("Default")),
+        None
+    );
+    assert_eq!(
+        resolve_direct_use_card("BuyCard", Some(&tarot), Some("Tarot")),
+        None
+    );
     // UseConsumable is handled in its own branch so resolve_direct_use_card must return None.
-    assert_eq!(resolve_direct_use_card("UseConsumable", Some(&tarot)), None);
+    assert_eq!(
+        resolve_direct_use_card("UseConsumable", Some(&tarot), Some("Tarot")),
+        None
+    );
 
     let mut metrics = ArenaMetrics::default();
     // 1. PickPackCard on Spectral c_soul: increments card_picks and card_used once each.
@@ -1849,7 +1863,8 @@ fn eval_arena_direct_use_consumables_increment_card_used_without_double_count() 
     if let Some((k, n)) = &pick {
         record_card_pick(&mut metrics, k, n);
     }
-    if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick.as_ref()) {
+    if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick.as_ref(), Some("Spectral"))
+    {
         record_card_used(&mut metrics, k, n);
     }
     // 2. PickPackCard on Buffoon pack j_joker: increments only card_picks.
@@ -1857,19 +1872,33 @@ fn eval_arena_direct_use_consumables_increment_card_used_without_double_count() 
     if let Some((k, n)) = &pick_j {
         record_card_pick(&mut metrics, k, n);
     }
-    if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick_j.as_ref()) {
+    if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick_j.as_ref(), Some("Joker")) {
         record_card_used(&mut metrics, k, n);
     }
-    // 3. UseConsumable on c_hermit: increments card_used once (no pick, no double-count).
+    // 3. PickPackCard on Standard pack c_base: must NOT increment card_used.
+    let pick_p = Some(playing_card.clone());
+    if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick_p.as_ref(), Some("Default"))
+    {
+        record_card_used(&mut metrics, k, n);
+    }
+    // 4. UseConsumable on c_hermit: increments card_used once (no pick, no double-count).
     record_card_used(&mut metrics, &tarot.0, &tarot.1);
-    assert_eq!(resolve_direct_use_card("UseConsumable", Some(&tarot)), None);
+    assert_eq!(
+        resolve_direct_use_card("UseConsumable", Some(&tarot), Some("Tarot")),
+        None
+    );
 
     assert_eq!(metrics.card_picks.get("c_soul").copied(), Some(1));
     assert_eq!(metrics.card_used.get("c_soul").copied(), Some(1));
     assert_eq!(metrics.card_picks.get("j_joker").copied(), Some(1));
     assert_eq!(metrics.card_used.get("j_joker").copied(), None);
+    assert_eq!(metrics.card_used.get("c_base").copied(), None);
     assert_eq!(metrics.card_picks.get("c_hermit").copied(), None);
     assert_eq!(metrics.card_used.get("c_hermit").copied(), Some(1));
+    assert!(
+        metrics.card_used.keys().all(|k| k != "c_base"),
+        "playing card c_base must not be recorded in card_used"
+    );
 }
 
 #[test]
