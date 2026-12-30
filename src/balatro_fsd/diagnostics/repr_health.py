@@ -483,19 +483,24 @@ def svd_effective_rank(mat: Any) -> dict[str, Any]:
     xc = x_cpu - x_cpu.mean(dim=0, keepdim=True)
     s_unctr = torch.linalg.svdvals(x_cpu).clamp(min=0.0)
     s_ctr = torch.linalg.svdvals(xc).clamp(min=0.0)
+    # Relative floor suppresses float32 centering noise on large-magnitude constant matrices.
+    rel_tol = max(1e-12, float(x_cpu.abs().max().item()) * 1e-6)
+    s_ctr_tol = rel_tol * max(n, d)
 
-    def _er(s: torch.Tensor) -> float:
+    def _er(s: torch.Tensor, min_total: float = 1e-12) -> float:
         total = s.sum()
-        if float(total.item()) <= 1e-12:
+        if float(total.item()) <= min_total:
             return 0.0
         p = s / (total + 1e-12)
         ent = -(p * torch.log(p + 1e-12)).sum()
         return float(torch.exp(ent).item())
 
-    def _energy_dims(s: torch.Tensor, thresh: float) -> int:
+    def _energy_dims(
+        s: torch.Tensor, thresh: float, min_total: float = 1e-12
+    ) -> int:
         e = s * s
         total = e.sum()
-        if float(total.item()) <= 1e-12:
+        if float(total.item()) <= min_total:
             return 0
         cum = torch.cumsum(e, dim=0) / (total + 1e-12)
         return int((cum < thresh).sum().item()) + 1
@@ -503,10 +508,10 @@ def svd_effective_rank(mat: Any) -> dict[str, Any]:
     return {
         "n_samples": n,
         "dim": d,
-        "eff_rank_ctr": round(_er(s_ctr), 2),
+        "eff_rank_ctr": round(_er(s_ctr, min_total=s_ctr_tol), 2),
         "eff_rank_unctr": round(_er(s_unctr), 2),
-        "e90": _energy_dims(s_ctr, 0.90),
-        "e95": _energy_dims(s_ctr, 0.95),
+        "e90": _energy_dims(s_ctr, 0.90, min_total=s_ctr_tol * s_ctr_tol),
+        "e95": _energy_dims(s_ctr, 0.95, min_total=s_ctr_tol * s_ctr_tol),
     }
 
 

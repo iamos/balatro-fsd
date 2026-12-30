@@ -410,6 +410,27 @@ def _is_weight_decay_excluded(
     return any(tok in ("norm", "ln", "emb", "embed", "embedding") for tok in tokens)
 
 
+def _adamw_fused_enabled(
+    device: torch.device, params: list[torch.nn.Parameter]
+) -> bool:
+    """Enable fused AdamW on CUDA or on MPS when all trainable params are fp32/fp16."""
+    if device.type == "cuda":
+        return True
+    if device.type == "mps":
+        return all(p.dtype in (torch.float32, torch.float16) for p in params)
+    return False
+
+
+def _safe_approx_kl_and_ratio_m1(
+    log_ratio: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute overflow-safe ``(approx_kl, expm1(safe_log_ratio))`` for telemetry."""
+    safe_lr = log_ratio.clamp(-20.0, 20.0)
+    ratio_m1 = torch.expm1(safe_lr)
+    approx_kl = (ratio_m1 - safe_lr).mean()
+    return approx_kl, ratio_m1
+
+
 def build_ppo_optimizer(
     model: torch.nn.Module,
     *,
@@ -444,10 +465,11 @@ def build_ppo_optimizer(
         or split_v42_head
         or base_weight_decay > 0.0
     )
-    fused = device.type in ("mps", "cuda")
+    trainable_params = [param for param in model.parameters() if param.requires_grad]
+    fused = _adamw_fused_enabled(device, trainable_params)
     if not use_split:
         return torch.optim.AdamW(
-            [param for param in model.parameters() if param.requires_grad],
+            trainable_params,
             lr=float(lr),
             weight_decay=float(base_weight_decay),
             fused=fused,
@@ -3433,8 +3455,7 @@ def ppo_update(
             old_lp_all = old_lp_parts[0] if len(old_lp_parts) == 1 else torch.cat(old_lp_parts)
             with torch.no_grad():
                 log_ratio = logp_all - old_lp_all
-                ratio_m1 = torch.exp(log_ratio) - 1.0
-                approx_kl = (ratio_m1 - log_ratio).mean()
+                approx_kl, ratio_m1 = _safe_approx_kl_and_ratio_m1(log_ratio)
                 clip_frac = (ratio_m1.abs() > args.clip_range).float().mean()
             row_t = torch.stack(
                 [
@@ -4199,11 +4220,9 @@ def compute_policy_staleness_kl(
     logp_all = torch.cat(logp_parts)
     old_all = torch.cat(old_parts)
     log_ratio = logp_all - old_all
-    approx_kl = ((torch.exp(log_ratio) - 1.0) - log_ratio).mean()
+    approx_kl, ratio_m1 = _safe_approx_kl_and_ratio_m1(log_ratio)
     clip_range = float(getattr(args, "clip_range", 0.2))
-    clip_frac = (
-        torch.abs(torch.exp(log_ratio) - 1.0) > clip_range
-    ).float().mean()
+    clip_frac = (ratio_m1.abs() > clip_range).float().mean()
     return {
         "staleness_kl": float(approx_kl.item()),
         "staleness_max_abs_logp_diff": float(log_ratio.abs().max().item()),
@@ -4640,7 +4659,7 @@ def run_critic(
         trainable,
         lr=3e-4,
         weight_decay=0.0,
-        fused=(device.type in ("mps", "cuda")),
+        fused=_adamw_fused_enabled(device, trainable),
     )
     resume_cycle_base = 0
     if bool(getattr(args, "resume_partial", False)) and Path(args.checkpoint).exists():
