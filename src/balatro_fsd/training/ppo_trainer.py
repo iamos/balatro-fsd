@@ -383,6 +383,33 @@ def validate_weight_decay_arg(args: Any) -> float:
     return _validate_base_weight_decay(getattr(args, "weight_decay", 0.0))
 
 
+def _no_weight_decay_param_ids(model: torch.nn.Module) -> set[int]:
+    """Return ids of parameters owned directly by LayerNorm or Embedding modules."""
+    ids: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, (torch.nn.LayerNorm, torch.nn.Embedding)):
+            for p in module.parameters(recurse=False):
+                ids.add(id(p))
+    return ids
+
+
+def _is_weight_decay_excluded(
+    name: str,
+    param: torch.nn.Parameter,
+    no_wd_module_param_ids: set[int],
+) -> bool:
+    """True for LayerNorm, Embedding, bias, and <2D params (always wd=0.0)."""
+    if id(param) in no_wd_module_param_ids:
+        return True
+    if param.ndim < 2:
+        return True
+    lower = name.lower()
+    if lower.endswith(".bias") or lower == "bias":
+        return True
+    tokens = [tok for part in lower.split(".") for tok in part.split("_")]
+    return any(tok in ("norm", "ln", "emb", "embed", "embedding") for tok in tokens)
+
+
 def build_ppo_optimizer(
     model: torch.nn.Module,
     *,
@@ -415,6 +442,7 @@ def build_ppo_optimizer(
         or split_v41_adapter
         or split_v42_backbone
         or split_v42_head
+        or base_weight_decay > 0.0
     )
     fused = device.type in ("mps", "cuda")
     if not use_split:
@@ -424,94 +452,119 @@ def build_ppo_optimizer(
             weight_decay=float(base_weight_decay),
             fused=fused,
         )
-    base_params: list[torch.nn.Parameter] = []
-    skip_params: list[torch.nn.Parameter] = []
-    pwin_params: list[torch.nn.Parameter] = []
-    v41_adapter_params: list[torch.nn.Parameter] = []
-    v42_backbone_params: list[torch.nn.Parameter] = []
-    v42_head_params: list[torch.nn.Parameter] = []
+    no_wd_ids = _no_weight_decay_param_ids(model)
+    buckets: dict[str, list[tuple[str, torch.nn.Parameter]]] = {
+        "base": [],
+        "skip": [],
+        "pwin": [],
+        "v41_adapter": [],
+        "v42_backbone": [],
+        "v42_head": [],
+    }
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
         if split_pwin and name.startswith("p_win_calib_head."):
-            pwin_params.append(param)
-        elif name.startswith(PHYSICS_SKIP_PARAM_PREFIXES):
-            skip_params.append(param)
+            buckets["pwin"].append((name, param))
+        elif name.startswith(PHYSICS_SKIP_PARAM_PREFIXES) and (
+            abs(float(skip_lr_mult) - 1.0) > 1e-12 or skip_weight_decay is not None
+        ):
+            buckets["skip"].append((name, param))
         elif split_v41_adapter and name.startswith(V41_ADAPTER_PARAM_PREFIXES):
-            v41_adapter_params.append(param)
+            buckets["v41_adapter"].append((name, param))
         elif split_v42_backbone and name.startswith(V42_BACKBONE_PARAM_PREFIXES):
-            v42_backbone_params.append(param)
+            buckets["v42_backbone"].append((name, param))
         elif split_v42_head and name.startswith(V42_HEAD_PARAM_PREFIXES):
-            v42_head_params.append(param)
+            buckets["v42_head"].append((name, param))
         else:
-            base_params.append(param)
+            buckets["base"].append((name, param))
+
     groups: list[dict[str, Any]] = []
-    if base_params or not (
-        skip_params
-        or pwin_params
-        or v41_adapter_params
-        or v42_backbone_params
-        or v42_head_params
+
+    def _append_bucket(
+        items: list[tuple[str, torch.nn.Parameter]],
+        *,
+        lr_mult: float,
+        weight_decay: float,
+    ) -> None:
+        if not items:
+            return
+        eff_lr = float(lr) * float(lr_mult)
+        eff_wd = float(weight_decay)
+        if eff_wd <= 0.0:
+            groups.append(
+                {
+                    "params": [p for _, p in items],
+                    "lr": eff_lr,
+                    "weight_decay": 0.0,
+                    "lr_mult": float(lr_mult),
+                }
+            )
+            return
+        decay_params: list[torch.nn.Parameter] = []
+        nodecay_params: list[torch.nn.Parameter] = []
+        for pname, p in items:
+            if _is_weight_decay_excluded(pname, p, no_wd_ids):
+                nodecay_params.append(p)
+            else:
+                decay_params.append(p)
+        if decay_params:
+            groups.append(
+                {
+                    "params": decay_params,
+                    "lr": eff_lr,
+                    "weight_decay": eff_wd,
+                    "lr_mult": float(lr_mult),
+                }
+            )
+        if nodecay_params:
+            groups.append(
+                {
+                    "params": nodecay_params,
+                    "lr": eff_lr,
+                    "weight_decay": 0.0,
+                    "lr_mult": float(lr_mult),
+                }
+            )
+
+    _append_bucket(buckets["base"], lr_mult=1.0, weight_decay=float(base_weight_decay))
+    if not groups and not any(
+        buckets[k] for k in ("skip", "pwin", "v41_adapter", "v42_backbone", "v42_head")
     ):
         groups.append(
             {
-                "params": base_params,
+                "params": [],
                 "lr": float(lr),
                 "weight_decay": float(base_weight_decay),
                 "lr_mult": 1.0,
             }
         )
-    if skip_params:
+    if buckets["skip"]:
         eff_skip_wd = (
             float(skip_weight_decay)
             if skip_weight_decay is not None
             else float(base_weight_decay)
         )
-        groups.append(
-            {
-                "params": skip_params,
-                "lr": float(lr) * float(skip_lr_mult),
-                "weight_decay": eff_skip_wd,
-                "lr_mult": float(skip_lr_mult),
-            }
+        _append_bucket(buckets["skip"], lr_mult=float(skip_lr_mult), weight_decay=eff_skip_wd)
+    if buckets["pwin"]:
+        _append_bucket(buckets["pwin"], lr_mult=float(p_win_lr_mult), weight_decay=0.0)
+    if buckets["v41_adapter"]:
+        _append_bucket(
+            buckets["v41_adapter"],
+            lr_mult=float(v41_adapter_lr_mult),
+            weight_decay=float(base_weight_decay),
         )
-    if pwin_params:
-        groups.append(
-            {
-                "params": pwin_params,
-                "lr": float(lr) * float(p_win_lr_mult),
-                "weight_decay": 0.0,
-                "lr_mult": float(p_win_lr_mult),
-            }
+    if buckets["v42_backbone"]:
+        _append_bucket(
+            buckets["v42_backbone"],
+            lr_mult=float(v42_backbone_lr_mult),
+            weight_decay=(0.0 if v42_backbone_lr_mult == 0.0 else float(base_weight_decay)),
         )
-    if v41_adapter_params:
-        groups.append(
-            {
-                "params": v41_adapter_params,
-                "lr": float(lr) * float(v41_adapter_lr_mult),
-                "weight_decay": float(base_weight_decay),
-                "lr_mult": float(v41_adapter_lr_mult),
-            }
-        )
-    if v42_backbone_params:
-        groups.append(
-            {
-                "params": v42_backbone_params,
-                "lr": float(lr) * float(v42_backbone_lr_mult),
-                "weight_decay": (
-                    0.0 if v42_backbone_lr_mult == 0.0 else float(base_weight_decay)
-                ),
-                "lr_mult": float(v42_backbone_lr_mult),
-            }
-        )
-    if v42_head_params:
-        groups.append(
-            {
-                "params": v42_head_params,
-                "lr": float(lr) * float(v42_head_lr_mult),
-                "weight_decay": float(base_weight_decay),
-                "lr_mult": float(v42_head_lr_mult),
-            }
+    if buckets["v42_head"]:
+        _append_bucket(
+            buckets["v42_head"],
+            lr_mult=float(v42_head_lr_mult),
+            weight_decay=float(base_weight_decay),
         )
     return torch.optim.AdamW(groups, fused=fused)
 
@@ -5699,6 +5752,7 @@ def run_ppo(
             ),
             v42_readout_mode=want_v42_readout_mode,
             v42_readout_gate_init=want_v42_gate_init,
+            reinit_v42_readout=bool(getattr(args, "reinit_v42_readout", False)),
             use_dual_privileged_critic=True if want_dual_priv else None,
             value_v_min=value_v_min_arg,
             allow_value_support_transition=True,
@@ -7825,15 +7879,22 @@ def run_ppo(
             by_deck_stake_now = steering_now.get("by_deck_stake")
             if isinstance(by_deck_stake_now, dict) and by_deck_stake_now:
                 steering_line["by_deck_stake"] = dict(by_deck_stake_now)
-                if fdr_weighted_selection and rollout_state is not None:
-                    set_prio_fn = getattr(
-                        rollout_state.env, "set_fdr_priority", None
-                    )
-                    if callable(set_prio_fn):
-                        for deck_key, prio_val in compute_fdr_deck_priorities(
-                            by_deck_stake_now
-                        ).items():
-                            set_prio_fn(prio_val, deck=deck_key)
+                if fdr_weighted_selection:
+                    prio_updates = compute_fdr_deck_priorities(by_deck_stake_now)
+                    if prio_updates:
+                        fdr_target = (
+                            rollout_state.env
+                            if rollout_state is not None
+                            else async_session
+                        )
+                        set_prio_fn = (
+                            getattr(fdr_target, "set_fdr_priority", None)
+                            if fdr_target is not None
+                            else None
+                        )
+                        if callable(set_prio_fn):
+                            for deck_key, prio_val in prio_updates.items():
+                                set_prio_fn(prio_val, deck=deck_key)
             with steering_log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(steering_line) + "\n")
             print(
@@ -8023,6 +8084,12 @@ def run_ppo(
                 )
             if kl_kickstart_steps > 0:
                 online_state["kl_kickstart_steps_done"] = int(kl_kickstart_steps_done)
+            if critic_warmup_total > 0:
+                online_state["critic_warmup_updates_done"] = int(
+                    critic_warmup_total - critic_warmup_remaining
+                )
+            elif critic_warmup_done > 0:
+                online_state["critic_warmup_updates_done"] = int(critic_warmup_done)
             if shop_ent_target > 0.0:
                 online_state["effective_shop_ent_mult"] = float(effective_shop_ent_mult)
             if sub_ent_band_active:

@@ -459,6 +459,17 @@ class AsyncRingSession:
             self.cleanup_info["shm_cleanup_error"] = f"{type(exc).__name__}: {exc}"
         return dict(self.cleanup_info)
 
+    def set_fdr_priority(self, priority: float, deck: str | None = None) -> None:
+        """Send a non-blocking FDR deck priority update to the async producer."""
+        if self.process is not None and self.process.is_alive():
+            self._parent_conn.send(
+                (
+                    "set_fdr_priority",
+                    float(priority),
+                    None if deck is None else str(deck),
+                )
+            )
+
     def graceful_stop(self, *, graceful_timeout: float = 5.0) -> dict[str, Any]:
         if self.process is not None and self.process.is_alive():
             try:
@@ -676,6 +687,12 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             if msg[0] == "stop":
                 conn.send(("stopped",))
                 break
+            if msg[0] == "set_fdr_priority":
+                _, prio_val, deck_key = msg
+                set_prio_fn = getattr(env_state.env, "set_fdr_priority", None)
+                if callable(set_prio_fn):
+                    set_prio_fn(float(prio_val), deck=deck_key)
+                continue
             if msg[0] != "collect":
                 raise ValueError(f"unknown producer command: {msg[0]!r}")
             _, cycle_idx, slot_idx, generation, generator_seed = msg

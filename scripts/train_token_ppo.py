@@ -352,6 +352,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--reinit-v42-readout",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: reinitialize V42 readout projection/gate when warm-starting "
+            "a segment (must only be set on start segment, never on seg2+ resume)."
+        ),
+    )
+    parser.add_argument(
         "--v42-backbone-lr-mult",
         type=float,
         default=1.0,

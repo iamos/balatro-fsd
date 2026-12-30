@@ -29,14 +29,23 @@ ARM_DIRECT_POOL_REPLACE = "direct_pool_replace"
 ARM_BALANCE_GATE = "balance_gate"
 ARMS = (ARM_DIRECT_POOL_REPLACE, ARM_BALANCE_GATE)
 
+DEFAULT_PRESET = "v39c-mps"
 DEFAULT_OBS_VERSION = "v11_zero_drop_p2"
 DEFAULT_PHYSICS_SUMMARY_VERSION = 2
+DEFAULT_BASE_LR = 1.5e-6
+DEFAULT_LR_MIN_FRAC = 1.0
+DEFAULT_TARGET_KL = 0.03
+DEFAULT_CLIP_RANGE = 0.2
+DEFAULT_V41_NEW_FEATURE_INIT_STD = 0.02
+DEFAULT_PWIN_PENDING_PER_ENV = 512
 DEFAULT_WEIGHT_DECAY = 1e-4
 DEFAULT_DECK = "b_red"
 DEFAULT_STAKE_MIX = "8:1.0"
 DEFAULT_FDR_MIN_ANTE = 1
 DEFAULT_FDR_MAX_ANTE = 5
 DEFAULT_FDR_MIX_RATIO = 0.25
+DEFAULT_FDR_RING_CAP = 512
+DEFAULT_FDR_MAX_REPLAYS = 4
 
 
 def resolve_python() -> str:
@@ -143,10 +152,37 @@ def build_readout_ab_command(
     py = python or resolve_python()
     arm_dir = str(Path(out_dir) / arm)
     artifact_prefix = f"entity_token_v42_{arm}"
+    extra_train_tokens = [
+        "--clip-range",
+        repr(float(DEFAULT_CLIP_RANGE)),
+        "--pwin-replay-max-pending-per-env",
+        str(int(DEFAULT_PWIN_PENDING_PER_ENV)),
+        "--fdr-min-ante",
+        str(int(DEFAULT_FDR_MIN_ANTE)),
+        "--fdr-max-ante",
+        str(int(DEFAULT_FDR_MAX_ANTE)),
+        "--fdr-mix-ratio",
+        repr(float(DEFAULT_FDR_MIX_RATIO)),
+        "--fdr-ring-cap",
+        str(int(DEFAULT_FDR_RING_CAP)),
+        "--fdr-max-replays",
+        str(int(DEFAULT_FDR_MAX_REPLAYS)),
+        "--pwin-calib-mask-fdr-replay",
+        "--critic-warmup-updates",
+        str(int(cfg["critic_warmup_updates"])),
+        "--v41-adapter-lr-mult",
+        repr(float(cfg["v41_adapter_lr_mult"])),
+        "--exit-coef",
+        "0.0",
+        "--exit-coef-final",
+        "0.0",
+    ]
     cmd: list[str] = [
         py,
         "-u",
         "scripts/run_v32a_converge.py",
+        "--preset",
+        DEFAULT_PRESET,
         "--start-checkpoint",
         str(start_checkpoint),
         "--segments-dir",
@@ -171,6 +207,12 @@ def build_readout_ab_command(
         DEFAULT_DECK,
         "--stake-mix",
         DEFAULT_STAKE_MIX,
+        "--base-lr",
+        repr(float(DEFAULT_BASE_LR)),
+        "--lr-min-frac",
+        repr(float(DEFAULT_LR_MIN_FRAC)),
+        "--target-kl",
+        repr(float(DEFAULT_TARGET_KL)),
         "--weight-decay",
         str(DEFAULT_WEIGHT_DECAY),
         "--neural-gate-mode",
@@ -181,23 +223,26 @@ def build_readout_ab_command(
         "0",
         "--kl-anchor-checkpoint",
         str(start_checkpoint),
+        "--async-prefetch-mode",
+        "lag1",
+        "--public-baseline-source",
+        "collector",
+        "--no-start-checkpoint-use-ema",
         "--seed-prefix",
         str(seed_prefix),
         "--use-v41-cls-readout",
+        "--use-v41-new-feature-adapter",
+        "--v41-new-feature-init-std",
+        repr(float(DEFAULT_V41_NEW_FEATURE_INIT_STD)),
         "--v42-readout-mode",
         str(cfg["v42_readout_mode"]),
+        "--reinit-v42-readout",
         "--v42-backbone-lr-mult",
         str(cfg["v42_backbone_lr_mult"]),
         "--v42-head-lr-mult",
         str(cfg["v42_head_lr_mult"]),
-        "--extra-train-flag=--fdr-min-ante",
-        f"--extra-train-flag={DEFAULT_FDR_MIN_ANTE}",
-        "--extra-train-flag=--pwin-calib-mask-fdr-replay",
-        "--extra-train-flag=--critic-warmup-updates",
-        f"--extra-train-flag={cfg['critic_warmup_updates']}",
-        "--extra-train-flag=--v41-adapter-lr-mult",
-        f"--extra-train-flag={cfg['v41_adapter_lr_mult']}",
     ]
+    cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if cfg["v41_cls_readout_init_std"] is not None:
         cmd.extend(
             [
@@ -214,6 +259,13 @@ def build_readout_ab_command(
         )
     meta = {
         **cfg,
+        "preset": DEFAULT_PRESET,
+        "base_lr": DEFAULT_BASE_LR,
+        "lr_min_frac": DEFAULT_LR_MIN_FRAC,
+        "target_kl": DEFAULT_TARGET_KL,
+        "clip_range": DEFAULT_CLIP_RANGE,
+        "v41_new_feature_init_std": DEFAULT_V41_NEW_FEATURE_INIT_STD,
+        "pwin_replay_max_pending_per_env": DEFAULT_PWIN_PENDING_PER_ENV,
         "out_dir": arm_dir,
         "artifact_prefix": artifact_prefix,
         "start_checkpoint": str(start_checkpoint),
@@ -226,7 +278,12 @@ def build_readout_ab_command(
         "weight_decay": DEFAULT_WEIGHT_DECAY,
         "neural_gate_mode": "warn",
         "fdr_min_ante": DEFAULT_FDR_MIN_ANTE,
+        "fdr_max_ante": DEFAULT_FDR_MAX_ANTE,
+        "fdr_mix_ratio": DEFAULT_FDR_MIX_RATIO,
+        "fdr_ring_cap": DEFAULT_FDR_RING_CAP,
+        "fdr_max_replays": DEFAULT_FDR_MAX_REPLAYS,
         "pwin_calib_mask_fdr_replay": True,
+        "reinit_v42_readout": True,
         "command": cmd,
     }
     return cmd, meta
@@ -254,10 +311,33 @@ def build_main_command(
 ) -> tuple[list[str], dict[str, Any]]:
     """Build exact ``run_v32a_converge.py`` command for V42 Tier-1 multi-deck + PLR main."""
     py = python or resolve_python()
+    extra_train_tokens = [
+        "--clip-range",
+        repr(float(DEFAULT_CLIP_RANGE)),
+        "--pwin-replay-max-pending-per-env",
+        str(int(DEFAULT_PWIN_PENDING_PER_ENV)),
+        "--fdr-min-ante",
+        str(int(fdr_min_ante)),
+        "--fdr-max-ante",
+        str(int(fdr_max_ante)),
+        "--fdr-mix-ratio",
+        repr(float(fdr_mix_ratio)),
+        "--fdr-ring-cap",
+        str(int(DEFAULT_FDR_RING_CAP)),
+        "--fdr-max-replays",
+        str(int(DEFAULT_FDR_MAX_REPLAYS)),
+        "--pwin-calib-mask-fdr-replay",
+        "--exit-coef",
+        "0.0",
+        "--exit-coef-final",
+        "0.0",
+    ]
     cmd: list[str] = [
         py,
         "-u",
         "scripts/run_v32a_converge.py",
+        "--preset",
+        DEFAULT_PRESET,
         "--start-checkpoint",
         str(resume),
         "--segments-dir",
@@ -280,6 +360,12 @@ def build_main_command(
         str(int(physics_summary_version)),
         "--stake-mix",
         str(stake_mix),
+        "--base-lr",
+        repr(float(DEFAULT_BASE_LR)),
+        "--lr-min-frac",
+        repr(float(DEFAULT_LR_MIN_FRAC)),
+        "--target-kl",
+        repr(float(DEFAULT_TARGET_KL)),
         "--weight-decay",
         str(float(weight_decay)),
         "--neural-gate-mode",
@@ -290,24 +376,33 @@ def build_main_command(
         "0",
         "--kl-anchor-checkpoint",
         str(resume),
+        "--async-prefetch-mode",
+        "lag1",
+        "--public-baseline-source",
+        "collector",
+        "--no-start-checkpoint-use-ema",
         "--seed-prefix",
         str(seed_prefix),
+        "--use-v41-new-feature-adapter",
+        "--v41-new-feature-init-std",
+        repr(float(DEFAULT_V41_NEW_FEATURE_INIT_STD)),
         "--v42-readout-mode",
         str(v42_readout_mode),
-        "--extra-train-flag=--fdr-min-ante",
-        f"--extra-train-flag={int(fdr_min_ante)}",
-        "--extra-train-flag=--fdr-max-ante",
-        f"--extra-train-flag={int(fdr_max_ante)}",
-        "--extra-train-flag=--fdr-mix-ratio",
-        f"--extra-train-flag={float(fdr_mix_ratio)}",
-        "--extra-train-flag=--pwin-calib-mask-fdr-replay",
     ]
+    cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if deck_mixture:
         cmd.extend(["--deck-mixture", str(deck_mixture)])
     if fdr_weighted_selection:
         cmd.append("--fdr-weighted-selection")
     meta = {
         "mode": "main",
+        "preset": DEFAULT_PRESET,
+        "base_lr": DEFAULT_BASE_LR,
+        "lr_min_frac": DEFAULT_LR_MIN_FRAC,
+        "target_kl": DEFAULT_TARGET_KL,
+        "clip_range": DEFAULT_CLIP_RANGE,
+        "v41_new_feature_init_std": DEFAULT_V41_NEW_FEATURE_INIT_STD,
+        "pwin_replay_max_pending_per_env": DEFAULT_PWIN_PENDING_PER_ENV,
         "resume": str(resume),
         "out_dir": str(out_dir),
         "segments": int(segments),
@@ -320,6 +415,8 @@ def build_main_command(
         "fdr_min_ante": int(fdr_min_ante),
         "fdr_max_ante": int(fdr_max_ante),
         "fdr_mix_ratio": float(fdr_mix_ratio),
+        "fdr_ring_cap": DEFAULT_FDR_RING_CAP,
+        "fdr_max_replays": DEFAULT_FDR_MAX_REPLAYS,
         "weight_decay": float(weight_decay),
         "neural_gate_mode": str(neural_gate_mode),
         "pwin_calib_mask_fdr_replay": True,
