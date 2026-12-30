@@ -51,12 +51,15 @@ from balatro_fsd.training.token_model import (
     SUBSET_MAX,
     BalatroEntityTokenTransformer,
     PHYSICS_SKIP_PARAM_PREFIXES,
+    V42_DEFAULT_READOUT_GATE_INIT,
+    V42_DEFAULT_READOUT_MODE,
     compute_l2_readout_skip_l2_ratios,
     compute_mlp_l2_ratios,
     compute_readout_skip_l2_ratios,
     compute_skip_l2_ratios,
     model_kwargs_from_config,
     model_uses_privileged_inputs,
+    normalize_v42_readout_mode,
 )
 from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
 from balatro_fsd.training.exit_distill import (
@@ -207,9 +210,150 @@ SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
 V41_ADAPTER_PARAM_PREFIXES: tuple[str, ...] = (
     "v41_cls_readout_ln.",
     "v41_cls_readout_proj.",
+    "v42_readout_gate",
     "new_feat_global_proj.",
     "new_feat_group_projs.",
 )
+V42_BACKBONE_PARAM_PREFIXES: tuple[str, ...] = (
+    "encoder.",
+    "global_proj.",
+    "group_projs.",
+    "type_embedding.",
+    "pos_embeddings.",
+    "cat_embeddings.",
+)
+V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
+    "pointer_type_head",
+    "pointer_type_embed",
+    "pointer_type_skip_",
+    "pointer_entity",
+    "pointer_card_",
+    "policy_head.",
+    "blind_head.",
+    "combat_head.",
+    "shop_head.",
+    "pack_head.",
+    "action_net.",
+    "play_scorer.",
+    "disc_scorer.",
+    "subset_scorer",
+    "value_head",
+    "value_skip_",
+    "value_priv_",
+    "aux_survival_head.",
+    "p_win_head.",
+    "ante_head.",
+)
+
+
+def parse_deck_mixture(spec: str | None) -> list[tuple[str, float]] | None:
+    """Parse ``--deck-mixture`` like ``"b_red:0.4,b_blue:0.15,..."``.
+
+    Validates non-empty deck keys and positive finite numeric weights; rejects
+    booleans, negative/zero/NaN/Inf weights, and malformed pairs. Returns ``None``
+    when omitted or empty/whitespace-only.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, bool):
+        raise ValueError(f"--deck-mixture must be a string or None, got {spec!r}")
+    raw_spec = str(spec).strip()
+    if not raw_spec:
+        return None
+    entries: list[tuple[str, float]] = []
+    for raw in raw_spec.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(
+                f"invalid deck mixture entry {item!r} (expected deck:weight)"
+            )
+        deck_raw, weight_raw = item.split(":", 1)
+        deck_key = deck_raw.strip()
+        weight_str = weight_raw.strip()
+        if not deck_key:
+            raise ValueError(
+                f"invalid deck mixture entry {item!r}: deck key must be non-empty"
+            )
+        if not weight_str or weight_str.lower() in ("true", "false"):
+            raise ValueError(
+                f"invalid deck mixture weight {weight_raw!r} for deck {deck_key!r}"
+            )
+        try:
+            weight = float(weight_str)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid deck mixture weight {weight_raw!r} for deck {deck_key!r}"
+            ) from exc
+        if not math.isfinite(weight) or weight <= 0.0:
+            raise ValueError(
+                f"deck mixture weight must be finite and > 0, got {weight!r} for {deck_key!r}"
+            )
+        entries.append((deck_key, float(weight)))
+    if not entries:
+        raise ValueError(
+            f"invalid deck mixture {spec!r}: no valid deck:weight entries found"
+        )
+    return entries
+
+
+def compute_fdr_deck_priorities(
+    by_deck_stake: dict[str, Any] | None,
+) -> dict[str, float]:
+    """Compute per-deck PLR/FDR priorities from steering ``by_deck_stake`` metrics.
+
+    Aggregates completed episodes and wins across stakes per deck (key prefix
+    before ``:s``) and maps lower win rates to higher priorities in ``[1.0, 2.0]``:
+    ``priority = 1.0 + (1.0 - win_rate)``.
+    """
+    if not isinstance(by_deck_stake, dict) or not by_deck_stake:
+        return {}
+    totals: dict[str, list[float]] = {}
+    for key, metric in by_deck_stake.items():
+        if not isinstance(key, str) or not isinstance(metric, dict):
+            continue
+        deck = key.split(":s", 1)[0].strip()
+        if not deck:
+            continue
+        ep_raw = metric.get("episodes", 0)
+        wins_raw = metric.get("wins", 0)
+        if isinstance(ep_raw, bool) or isinstance(wins_raw, bool):
+            continue
+        try:
+            episodes = float(ep_raw or 0.0)
+            wins = float(wins_raw or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(episodes) or not math.isfinite(wins) or episodes <= 0.0:
+            continue
+        acc = totals.setdefault(deck, [0.0, 0.0])
+        acc[0] += episodes
+        acc[1] += max(0.0, min(wins, episodes))
+    priorities: dict[str, float] = {}
+    for deck, (episodes, wins) in sorted(totals.items()):
+        if episodes <= 0.0:
+            continue
+        win_rate = max(0.0, min(1.0, wins / episodes))
+        priorities[deck] = round(1.0 + (1.0 - win_rate), 6)
+    return priorities
+
+
+def _validate_lr_mult(value: Any, name: str, *, allow_zero: bool) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        mult = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(mult):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if allow_zero:
+        if mult < 0.0:
+            raise ValueError(f"{name} must be >= 0.0, got {mult!r}")
+    elif mult <= 0.0:
+        raise ValueError(f"{name} must be > 0.0, got {mult!r}")
+    return mult
 MODULE_DIAG_GROUPS: tuple[str, ...] = (
     "encoder",
     "readout",
@@ -248,17 +392,29 @@ def build_ppo_optimizer(
     skip_weight_decay: float | None = None,
     p_win_lr_mult: float = 1.0,
     v41_adapter_lr_mult: float = 1.0,
+    v42_backbone_lr_mult: float = 1.0,
+    v42_head_lr_mult: float = 1.0,
     base_weight_decay: float = 0.0,
 ) -> torch.optim.AdamW:
-    """Create AdamW with optional physics-skip, p_win_calib_head, and V41 adapter LR/WD groups."""
+    """Create AdamW with optional physics-skip, p_win_calib_head, V41 adapter, and V42 differential LR/WD groups."""
     base_weight_decay = _validate_base_weight_decay(base_weight_decay)
+    v42_backbone_lr_mult = _validate_lr_mult(
+        v42_backbone_lr_mult, "--v42-backbone-lr-mult", allow_zero=True
+    )
+    v42_head_lr_mult = _validate_lr_mult(
+        v42_head_lr_mult, "--v42-head-lr-mult", allow_zero=False
+    )
     split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
     split_v41_adapter = abs(float(v41_adapter_lr_mult) - 1.0) > 1e-12
+    split_v42_backbone = abs(v42_backbone_lr_mult - 1.0) > 1e-12
+    split_v42_head = abs(v42_head_lr_mult - 1.0) > 1e-12
     use_split = (
         abs(float(skip_lr_mult) - 1.0) > 1e-12
         or skip_weight_decay is not None
         or split_pwin
         or split_v41_adapter
+        or split_v42_backbone
+        or split_v42_head
     )
     fused = device.type in ("mps", "cuda")
     if not use_split:
@@ -272,6 +428,8 @@ def build_ppo_optimizer(
     skip_params: list[torch.nn.Parameter] = []
     pwin_params: list[torch.nn.Parameter] = []
     v41_adapter_params: list[torch.nn.Parameter] = []
+    v42_backbone_params: list[torch.nn.Parameter] = []
+    v42_head_params: list[torch.nn.Parameter] = []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
@@ -281,16 +439,28 @@ def build_ppo_optimizer(
             skip_params.append(param)
         elif split_v41_adapter and name.startswith(V41_ADAPTER_PARAM_PREFIXES):
             v41_adapter_params.append(param)
+        elif split_v42_backbone and name.startswith(V42_BACKBONE_PARAM_PREFIXES):
+            v42_backbone_params.append(param)
+        elif split_v42_head and name.startswith(V42_HEAD_PARAM_PREFIXES):
+            v42_head_params.append(param)
         else:
             base_params.append(param)
-    groups: list[dict[str, Any]] = [
-        {
-            "params": base_params,
-            "lr": float(lr),
-            "weight_decay": float(base_weight_decay),
-            "lr_mult": 1.0,
-        }
-    ]
+    groups: list[dict[str, Any]] = []
+    if base_params or not (
+        skip_params
+        or pwin_params
+        or v41_adapter_params
+        or v42_backbone_params
+        or v42_head_params
+    ):
+        groups.append(
+            {
+                "params": base_params,
+                "lr": float(lr),
+                "weight_decay": float(base_weight_decay),
+                "lr_mult": 1.0,
+            }
+        )
     if skip_params:
         eff_skip_wd = (
             float(skip_weight_decay)
@@ -321,6 +491,26 @@ def build_ppo_optimizer(
                 "lr": float(lr) * float(v41_adapter_lr_mult),
                 "weight_decay": float(base_weight_decay),
                 "lr_mult": float(v41_adapter_lr_mult),
+            }
+        )
+    if v42_backbone_params:
+        groups.append(
+            {
+                "params": v42_backbone_params,
+                "lr": float(lr) * float(v42_backbone_lr_mult),
+                "weight_decay": (
+                    0.0 if v42_backbone_lr_mult == 0.0 else float(base_weight_decay)
+                ),
+                "lr_mult": float(v42_backbone_lr_mult),
+            }
+        )
+    if v42_head_params:
+        groups.append(
+            {
+                "params": v42_head_params,
+                "lr": float(lr) * float(v42_head_lr_mult),
+                "weight_decay": float(base_weight_decay),
+                "lr_mult": float(v42_head_lr_mult),
             }
         )
     return torch.optim.AdamW(groups, fused=fused)
@@ -406,6 +596,7 @@ def _classify_param_module(name: str) -> str:
             "phase_readout_",
             "v41_cls_readout_ln.",
             "v41_cls_readout_proj.",
+            "v42_readout_gate",
             "norm.",
         )
     ):
@@ -4378,6 +4569,8 @@ def run_critic(
     teacher_policy = None
     hard_seeds = load_hard_seeds(getattr(args, "hard_seeds", None))
     stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
+    deck_mixture = parse_deck_mixture(getattr(args, "deck_mixture", None))
+    fdr_weighted_selection = bool(getattr(args, "fdr_weighted_selection", False))
 
     if freeze_policy_encoder_requested:
         frozen_policy_trainable = set_policy_encoder_frozen(model)
@@ -4501,6 +4694,8 @@ def run_critic(
         fdr_max_ante=int(getattr(args, "fdr_max_ante", 5)),
         fdr_ring_cap=int(getattr(args, "fdr_ring_cap", 512)),
         fdr_max_replays=int(getattr(args, "fdr_max_replays", 4)),
+        deck_mixture=deck_mixture,
+        fdr_weighted_selection=fdr_weighted_selection,
         use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
         physics_skip_dim=int(
             getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
@@ -4779,6 +4974,8 @@ def fresh_token_config(
     use_l2_readout_skip: bool = False,
     use_phase_readout_adapter: bool = False,
     use_dual_privileged_critic: bool = False,
+    v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
+    v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     layout = obs_layout_for_version(obs_version)
@@ -4839,6 +5036,8 @@ def fresh_token_config(
         "use_l2_readout_skip": bool(use_l2_readout_skip),
         "use_phase_readout_adapter": bool(use_phase_readout_adapter),
         "use_dual_privileged_critic": bool(use_dual_privileged_critic),
+        "v42_readout_mode": normalize_v42_readout_mode(v42_readout_mode),
+        "v42_readout_gate_init": float(v42_readout_gate_init),
     }
 
 
@@ -4873,6 +5072,8 @@ def init_fresh_token_model(
     use_l2_readout_skip: bool = False,
     use_phase_readout_adapter: bool = False,
     use_dual_privileged_critic: bool = False,
+    v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
+    v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -4906,6 +5107,8 @@ def init_fresh_token_model(
         use_l2_readout_skip=use_l2_readout_skip,
         use_phase_readout_adapter=use_phase_readout_adapter,
         use_dual_privileged_critic=use_dual_privileged_critic,
+        v42_readout_mode=v42_readout_mode,
+        v42_readout_gate_init=v42_readout_gate_init,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -5324,9 +5527,31 @@ def run_ppo(
         getattr(args, "use_v41_new_feature_adapter", False)
     )
     want_v41_new_feat_init_std = getattr(args, "v41_new_feature_init_std", None)
+    raw_v42_readout_mode = getattr(args, "v42_readout_mode", None)
+    want_v42_readout_mode = (
+        normalize_v42_readout_mode(raw_v42_readout_mode)
+        if raw_v42_readout_mode is not None
+        else None
+    )
+    raw_v42_gate_init = getattr(args, "v42_readout_gate_init", None)
+    want_v42_gate_init = (
+        float(raw_v42_gate_init) if raw_v42_gate_init is not None else None
+    )
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     v41_adapter_lr_mult = float(getattr(args, "v41_adapter_lr_mult", 1.0) or 1.0)
+    raw_v42_backbone_lr_mult = getattr(args, "v42_backbone_lr_mult", 1.0)
+    v42_backbone_lr_mult = _validate_lr_mult(
+        1.0 if raw_v42_backbone_lr_mult is None else raw_v42_backbone_lr_mult,
+        "--v42-backbone-lr-mult",
+        allow_zero=True,
+    )
+    raw_v42_head_lr_mult = getattr(args, "v42_head_lr_mult", 1.0)
+    v42_head_lr_mult = _validate_lr_mult(
+        1.0 if raw_v42_head_lr_mult is None else raw_v42_head_lr_mult,
+        "--v42-head-lr-mult",
+        allow_zero=False,
+    )
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
     want_separate_skip = bool(
         want_physics_skip
@@ -5389,6 +5614,16 @@ def run_ppo(
                 else {}
             ),
             use_dual_privileged_critic=want_dual_priv,
+            v42_readout_mode=(
+                want_v42_readout_mode
+                if want_v42_readout_mode is not None
+                else V42_DEFAULT_READOUT_MODE
+            ),
+            v42_readout_gate_init=(
+                want_v42_gate_init
+                if want_v42_gate_init is not None
+                else V42_DEFAULT_READOUT_GATE_INIT
+            ),
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -5462,6 +5697,8 @@ def run_ppo(
                 if want_v41_new_feat_init_std is not None
                 else None
             ),
+            v42_readout_mode=want_v42_readout_mode,
+            v42_readout_gate_init=want_v42_gate_init,
             use_dual_privileged_critic=True if want_dual_priv else None,
             value_v_min=value_v_min_arg,
             allow_value_support_transition=True,
@@ -5541,6 +5778,12 @@ def run_ppo(
         cfg["v41_new_feature_init_std"] = float(
             getattr(model, "v41_new_feature_init_std", 0.0)
         )
+    cfg["v42_readout_mode"] = normalize_v42_readout_mode(
+        getattr(model, "v42_readout_mode", V42_DEFAULT_READOUT_MODE)
+    )
+    cfg["v42_readout_gate_init"] = float(
+        getattr(model, "v42_readout_gate_init", V42_DEFAULT_READOUT_GATE_INIT)
+    )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
     )
@@ -5706,6 +5949,8 @@ def run_ppo(
         skip_weight_decay=skip_weight_decay_arg,
         p_win_lr_mult=p_win_lr_mult,
         v41_adapter_lr_mult=v41_adapter_lr_mult,
+        v42_backbone_lr_mult=v42_backbone_lr_mult,
+        v42_head_lr_mult=v42_head_lr_mult,
         base_weight_decay=base_weight_decay,
     )
     if len(optimizer.param_groups) > 1:
@@ -5830,6 +6075,8 @@ def run_ppo(
     mlp_teacher_loaded = bool(teacher_policy is not None)
     hard_seeds = load_hard_seeds(getattr(args, "hard_seeds", None))
     stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
+    deck_mixture = parse_deck_mixture(getattr(args, "deck_mixture", None))
+    fdr_weighted_selection = bool(getattr(args, "fdr_weighted_selection", False))
     warm_start_meta = online_state.get("warm_start")
     critic_cycle = int(online_state.get("critic_cycle", 0))
     ppo_cycle = int(online_state.get("ppo_cycle", 0))
@@ -6569,6 +6816,8 @@ def run_ppo(
                 "fdr_max_ante": int(getattr(args, "fdr_max_ante", 5)),
                 "fdr_ring_cap": int(getattr(args, "fdr_ring_cap", 512)),
                 "fdr_max_replays": int(getattr(args, "fdr_max_replays", 4)),
+                "deck_mixture": deck_mixture,
+                "fdr_weighted_selection": fdr_weighted_selection,
                 "rollout_steps": int(args.rollout_steps),
                 "gamma": float(args.gamma),
                 "gae_lambda": float(args.gae_lambda),
@@ -7573,6 +7822,18 @@ def run_ppo(
                 steering_line["fdr_win_rate"] = fdr_wr_now
                 if isinstance(rollout_info.get("fdr"), dict):
                     steering_line["fdr"] = dict(rollout_info["fdr"])
+            by_deck_stake_now = steering_now.get("by_deck_stake")
+            if isinstance(by_deck_stake_now, dict) and by_deck_stake_now:
+                steering_line["by_deck_stake"] = dict(by_deck_stake_now)
+                if fdr_weighted_selection and rollout_state is not None:
+                    set_prio_fn = getattr(
+                        rollout_state.env, "set_fdr_priority", None
+                    )
+                    if callable(set_prio_fn):
+                        for deck_key, prio_val in compute_fdr_deck_priorities(
+                            by_deck_stake_now
+                        ).items():
+                            set_prio_fn(prio_val, deck=deck_key)
             with steering_log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(steering_line) + "\n")
             print(

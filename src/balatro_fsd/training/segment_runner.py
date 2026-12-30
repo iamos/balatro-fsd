@@ -524,6 +524,12 @@ class SegmentSpec:
     use_v41_new_feature_adapter: bool = False
     v41_cls_readout_init_std: float | None = None
     v41_new_feature_init_std: float | None = None
+    v42_readout_mode: str | None = None
+    v42_readout_gate_init: float | None = None
+    v42_backbone_lr_mult: float | None = None
+    v42_head_lr_mult: float | None = None
+    deck_mixture: str | None = None
+    fdr_weighted_selection: bool = False
     physics_summary_version: int | None = None
     device: str | None = None
     torch_threads: int | None = None
@@ -663,6 +669,22 @@ def build_train_cmd(
                 repr(float(spec.v41_new_feature_init_std)),
             ]
         )
+    if spec.v42_readout_mode is not None:
+        cmd.extend(["--v42-readout-mode", str(spec.v42_readout_mode)])
+    if spec.v42_readout_gate_init is not None:
+        cmd.extend(
+            ["--v42-readout-gate-init", repr(float(spec.v42_readout_gate_init))]
+        )
+    if spec.v42_backbone_lr_mult is not None:
+        cmd.extend(
+            ["--v42-backbone-lr-mult", repr(float(spec.v42_backbone_lr_mult))]
+        )
+    if spec.v42_head_lr_mult is not None:
+        cmd.extend(["--v42-head-lr-mult", repr(float(spec.v42_head_lr_mult))])
+    if spec.deck_mixture:
+        cmd.extend(["--deck-mixture", str(spec.deck_mixture)])
+    if spec.fdr_weighted_selection:
+        cmd.append("--fdr-weighted-selection")
     if spec.physics_summary_version is not None:
         cmd.extend(["--physics-summary-version", str(int(spec.physics_summary_version))])
     if spec.play_score_prior_init is not None:
@@ -746,6 +768,12 @@ def build_eval_cmd(
                 "--v41-new-feature-init-std",
                 repr(float(spec.v41_new_feature_init_std)),
             ]
+        )
+    if spec.v42_readout_mode is not None:
+        cmd.extend(["--v42-readout-mode", str(spec.v42_readout_mode)])
+    if spec.v42_readout_gate_init is not None:
+        cmd.extend(
+            ["--v42-readout-gate-init", repr(float(spec.v42_readout_gate_init))]
         )
     # Eval JSON effort/dignity metrics are ON by default in eval_token_transformer
     # (pointer_v1); only the explicit opt-out needs a child CLI flag.
@@ -900,6 +928,12 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
     diag_flags = student.get("diagnostic_flags")
     if diag_flags is not None and not isinstance(diag_flags, list):
         diag_flags = None
+    v42_gate_stats = student.get("v42_readout_gate_stats")
+    if v42_gate_stats is not None and not isinstance(v42_gate_stats, dict):
+        v42_gate_stats = None
+    by_deck_stake = student.get("by_deck_stake")
+    if by_deck_stake is not None and not isinstance(by_deck_stake, dict):
+        by_deck_stake = None
     return {
         "win_rate_pct": win_rate,
         "mean_ante": mean_ante,
@@ -925,6 +959,8 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
         "counterfactual_tv": cf_tv,
         "neural_utilization_gate": neural_gate,
         "diagnostic_flags": diag_flags,
+        "v42_readout_gate_stats": v42_gate_stats,
+        "by_deck_stake": by_deck_stake,
     }
 
 
@@ -967,6 +1003,8 @@ def summary_from_eval_json(path: Path | str) -> dict[str, Any]:
         "counterfactual_tv": summary["counterfactual_tv"],
         "neural_utilization_gate": summary["neural_utilization_gate"],
         "diagnostic_flags": summary["diagnostic_flags"],
+        "v42_readout_gate_stats": summary["v42_readout_gate_stats"],
+        "by_deck_stake": summary["by_deck_stake"],
     }
 
 

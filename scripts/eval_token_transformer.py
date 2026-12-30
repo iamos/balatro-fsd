@@ -2175,6 +2175,25 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--v42-readout-mode",
+        type=str,
+        choices=("legacy", "replace", "direct_pool_replace", "balance_gate"),
+        default=None,
+        help=(
+            "Optional override for v42_readout_mode on load "
+            "(default None preserves checkpoint metadata)."
+        ),
+    )
+    parser.add_argument(
+        "--v42-readout-gate-init",
+        type=float,
+        default=None,
+        help=(
+            "Optional override for v42_readout_gate_init on load "
+            "(default None preserves checkpoint metadata)."
+        ),
+    )
+    parser.add_argument(
         "--save-postmortem",
         type=Path,
         default=None,
@@ -2260,6 +2279,8 @@ def main() -> None:
     want_v41_cls_readout_init_std = getattr(args, "v41_cls_readout_init_std", None)
     want_v41_new_feat_adapter = getattr(args, "use_v41_new_feature_adapter", None)
     want_v41_new_feat_init_std = getattr(args, "v41_new_feature_init_std", None)
+    want_v42_readout_mode = getattr(args, "v42_readout_mode", None)
+    want_v42_readout_gate_init = getattr(args, "v42_readout_gate_init", None)
     if want_physics_skip:
         want_split_heads = True
     want_ema = bool(getattr(args, "use_ema_eval", False))
@@ -2292,6 +2313,8 @@ def main() -> None:
             v41_cls_readout_init_std=want_v41_cls_readout_init_std,
             use_v41_new_feature_adapter=want_v41_new_feat_adapter,
             v41_new_feature_init_std=want_v41_new_feat_init_std,
+            v42_readout_mode=want_v42_readout_mode,
+            v42_readout_gate_init=want_v42_readout_gate_init,
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
@@ -2382,6 +2405,9 @@ def main() -> None:
             model=model, device=device, args=args, parity_model=parity_model
         )
     student = results["student"]
+    from balatro_fsd.diagnostics.repr_health import v42_readout_gate_stats
+
+    student["v42_readout_gate_stats"] = v42_readout_gate_stats(model)
     combined_max_diff = max(
         float(max_logit_diff),
         float(student.get("runtime_max_logit_diff", 0.0)),
