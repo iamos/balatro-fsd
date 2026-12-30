@@ -226,6 +226,47 @@ def _model_out(
     return model(global_feats, groups, cat_ids, pad_mask)
 
 
+SLA_LATENCY_P95_LIMIT_MS = 100.0
+
+
+def build_sla_report(
+    *,
+    softlocks: int,
+    refused_actions: int,
+    max_logit_diff: float,
+    latency_p95_ms: float,
+    nan_count: int = 0,
+    inf_count: int = 0,
+    latency_p95_limit_ms: float = SLA_LATENCY_P95_LIMIT_MS,
+) -> dict[str, Any]:
+    """Build the canonical ``sla`` dict with Safety & SLA threshold checks."""
+    softlocks_i = int(softlocks)
+    refused_i = int(refused_actions)
+    nan_i = int(nan_count)
+    inf_i = int(inf_count)
+    max_diff_f = float(max_logit_diff)
+    lat_p95_f = float(latency_p95_ms)
+    passed = bool(
+        softlocks_i == 0
+        and refused_i == 0
+        and math.isfinite(max_diff_f)
+        and max_diff_f == 0.0
+        and math.isfinite(lat_p95_f)
+        and lat_p95_f <= float(latency_p95_limit_ms)
+        and nan_i == 0
+        and inf_i == 0
+    )
+    return {
+        "passed": passed,
+        "softlocks": softlocks_i,
+        "refused_actions": refused_i,
+        "max_logit_diff": max_diff_f,
+        "latency_p95_ms": lat_p95_f,
+        "nan_count": nan_i,
+        "inf_count": inf_i,
+    }
+
+
 def check_fixture_logit_parity(
     model: BalatroEntityTokenTransformer,
     device: torch.device,
@@ -647,8 +688,17 @@ def _run_student_native(
         },
         "failure_telemetry": summary.get("failure_telemetry"),
         "card_telemetry": summary.get("card_telemetry"),
+        "winning_hand_type_counts": summary.get("winning_hand_type_counts", {}),
         "outcomes": summary.get("outcomes", []),
     }
+    result["sla"] = build_sla_report(
+        softlocks=int(result["softlocks"]),
+        refused_actions=int(result["refused_actions"]),
+        max_logit_diff=float(result["runtime_max_logit_diff"]),
+        latency_p95_ms=float(result["latency_p95_ms"]),
+        nan_count=int(result.get("nan_count", 0)),
+        inf_count=int(result.get("inf_count", 0)),
+    )
     result["strategic_diversity"] = compute_strategic_diversity_scorecard(result)
     return result
 
@@ -1801,8 +1851,17 @@ def _run_student_pointer_native(
         },
         "failure_telemetry": summary.get("failure_telemetry"),
         "card_telemetry": summary.get("card_telemetry"),
+        "winning_hand_type_counts": summary.get("winning_hand_type_counts", {}),
         "outcomes": summary.get("outcomes", []),
     }
+    result["sla"] = build_sla_report(
+        softlocks=int(result["softlocks"]),
+        refused_actions=int(result["refused_actions"]),
+        max_logit_diff=float(result["runtime_max_logit_diff"]),
+        latency_p95_ms=float(result["latency_p95_ms"]),
+        nan_count=int(result.get("nan_count", 0)),
+        inf_count=int(result.get("inf_count", 0)),
+    )
     effort_payload = summarize_effort_records(
         effort_records, enabled=effort_metrics_enabled
     )
@@ -2318,6 +2377,19 @@ def main() -> None:
         results["student"] = _run_student_native(
             model=model, device=device, args=args, parity_model=parity_model
         )
+    student = results["student"]
+    combined_max_diff = max(
+        float(max_logit_diff),
+        float(student.get("runtime_max_logit_diff", 0.0)),
+    )
+    student["sla"] = build_sla_report(
+        softlocks=int(student.get("softlocks", 0)),
+        refused_actions=int(student.get("refused_actions", 0)),
+        max_logit_diff=combined_max_diff,
+        latency_p95_ms=float(student.get("latency_p95_ms", 0.0)),
+        nan_count=int(student.get("nan_count", 0)),
+        inf_count=int(student.get("inf_count", 0)),
+    )
     if args.compare_teacher:
         assert teacher is not None
         results["teacher"] = _run_teacher_native(

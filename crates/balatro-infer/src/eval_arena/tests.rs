@@ -1812,3 +1812,130 @@ fn eval_arena_ante8_boss_defeat_is_loss_with_death_record_and_genuine_win_is_win
     assert_eq!(win_slot.metrics.dead_runs, 0);
     assert_eq!(win_slot.metrics.death_by_ante, [0; 8]);
 }
+
+#[test]
+fn eval_arena_direct_use_consumables_increment_card_used_without_double_count() {
+    let spectral = ("c_soul".to_string(), "The Soul".to_string());
+    let wraith = ("c_wraith".to_string(), "Wraith".to_string());
+    let tarot = ("c_hermit".to_string(), "The Hermit".to_string());
+    let planet = ("c_mercury".to_string(), "Mercury".to_string());
+    let joker = ("j_joker".to_string(), "Joker".to_string());
+
+    assert_eq!(
+        resolve_direct_use_card("PickPackCard", Some(&spectral)),
+        Some(spectral.clone())
+    );
+    assert_eq!(
+        resolve_direct_use_card("PickPackCard", Some(&wraith)),
+        Some(wraith.clone())
+    );
+    assert_eq!(
+        resolve_direct_use_card("BuyAndUse", Some(&tarot)),
+        Some(tarot.clone())
+    );
+    assert_eq!(
+        resolve_direct_use_card("BuyAndUse", Some(&planet)),
+        Some(planet.clone())
+    );
+    // Jokers (e.g. Buffoon pack) and playing cards are never marked as used_card.
+    assert_eq!(resolve_direct_use_card("PickPackCard", Some(&joker)), None);
+    assert_eq!(resolve_direct_use_card("BuyCard", Some(&tarot)), None);
+    // UseConsumable is handled in its own branch so resolve_direct_use_card must return None.
+    assert_eq!(resolve_direct_use_card("UseConsumable", Some(&tarot)), None);
+
+    let mut metrics = ArenaMetrics::default();
+    // 1. PickPackCard on Spectral c_soul: increments card_picks and card_used once each.
+    let pick = Some(spectral.clone());
+    if let Some((k, n)) = &pick {
+        record_card_pick(&mut metrics, k, n);
+    }
+    if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick.as_ref()) {
+        record_card_used(&mut metrics, k, n);
+    }
+    // 2. PickPackCard on Buffoon pack j_joker: increments only card_picks.
+    let pick_j = Some(joker.clone());
+    if let Some((k, n)) = &pick_j {
+        record_card_pick(&mut metrics, k, n);
+    }
+    if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick_j.as_ref()) {
+        record_card_used(&mut metrics, k, n);
+    }
+    // 3. UseConsumable on c_hermit: increments card_used once (no pick, no double-count).
+    record_card_used(&mut metrics, &tarot.0, &tarot.1);
+    assert_eq!(resolve_direct_use_card("UseConsumable", Some(&tarot)), None);
+
+    assert_eq!(metrics.card_picks.get("c_soul").copied(), Some(1));
+    assert_eq!(metrics.card_used.get("c_soul").copied(), Some(1));
+    assert_eq!(metrics.card_picks.get("j_joker").copied(), Some(1));
+    assert_eq!(metrics.card_used.get("j_joker").copied(), None);
+    assert_eq!(metrics.card_picks.get("c_hermit").copied(), None);
+    assert_eq!(metrics.card_used.get("c_hermit").copied(), Some(1));
+}
+
+#[test]
+fn eval_arena_winning_hand_type_counts_only_records_won_runs() {
+    use jackdaw_core::hand_eval::HandType;
+
+    let mut lost_game = Game::new_run(&RunSpec {
+        back: centers::B_RED,
+        stake: 1,
+        seed: "ARENA_WH_LOST_0".to_string(),
+        challenge: None,
+    })
+    .expect("lost game init");
+    lost_game.gs.phase = Phase::GameOver;
+    lost_game.gs.won = false;
+    lost_game.gs.hands[HandType::HighCard.index()].played = 4.0;
+
+    let mut lost_slot = EvalSlot::new();
+    lost_slot.game = Some(lost_game);
+    lost_slot.current_seed = "ARENA_WH_LOST_0".to_string();
+    lost_slot.steps = 1;
+    lost_slot.finish_current_game(1500, false, false);
+    assert!(lost_slot.metrics.winning_hand_type_counts.is_empty());
+
+    let mut win_game = Game::new_run(&RunSpec {
+        back: centers::B_RED,
+        stake: 1,
+        seed: "ARENA_WH_WIN_0".to_string(),
+        challenge: None,
+    })
+    .expect("win game init");
+    win_game.gs.won = true;
+    win_game.gs.phase = Phase::BlindSelect;
+    win_game.gs.round_resets.ante = 9.0;
+    win_game.gs.win_ante = 8.0;
+    win_game.gs.hands[HandType::Pair.index()].played = 5.0;
+    win_game.gs.hands[HandType::Flush.index()].played = 3.0;
+
+    let mut win_slot = EvalSlot::new();
+    win_slot.game = Some(win_game);
+    win_slot.current_seed = "ARENA_WH_WIN_0".to_string();
+    win_slot.steps = 1;
+    win_slot.finish_current_game(1500, false, false);
+
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        1,
+        0,
+        "ARENA_WH_".to_string(),
+        1,
+        1,
+        1,
+        1500,
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V7,
+    )
+    .expect("arena init");
+    arena.slots[0] = win_slot;
+    let summary: Value = serde_json::from_str(&arena.summary_json()).expect("summary json");
+    assert_eq!(summary["wins"], 1);
+    assert_eq!(summary["winning_hand_type_counts"]["Pair"], 5);
+    assert_eq!(summary["winning_hand_type_counts"]["Flush"], 3);
+    assert!(
+        summary["winning_hand_type_counts"]
+            .get("High Card")
+            .is_none()
+    );
+}

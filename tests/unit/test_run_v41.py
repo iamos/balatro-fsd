@@ -279,6 +279,63 @@ class TestRunV41ValidationAndMetrics(unittest.TestCase):
         self.assertFalse(run_v41._extract_sla_pass({"sla": {"passed": False}}))
         self.assertTrue(run_v41._extract_sla_pass({"sla": {"passed": True}}))
         self.assertFalse(run_v41._extract_sla_pass({"sla_pass": True}))
+        # Contradictory individual SLA metrics must fail closed even if passed=True.
+        self.assertFalse(
+            run_v41._extract_sla_pass({"sla": {"passed": True, "softlocks": 1}})
+        )
+        self.assertFalse(
+            run_v41._extract_sla_pass({"sla": {"passed": True, "refused_actions": 1}})
+        )
+        self.assertFalse(
+            run_v41._extract_sla_pass({"sla": {"passed": True, "max_logit_diff": 1e-5}})
+        )
+        self.assertFalse(
+            run_v41._extract_sla_pass({"sla": {"passed": True, "latency_p95_ms": 100.1}})
+        )
+        self.assertFalse(
+            run_v41._extract_sla_pass({"sla": {"passed": True, "nan_count": 1}})
+        )
+        self.assertFalse(
+            run_v41._extract_sla_pass({"sla": {"passed": True, "inf_count": 1}})
+        )
+
+    def test_merge_sla_reports_and_build_sla_report(self) -> None:
+        eval_mod_path = ROOT / "scripts" / "eval_token_transformer.py"
+        self.assertTrue(eval_mod_path.exists())
+        s1_sla = {
+            "passed": True,
+            "softlocks": 0,
+            "refused_actions": 0,
+            "max_logit_diff": 0.0,
+            "latency_p95_ms": 12.5,
+            "nan_count": 0,
+            "inf_count": 0,
+        }
+        s2_sla = {
+            "passed": True,
+            "softlocks": 0,
+            "refused_actions": 0,
+            "max_logit_diff": 0.0,
+            "latency_p95_ms": 18.0,
+            "nan_count": 0,
+            "inf_count": 0,
+        }
+        merged_ok = run_v41._merge_sla_reports([{"sla": s1_sla}, {"sla": s2_sla}])
+        self.assertTrue(merged_ok["passed"])
+        self.assertEqual(merged_ok["latency_p95_ms"], 18.0)
+        self.assertEqual(merged_ok["max_logit_diff"], 0.0)
+        self.assertEqual(merged_ok["softlocks"], 0)
+
+        # Missing sla in one stage must fail closed.
+        merged_missing = run_v41._merge_sla_reports([{"sla": s1_sla}, {}])
+        self.assertFalse(merged_missing["passed"])
+
+        # Latency breach in stage 2 must fail closed.
+        bad_s2 = dict(s2_sla)
+        bad_s2["latency_p95_ms"] = 120.0
+        merged_lat = run_v41._merge_sla_reports([{"sla": s1_sla}, {"sla": bad_s2}])
+        self.assertFalse(merged_lat["passed"])
+        self.assertEqual(merged_lat["latency_p95_ms"], 120.0)
 
     def test_compute_mcnemar_p_vs_v39d(self) -> None:
         self.assertIsNone(run_v41.compute_mcnemar_p_vs_v39d({}, {}))

@@ -1545,6 +1545,7 @@ impl NativeEvalArenaCore {
                 "counts": token_trunc_counts,
             },
             "card_telemetry": card_telemetry,
+            "winning_hand_type_counts": agg.winning_hand_type_counts,
             "games": self.n_games,
             "stake": self.stake,
             "seed_prefix": self.seed_prefix,

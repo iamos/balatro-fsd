@@ -827,9 +827,65 @@ def _check_base_sha_if_needed(args: argparse.Namespace) -> None:
 def _extract_sla_pass(student: dict[str, Any]) -> bool:
     """Read ``sla.passed`` consistently; fail closed when missing."""
     sla = student.get("sla")
-    if isinstance(sla, dict) and isinstance(sla.get("passed"), bool):
-        return bool(sla["passed"])
-    return False
+    if not isinstance(sla, dict) or not isinstance(sla.get("passed"), bool):
+        return False
+    if not sla["passed"]:
+        return False
+    for key in ("softlocks", "refused_actions", "nan_count", "inf_count"):
+        if key in sla and int(sla[key]) != 0:
+            return False
+    if "max_logit_diff" in sla:
+        diff = _finite_float(sla["max_logit_diff"])
+        if diff is None or diff != 0.0:
+            return False
+    if "latency_p95_ms" in sla:
+        lat = _finite_float(sla["latency_p95_ms"])
+        if lat is None or lat > 100.0:
+            return False
+    return True
+
+
+def _merge_sla_reports(stages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-stage ``sla`` dicts (fail closed if any stage lacks ``sla``)."""
+    all_present = bool(stages) and all(
+        isinstance(s.get("sla"), dict) and isinstance(s["sla"].get("passed"), bool)
+        for s in stages
+    )
+    softlocks = sum(int(s.get("softlocks", 0) or 0) for s in stages)
+    refused = sum(int(s.get("refused_actions", 0) or 0) for s in stages)
+    nan_count = sum(int(s.get("nan_count", 0) or 0) for s in stages)
+    inf_count = sum(int(s.get("inf_count", 0) or 0) for s in stages)
+    diffs: list[float] = []
+    lats: list[float] = []
+    for s in stages:
+        sla = s.get("sla") if isinstance(s.get("sla"), dict) else {}
+        d = _finite_float(sla.get("max_logit_diff"))
+        if d is not None:
+            diffs.append(d)
+        l_ms = _finite_float(sla.get("latency_p95_ms"))
+        if l_ms is not None:
+            lats.append(l_ms)
+    max_logit_diff = max(diffs) if diffs else None
+    latency_p95_ms = max(lats) if lats else None
+    passed = bool(
+        all_present
+        and all(_extract_sla_pass(s) for s in stages)
+        and softlocks == 0
+        and refused == 0
+        and nan_count == 0
+        and inf_count == 0
+        and (max_logit_diff is None or max_logit_diff == 0.0)
+        and (latency_p95_ms is None or latency_p95_ms <= 100.0)
+    )
+    return {
+        "passed": passed,
+        "softlocks": softlocks,
+        "refused_actions": refused,
+        "max_logit_diff": max_logit_diff,
+        "latency_p95_ms": latency_p95_ms,
+        "nan_count": nan_count,
+        "inf_count": inf_count,
+    }
 
 
 def _extract_seed_outcomes(student: dict[str, Any]) -> dict[str, int]:
@@ -976,6 +1032,7 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
     v39d_outcomes = _load_v39d_outcomes_from_paths(args.v39d_eval_json)
     mcnemar_p_vs_v39d = compute_mcnemar_p_vs_v39d(cand_outcomes, v39d_outcomes)
 
+    merged_sla = _merge_sla_reports([d1, d2])
     combined_metrics = {
         "games": g1 + g2,
         "wins": wins_total,
@@ -985,12 +1042,11 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
         "val_ece_pwin_g": round(val_ece_pwin_g, 6) if val_ece_pwin_g is not None else None,
         "neural_utilization_gate_status": gate_status,
         "mcnemar_p_vs_v39d": mcnemar_p_vs_v39d,
-        "nan_count": int(d1.get("nan_count", 0) or 0) + int(d2.get("nan_count", 0) or 0),
-        "inf_count": int(d1.get("inf_count", 0) or 0) + int(d2.get("inf_count", 0) or 0),
-        "refused_actions": int(d1.get("refused_actions", 0) or 0)
-        + int(d2.get("refused_actions", 0) or 0),
-        "softlocks": int(d1.get("softlocks", 0) or 0) + int(d2.get("softlocks", 0) or 0),
-        "sla_pass": _extract_sla_pass(d1) and _extract_sla_pass(d2),
+        "nan_count": merged_sla["nan_count"],
+        "inf_count": merged_sla["inf_count"],
+        "refused_actions": merged_sla["refused_actions"],
+        "softlocks": merged_sla["softlocks"],
+        "sla_pass": merged_sla["passed"],
     }
     verdict = evaluate_v41_promotion(combined_metrics)
     from balatro_fsd.diagnostics.strategic_diversity import (
@@ -1003,6 +1059,7 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
         "checkpoint": str(ckpt),
         "criteria": PROMOTION_CRITERIA,
         "metrics": combined_metrics,
+        "sla": merged_sla,
         "promotion": verdict,
         "strategic_diversity": strategic_diversity,
     }
