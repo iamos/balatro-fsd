@@ -406,7 +406,7 @@ impl HybridVecEnvCore {
         let arena_cells: Box<[UnsafeCell<HybridEnvCore>]> =
             all_envs.into_iter().map(UnsafeCell::new).collect();
         let n_bg = n_threads.saturating_sub(1);
-        let steal_chunk = 4;
+        let steal_chunk = 1;
         let shared = Arc::new(PoolShared {
             arena: EnvArena(arena_cells),
             n_envs,
@@ -2213,37 +2213,16 @@ fn steal_loop(
     disc_scratch: &mut crate::discard_subsets::DiscardScratch,
 ) -> Result<(), String> {
     let n = shared.n_envs;
-    let base_chunk = shared.steal_chunk.max(1);
-    let active_threads = shared.n_bg + 1;
-    let tail_threshold = active_threads.saturating_mul(2);
+    let chunk = shared.steal_chunk;
     loop {
         if shared.shutting_down.load(Ordering::Acquire) {
             break;
         }
-        let (start, end) = {
-            let mut cur = shared.next_idx.0.load(Ordering::Relaxed);
-            loop {
-                if cur >= n {
-                    return Ok(());
-                }
-                let remaining = n - cur;
-                let chunk = if remaining > tail_threshold {
-                    base_chunk
-                } else {
-                    1
-                };
-                let next = (cur + chunk).min(n);
-                match shared.next_idx.0.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break (cur, next),
-                    Err(actual) => cur = actual,
-                }
-            }
-        };
+        let start = shared.next_idx.0.fetch_add(chunk, Ordering::Relaxed);
+        if start >= n {
+            break;
+        }
+        let end = (start + chunk).min(n);
         execute_range(
             &shared.arena,
             start,
