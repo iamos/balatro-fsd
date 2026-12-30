@@ -14,7 +14,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import torch
 
-from balatro_fsd.bridge.balatrobot_adapter import (
+from balatro_fsd.bridge.rules import (
     SHOP_REROLL_CAP,
     apply_shop_reroll_guard,
 )

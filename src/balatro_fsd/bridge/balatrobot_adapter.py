@@ -26,7 +26,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,6 +58,16 @@ from balatro_fsd.bridge.protocol import to_bool as _to_bool
 from balatro_fsd.bridge.protocol import to_float as _to_float
 from balatro_fsd.bridge.protocol import to_int as _to_int
 from balatro_fsd.bridge.protocol import to_str as _to_str
+from balatro_fsd.bridge.rules import (
+    REROLL_BOSS_RPC_SUPPORTED as REROLL_BOSS_RPC_SUPPORTED,
+    SHOP_REROLL_CAP as SHOP_REROLL_CAP,
+    apply_shop_reroll_guard as apply_shop_reroll_guard,
+    can_reroll_boss_public as can_reroll_boss_public,
+    normalize_key as _normalize_key,
+    normalize_probabilities_normal as normalize_probabilities_normal,
+    pack_skip_legal as pack_skip_legal,
+    snapshot_pack_cards as snapshot_pack_cards,
+)
 from balatro_fsd.card_targets import (
     CONSUMABLE_CARD_TARGET_REQUIREMENTS,
     PACK_CARD_TARGET_REQUIREMENTS,
@@ -912,56 +922,6 @@ PACK_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = PACK_CARD_TARGET_REQUIREM
 # Consumables with no max_highlighted that still fail `can_use_consumeable` without a
 # needed resource (mirrors pack.lua's `requires_joker` special case for Ankh).
 CONSUMABLE_REQUIRES_JOKER: frozenset[str] = frozenset({"c_ankh"})
-# Mirror training/eval Rust `action_map.rs::MAX_SHOP_REROLLS_SAFETY_BOUND`: the
-# artificial 3-reroll cap is removed; only a high safety bound (64) guards runaway
-# Reroll loops into NextRound while existing max_steps/deadline guards remain.
-SHOP_REROLL_CAP: int = 64
-
-# BalatroBot v1.5.2 has no RerollBoss RPC endpoint (vendored `balatrobot.lua`,
-# `src/lua/utils/openrpc.json`, and `src/lua/endpoints/` expose no `reroll_boss`
-# method).  The live mask must therefore stay RPC-legal so a mask-selected action
-# never becomes an `UnsupportedActionError` drop.
-REROLL_BOSS_RPC_SUPPORTED: bool = False
-
-
-def can_reroll_boss_public(
-    *,
-    phase: str,
-    dollars: int,
-    bankrupt_at: int,
-    used_vouchers: Iterable[str],
-    boss_rerolled: bool,
-) -> bool:
-    """Mirror Rust `pointer.rs` / `legal.rs` canonical RerollBoss condition.
-
-    Vanilla legal only in BlindSelect, with $10 spendable and Retcon or a fresh
-    Director's Cut.  The live mask gates this through ``REROLL_BOSS_RPC_SUPPORTED``.
-    """
-    if str(phase) != "blind_select":
-        return False
-    if int(dollars) - int(bankrupt_at) - 10 < 0:
-        return False
-    vouchers = {str(v) for v in used_vouchers}
-    if "v_retcon" in vouchers:
-        return True
-    return "v_directors_cut" in vouchers and not bool(boss_rerolled)
-
-
-def apply_shop_reroll_guard(
-    action: list[Any] | None,
-    *,
-    phase: str,
-    rerolls_this_shop: int,
-) -> tuple[list[Any] | None, bool]:
-    """Force NextRound when a shop Reroll reaches the safety bound."""
-    if (
-        str(phase) == "shop"
-        and int(rerolls_this_shop) >= SHOP_REROLL_CAP
-        and action
-        and str(action[0]) == "Reroll"
-    ):
-        return ["NextRound"], True
-    return action, False
 
 _GHOST_SPECTRAL_KEYS: frozenset[str] = frozenset(
     {
@@ -985,10 +945,6 @@ _GHOST_SPECTRAL_KEYS: frozenset[str] = frozenset(
         "c_black_hole",
     }
 )
-
-
-def _normalize_key(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value).strip().lower()) if value is not None else ""
 
 
 _TAG_NORM_TO_KEY: dict[str, str] = {}
@@ -2177,68 +2133,9 @@ def _coerce_translation_int(value: Any, what: str) -> int:
     )
 
 
-def snapshot_pack_cards(snapshot: Mapping[str, Any] | None) -> list[Any]:
-    """Return materialized pack card entries, tolerating list/dict/None values."""
-    if not isinstance(snapshot, Mapping):
-        return []
-    raw = snapshot.get("pack_cards")
-    if raw is None:
-        return []
-    if isinstance(raw, Mapping):
-        if "cards" in raw:
-            cards = raw.get("cards")
-            if isinstance(cards, (list, tuple)):
-                return [card for card in cards if isinstance(card, Mapping)]
-            return []
-        return [value for value in raw.values() if isinstance(value, Mapping)]
-    if isinstance(raw, (list, tuple)):
-        return [card for card in raw if isinstance(card, Mapping)]
-    return []
-
-
 def snapshot_has_pack_cards(snapshot: Mapping[str, Any] | None) -> bool:
     """Return True only when the snapshot contains at least one pack card."""
     return bool(snapshot_pack_cards(snapshot))
-
-
-def pack_skip_legal(
-    snapshot: Mapping[str, Any] | None,
-    *,
-    pack_kind: str = "",
-) -> bool:
-    """Mirror Rust `can_skip_booster` (`dealt_or_none`) and PlayerView pack-kind rules.
-
-    A pack with no materialized cards cannot be skipped.  Arcana/Spectral packs also
-    require a dealt hand (or a hand limit of zero); Celestial/Standard/Buffoon packs
-    can be skipped while the hand is empty.  When the raw BalatroBot view lacks a
-    pack kind, infer it from the pack card's public set (Tarot/Spectral need a hand).
-    """
-    if not isinstance(snapshot, Mapping):
-        return False
-    pack_cards = snapshot_pack_cards(snapshot)
-    if not pack_cards:
-        return False
-    hand = list(snapshot.get("hand") or [])
-    hand_limit = max(0, _to_int(snapshot.get("hand_size"), 8))
-    if str(pack_kind).strip():
-        normalized_kind = _normalize_key(pack_kind)
-        needs_dealt_hand = normalized_kind in {
-            "arcana",
-            "tarot",
-            "tarotpack",
-            "spectral",
-            "spectralpack",
-        }
-    else:
-        sets = {
-            _to_str(card.get("set"), "").strip().lower()
-            for card in pack_cards
-            if isinstance(card, Mapping)
-        }
-        needs_dealt_hand = bool(sets & {"tarot", "spectral"})
-    if not needs_dealt_hand:
-        return True
-    return bool(hand) or hand_limit <= 0
 
 
 class StateTranslator:
@@ -3858,6 +3755,11 @@ class StateTranslator:
             "free_shop",
             containers=("sim", "round", "round_info", "current_round"),
         )
+        probabilities_normal_raw = _nested_public_lookup(
+            gamestate,
+            "probabilities_normal",
+            containers=("game", "round", "round_info", "current_round", "sim", "run"),
+        )
 
         snapshot: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -4004,6 +3906,9 @@ class StateTranslator:
             "bankrupt_at": _to_int(pick("bankrupt_at", derived_bankrupt_at), 0),
             "shop_free": _to_bool(
                 shop_free_raw if shop_free_raw is not None else False, False
+            ),
+            "probabilities_normal": normalize_probabilities_normal(
+                probabilities_normal_raw
             ),
             "back": back,
             "no_blind_reward_small": _to_bool(
