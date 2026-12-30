@@ -57,8 +57,12 @@ from balatro_fsd.training.token_model import (
     V41_DEFAULT_CLS_READOUT_INIT_STD,
     V41_DEFAULT_NEW_FEATURE_INIT_SCALE,
     V41_DEFAULT_NEW_FEATURE_INIT_STD,
+    V42_DEFAULT_READOUT_GATE_INIT,
+    V42_DEFAULT_READOUT_MODE,
+    V42_READOUT_MODES,
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,
+    normalize_v42_readout_mode,
 )
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
@@ -1237,6 +1241,7 @@ _STRICT_FLOAT_CONFIG_KEYS: tuple[str, ...] = (
     "v41_new_feature_init_std",
     "v41_new_feature_init_scale",
     "v41_cls_readout_init_std",
+    "v42_readout_gate_init",
 )
 
 
@@ -1374,6 +1379,18 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
             raise _checkpoint_field_error(
                 source, "config.readout_fuse_mode", "'add' or 'concat'", value
             )
+
+    if "v42_readout_mode" in cfg:
+        value = cfg["v42_readout_mode"]
+        try:
+            normalize_v42_readout_mode(value)
+        except ValueError as exc:
+            raise _checkpoint_field_error(
+                source,
+                "config.v42_readout_mode",
+                f"one of {V42_READOUT_MODES} (alias 'direct_pool_replace')",
+                value,
+            ) from exc
 
     for key in ("deck", "back", "model_type"):
         if key in cfg and cfg[key] is not None and not isinstance(cfg[key], str):
@@ -1549,6 +1566,8 @@ def load_token_checkpoint(
     v41_new_feature_init_seed: int = 0,
     use_v41_cls_readout: bool | None = None,
     v41_cls_readout_init_std: float | None = None,
+    v42_readout_mode: str | None = None,
+    v42_readout_gate_init: float | None = None,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
     allow_value_support_transition: bool = False,
@@ -1883,6 +1902,18 @@ def load_token_checkpoint(
             raise ValueError("v41_cls_readout_init_std must be >= 0")
         kwargs["v41_cls_readout_init_std"] = val
         cfg["v41_cls_readout_init_std"] = val
+    if v42_readout_mode is not None:
+        mode_v42 = normalize_v42_readout_mode(v42_readout_mode)
+        kwargs["v42_readout_mode"] = mode_v42
+        cfg["v42_readout_mode"] = mode_v42
+    if v42_readout_gate_init is not None:
+        val = _require_finite_number(
+            v42_readout_gate_init,
+            source="load_token_checkpoint",
+            key="v42_readout_gate_init",
+        )
+        kwargs["v42_readout_gate_init"] = val
+        cfg["v42_readout_gate_init"] = val
     resolved_new_feature_init_scale = float(
         kwargs.get(
             "v41_new_feature_init_scale",
@@ -2024,6 +2055,13 @@ def load_token_checkpoint(
             if getattr(model, "use_v41_cls_readout", False)
             and k.startswith(("v41_cls_readout_ln.", "v41_cls_readout_proj."))
         ]
+        v42_readout_gate_missing = [
+            k
+            for k in missing
+            if k == "v42_readout_gate"
+            and getattr(model, "v42_readout_mode", "legacy") == "balance_gate"
+            and getattr(model, "v42_readout_gate", None) is not None
+        ]
         subset_missing = [
             k
             for k in missing
@@ -2044,6 +2082,7 @@ def load_token_checkpoint(
             and k not in phase_ro_adapter_missing
             and k not in v41_feature_adapter_missing
             and k not in v41_cls_readout_missing
+            and k not in v42_readout_gate_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -2105,6 +2144,17 @@ def load_token_checkpoint(
                 model.critic_mlp.base.bias.copy_(model.value_head.bias)
                 model.critic_mlp.residual[-1].weight.zero_()
                 model.critic_mlp.residual[-1].bias.zero_()
+    if (
+        getattr(model, "v42_readout_mode", "legacy") == "replace"
+        and getattr(model, "v41_cls_readout_proj", None) is not None
+        and bool((model.v41_cls_readout_proj.weight.detach() == 0).all().item())
+    ):
+        with torch.no_grad():
+            torch.nn.init.xavier_normal_(
+                model.v41_cls_readout_proj.weight, gain=0.5
+            )
+            if model.v41_cls_readout_proj.bias is not None:
+                model.v41_cls_readout_proj.bias.zero_()
     model.to(device)
     model.eval()
     if upgrade_v10_to_v11:
@@ -2448,6 +2498,12 @@ _V41_MODEL_CONFIG_FIELDS: tuple[tuple[str, str, object], ...] = (
         "v41_cls_readout_init_std",
         "v41_cls_readout_init_std",
         V41_DEFAULT_CLS_READOUT_INIT_STD,
+    ),
+    ("v42_readout_mode", "v42_readout_mode", V42_DEFAULT_READOUT_MODE),
+    (
+        "v42_readout_gate_init",
+        "v42_readout_gate_init",
+        V42_DEFAULT_READOUT_GATE_INIT,
     ),
 )
 

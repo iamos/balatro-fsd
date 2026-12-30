@@ -130,6 +130,27 @@ V41_DEFAULT_NEW_FEATURE_INIT_STD: float = 0.02
 V41_DEFAULT_NEW_FEATURE_INIT_SCALE: float = 0.0
 V41_DEFAULT_CLS_READOUT_INIT_STD: float = 0.02
 
+# v42 opt-in readout modes. "legacy" preserves existing v40/v41 behavior (0-ULP).
+V42_READOUT_MODES: tuple[str, ...] = ("legacy", "replace", "balance_gate")
+V42_READOUT_MODE_ALIASES: dict[str, str] = {"direct_pool_replace": "replace"}
+V42_DEFAULT_READOUT_MODE: str = "legacy"
+V42_DEFAULT_READOUT_GATE_INIT: float = -2.0
+
+
+def normalize_v42_readout_mode(mode: object) -> str:
+    """Validate and canonicalize ``v42_readout_mode`` (aliasing ``direct_pool_replace`` -> ``replace``)."""
+    if not isinstance(mode, str):
+        raise ValueError(
+            f"v42_readout_mode must be a string in {V42_READOUT_MODES}, got {mode!r}"
+        )
+    canonical = V42_READOUT_MODE_ALIASES.get(mode, mode)
+    if canonical not in V42_READOUT_MODES:
+        raise ValueError(
+            f"v42_readout_mode must be one of {V42_READOUT_MODES} "
+            f"(alias 'direct_pool_replace'), got {mode!r}"
+        )
+    return canonical
+
 
 def v41_new_feature_blocks_for_layout(
     obs_version: object,
@@ -570,6 +591,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         v41_new_feature_init_scale: float = V41_DEFAULT_NEW_FEATURE_INIT_SCALE,
         use_v41_cls_readout: bool = False,
         v41_cls_readout_init_std: float = V41_DEFAULT_CLS_READOUT_INIT_STD,
+        v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
+        v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
     ) -> None:
         super().__init__()
         layout = obs_layout_for_version(obs_version)
@@ -1291,7 +1314,17 @@ class BalatroEntityTokenTransformer(nn.Module):
         else:
             self.new_feat_group_projs = None
             self.new_feat_global_proj = None
-        self.use_v41_cls_readout = bool(use_v41_cls_readout)
+        mode_v42 = normalize_v42_readout_mode(v42_readout_mode)
+        gate_init_v42 = float(v42_readout_gate_init)
+        if not math.isfinite(gate_init_v42):
+            raise ValueError(
+                f"v42_readout_gate_init must be finite, got {v42_readout_gate_init!r}"
+            )
+        self.v42_readout_mode = mode_v42
+        self.v42_readout_gate_init = gate_init_v42
+        self.use_v41_cls_readout = bool(use_v41_cls_readout) or (
+            self.v42_readout_mode != "legacy"
+        )
         self.v41_cls_readout_init_std = float(v41_cls_readout_init_std)
         if (
             not math.isfinite(self.v41_cls_readout_init_std)
@@ -1313,17 +1346,42 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.v41_cls_readout_proj: nn.Linear | None = nn.Linear(
                 v41_cls_in_dim, d_model
             )
-            nn.init.normal_(
-                self.v41_cls_readout_proj.weight,
-                mean=0.0,
-                std=self.v41_cls_readout_init_std,
-            )
+            if (
+                self.v42_readout_mode == "replace"
+                and self.v41_cls_readout_init_std <= 0.0
+            ):
+                nn.init.xavier_normal_(self.v41_cls_readout_proj.weight, gain=0.5)
+            elif (
+                self.v42_readout_mode == "balance_gate"
+                and self.v41_cls_readout_init_std <= 0.0
+            ):
+                nn.init.normal_(
+                    self.v41_cls_readout_proj.weight,
+                    mean=0.0,
+                    std=0.02,
+                )
+            else:
+                nn.init.normal_(
+                    self.v41_cls_readout_proj.weight,
+                    mean=0.0,
+                    std=self.v41_cls_readout_init_std,
+                )
             nn.init.zeros_(self.v41_cls_readout_proj.bias)
         else:
             self._v41_cls_readout_tap_indices = ()
             self._v41_cls_readout_levels = 0
             self.v41_cls_readout_ln = None
             self.v41_cls_readout_proj = None
+        if self.v42_readout_mode == "balance_gate":
+            self.v42_readout_gate: nn.Parameter | None = nn.Parameter(
+                torch.full(
+                    (int(d_model),),
+                    self.v42_readout_gate_init,
+                    dtype=torch.float32,
+                )
+            )
+        else:
+            self.v42_readout_gate = None
 
         if self.use_p_win_head:
             self.p_win_calib_head: nn.Sequential | None = nn.Sequential(
@@ -1810,7 +1868,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 encoded = self.encoder(
                     seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
                 )
-        cls_out = encoded[:, 0, :]
+        ctx_fuse_res: torch.Tensor | None = None
         if self.context_fuse is not None:
             assert self._ctx_idx is not None
             ctx_idx = self._ctx_idx
@@ -1823,13 +1881,34 @@ class BalatroEntityTokenTransformer(nn.Module):
                 .unsqueeze(-1)
             )
             ctx_out = (ctx_out * ctx_valid).reshape(encoded.shape[0], -1)
-            cls_out = cls_out + self.context_fuse(ctx_out.to(dtype=cls_out.dtype)).to(
-                cls_out.dtype
+            ctx_fuse_res = self.context_fuse(ctx_out.to(dtype=encoded.dtype)).to(
+                encoded.dtype
             )
-        if self.use_v41_cls_readout:
-            cls_out = cls_out + self._compute_v41_cls_readout(
+        if self.v42_readout_mode == "replace":
+            pooled_out = self._compute_v41_cls_readout(
+                v41_taps, encoded, full_pad_mask
+            ).to(dtype=encoded.dtype)
+            cls_out = pooled_out
+            if ctx_fuse_res is not None:
+                cls_out = cls_out + ctx_fuse_res
+        elif self.v42_readout_mode == "balance_gate":
+            assert self.v42_readout_gate is not None
+            cls_out = encoded[:, 0, :]
+            if ctx_fuse_res is not None:
+                cls_out = cls_out + ctx_fuse_res
+            pooled_out = self._compute_v41_cls_readout(
                 v41_taps, encoded, full_pad_mask
             ).to(dtype=cls_out.dtype)
+            g = torch.sigmoid(self.v42_readout_gate).to(dtype=cls_out.dtype)
+            cls_out = (1.0 - g) * cls_out + g * pooled_out
+        else:
+            cls_out = encoded[:, 0, :]
+            if ctx_fuse_res is not None:
+                cls_out = cls_out + ctx_fuse_res
+            if self.use_v41_cls_readout:
+                cls_out = cls_out + self._compute_v41_cls_readout(
+                    v41_taps, encoded, full_pad_mask
+                ).to(dtype=cls_out.dtype)
         cls_out = self.norm(cls_out)
         hand_out = None
         hand_pad_mask = None
@@ -3121,6 +3200,12 @@ def model_kwargs_from_config(
         "use_v41_cls_readout": bool(cfg.get("use_v41_cls_readout", False)),
         "v41_cls_readout_init_std": float(
             cfg.get("v41_cls_readout_init_std", V41_DEFAULT_CLS_READOUT_INIT_STD)
+        ),
+        "v42_readout_mode": normalize_v42_readout_mode(
+            cfg.get("v42_readout_mode", V42_DEFAULT_READOUT_MODE)
+        ),
+        "v42_readout_gate_init": float(
+            cfg.get("v42_readout_gate_init", V42_DEFAULT_READOUT_GATE_INIT)
         ),
     }
     if use_bf16_autocast is None:

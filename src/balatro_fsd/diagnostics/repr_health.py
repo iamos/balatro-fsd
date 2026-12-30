@@ -2125,3 +2125,29 @@ def evaluate_neural_utilization_gate(
         "checks": checks,
         "thresholds": th,
     }
+
+
+def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
+    """Return sigmoid gate summary statistics for v42 ``balance_gate`` readout."""
+    mode = str(getattr(model, "v42_readout_mode", "legacy"))
+    gate = getattr(model, "v42_readout_gate", None)
+    if gate is None:
+        return {
+            "enabled": False,
+            "mode": mode,
+            "mean": None,
+            "min": None,
+            "max": None,
+            "pct_above_50": None,
+        }
+    import torch
+
+    g = torch.sigmoid(gate.detach().float())
+    return {
+        "enabled": True,
+        "mode": mode,
+        "mean": round(float(g.mean().item()), 6),
+        "min": round(float(g.min().item()), 6),
+        "max": round(float(g.max().item()), 6),
+        "pct_above_50": round(float((g > 0.5).float().mean().item() * 100.0), 2),
+    }

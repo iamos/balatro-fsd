@@ -1,0 +1,377 @@
+"""CPU unit tests for v42 readout modes (legacy / replace / balance_gate)."""
+
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+
+from balatro_fsd.diagnostics.repr_health import v42_readout_gate_stats
+from balatro_fsd.training.checkpoint import (
+    CheckpointFormatError,
+    load_token_checkpoint,
+    save_token_checkpoint,
+)
+from balatro_fsd.training.token_model import (
+    BalatroEntityTokenTransformer,
+    model_kwargs_from_config,
+)
+
+
+def _base_cfg(**overrides: object) -> dict[str, object]:
+    cfg: dict[str, object] = {
+        "d_model": 64,
+        "nhead": 2,
+        "num_layers": 2,
+        "dim_feedforward": 128,
+        "dropout": 0.0,
+        "obs_version": "v11_zero_drop_p2",
+        "policy_head_mode": "pointer_v1",
+        "enable_subset_scorer": True,
+        "use_split_phase_heads": True,
+        "critic_mode": "hl_gauss",
+        "critic_num_bins": 51,
+        "value_v_min": -0.1,
+        "value_v_max": 1.0,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def _build_model(cfg: dict[str, object], seed: int = 17) -> BalatroEntityTokenTransformer:
+    torch.manual_seed(seed)
+    return BalatroEntityTokenTransformer(**model_kwargs_from_config(cfg))
+
+
+def _inputs(
+    model: BalatroEntityTokenTransformer,
+    *,
+    batch_size: int = 4,
+    seed: int = 23,
+    combat: bool = True,
+) -> dict[str, object]:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    global_feats = torch.randn(
+        batch_size, model.global_token_dim, generator=gen, dtype=torch.float32
+    )
+    global_feats[:, :6] = 0.0
+    global_feats[:, 1 if combat else 3] = 1.0
+    group_feats = [
+        torch.randn(
+            batch_size,
+            model.group_max_slots[g],
+            model.group_dims[g],
+            generator=gen,
+            dtype=torch.float32,
+        )
+        for g in model.token_groups
+    ]
+    cat_ids = torch.zeros(
+        batch_size,
+        model.token_seq_len - 1,
+        len(model.cat_fields),
+        dtype=torch.long,
+    )
+    pad_mask = torch.zeros(batch_size, model.token_seq_len, dtype=torch.bool)
+    # Mask a few entity slots to exercise masked Mean+Max pooling.
+    pad_mask[:, 5:8] = True
+    return {
+        "global_feats": global_feats,
+        "group_feats": group_feats,
+        "cat_ids": cat_ids,
+        "pad_mask": pad_mask,
+    }
+
+
+class TestV42ReadoutValidation(unittest.TestCase):
+    def test_invalid_mode_and_nonfinite_gate_init_raise(self) -> None:
+        with self.assertRaises(ValueError):
+            BalatroEntityTokenTransformer(
+                **model_kwargs_from_config(_base_cfg(v42_readout_mode="bad_mode"))
+            )
+        with self.assertRaises(ValueError):
+            BalatroEntityTokenTransformer(
+                **model_kwargs_from_config(
+                    _base_cfg(v42_readout_mode="balance_gate", v42_readout_gate_init=float("nan"))
+                )
+            )
+        with self.assertRaises(ValueError):
+            BalatroEntityTokenTransformer(
+                **model_kwargs_from_config(
+                    _base_cfg(v42_readout_mode="balance_gate", v42_readout_gate_init=float("inf"))
+                )
+            )
+
+    def test_direct_pool_replace_alias_normalizes_to_replace(self) -> None:
+        cfg = _base_cfg(v42_readout_mode="direct_pool_replace")
+        kw = model_kwargs_from_config(cfg)
+        self.assertEqual(kw["v42_readout_mode"], "replace")
+        model = _build_model(cfg, seed=13)
+        self.assertEqual(model.v42_readout_mode, "replace")
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "alias.pt"
+            save_token_checkpoint(ckpt, model, cfg, {}, {})
+            reloaded, reloaded_cfg, *_ = load_token_checkpoint(
+                ckpt, device="cpu", v42_readout_mode="direct_pool_replace"
+            )
+            self.assertEqual(reloaded.v42_readout_mode, "replace")
+            self.assertEqual(reloaded_cfg["v42_readout_mode"], "replace")
+
+
+class TestV42LegacyMode(unittest.TestCase):
+    def test_legacy_is_0ulp_identical_and_adds_no_keys(self) -> None:
+        cfg_plain = _base_cfg()
+        cfg_legacy = _base_cfg(v42_readout_mode="legacy", v42_readout_gate_init=-2.0)
+        m_plain = _build_model(cfg_plain, seed=31).eval()
+        m_legacy = _build_model(cfg_legacy, seed=31).eval()
+
+        self.assertEqual(list(m_plain.state_dict().keys()), list(m_legacy.state_dict().keys()))
+        self.assertIsNone(m_legacy.v42_readout_gate)
+        self.assertFalse(any("v42_readout" in k for k in m_legacy.state_dict()))
+
+        stats = v42_readout_gate_stats(m_legacy)
+        self.assertEqual(
+            stats,
+            {
+                "enabled": False,
+                "mode": "legacy",
+                "mean": None,
+                "min": None,
+                "max": None,
+                "pct_above_50": None,
+            },
+        )
+
+        inp = _inputs(m_plain, batch_size=4, seed=41)
+        with torch.no_grad():
+            o1 = m_plain(**inp, compute_aux_heads=False)
+            o2 = m_legacy(**inp, compute_aux_heads=False)
+        for key in ("features", "policy_logits", "value"):
+            self.assertTrue(torch.equal(o1[key], o2[key]), key)
+
+
+class TestV42ReplaceMode(unittest.TestCase):
+    def test_replace_has_zero_cls_l3_dependence_and_nonzero_weights(self) -> None:
+        cfg = _base_cfg(
+            v42_readout_mode="replace",
+            v41_cls_readout_init_std=0.0,
+        )
+        model = _build_model(cfg, seed=19).eval()
+        self.assertTrue(model.use_v41_cls_readout)
+        self.assertIsNotNone(model.v41_cls_readout_ln)
+        self.assertIsNotNone(model.v41_cls_readout_proj)
+        self.assertIsNone(model.v42_readout_gate)
+        assert model.v41_cls_readout_proj is not None
+        self.assertGreater(float(model.v41_cls_readout_proj.weight.detach().norm().item()), 0.0)
+
+        stats = v42_readout_gate_stats(model)
+        self.assertFalse(stats["enabled"])
+        self.assertEqual(stats["mode"], "replace")
+
+        inp = _inputs(model, batch_size=4, seed=29)
+        with torch.no_grad():
+            base_out = model(**inp, compute_aux_heads=False)
+        for key in ("features", "policy_logits", "value"):
+            self.assertTrue(torch.isfinite(base_out[key]).all(), key)
+
+        # Compare clean clone vs perturbed clone of encoder.layers[-1] output to avoid
+        # allocator-alignment noise from hook cloning; replace mode must give exact 0.0 diff.
+        def _clone_only(_mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor) -> torch.Tensor:
+            return out.clone()
+
+        def _perturb_cls(_mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor) -> torch.Tensor:
+            patched = out.clone()
+            patched[:, 0, :] = patched[:, 0, :] + 123.456
+            return patched
+
+        handle_clean = model.encoder.layers[-1].register_forward_hook(_clone_only)
+        try:
+            with torch.no_grad():
+                clean_out = model(**inp, compute_aux_heads=False)
+        finally:
+            handle_clean.remove()
+
+        handle = model.encoder.layers[-1].register_forward_hook(_perturb_cls)
+        try:
+            with torch.no_grad():
+                pert_out = model(**inp, compute_aux_heads=False)
+        finally:
+            handle.remove()
+
+        for key in ("features", "policy_logits", "value"):
+            self.assertEqual(float((clean_out[key] - pert_out[key]).abs().max().item()), 0.0, key)
+
+        # Autograd check w.r.t. encoded[:, 0, :] must also be exact 0.0.
+        captured: dict[str, torch.Tensor] = {}
+
+        def _capture_enc(_mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor) -> torch.Tensor:
+            out.retain_grad()
+            captured["enc"] = out
+            return out
+
+        handle_grad = model.encoder.layers[-1].register_forward_hook(_capture_enc)
+        try:
+            out = model(**inp, compute_aux_heads=False)
+            loss = out["features"].pow(2).mean() + out["policy_logits"].pow(2).mean() + out["value"].pow(2).mean()
+            loss.backward()
+        finally:
+            handle_grad.remove()
+
+        enc_grad = captured["enc"].grad
+        self.assertIsNotNone(enc_grad)
+        assert enc_grad is not None
+        # Note: encoded[:, 0, :] can still receive zero grad from readout; verify exact 0.0.
+        self.assertEqual(float(enc_grad[:, 0, :].abs().max().item()), 0.0)
+
+
+class TestV42BalanceGateMode(unittest.TestCase):
+    def test_gate_init_stats_and_3_adamw_steps(self) -> None:
+        gate_init = -1.5
+        expected_g = 1.0 / (1.0 + math.exp(-gate_init))
+        cfg = _base_cfg(
+            v42_readout_mode="balance_gate",
+            v42_readout_gate_init=gate_init,
+            v41_cls_readout_init_std=0.02,
+        )
+        model = _build_model(cfg, seed=53)
+        self.assertTrue(model.use_v41_cls_readout)
+        self.assertIsNotNone(model.v42_readout_gate)
+        assert model.v42_readout_gate is not None
+        assert model.v41_cls_readout_proj is not None
+
+        stats = v42_readout_gate_stats(model)
+        self.assertTrue(stats["enabled"])
+        self.assertEqual(stats["mode"], "balance_gate")
+        self.assertAlmostEqual(float(stats["mean"]), expected_g, delta=1e-6)
+        self.assertAlmostEqual(float(stats["min"]), expected_g, delta=1e-6)
+        self.assertAlmostEqual(float(stats["max"]), expected_g, delta=1e-6)
+        self.assertEqual(float(stats["pct_above_50"]), 0.0)
+
+        gate_before = model.v42_readout_gate.detach().clone()
+        proj_before = model.v41_cls_readout_proj.weight.detach().clone()
+        inp = _inputs(model, batch_size=6, seed=59)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        model.train()
+        saw_gate_grad = False
+        saw_proj_grad = False
+        for _ in range(3):
+            opt.zero_grad()
+            out = model(**inp, compute_aux_heads=False)
+            loss = out["policy_logits"].pow(2).mean() + out["value"].pow(2).mean()
+            loss.backward()
+            assert model.v42_readout_gate.grad is not None
+            assert model.v41_cls_readout_proj.weight.grad is not None
+            saw_gate_grad = saw_gate_grad or float(
+                model.v42_readout_gate.grad.abs().max().item()
+            ) > 0.0
+            saw_proj_grad = saw_proj_grad or float(
+                model.v41_cls_readout_proj.weight.grad.abs().max().item()
+            ) > 0.0
+            opt.step()
+
+        self.assertTrue(saw_gate_grad)
+        self.assertTrue(saw_proj_grad)
+        self.assertGreater(
+            float((model.v42_readout_gate.detach() - gate_before).abs().max().item()), 0.0
+        )
+        self.assertGreater(
+            float((model.v41_cls_readout_proj.weight.detach() - proj_before).abs().max().item()), 0.0
+        )
+
+    def test_balance_gate_zero_init_std_uses_nonzero_normal_init(self) -> None:
+        cfg = _base_cfg(
+            v42_readout_mode="balance_gate",
+            v42_readout_gate_init=-2.0,
+            v41_cls_readout_init_std=0.0,
+        )
+        model = _build_model(cfg, seed=67)
+        assert model.v41_cls_readout_proj is not None
+        w = model.v41_cls_readout_proj.weight.detach()
+        b = model.v41_cls_readout_proj.bias.detach()
+        self.assertGreater(float(w.norm().item()), 0.0)
+        self.assertAlmostEqual(float(w.std().item()), 0.02, delta=0.01)
+        self.assertEqual(float(b.abs().max().item()), 0.0)
+
+
+class TestV42CheckpointWarmstartAndRoundtrip(unittest.TestCase):
+    def test_warmstart_from_v40_and_zero_v41_plus_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Synthetic V40 checkpoint (no v41_cls_readout_*, no v42_readout_gate).
+            v40_cfg = _base_cfg()
+            v40_model = _build_model(v40_cfg, seed=71).eval()
+            v40_path = Path(td) / "v40.pt"
+            save_token_checkpoint(v40_path, v40_model, v40_cfg, {}, {})
+
+            for mode in ("replace", "balance_gate"):
+                reloaded, reloaded_cfg, *_ = load_token_checkpoint(
+                    v40_path,
+                    device="cpu",
+                    v42_readout_mode=mode,
+                    v42_readout_gate_init=-2.0,
+                )
+                self.assertEqual(reloaded.v42_readout_mode, mode)
+                self.assertEqual(reloaded_cfg["v42_readout_mode"], mode)
+                self.assertTrue(reloaded.use_v41_cls_readout)
+                assert reloaded.v41_cls_readout_proj is not None
+                if mode == "replace":
+                    self.assertGreater(
+                        float(reloaded.v41_cls_readout_proj.weight.detach().norm().item()),
+                        0.0,
+                    )
+                else:
+                    self.assertIsNotNone(reloaded.v42_readout_gate)
+
+                # Save & reload exact parity check.
+                inp = _inputs(reloaded, batch_size=4, seed=73)
+                with torch.no_grad():
+                    out_before = reloaded(**inp, compute_aux_heads=False)
+                ckpt_path = Path(td) / f"v42_{mode}.pt"
+                save_token_checkpoint(ckpt_path, reloaded, reloaded_cfg, {}, {})
+                payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+                self.assertEqual(payload["config"]["v42_readout_mode"], mode)
+                reloaded2, cfg2, *_ = load_token_checkpoint(ckpt_path, device="cpu")
+                self.assertEqual(reloaded2.v42_readout_mode, mode)
+                self.assertEqual(cfg2["v42_readout_mode"], mode)
+                with torch.no_grad():
+                    out_after = reloaded2(**inp, compute_aux_heads=False)
+                for key in ("features", "policy_logits", "value"):
+                    self.assertTrue(torch.equal(out_before[key], out_after[key]), f"{mode}:{key}")
+
+            # 2) Synthetic V41 checkpoint with ALL-ZERO v41_cls_readout_proj.weight -> replace.
+            v41_cfg = _base_cfg(use_v41_cls_readout=True, v41_cls_readout_init_std=0.0)
+            v41_model = _build_model(v41_cfg, seed=79).eval()
+            assert v41_model.v41_cls_readout_proj is not None
+            self.assertEqual(
+                float(v41_model.v41_cls_readout_proj.weight.detach().abs().max().item()),
+                0.0,
+            )
+            v41_path = Path(td) / "v41_zero.pt"
+            save_token_checkpoint(v41_path, v41_model, v41_cfg, {}, {})
+
+            upgraded, upgraded_cfg, *_ = load_token_checkpoint(
+                v41_path,
+                device="cpu",
+                v42_readout_mode="replace",
+            )
+            self.assertEqual(upgraded.v42_readout_mode, "replace")
+            self.assertEqual(upgraded_cfg["v42_readout_mode"], "replace")
+            assert upgraded.v41_cls_readout_proj is not None
+            self.assertGreater(
+                float(upgraded.v41_cls_readout_proj.weight.detach().norm().item()),
+                0.0,
+            )
+
+            # 3) Corrupt v42_readout_mode in checkpoint config raises CheckpointFormatError.
+            bad_path = Path(td) / "bad_v42.pt"
+            bad_payload = torch.load(v40_path, map_location="cpu", weights_only=True)
+            bad_payload["config"]["v42_readout_mode"] = "invalid_mode"
+            torch.save(bad_payload, bad_path)
+            with self.assertRaises(CheckpointFormatError):
+                load_token_checkpoint(bad_path, device="cpu")
+
+
+if __name__ == "__main__":
+    unittest.main()
