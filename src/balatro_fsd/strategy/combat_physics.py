@@ -162,6 +162,15 @@ _UNCOMMON_JOKER_KEYS: frozenset[str] = frozenset(
     }
 )
 _BASEBALL_CARD_DEFAULT_XMULT: float = 1.5
+_EDITION_FOIL_CHIPS: float = 50.0
+_EDITION_HOLO_MULT: float = 10.0
+_EDITION_POLYCHROME_XMULT: float = 1.5
+_EDITION_EPS: float = 1e-9
+_LUCKY_CARD_MULT: float = 20.0
+_LUCKY_CARD_DENOM: float = 5.0
+_COPIER_JOKER_KEYS: frozenset[str] = frozenset({"j_blueprint", "j_brainstorm"})
+_FACE_RANKS: frozenset[str] = frozenset({"Jack", "Queen", "King"})
+_HACK_RANKS: frozenset[str] = frozenset({"2", "3", "4", "5"})
 
 
 def _is_joker_active(joker: dict[str, Any]) -> bool:
@@ -170,6 +179,220 @@ def _is_joker_active(joker: dict[str, Any]) -> bool:
     return not (
         joker.get("perishable") and float(joker.get("perish_tally", 1.0)) <= 0.0
     )
+
+
+def _split_joker_edition_stats(
+    joker: dict[str, Any],
+) -> tuple[float, float, float, float, float, float]:
+    """Decompose a joker dict into ``(base_chips, base_mult, base_x, ed_chips, ed_mult, ed_x)``.
+
+    Snapshot edition contract:
+    - Adapter-produced snapshots (``crates/balatro-core/src/extract.rs``,
+      ``bridge/player_view_adapter.py``, ``bridge/balatrobot_adapter.py``)
+      already fold joker edition bonuses (``foil`` +50 chips, ``holo`` +10 mult,
+      ``polychrome`` x1.5) into ``chips_val``, ``mult_val``, and ``x_mult_val``.
+    - Synthetic dicts may leave ``chips_val``/``mult_val``/``x_mult_val``
+      unfolded while setting ``edition``.
+    If a folded bonus is already present (``chips_val >= 50`` for Foil,
+    ``mult_val >= 10`` for Holo, ``x_mult_val >= 1.5`` for Polychrome), strip
+    it from the base ``JokerMain`` stats and emit it once via ``ed_*`` so:
+      1. Adapter-produced snapshots never double-apply Foil/Holo/Polychrome.
+      2. Unfolded synthetic dicts still apply Foil/Holo/Polychrome once.
+      3. Blueprint/Brainstorm copying a target uses only ``base_*`` and never
+         copies the target joker's edition.
+    """
+    ed = _norm_edition(joker)
+    raw_chips = max(0.0, float(joker.get("chips_val", 0.0) or 0.0))
+    raw_mult = max(0.0, float(joker.get("mult_val", 0.0) or 0.0))
+    raw_x_field = joker.get("x_mult_val", 1.0)
+    if raw_x_field is None or isinstance(raw_x_field, bool):
+        raw_x = 1.0
+    else:
+        raw_x = float(raw_x_field)
+        if not math.isfinite(raw_x) or raw_x <= 0.0:
+            raw_x = 1.0
+
+    base_chips = raw_chips
+    base_mult = raw_mult
+    base_x = raw_x
+    ed_chips = 0.0
+    ed_mult = 0.0
+    ed_x = 1.0
+
+    if ed == "foil":
+        ed_chips = _EDITION_FOIL_CHIPS
+        if raw_chips + _EDITION_EPS >= _EDITION_FOIL_CHIPS:
+            base_chips = max(0.0, raw_chips - _EDITION_FOIL_CHIPS)
+    elif ed == "holo":
+        ed_mult = _EDITION_HOLO_MULT
+        if raw_mult + _EDITION_EPS >= _EDITION_HOLO_MULT:
+            base_mult = max(0.0, raw_mult - _EDITION_HOLO_MULT)
+    elif ed == "polychrome":
+        ed_x = _EDITION_POLYCHROME_XMULT
+        if raw_x + _EDITION_EPS >= _EDITION_POLYCHROME_XMULT:
+            base_x = raw_x / _EDITION_POLYCHROME_XMULT
+
+    return base_chips, base_mult, base_x, ed_chips, ed_mult, ed_x
+
+
+def _lucky_card_expected_mult(
+    snapshot: dict[str, Any],
+    all_jokers: list[dict[str, Any]],
+    active_flags: list[bool],
+) -> float:
+    """Deterministic expected Lucky Card +Mult (``20 * min(1, p_normal / 5)``).
+
+    Mirrors ``jackdaw-core/src/card.rs:get_chip_mult`` without hidden RNG.
+    Reads ``snapshot["probabilities_normal"]`` (or nested
+    ``snapshot["game"]["probabilities_normal"]``) when present — which already
+    includes ``j_oops`` doubling in the engine — otherwise defaults to ``1.0``
+    doubled per active ``j_oops`` joker.
+    """
+    raw = snapshot.get("probabilities_normal")
+    if raw is None and isinstance(snapshot.get("game"), dict):
+        raw = snapshot["game"].get("probabilities_normal")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            prob_normal = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            prob_normal = float("nan")
+        if math.isfinite(prob_normal) and prob_normal >= 0.0:
+            return _LUCKY_CARD_MULT * min(1.0, prob_normal / _LUCKY_CARD_DENOM)
+    oops_count = sum(
+        1
+        for j, ok in zip(all_jokers, active_flags, strict=True)
+        if ok and str(j.get("key") or "") == "j_oops"
+    )
+    if oops_count <= 0:
+        prob_normal = 1.0
+    elif oops_count >= 3:
+        prob_normal = _LUCKY_CARD_DENOM
+    else:
+        prob_normal = float(1 << oops_count)
+    return _LUCKY_CARD_MULT * min(1.0, prob_normal / _LUCKY_CARD_DENOM)
+
+
+def _retrigger_count(extra: Any, default: int) -> int:
+    """Parse a retrigger count from public ``extra`` (scalar or ``repetitions`` key)."""
+    raw = extra.get("repetitions") if isinstance(extra, dict) else extra
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0, int(val))
+
+
+def _selzer_is_active(extra: Any) -> bool:
+    """True if Seltzer has remaining hands (defaults True when count is omitted)."""
+    if isinstance(extra, dict):
+        raw = extra.get("left", extra.get("hands_left", extra.get("extra")))
+    else:
+        raw = extra
+    if raw is None or isinstance(raw, bool):
+        return True
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not math.isfinite(val):
+        return True
+    return val > 0.0
+
+
+def _resolve_joker_copy_target(
+    all_jokers: list[dict[str, Any]],
+    active_flags: list[bool],
+    idx: int,
+) -> int | None:
+    """Resolve Blueprint/Brainstorm copy chain to a concrete active joker index.
+
+    Mirrors ``jackdaw-core/src/joker/mod.rs:301-323``:
+    - ``j_blueprint`` copies the joker immediately to its right (``idx + 1``).
+    - ``j_brainstorm`` copies the leftmost joker (``0``).
+    - Rejects self-copy (``other == cur``), inactive/debuffed jokers, and
+      enforces ``depth <= len(all_jokers) + 1`` with explicit cycle detection.
+    """
+    n = len(all_jokers)
+    if idx < 0 or idx >= n or not active_flags[idx]:
+        return None
+    max_depth = n + 1
+    cur = idx
+    depth = 0
+    seen: set[int] = set()
+    while True:
+        if cur < 0 or cur >= n or not active_flags[cur]:
+            return None
+        key = str(all_jokers[cur].get("key") or "")
+        if key == "j_blueprint":
+            nxt = cur + 1
+        elif key == "j_brainstorm":
+            nxt = 0
+        else:
+            return cur
+        if nxt == cur or nxt < 0 or nxt >= n or nxt in seen:
+            return None
+        depth += 1
+        if depth > max_depth:
+            return None
+        seen.add(cur)
+        cur = nxt
+
+
+def _apply_joker_main_effect(
+    key: str,
+    extra: Any,
+    stored_chips: float,
+    stored_mult: float,
+    x_val: float,
+    *,
+    deck_remaining: float,
+    played_len: int,
+    discards_left: int,
+) -> tuple[float, float, float]:
+    """Return ``(chips_delta, mult_delta, x_mult_factor)`` for one JokerMain trigger.
+
+    Callers must pass edition-stripped ``stored_chips``/``stored_mult``/``x_val``
+    from ``_split_joker_edition_stats`` so Blueprint/Brainstorm never copy a
+    target joker's edition.
+    """
+    if key == "j_blue_joker":
+        dynamic_chips = blue_joker_chips_per_card(extra) * deck_remaining
+        base_chips = (
+            stored_chips - dynamic_chips
+            if stored_chips + 1e-9 >= dynamic_chips
+            else stored_chips
+        )
+        out_chips = max(0.0, base_chips) + dynamic_chips
+        out_mult = stored_mult
+    elif key == "j_half":
+        nominal_mult, size = half_joker_extra(extra)
+        active_mult = nominal_mult if float(played_len) <= size else 0.0
+        base_mult = (
+            stored_mult - nominal_mult
+            if stored_mult + 1e-9 >= nominal_mult
+            else stored_mult
+        )
+        out_chips = stored_chips
+        out_mult = max(0.0, base_mult) + active_mult
+    elif key == "j_mystic_summit":
+        d_remaining, summit_mult = mystic_summit_extra(extra)
+        active_mult = summit_mult if discards_left == int(d_remaining) else 0.0
+        base_mult = (
+            stored_mult - summit_mult
+            if stored_mult + 1e-9 >= summit_mult
+            else stored_mult
+        )
+        out_chips = stored_chips
+        out_mult = max(0.0, base_mult) + active_mult
+    else:
+        out_chips = stored_chips
+        out_mult = stored_mult
+    out_x = x_val if (math.isfinite(x_val) and x_val > 0.0 and x_val != 1.0) else 1.0
+    return out_chips, out_mult, out_x
 
 
 def _baseball_card_xmult(extra: Any) -> float:
@@ -464,19 +687,54 @@ def evaluate_hand_subset(
         j for j in (snapshot.get("jokers") or ()) if isinstance(j, dict)
     ]
     active_joker_flags: list[bool] = [_is_joker_active(j) for j in all_jokers]
-    active_jokers: list[dict[str, Any]] = [
-        j for j, ok in zip(all_jokers, active_joker_flags, strict=True) if ok
+    resolved_targets: list[int | None] = [
+        _resolve_joker_copy_target(all_jokers, active_joker_flags, idx)
+        for idx in range(len(all_jokers))
     ]
-    baseball_triggers: list[tuple[int, float]] = [
-        (idx, _baseball_card_xmult(j.get("extra")))
-        for idx, (j, ok) in enumerate(zip(all_jokers, active_joker_flags, strict=True))
-        if ok and str(j.get("key") or "") == "j_baseball"
+    joker_stats_split: list[tuple[float, float, float, float, float, float]] = [
+        _split_joker_edition_stats(j) for j in all_jokers
     ]
-    odd_todd_chips = sum(
-        odd_todd_chips_per_card(j.get("extra"))
-        for j in active_jokers
-        if str(j.get("key") or "") == "j_odd_todd"
+    has_pareidolia = any(
+        ok and str(j.get("key") or "") == "j_pareidolia"
+        for j, ok in zip(all_jokers, active_joker_flags, strict=True)
     )
+    hands_left_val = int(snapshot.get("hands_left", 0) or 0)
+    lucky_expected_mult = _lucky_card_expected_mult(
+        snapshot, all_jokers, active_joker_flags
+    )
+
+    baseball_triggers: list[tuple[int, float]] = []
+    odd_todd_chips = 0.0
+    sock_buskin_retriggers = 0
+    hack_retriggers = 0
+    dusk_retriggers = 0
+    selzer_retriggers = 0
+    hanging_chad_retriggers = 0
+    mime_retriggers = 0
+    for idx, target_idx in enumerate(resolved_targets):
+        if target_idx is None:
+            continue
+        target_j = all_jokers[target_idx]
+        target_key = str(target_j.get("key") or "")
+        target_extra = target_j.get("extra")
+        if target_key == "j_baseball":
+            baseball_triggers.append((idx, _baseball_card_xmult(target_extra)))
+        elif target_key == "j_odd_todd":
+            odd_todd_chips += odd_todd_chips_per_card(target_extra)
+        elif target_key == "j_sock_and_buskin":
+            sock_buskin_retriggers += _retrigger_count(target_extra, 1)
+        elif target_key == "j_hack":
+            hack_retriggers += _retrigger_count(target_extra, 1)
+        elif target_key == "j_dusk":
+            if hands_left_val == 1:
+                dusk_retriggers += _retrigger_count(target_extra, 1)
+        elif target_key == "j_selzer":
+            if _selzer_is_active(target_extra):
+                selzer_retriggers += 1
+        elif target_key == "j_hanging_chad":
+            hanging_chad_retriggers += _retrigger_count(target_extra, 2)
+        elif target_key == "j_mime":
+            mime_retriggers += _retrigger_count(target_extra, 1)
 
     four_fingers = _has_active_joker(snapshot, "j_four_fingers")
     shortcut = _has_active_joker(snapshot, "j_shortcut")
@@ -514,13 +772,24 @@ def evaluate_hand_subset(
         mult = max(1.0, math.floor(mult * 0.5 + 0.5))
 
     # Scoring cards
-    for pos in scoring_positions:
+    for scoring_pos_idx, pos in enumerate(scoring_positions):
         _hi, card = played[pos]
         if card.get("debuffed"):
             continue
         enh = _norm_enh(card)
         ed = _norm_edition(card)
-        retriggers = 2 if _norm_seal(card) == "red" else 1
+        rank_str = str(card.get("rank") or "")
+        retriggers = 1 + (1 if _norm_seal(card) == "red" else 0)
+        if sock_buskin_retriggers > 0 and (has_pareidolia or rank_str in _FACE_RANKS):
+            retriggers += sock_buskin_retriggers
+        if hack_retriggers > 0 and rank_str in _HACK_RANKS:
+            retriggers += hack_retriggers
+        if dusk_retriggers > 0:
+            retriggers += dusk_retriggers
+        if selzer_retriggers > 0:
+            retriggers += selzer_retriggers
+        if hanging_chad_retriggers > 0 and scoring_pos_idx == 0:
+            retriggers += hanging_chad_retriggers
         card_chips = 50.0 if enh == "m_stone" else _card_base_chips(card)
         for _ in range(retriggers):
             chips += card_chips
@@ -532,6 +801,8 @@ def evaluate_hand_subset(
                 mult += 4.0
             elif enh == "m_glass":
                 mult *= 2.0
+            elif enh == "m_lucky":
+                mult += lucky_expected_mult
         if ed == "foil":
             chips += 50.0
         elif ed == "holo":
@@ -545,69 +816,71 @@ def evaluate_hand_subset(
         if hi in played_set or card.get("debuffed"):
             continue
         if _norm_enh(card) == "m_steel":
-            retriggers = 2 if _norm_seal(card) == "red" else 1
+            retriggers = 1 + (1 if _norm_seal(card) == "red" else 0) + mime_retriggers
             for _ in range(retriggers):
                 mult *= 1.5
 
-    # Public Joker aggregate stats, OtherJoker pass (Baseball Card), & editions.
-    # Mirrors jackdaw scoring.rs:517-575 left-to-right order:
-    # Foil/Holo -> JokerMain -> OtherJoker (fires even if target Uncommon is
-    # debuffed, skipped if Baseball Card itself is debuffed) -> Polychrome.
+    # Public Joker aggregate stats, Blueprint/Brainstorm copies, OtherJoker pass
+    # (Baseball Card), & editions. Mirrors jackdaw scoring.rs:517-575 left-to-right:
+    # Foil/Holo -> JokerMain (or copied target's edition-stripped JokerMain) ->
+    # OtherJoker (fires even if target Uncommon is debuffed, skipped if Baseball
+    # Card itself is debuffed) -> Polychrome.
+    # Adapter-produced snapshots already fold edition bonuses into
+    # chips_val/mult_val/x_mult_val; _split_joker_edition_stats separates them so
+    # editions are applied exactly once and never copied by Blueprint/Brainstorm.
     deck_remaining = max(0.0, float(snapshot.get("deck_remaining", 0.0) or 0.0))
     discards_left_joker = max(0, int(snapshot.get("discards_left", 0) or 0))
     for j_idx, (j, j_active) in enumerate(zip(all_jokers, active_joker_flags, strict=True)):
         key = str(j.get("key") or "")
-        ed = _norm_edition(j)
         if j_active:
-            if ed == "foil":
-                chips += 50.0
-            stored_chips = max(0.0, float(j.get("chips_val", 0.0)))
-            stored_mult = max(0.0, float(j.get("mult_val", 0.0)))
-            if key == "j_blue_joker":
-                dynamic_chips = blue_joker_chips_per_card(j.get("extra")) * deck_remaining
-                base_chips = (
-                    stored_chips - dynamic_chips
-                    if stored_chips + 1e-9 >= dynamic_chips
-                    else stored_chips
-                )
-                chips += max(0.0, base_chips) + dynamic_chips
-                mult += stored_mult
-            elif key == "j_half":
-                nominal_mult, size = half_joker_extra(j.get("extra"))
-                active_mult = nominal_mult if float(len(played)) <= size else 0.0
-                base_mult = (
-                    stored_mult - nominal_mult
-                    if stored_mult + 1e-9 >= nominal_mult
-                    else stored_mult
-                )
-                chips += stored_chips
-                mult += max(0.0, base_mult) + active_mult
-            elif key == "j_mystic_summit":
-                d_remaining, summit_mult = mystic_summit_extra(j.get("extra"))
-                active_mult = (
-                    summit_mult if discards_left_joker == int(d_remaining) else 0.0
-                )
-                base_mult = (
-                    stored_mult - summit_mult
-                    if stored_mult + 1e-9 >= summit_mult
-                    else stored_mult
-                )
-                chips += stored_chips
-                mult += max(0.0, base_mult) + active_mult
+            own_c, own_m, own_x, ed_c, ed_m, ed_x = joker_stats_split[j_idx]
+            if ed_c > 0.0:
+                chips += ed_c
+            if ed_m > 0.0:
+                mult += ed_m
+            if key in _COPIER_JOKER_KEYS:
+                target_idx = resolved_targets[j_idx]
+                if target_idx is not None:
+                    t_j = all_jokers[target_idx]
+                    t_key = str(t_j.get("key") or "")
+                    t_c, t_m, t_x, _t_edc, _t_edm, _t_edx = joker_stats_split[target_idx]
+                    dc, dm, xm = _apply_joker_main_effect(
+                        t_key,
+                        t_j.get("extra"),
+                        t_c,
+                        t_m,
+                        t_x,
+                        deck_remaining=deck_remaining,
+                        played_len=len(played),
+                        discards_left=discards_left_joker,
+                    )
+                    chips += dc
+                    mult += dm
+                    if xm != 1.0:
+                        mult *= xm
             else:
-                chips += stored_chips
-                mult += stored_mult
-            if ed == "holo":
-                mult += 10.0
-            x_val = float(j.get("x_mult_val", 1.0))
-            if x_val > 0.0 and x_val != 1.0:
-                mult *= x_val
+                dc, dm, xm = _apply_joker_main_effect(
+                    key,
+                    j.get("extra"),
+                    own_c,
+                    own_m,
+                    own_x,
+                    deck_remaining=deck_remaining,
+                    played_len=len(played),
+                    discards_left=discards_left_joker,
+                )
+                chips += dc
+                mult += dm
+                if xm != 1.0:
+                    mult *= xm
         if baseball_triggers and key in _UNCOMMON_JOKER_KEYS:
             for b_idx, b_xmult in baseball_triggers:
                 if b_idx != j_idx:
                     mult *= b_xmult
-        if j_active and ed == "polychrome":
-            mult *= 1.5
+        if j_active:
+            ed_x = joker_stats_split[j_idx][5]
+            if ed_x != 1.0:
+                mult *= ed_x
 
     if _is_plasma_deck(snapshot):
         avg = math.floor((chips + mult) / 2.0)
