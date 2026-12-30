@@ -115,7 +115,14 @@
 
 > Triggered only if the V42 Readout A/B pilot finishes with `policy_head_in_e90 < 20` or `blind_shop_cos >= 0.85` (implementation decision deferred until `task-770` `--compare` completes).
 
-- [ ] [Python-only | train] `V42-R1`: Multi-Query Attention Pooling (Set Transformer PMA, 4–8 learnable readout queries) — existing `use_post_readout_queries` is L3-only and inherits `L3 ffn_delta` collapse (`e90=6->7`); revisit only over **multi-layer (`L0..L3`)** tokens if `V42-R3`/`V42-R2` still saturate.
+- [ ] [Python-only | train] `V42-R1`: **L0–L3 Multi-Layer Multi-Query PMA** (Layer-Fused Set Transformer Pooling):
+  - **Background**: existing `use_post_readout_queries` is L3-only and inherits `L3 ffn_delta` collapse (`e90: 15->7`); fusing high-rank `L0–L2` (`e90=22–25`) with `L3` context addresses the root bottleneck.
+  - **Recommended design (Layer-Fused PMA)**: apply per-layer `F.layer_norm` to `encoder.layers[0..3]` tokens, combine via learnable `layer-mix` weighted sum into a unified `L0..L3` token sequence, then run Cross-Attention with `K=4–8` learnable readout queries (strict padding/token masks; existing L3-only and `legacy` paths stay 0-ULP non-regressed).
+  - **Integration with `V42-R3`**: design query groups / projections so Policy and Value can use separate query groups or decoupled projections when combined with `V42-R3`.
+  - **Cost & compatibility target**: opt-in flag, V40/V41 checkpoint load compatibility preserved, added inference latency `+0.2–0.5 ms` (`Arena p95 <= 100 ms` SLA).
+  - **Activation triggers**:
+    1. `task-770` A/B shows `direct_pool_replace` falls short on `policy_head_in_e90` lift or `GOLD_BENCH` recovery, OR
+    2. V42 multi-deck (Tier-1/Tier-2) training plateaus due to Mean+Max pooling signal dilution (start immediately as the next single-variable experiment).
 - [ ] [Python-only | train] `V42-R2`: Selective Asymmetric Shrink-and-Perturb (`apply_warmstart_shrink_perturb` in `src/balatro_fsd/training/ppo_trainer.py`, extended with `include_prefixes`):
   - **Whitelist**: Attention (`Wq`, `Wk`, `Wv`, `Wo`), MLP/FFN weights, Policy/Value Readout & Head linear weights.
   - **Blacklist (explicitly excluded)**: LayerNorm (`weight`/`bias`), Positional Embedding, Token Embedding tables, `p_win_calib_head`.
