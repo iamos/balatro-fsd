@@ -87,6 +87,7 @@ from balatro_fsd.diagnostics.repr_health import (
     token_truncation_delta,
     token_truncation_snapshot,
 )
+from balatro_fsd.diagnostics.telemetry_sanity import telemetry_sanity_check
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
     RolloutRingStorage,
@@ -429,6 +430,83 @@ def _safe_approx_kl_and_ratio_m1(
     ratio_m1 = torch.expm1(safe_lr)
     approx_kl = (ratio_m1 - safe_lr).mean()
     return approx_kl, ratio_m1
+
+
+def compute_fresh_episode_stats(
+    episodes_finished: int,
+    wins: int,
+    fdr_episodes_completed: int,
+    fdr_wins: int,
+) -> dict[str, int | float]:
+    """Additive split of fresh (non-FDR) completed episodes and wins."""
+    total_ep = max(0, int(episodes_finished or 0))
+    total_w = max(0, int(wins or 0))
+    fdr_ep = max(0, int(fdr_episodes_completed or 0))
+    fdr_w = max(0, int(fdr_wins or 0))
+    fresh_ep = max(0, total_ep - fdr_ep)
+    fresh_w = max(0, min(fresh_ep, total_w - fdr_w))
+    fresh_wr_pct = round(100.0 * fresh_w / fresh_ep, 2) if fresh_ep > 0 else 0.0
+    return {
+        "fresh_episodes": int(fresh_ep),
+        "fresh_wins": int(fresh_w),
+        "fresh_win_rate_pct": float(fresh_wr_pct),
+    }
+
+
+def _safe_masked_teacher_kl(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    action_mask: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    is_log_probs: bool = False,
+) -> torch.Tensor:
+    """fp32 masked ``KL(teacher || student)`` immune to extreme/NaN masked entries.
+
+    Aligns valid support to finite entries inside ``action_mask`` (and excludes
+    teacher ``-1e9`` sentinels when ``is_log_probs=True`` if finite support exists),
+    so masked entries contribute exact ``0.0`` in both forward and backward.
+    """
+    temp = max(float(temperature), 1.0e-6)
+    inv_t = 1.0 / temp
+    device = student_logits.device
+    mask = action_mask.to(device=device, dtype=torch.bool)
+    s_raw = student_logits.to(dtype=torch.float32)
+    t_raw = teacher_logits.to(device=device, dtype=torch.float32)
+    valid = mask & torch.isfinite(s_raw) & torch.isfinite(t_raw)
+    if is_log_probs:
+        t_support = valid & (t_raw > -1.0e8)
+        valid = torch.where(t_support.any(dim=-1, keepdim=True), t_support, valid)
+    has_valid = valid.any(dim=-1)
+    zeros_s = torch.zeros_like(s_raw)
+    zeros_t = torch.zeros_like(t_raw)
+    s_safe = torch.where(valid, s_raw, zeros_s) * inv_t
+    t_safe = torch.where(valid, t_raw, zeros_t) * inv_t
+    neg_inf = -float("inf")
+    s_max = s_safe.masked_fill(~valid, neg_inf).amax(dim=-1, keepdim=True)
+    t_max = t_safe.masked_fill(~valid, neg_inf).amax(dim=-1, keepdim=True)
+    s_max = torch.where(has_valid.unsqueeze(-1), s_max, torch.zeros_like(s_max))
+    t_max = torch.where(has_valid.unsqueeze(-1), t_max, torch.zeros_like(t_max))
+    s_shift = torch.where(valid, s_safe - s_max, zeros_s)
+    t_shift = torch.where(valid, t_safe - t_max, zeros_t)
+    s_lse = torch.log(
+        torch.where(valid, torch.exp(s_shift), zeros_s)
+        .sum(dim=-1, keepdim=True)
+        .clamp_min(1.0e-30)
+    )
+    t_lse = torch.log(
+        torch.where(valid, torch.exp(t_shift), zeros_t)
+        .sum(dim=-1, keepdim=True)
+        .clamp_min(1.0e-30)
+    )
+    log_s = s_shift - s_lse
+    log_t = t_shift - t_lse
+    p_t = torch.where(valid, torch.exp(log_t), zeros_t)
+    kl_terms = torch.where(valid, p_t * (log_t - log_s), zeros_t)
+    kl = kl_terms.sum(dim=-1) * (temp * temp)
+    return torch.where(
+        has_valid & torch.isfinite(kl), kl.clamp_min(0.0), torch.zeros_like(kl)
+    )
 
 
 def build_ppo_optimizer(
@@ -3064,27 +3142,43 @@ def ppo_update(
                         if pointer_mode:
                             assert teacher_type_log_probs_all is not None
                             t_type_log_probs = teacher_type_log_probs_all[sub_idx]
-                            kl_temp_samples = masked_type_teacher_kl(
-                                logits, t_type_log_probs, mask, temperature=args.kl_temp
+                            kl_temp_samples = _safe_masked_teacher_kl(
+                                logits,
+                                t_type_log_probs,
+                                mask,
+                                temperature=args.kl_temp,
+                                is_log_probs=True,
                             )
                             kl_t1_samples = (
                                 kl_temp_samples
                                 if float(args.kl_temp) == 1.0
-                                else masked_type_teacher_kl(
-                                    logits, t_type_log_probs, mask, temperature=1.0
+                                else _safe_masked_teacher_kl(
+                                    logits,
+                                    t_type_log_probs,
+                                    mask,
+                                    temperature=1.0,
+                                    is_log_probs=True,
                                 )
                             )
                         else:
                             assert teacher_logits_all is not None
                             t_logits = teacher_logits_all[sub_idx]
-                            kl_temp_samples = masked_teacher_kl(
-                                logits, t_logits, mask, temperature=args.kl_temp
+                            kl_temp_samples = _safe_masked_teacher_kl(
+                                logits,
+                                t_logits,
+                                mask,
+                                temperature=args.kl_temp,
+                                is_log_probs=False,
                             )
                             kl_t1_samples = (
                                 kl_temp_samples
                                 if float(args.kl_temp) == 1.0
-                                else masked_teacher_kl(
-                                    logits, t_logits, mask, temperature=1.0
+                                else _safe_masked_teacher_kl(
+                                    logits,
+                                    t_logits,
+                                    mask,
+                                    temperature=1.0,
+                                    is_log_probs=False,
                                 )
                             )
                         if use_subset_kl and subset_kl_samples is not None:
@@ -3908,17 +4002,19 @@ def eval_pre_and_staleness(
                                 device
                             )
                         )
-                        kl1 = masked_type_teacher_kl(
+                        kl1 = _safe_masked_teacher_kl(
                             logits_f,
                             teacher_log_probs,
                             action_mask,
                             temperature=1.0,
+                            is_log_probs=True,
                         )
-                        kl15 = masked_type_teacher_kl(
+                        kl15 = _safe_masked_teacher_kl(
                             logits_f,
                             teacher_log_probs,
                             action_mask,
                             temperature=eval_temp,
+                            is_log_probs=True,
                         )
                         t_logp = F.log_softmax(
                             teacher_log_probs.float().masked_fill(~action_mask, -1e9),
@@ -3950,14 +4046,19 @@ def eval_pre_and_staleness(
                             if staged is not None and "teacher_logits" in batch
                             else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
                         )
-                        kl1 = masked_teacher_kl(
-                            logits_f, teacher_logits, action_mask, temperature=1.0
+                        kl1 = _safe_masked_teacher_kl(
+                            logits_f,
+                            teacher_logits,
+                            action_mask,
+                            temperature=1.0,
+                            is_log_probs=False,
                         )
-                        kl15 = masked_teacher_kl(
+                        kl15 = _safe_masked_teacher_kl(
                             logits_f,
                             teacher_logits,
                             action_mask,
                             temperature=eval_temp,
+                            is_log_probs=False,
                         )
                         t_ent = masked_entropy(teacher_logits, action_mask)
                         s_argmax = logits_f.masked_fill(~action_mask, -1e9).argmax(
@@ -6712,6 +6813,9 @@ def run_ppo(
     async_cleanup: dict[str, Any] | None = None
     async_producer_pid: int | None = None
     last_steering_final: dict[str, Any] | None = None
+    last_fdr_active = False
+    last_fdr_ep = 0
+    last_fdr_wins = 0
     completed_all_cycles = False
 
     if async_active:
@@ -7045,10 +7149,12 @@ def run_ppo(
             if async_active:
                 if async_session is None or async_storage is None:
                     raise RuntimeError("async ring session is not initialized")
+                recv_wait_t0 = time.monotonic()
                 collected_msg = recv_async_message(
                     async_session, expected_type="collected", timeout_s=900.0
                 )
                 recv_done_t = time.monotonic()
+                learner_wait_s = max(0.0, float(recv_done_t - recv_wait_t0))
                 (
                     _msg_type,
                     got_cycle,
@@ -7131,6 +7237,7 @@ def run_ppo(
                     "prefetch_slot": None,
                     "prefetch_weight_generation": None,
                     "overlap_saved_s": round(float(overlap_saved_s), 6),
+                    "learner_wait_s": round(float(learner_wait_s), 6),
                     "public_bootstrap_behavior_weight_generation": None,
                     "public_baseline_learner_weight_generation": None,
                     "public_baseline_weight_generation": None,
@@ -7688,7 +7795,12 @@ def run_ppo(
                         "update_end_t": float(update_publish_end_t),
                     }
             else:
+                update_publish_end_t = time.monotonic()
                 hashes_after_cycle = model_weight_hashes(model)
+            ppo_update_s = round(
+                max(0.0, float(update_publish_end_t - update_phase_t0)), 4
+            )
+            ppo_stats["ppo_update_s"] = ppo_update_s
             actor_after = hashes_after_cycle["actor"]
             critic_after = hashes_after_cycle["critic"]
             macro_trunk_after_cycle = hashes_after_cycle["macro_trunk"]
@@ -7700,6 +7812,16 @@ def run_ppo(
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             cycle_elapsed_s = round(time.monotonic() - cycle_t0, 2)
+            async_ring_wait_ratio: float | None = None
+            if async_active:
+                async_ring_info_w = rollout_info.get("async_ring")
+                if isinstance(async_ring_info_w, dict):
+                    lws = float(async_ring_info_w.get("learner_wait_s", 0.0) or 0.0)
+                    async_ring_wait_ratio = round(
+                        max(0.0, min(1.0, lws / max(float(cycle_elapsed_s), 1.0e-9))),
+                        6,
+                    )
+                    async_ring_info_w["async_ring_wait_ratio"] = async_ring_wait_ratio
             record = {
                 "stage": "ppo",
                 "cycle": cycle_global + 1,
@@ -7862,6 +7984,7 @@ def run_ppo(
                 "progress": round(progress, 6),
                 "elapsed_s": round(time.monotonic() - t0, 2),
                 "collect_elapsed_s": rollout_info.get("collect_elapsed_s"),
+                "ppo_update_s": ppo_update_s,
                 "macro_entropy": float(ppo_stats.get("macro_entropy", 0.0)),
                 "subset_entropy": float(ppo_stats.get("subset_entropy", 0.0)),
                 "stake_telemetry": stake_telemetry,
@@ -7876,6 +7999,8 @@ def run_ppo(
                 steering_line["async_ring"] = dict(
                     rollout_info.get("async_ring") or {}
                 )
+                if async_ring_wait_ratio is not None:
+                    steering_line["async_ring_wait_ratio"] = async_ring_wait_ratio
             steering_line["public_baseline_source"] = rollout_info.get(
                 "public_baseline_source"
             )
@@ -7895,6 +8020,20 @@ def run_ppo(
                 steering_line["fdr_win_rate"] = fdr_wr_now
                 if isinstance(rollout_info.get("fdr"), dict):
                     steering_line["fdr"] = dict(rollout_info["fdr"])
+                ep_finished_now = int(steering_now.get("episodes_finished", 0) or 0)
+                if "wins" in steering_now and steering_now.get("wins") is not None:
+                    wins_now = int(steering_now["wins"])
+                else:
+                    losses_now = int(steering_now.get("losses", 0) or 0)
+                    wins_now = max(0, ep_finished_now - losses_now)
+                steering_line.update(
+                    compute_fresh_episode_stats(
+                        ep_finished_now, wins_now, fdr_ep_now, fdr_wins_now
+                    )
+                )
+                last_fdr_active = True
+                last_fdr_ep = fdr_ep_now
+                last_fdr_wins = fdr_wins_now
             by_deck_stake_now = steering_now.get("by_deck_stake")
             if isinstance(by_deck_stake_now, dict) and by_deck_stake_now:
                 steering_line["by_deck_stake"] = dict(by_deck_stake_now)
@@ -8414,6 +8553,29 @@ def run_ppo(
                 round(float(v), 8) for v in staleness_values
             ],
         }
+    steering_final_out = summary.get("steering_final")
+    if isinstance(steering_final_out, dict) and last_fdr_active:
+        ep_final = int(steering_final_out.get("episodes_finished", 0) or 0)
+        if "wins" in steering_final_out and steering_final_out.get("wins") is not None:
+            wins_final = int(steering_final_out["wins"])
+        else:
+            losses_final = int(steering_final_out.get("losses", 0) or 0)
+            wins_final = max(0, ep_final - losses_final)
+        steering_final_out["fdr_episodes_completed"] = int(last_fdr_ep)
+        steering_final_out["fdr_wins"] = int(last_fdr_wins)
+        steering_final_out.update(
+            compute_fresh_episode_stats(
+                ep_final, wins_final, last_fdr_ep, last_fdr_wins
+            )
+        )
+    sanity_report = telemetry_sanity_check(summary, kind="train_summary")
+    summary["telemetry_sanity"] = sanity_report
+    if sanity_report["status"] == "WARN":
+        print(
+            f"[telemetry-sanity] WARN ({len(sanity_report['warnings'])}): "
+            + "; ".join(sanity_report["warnings"][:5]),
+            flush=True,
+        )
     summary_path = args.summary_out or args.out.with_suffix(".summary.json")
     atomic_write_json(summary_path, summary)
 
