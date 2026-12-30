@@ -799,6 +799,27 @@ def _ability_numbers(card: Mapping[str, Any]) -> tuple[float, float, float, floa
     )
 
 
+_DECK_NAME_ALIASES: dict[str, str] = {
+    "b_green": "b_green",
+    "green deck": "b_green",
+    "b_plasma": "b_plasma",
+    "plasma deck": "b_plasma",
+    "b_ghost": "b_ghost",
+    "ghost deck": "b_ghost",
+}
+
+
+def _normalize_deck_key(raw: Any) -> str:
+    """Normalize key/display-name variants of Green/Plasma/Ghost decks to ``b_*``."""
+    if not isinstance(raw, str):
+        return ""
+    trimmed = raw.strip()
+    if not trimmed:
+        return ""
+    collapsed = " ".join(trimmed.lower().split())
+    return _DECK_NAME_ALIASES.get(collapsed, trimmed)
+
+
 def _edition_arithmetic(card: Mapping[str, Any]) -> tuple[float, float, float]:
     edition = card.get("edition")
     if not isinstance(edition, str):
@@ -836,10 +857,11 @@ def _joker_functional_stats(
                 and max(0, _to_int(discards_left, 0)) == int(d_remaining)
             ):
                 mult_val += summit_mult
-        elif key in ("j_blue_joker", "j_odd_todd"):
+        elif key in ("j_blue_joker", "j_odd_todd", "j_baseball"):
             # Blue Joker is evaluated per remaining deck card below; Odd Todd is
-            # per scored odd-rank card in combat_physics. Never fold their
-            # mapping extra into flat chips_val (avoids double counting).
+            # per scored odd-rank card in combat_physics; Baseball Card is per
+            # other Uncommon joker (OtherJoker pass) in combat_physics. Never
+            # fold their extra into flat chips_val / x_mult_val (avoids double counting).
             pass
         else:
             chips_val += _to_float(extra.get("chips"), 0.0)
@@ -854,8 +876,12 @@ def _joker_functional_stats(
             max(0, _to_int(deck_remaining, 0))
         )
     # j_odd_todd scalar extra is applied per scored odd-rank card in combat_physics;
+    # j_baseball scalar extra is applied per other Uncommon joker (OtherJoker pass)
+    # in combat_physics, so keep x_mult_val neutral here to prevent over/double counting;
     # j_certificate is a round-start-only effect (no immediate scoring contribution).
-    if key == "j_acrobat":
+    if key == "j_baseball":
+        x_mult_val = 1.0
+    elif key == "j_acrobat":
         # Public scalar ability.extra=3 is Acrobat's last-hand xMult, active
         # only while selecting a hand with hands_left <= 1; otherwise neutral.
         acrobat_active = (
@@ -1495,7 +1521,7 @@ class PlayerViewAdapter:
         held_tags = [
             str(t) for t in _as_list(view.get("tags")) if isinstance(t, str) and t
         ]
-        back = _to_str(run.get("back"), "")
+        back = _normalize_deck_key(_to_str(run.get("back"), ""))
         stake = max(1, min(8, _to_int(run.get("stake"), 1)))
         joker_limit = max(0, _to_int(game.get("joker_slots"), 5))
         consumable_limit = max(0, _to_int(game.get("consumable_slots"), 2))

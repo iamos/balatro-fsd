@@ -54,6 +54,9 @@ from balatro_fsd.training.token_model import (
     model_kwargs_from_config,
     model_uses_privileged_inputs,
 )
+
+# Pointer action types that select an entity slot (used for O(1) count rollup).
+_POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
     RolloutRingStorage,
@@ -825,6 +828,21 @@ def collect_rollout_native(
     ent_shifts = (
         np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64) if use_pointer else None
     )
+    actions_u8_buf = np.empty(n_envs, dtype=np.uint8) if use_pointer else None
+    entity_slots_u8_buf = np.empty(n_envs, dtype=np.uint8) if use_pointer else None
+    card_targets_u32_buf = np.empty(n_envs, dtype=np.uint32) if use_pointer else None
+    card_masks_np = np.zeros(n_envs, dtype=np.uint32)
+    if use_pointer:
+        _ent_cols = int(state.entity_mask_buf.shape[1])
+        ent_u64_tmp_buf: np.ndarray | None = np.empty(
+            (n_envs, _ent_cols, POINTER_ENTITY_SEQ_LEN), dtype=np.uint64
+        )
+        ent_bool_buf: np.ndarray | None = np.empty(
+            (n_envs, _ent_cols, POINTER_ENTITY_SEQ_LEN), dtype=bool
+        )
+    else:
+        ent_u64_tmp_buf = None
+        ent_bool_buf = None
     use_fused_pointer = bool(
         use_pointer and hasattr(env, "step_batch_pointer_full_zero_copy")
     )
@@ -1085,10 +1103,9 @@ def collect_rollout_native(
             bc = np.bincount(actions_np, minlength=POINTER_NUM_ACTION_TYPES)
             for at_val in range(POINTER_NUM_ACTION_TYPES):
                 pointer_type_counts[at_val] += int(bc[at_val])
-            active_entity_rows = np.isin(
-                actions_np, np.array([5, 6, 7, 8, 11, 13, 14, 15], dtype=np.int64)
+            pointer_entity_decisions += sum(
+                int(bc[at_val]) for at_val in _POINTER_ENTITY_ACTION_TYPES
             )
-            pointer_entity_decisions += int(active_entity_rows.sum())
             card_target_bits = card_targets_np & 0xFFFF
             card_rows = card_target_bits != 0
             pointer_card_decisions += int(card_rows.sum())
@@ -1098,7 +1115,7 @@ def collect_rollout_native(
                 pointer_card_max_selected = max(
                     pointer_card_max_selected, int(counts.max())
                 )
-        card_masks_np = np.zeros(n_envs, dtype=np.uint32)
+        card_masks_np.fill(0)
         if use_subset:
             play_rows = np.nonzero(actions_np == 3)[0]
             if play_rows.size:
@@ -1160,13 +1177,16 @@ def collect_rollout_native(
             )
         if use_pointer:
             ent_u64 = state.entity_mask_buf
-            ent_bool = (
-                (ent_u64[:, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
-            ).astype(bool)
+            assert ent_u64_tmp_buf is not None and ent_bool_buf is not None
+            np.right_shift(
+                ent_u64[:, :, None], ent_shifts[None, None, :], out=ent_u64_tmp_buf
+            )
+            np.bitwise_and(ent_u64_tmp_buf, np.uint64(1), out=ent_u64_tmp_buf)
+            np.not_equal(ent_u64_tmp_buf, np.uint64(0), out=ent_bool_buf)
             buffer.write_native_pointer_at(
                 idx,
                 action_type_mask_bool=at_bool,
-                entity_mask_bool=ent_bool,
+                entity_mask_bool=ent_bool_buf,
                 card_active=state.card_active_buf,
                 card_min=state.card_min_buf,
                 card_max=state.card_max_buf,
@@ -1217,14 +1237,22 @@ def collect_rollout_native(
             if prof_on:
                 prof_d2h += time.perf_counter() - _t_d2h0
                 _t_rust0 = time.perf_counter()
+            assert (
+                actions_u8_buf is not None
+                and entity_slots_u8_buf is not None
+                and card_targets_u32_buf is not None
+            )
+            np.copyto(actions_u8_buf, actions_np, casting="unsafe")
+            np.copyto(entity_slots_u8_buf, entity_slots_np, casting="unsafe")
+            np.copyto(card_targets_u32_buf, card_targets_np, casting="unsafe")
             step_kwargs: dict[str, Any] = {"full_infos": need_full_infos}
             if model_use_skip:
                 step_kwargs["physics_summary"] = phys_summary_buf
             infos = env.step_batch_pointer_full_zero_copy(
-                actions_np.astype(np.uint8),
-                entity_slots_np.astype(np.uint8),
-                np.ascontiguousarray(card_masks_np, dtype=np.uint32),
-                np.ascontiguousarray(card_targets_np.astype(np.uint32)),
+                actions_u8_buf,
+                entity_slots_u8_buf,
+                card_masks_np,
+                card_targets_u32_buf,
                 rewards,
                 dones,
                 global_buf,
@@ -1253,14 +1281,22 @@ def collect_rollout_native(
             if prof_on:
                 prof_d2h += time.perf_counter() - _t_d2h0
                 _t_rust0 = time.perf_counter()
+            assert (
+                actions_u8_buf is not None
+                and entity_slots_u8_buf is not None
+                and card_targets_u32_buf is not None
+            )
+            np.copyto(actions_u8_buf, actions_np, casting="unsafe")
+            np.copyto(entity_slots_u8_buf, entity_slots_np, casting="unsafe")
+            np.copyto(card_targets_u32_buf, card_targets_np, casting="unsafe")
             step_kwargs = {"full_infos": True}
             if model_use_skip:
                 step_kwargs["physics_summary"] = phys_summary_buf
             infos = env.step_batch_pointer_zero_copy_tokens_priv(
-                actions_np.astype(np.uint8),
-                entity_slots_np.astype(np.uint8),
-                np.ascontiguousarray(card_masks_np, dtype=np.uint32),
-                np.ascontiguousarray(card_targets_np.astype(np.uint32)),
+                actions_u8_buf,
+                entity_slots_u8_buf,
+                card_masks_np,
+                card_targets_u32_buf,
                 obs,
                 masks,
                 rewards,

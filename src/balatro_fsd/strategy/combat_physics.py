@@ -91,6 +91,100 @@ _SUIT_ID_1: dict[str, int] = {
     "Spades": 4,
 }
 
+# Canonical Uncommon joker keys (rarity == 2) extracted verbatim from
+# vendor/jackdaw-balatro/crates/jackdaw-data/src/generated.rs (64 jokers).
+_UNCOMMON_JOKER_KEYS: frozenset[str] = frozenset(
+    {
+        "j_stencil",
+        "j_four_fingers",
+        "j_mime",
+        "j_ceremonial",
+        "j_marble",
+        "j_loyalty_card",
+        "j_dusk",
+        "j_fibonacci",
+        "j_steel_joker",
+        "j_hack",
+        "j_pareidolia",
+        "j_space",
+        "j_burglar",
+        "j_blackboard",
+        "j_sixth_sense",
+        "j_constellation",
+        "j_hiker",
+        "j_card_sharp",
+        "j_madness",
+        "j_seance",
+        "j_vampire",
+        "j_shortcut",
+        "j_hologram",
+        "j_cloud_9",
+        "j_rocket",
+        "j_midas_mask",
+        "j_luchador",
+        "j_gift",
+        "j_turtle_bean",
+        "j_erosion",
+        "j_to_the_moon",
+        "j_stone",
+        "j_lucky_cat",
+        "j_bull",
+        "j_diet_cola",
+        "j_trading",
+        "j_flash",
+        "j_trousers",
+        "j_ramen",
+        "j_selzer",
+        "j_castle",
+        "j_mr_bones",
+        "j_acrobat",
+        "j_sock_and_buskin",
+        "j_troubadour",
+        "j_certificate",
+        "j_smeared",
+        "j_throwback",
+        "j_rough_gem",
+        "j_bloodstone",
+        "j_arrowhead",
+        "j_onyx_agate",
+        "j_glass",
+        "j_ring_master",
+        "j_flower_pot",
+        "j_merry_andy",
+        "j_oops",
+        "j_idol",
+        "j_seeing_double",
+        "j_matador",
+        "j_satellite",
+        "j_cartomancer",
+        "j_astronomer",
+        "j_bootstraps",
+    }
+)
+_BASEBALL_CARD_DEFAULT_XMULT: float = 1.5
+
+
+def _is_joker_active(joker: dict[str, Any]) -> bool:
+    if joker.get("debuffed"):
+        return False
+    return not (
+        joker.get("perishable") and float(joker.get("perish_tally", 1.0)) <= 0.0
+    )
+
+
+def _baseball_card_xmult(extra: Any) -> float:
+    """Return Baseball Card's per-Uncommon xMult from public ``extra``."""
+    raw = extra.get("x_mult", extra.get("Xmult")) if isinstance(extra, dict) else extra
+    if raw is None or isinstance(raw, bool):
+        return _BASEBALL_CARD_DEFAULT_XMULT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return _BASEBALL_CARD_DEFAULT_XMULT
+    if not math.isfinite(val) or val <= 0.0:
+        return _BASEBALL_CARD_DEFAULT_XMULT
+    return val
+
 
 def _f32(value: float) -> float:
     if not math.isfinite(value):
@@ -366,15 +460,18 @@ def evaluate_hand_subset(
     if not played:
         return 0.0, "High Card", 0, 0.0, 0.0
 
-    active_jokers: list[Any] = []
-    for j in snapshot.get("jokers") or ():
-        if not isinstance(j, dict):
-            continue
-        if j.get("debuffed"):
-            continue
-        if j.get("perishable") and float(j.get("perish_tally", 1.0)) <= 0.0:
-            continue
-        active_jokers.append(j)
+    all_jokers: list[dict[str, Any]] = [
+        j for j in (snapshot.get("jokers") or ()) if isinstance(j, dict)
+    ]
+    active_joker_flags: list[bool] = [_is_joker_active(j) for j in all_jokers]
+    active_jokers: list[dict[str, Any]] = [
+        j for j, ok in zip(all_jokers, active_joker_flags, strict=True) if ok
+    ]
+    baseball_triggers: list[tuple[int, float]] = [
+        (idx, _baseball_card_xmult(j.get("extra")))
+        for idx, (j, ok) in enumerate(zip(all_jokers, active_joker_flags, strict=True))
+        if ok and str(j.get("key") or "") == "j_baseball"
+    ]
     odd_todd_chips = sum(
         odd_todd_chips_per_card(j.get("extra"))
         for j in active_jokers
@@ -383,7 +480,7 @@ def evaluate_hand_subset(
 
     four_fingers = _has_active_joker(snapshot, "j_four_fingers")
     shortcut = _has_active_joker(snapshot, "j_shortcut")
-    smeared = _has_active_joker(snapshot, "j_smeared_joker")
+    smeared = _has_active_joker(snapshot, "j_smeared")
     splash = _has_active_joker(snapshot, "j_splash")
 
     ht_id, scoring_positions = _classify_hand(
@@ -452,56 +549,64 @@ def evaluate_hand_subset(
             for _ in range(retriggers):
                 mult *= 1.5
 
-    # Public non-debuffed Joker aggregate stats & editions
+    # Public Joker aggregate stats, OtherJoker pass (Baseball Card), & editions.
+    # Mirrors jackdaw scoring.rs:517-575 left-to-right order:
+    # Foil/Holo -> JokerMain -> OtherJoker (fires even if target Uncommon is
+    # debuffed, skipped if Baseball Card itself is debuffed) -> Polychrome.
     deck_remaining = max(0.0, float(snapshot.get("deck_remaining", 0.0) or 0.0))
     discards_left_joker = max(0, int(snapshot.get("discards_left", 0) or 0))
-    for j in active_jokers:
+    for j_idx, (j, j_active) in enumerate(zip(all_jokers, active_joker_flags, strict=True)):
         key = str(j.get("key") or "")
         ed = _norm_edition(j)
-        if ed == "foil":
-            chips += 50.0
-        stored_chips = max(0.0, float(j.get("chips_val", 0.0)))
-        stored_mult = max(0.0, float(j.get("mult_val", 0.0)))
-        if key == "j_blue_joker":
-            dynamic_chips = blue_joker_chips_per_card(j.get("extra")) * deck_remaining
-            base_chips = (
-                stored_chips - dynamic_chips
-                if stored_chips + 1e-9 >= dynamic_chips
-                else stored_chips
-            )
-            chips += max(0.0, base_chips) + dynamic_chips
-            mult += stored_mult
-        elif key == "j_half":
-            nominal_mult, size = half_joker_extra(j.get("extra"))
-            active_mult = nominal_mult if float(len(played)) <= size else 0.0
-            base_mult = (
-                stored_mult - nominal_mult
-                if stored_mult + 1e-9 >= nominal_mult
-                else stored_mult
-            )
-            chips += stored_chips
-            mult += max(0.0, base_mult) + active_mult
-        elif key == "j_mystic_summit":
-            d_remaining, summit_mult = mystic_summit_extra(j.get("extra"))
-            active_mult = (
-                summit_mult if discards_left_joker == int(d_remaining) else 0.0
-            )
-            base_mult = (
-                stored_mult - summit_mult
-                if stored_mult + 1e-9 >= summit_mult
-                else stored_mult
-            )
-            chips += stored_chips
-            mult += max(0.0, base_mult) + active_mult
-        else:
-            chips += stored_chips
-            mult += stored_mult
-        if ed == "holo":
-            mult += 10.0
-        x_val = float(j.get("x_mult_val", 1.0))
-        if x_val > 0.0 and x_val != 1.0:
-            mult *= x_val
-        if ed == "polychrome":
+        if j_active:
+            if ed == "foil":
+                chips += 50.0
+            stored_chips = max(0.0, float(j.get("chips_val", 0.0)))
+            stored_mult = max(0.0, float(j.get("mult_val", 0.0)))
+            if key == "j_blue_joker":
+                dynamic_chips = blue_joker_chips_per_card(j.get("extra")) * deck_remaining
+                base_chips = (
+                    stored_chips - dynamic_chips
+                    if stored_chips + 1e-9 >= dynamic_chips
+                    else stored_chips
+                )
+                chips += max(0.0, base_chips) + dynamic_chips
+                mult += stored_mult
+            elif key == "j_half":
+                nominal_mult, size = half_joker_extra(j.get("extra"))
+                active_mult = nominal_mult if float(len(played)) <= size else 0.0
+                base_mult = (
+                    stored_mult - nominal_mult
+                    if stored_mult + 1e-9 >= nominal_mult
+                    else stored_mult
+                )
+                chips += stored_chips
+                mult += max(0.0, base_mult) + active_mult
+            elif key == "j_mystic_summit":
+                d_remaining, summit_mult = mystic_summit_extra(j.get("extra"))
+                active_mult = (
+                    summit_mult if discards_left_joker == int(d_remaining) else 0.0
+                )
+                base_mult = (
+                    stored_mult - summit_mult
+                    if stored_mult + 1e-9 >= summit_mult
+                    else stored_mult
+                )
+                chips += stored_chips
+                mult += max(0.0, base_mult) + active_mult
+            else:
+                chips += stored_chips
+                mult += stored_mult
+            if ed == "holo":
+                mult += 10.0
+            x_val = float(j.get("x_mult_val", 1.0))
+            if x_val > 0.0 and x_val != 1.0:
+                mult *= x_val
+        if baseball_triggers and key in _UNCOMMON_JOKER_KEYS:
+            for b_idx, b_xmult in baseball_triggers:
+                if b_idx != j_idx:
+                    mult *= b_xmult
+        if j_active and ed == "polychrome":
             mult *= 1.5
 
     if _is_plasma_deck(snapshot):
