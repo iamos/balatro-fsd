@@ -28,6 +28,11 @@ from balatro_fsd._native import (
     estimate_boss_impact_json,
 )
 
+from balatro_fsd.diagnostics.eval_breakdowns import (
+    MissedOneshotBreakdownTracker,
+    build_pwin_reliability_from_games,
+    decode_blind_type_from_boss_features,
+)
 from balatro_fsd.diagnostics.repr_health import (
     build_truncation_eval_telemetry,
     v42_readout_branch_norms_for_batch,
@@ -1359,6 +1364,7 @@ def _run_student_pointer_native(
     )
 
     oneshot_tracker = MissedOneshotTracker()
+    oneshot_breakdown_tracker = MissedOneshotBreakdownTracker()
     val_cal_tracker = ValueCalibrationTracker(num_bins=10)
     pwin_cal_tracker = (
         ValueCalibrationTracker(num_bins=10)
@@ -1772,6 +1778,56 @@ def _run_student_pointer_native(
                     "sold_joker_perish_tally_np"
                 ],
             )
+            ante_arr_k = csell_meta["ante_np"]
+            boss_arr_k = csell_meta["is_boss_blind_np"]
+            for row_i in range(k):
+                if int(phases_k[row_i]) != 1:
+                    continue
+                pc_i = int(play_c[row_i])
+                if pc_i <= 0:
+                    continue
+                if not bool((play_f[row_i, :pc_i, 2] >= 0.5).any()):
+                    continue
+                act_i = int(actions_np[row_i])
+                if act_i == 3:
+                    si_i = chosen_play_slot_by_row.get(row_i, -1)
+                    if 0 <= si_i < pc_i and float(play_f[row_i, si_i, 2]) >= 0.5:
+                        continue
+                    miss_kind_i = "subset"
+                elif act_i == 4:
+                    miss_kind_i = "macro_discard"
+                elif act_i == 13:
+                    miss_kind_i = "macro_sell_joker"
+                else:
+                    miss_kind_i = "macro_other"
+                is_boss_i = bool(boss_arr_k[row_i]) if boss_arr_k is not None else False
+                small_slot_i = False
+                big_slot_i = False
+                boss_slot_i = False
+                if (
+                    boss_group_offset >= 0
+                    and boss_group_offset + 61 < int(group_f.shape[1])
+                ):
+                    small_slot_i = float(group_f[row_i, boss_group_offset + 59]) >= 0.5
+                    big_slot_i = float(group_f[row_i, boss_group_offset + 60]) >= 0.5
+                    boss_slot_i = float(group_f[row_i, boss_group_offset + 61]) >= 0.5
+                oneshot_breakdown_tracker.record_miss(
+                    active_seeds_k[row_i],
+                    miss_kind=miss_kind_i,
+                    action_type=act_i,
+                    ante=(
+                        int(ante_arr_k[row_i])
+                        if ante_arr_k is not None
+                        else None
+                    ),
+                    hands_left=int(hands_left_k[row_i]),
+                    blind_type=decode_blind_type_from_boss_features(
+                        is_boss=is_boss_i,
+                        is_small_slot=small_slot_i,
+                        is_big_slot=big_slot_i,
+                        is_boss_slot=boss_slot_i,
+                    ),
+                )
             val_cal_tracker.record_batch(
                 active_seeds_k,
                 out["value"].detach().float().cpu().numpy(),
@@ -1872,12 +1928,21 @@ def _run_student_pointer_native(
     summary = json.loads(arena.summary_json())
     outcomes_list = summary.get("outcomes") or []
     missed_oneshot_audit = oneshot_tracker.finalize(outcomes_list)
+    missed_oneshot_audit.update(oneshot_breakdown_tracker.finalize(outcomes_list))
     val_metrics = val_cal_tracker.finalize_metrics(outcomes_list)
     val_ece = val_metrics["ece"]
     pwin_metrics = (
         pwin_cal_tracker.finalize_metrics(outcomes_list)
         if pwin_cal_tracker is not None
         else None
+    )
+    pwin_bins_payload = (
+        build_pwin_reliability_from_games(
+            pwin_cal_tracker._observed_games(outcomes_list),
+            num_bins=10,
+        )
+        if pwin_cal_tracker is not None
+        else {"mean_p_win": None, "pwin_reliability_bins": []}
     )
     val_ece_pwin = pwin_metrics["ece"] if pwin_metrics is not None else None
     val_ece_pwin_g = (
@@ -1911,6 +1976,10 @@ def _run_student_pointer_native(
             repr_health["val_pwin_reliability_game_weighted"] = pwin_metrics.get(
                 "reliability_game_weighted"
             )
+            repr_health["mean_p_win"] = pwin_bins_payload["mean_p_win"]
+            repr_health["pwin_reliability_bins"] = pwin_bins_payload[
+                "pwin_reliability_bins"
+            ]
         if skip_l2_ratios:
             repr_health["skip_l2_ratios"] = skip_l2_ratios
     repr_health = attach_v42_branch_norms(repr_health, v42_branch_norms)
@@ -2045,6 +2114,8 @@ def _run_student_pointer_native(
             if pwin_metrics is not None
             else []
         ),
+        "mean_p_win": pwin_bins_payload["mean_p_win"],
+        "pwin_reliability_bins": pwin_bins_payload["pwin_reliability_bins"],
         "skip_l2_ratios": skip_l2_ratios or None,
         "physics_summary_version": ps_version_out,
         "counterfactual_tv": counterfactual_tv,
