@@ -138,3 +138,10 @@
   - Reuse the already-computed `2048d` multi-layer pooled vector inside `_compute_v41_cls_readout` and split into separate `pol_readout_proj` (feeds `policy_logits`, `pointer_entity_query`, `play_scorer`/`disc_scorer`) and `val_readout_proj` (feeds `value_head*`, `p_win_calib_head`, `aux_survival_head`) — `+524.5K params`, `<0.05 ms` p95 impact.
   - **Synergy boundary with `V42-R2`**: decoupling creates a clean structural boundary so stronger S&P on Value (`λ = 0.6–0.8`) does not propagate backward interference into the Policy readout path.
   - Checkpoint compatibility: mirror `pol_readout_proj` / `val_readout_proj` in `checkpoint.py` allow-list and warm-start clone from `v41_cls_readout_proj`.
+
+## Next Rust Rebuild Cycle
+
+> Deferred `Rust-rebuild` items grouped for the next single `_native.abi3.so` build, PGO, and 256×128 bit-exact verification cycle.
+
+- [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/hybrid_env/fdr.rs`: replace unbounded multiplicative PLR weight `(max(priority,0)+1)*(1+staleness)` with canonical additive mixture `(1 - ρ) * P_S + ρ * P_C` (or bounded staleness) per Jiang et al. (2021) so staleness cannot overwhelm priority.
+- [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/eval_arena/metrics.rs`: exclude Standard Pack playing card `c_base` from `offers`/`picks` via `is_card_telemetry_set` (`"Joker" | "Tarot" | "Planet" | "Spectral"`), closing the remaining `unclassified_keys=1` (`c_base used=0` already fixed on `5fb0fa2`).
