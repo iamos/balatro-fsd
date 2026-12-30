@@ -110,3 +110,11 @@
 - [ ] [Python-only | train] **Endless Ante 12+ 2-Tier Lexicographic Fine-Tuning**: pure Ante 8 baseline 체크포인트를 보존한 별도 쇼케이스 파인튜닝(`stop_on_win=False`, `max_ante=12~14`). 고배율 시너지 빌드(retriggers, Blueprint/Brainstorm, Red Seal Glass/Steel) 유도.
 - [ ] [Full-stack | live] **HUD Spectator / Pivot Highlight Overlay**: 0ms Lua 인메모리 버스(`_G.BALATRO_FSD_BUS`) 위에서 고레버리지 순간만 강조(`+10%p P(Win)` pivot 배지, peak hand 추정치, diegetic Top-1 오버레이).
 - [ ] [Python-only | live] **`--aquarium-mode`**: 15-deck 모델 준비 후 Endless Ante 12+ 자동 실행 및 다중 덱 로테이션 지원.
+
+## V42 Readout Follow-Up (Conditional)
+
+> Triggered only if the V42 Readout A/B pilot finishes with `policy_head_in_e90 < 20` or `blind_shop_cos >= 0.85`.
+
+- [ ] [Python-only | train] `V42-R1`: Multi-Query Attention Pooling (Set Transformer PMA, 4–8 learnable readout queries)
+- [ ] [Python-only | train] `V42-R2`: Selective L3-Only Shrink-and-Perturb (`alpha=0.8`, preserving L0–L2 weights)
+- [ ] [Python-only | train] `V42-R3`: Policy / Value Readout Head Separation (independent pooled readout projections)

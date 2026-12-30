@@ -2151,3 +2151,66 @@ def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
         "max": round(float(g.max().item()), 6),
         "pct_above_50": round(float((g > 0.5).float().mean().item() * 100.0), 2),
     }
+
+
+def v42_readout_branch_norms(
+    model: Any,
+    global_feats: Any,
+    group_feats: Any,
+    cat_ids: Any,
+    pad_mask: Any,
+) -> dict[str, Any]:
+    """Read-only L2 norm diagnostics for v42 readout branches across all modes.
+
+    Safe for ``"legacy"``, ``"replace"``, and ``"balance_gate"``. Uses a
+    ``torch.no_grad()`` forward pass and removes temporary hooks unconditionally.
+    """
+    import torch
+
+    mode = str(getattr(model, "v42_readout_mode", "legacy"))
+    captured: dict[str, torch.Tensor] = {}
+    hooks: list[Any] = []
+
+    readout_proj = getattr(model, "v41_cls_readout_proj", None)
+    if readout_proj is not None and hasattr(readout_proj, "register_forward_hook"):
+
+        def _capture_pooled(_mod: Any, _inp: Any, out: Any) -> None:
+            if isinstance(out, torch.Tensor):
+                captured["pooled"] = out.detach().float()
+
+        hooks.append(readout_proj.register_forward_hook(_capture_pooled))
+
+    try:
+        with torch.no_grad():
+            cls_out, _hand_out, _hand_pad, encoded, full_pad_mask, _l2_enc = (
+                model._encode_sequence_raw(
+                    global_feats, group_feats, cat_ids, pad_mask
+                )
+            )
+            cls_l3 = encoded[:, 0, :].detach().float()
+            final_cls = cls_out.detach().float()
+            pooled = captured.get("pooled")
+            if pooled is None:
+                ent = encoded[:, 1:, :].detach().float()
+                valid = (
+                    (~full_pad_mask[:, 1:].to(device=ent.device, dtype=torch.bool))
+                    .float()
+                    .unsqueeze(-1)
+                )
+                pooled = (ent * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+            cls_l3_norm = float(cls_l3.norm(dim=-1).mean().item())
+            pooled_norm = float(pooled.norm(dim=-1).mean().item())
+            final_cls_norm = float(final_cls.norm(dim=-1).mean().item())
+    finally:
+        for hk in hooks:
+            with contextlib.suppress(Exception):
+                hk.remove()
+
+    pooled_to_cls_ratio = pooled_norm / max(cls_l3_norm, 1e-12)
+    return {
+        "mode": mode,
+        "cls_l3_norm": round(cls_l3_norm, 6),
+        "pooled_norm": round(pooled_norm, 6),
+        "final_cls_norm": round(final_cls_norm, 6),
+        "pooled_to_cls_ratio": round(pooled_to_cls_ratio, 6),
+    }

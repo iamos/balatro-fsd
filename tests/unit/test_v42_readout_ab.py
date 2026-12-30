@@ -9,7 +9,10 @@ from pathlib import Path
 
 import torch
 
-from balatro_fsd.diagnostics.repr_health import v42_readout_gate_stats
+from balatro_fsd.diagnostics.repr_health import (
+    v42_readout_branch_norms,
+    v42_readout_gate_stats,
+)
 from balatro_fsd.training.checkpoint import (
     CheckpointFormatError,
     load_token_checkpoint,
@@ -371,6 +374,115 @@ class TestV42CheckpointWarmstartAndRoundtrip(unittest.TestCase):
             torch.save(bad_payload, bad_path)
             with self.assertRaises(CheckpointFormatError):
                 load_token_checkpoint(bad_path, device="cpu")
+
+
+class TestV42BranchNormalizationAndDiagnostics(unittest.TestCase):
+    def test_branch_ln_invariant_to_10x_layer_tap_scale(self) -> None:
+        for mode in ("replace", "balance_gate"):
+            cfg = _base_cfg(
+                v42_readout_mode=mode,
+                v42_readout_gate_init=-2.0,
+                v41_cls_readout_init_std=0.02,
+            )
+            model = _build_model(cfg, seed=83).eval()
+            batch_size = 4
+            seq_len = model.token_seq_len
+            gen = torch.Generator(device="cpu").manual_seed(89)
+            tap0 = torch.randn(batch_size, seq_len, model.d_model, generator=gen)
+            encoded = torch.randn(batch_size, seq_len, model.d_model, generator=gen)
+            full_pad_mask = torch.zeros(batch_size, seq_len, dtype=torch.bool)
+            full_pad_mask[:, 5:8] = True
+
+            with torch.no_grad():
+                base_norm = model._compute_v41_cls_readout(
+                    [tap0], encoded, full_pad_mask, normalize_branches=True
+                )
+                scaled_norm = model._compute_v41_cls_readout(
+                    [tap0 * 10.0], encoded, full_pad_mask, normalize_branches=True
+                )
+                base_raw = model._compute_v41_cls_readout(
+                    [tap0], encoded, full_pad_mask, normalize_branches=False
+                )
+                scaled_raw = model._compute_v41_cls_readout(
+                    [tap0 * 10.0], encoded, full_pad_mask, normalize_branches=False
+                )
+
+            norm_diff = float((base_norm - scaled_norm).abs().max().item())
+            raw_diff = float((base_raw - scaled_raw).abs().max().item())
+            # LayerNorm eps=1e-5 shifts 10x-scaled small-variance mean_pool by ~1e-4.
+            self.assertLess(norm_diff, 5e-4, f"{mode}: norm_diff={norm_diff}")
+            self.assertGreater(raw_diff, 1e-2, f"{mode}: raw_diff={raw_diff}")
+            self.assertLess(norm_diff, raw_diff * 0.05, f"{mode}: {norm_diff} vs {raw_diff}")
+
+    def test_balance_gate_normalizes_cls_and_pooled_before_blend(self) -> None:
+        cfg = _base_cfg(
+            v42_readout_mode="balance_gate",
+            v42_readout_gate_init=-2.0,
+            v41_cls_readout_init_std=0.02,
+        )
+        model = _build_model(cfg, seed=97).eval()
+        inp = _inputs(model, batch_size=4, seed=101)
+
+        def _scale_cls(scale: float):
+            def _hook(
+                _mod: torch.nn.Module,
+                _args: tuple[object, ...],
+                out: torch.Tensor,
+            ) -> torch.Tensor:
+                patched = out.clone()
+                patched[:, 0, :] = patched[:, 0, :] * scale
+                return patched
+
+            return _hook
+
+        target = model.encoder.norm if model.encoder.norm is not None else model.encoder.layers[-1]
+        h1 = target.register_forward_hook(_scale_cls(1.0))
+        try:
+            with torch.no_grad():
+                o1 = model(**inp, compute_aux_heads=False)
+        finally:
+            h1.remove()
+
+        h10 = target.register_forward_hook(_scale_cls(10.0))
+        try:
+            with torch.no_grad():
+                o10 = model(**inp, compute_aux_heads=False)
+        finally:
+            h10.remove()
+
+        for key in ("features", "policy_logits", "value"):
+            diff = float((o1[key] - o10[key]).abs().max().item())
+            self.assertLess(diff, 1e-4, key)
+
+    def test_v42_readout_branch_norms_all_modes(self) -> None:
+        expected_keys = {
+            "mode",
+            "cls_l3_norm",
+            "pooled_norm",
+            "final_cls_norm",
+            "pooled_to_cls_ratio",
+        }
+        for mode in ("legacy", "replace", "balance_gate"):
+            cfg = _base_cfg(
+                v42_readout_mode=mode,
+                v42_readout_gate_init=-2.0,
+                v41_cls_readout_init_std=0.02,
+            )
+            model = _build_model(cfg, seed=103).eval()
+            inp = _inputs(model, batch_size=4, seed=107)
+            stats = v42_readout_branch_norms(
+                model,
+                inp["global_feats"],
+                inp["group_feats"],
+                inp["cat_ids"],
+                inp["pad_mask"],
+            )
+            self.assertEqual(set(stats.keys()), expected_keys)
+            self.assertEqual(stats["mode"], mode)
+            for k in ("cls_l3_norm", "pooled_norm", "final_cls_norm", "pooled_to_cls_ratio"):
+                val = float(stats[k])
+                self.assertTrue(math.isfinite(val), f"{mode}:{k}={val}")
+                self.assertGreater(val, 0.0, f"{mode}:{k}={val}")
 
 
 if __name__ == "__main__":
