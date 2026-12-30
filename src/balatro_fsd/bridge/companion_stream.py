@@ -479,6 +479,14 @@ class PlayerViewStreamReceiver:
         self._closed = False
         self._stats = _Stats()
         self._had_client = False
+        self._last_recv_timing: dict[str, Any] = {}
+        self._last_json_parse_ms: float = 0.0
+        self._last_select_wait_ms: float = 0.0
+
+    @property
+    def last_recv_timing(self) -> dict[str, Any]:
+        """Structured timing from the most recent receive/poll call."""
+        return dict(self._last_recv_timing)
 
     @property
     def stats(self) -> dict[str, int]:
@@ -860,6 +868,7 @@ class PlayerViewStreamReceiver:
                 raw_line = raw_line[:-1]
             if not raw_line.strip():
                 continue
+            t_parse0 = time.perf_counter()
             try:
                 kind, obj = decode_duplex_line(
                     raw_line,
@@ -869,6 +878,9 @@ class PlayerViewStreamReceiver:
             except CompanionStreamProtocolError:
                 self._stats.inc("frames_invalid")
                 continue
+            self._last_json_parse_ms += max(
+                0.0, (time.perf_counter() - t_parse0) * 1000.0
+            )
             if kind == MSG_HUD_CONTROL:
                 with self._lock:
                     self._control_queue.append(obj)
@@ -968,6 +980,7 @@ class PlayerViewStreamReceiver:
                 for sock, buf in self._client_send_bufs.items()
                 if buf and sock in self._clients
             ]
+        t_sel0 = time.perf_counter()
         try:
             readable, writable, _x = select.select(
                 read_list, write_list, [], max(0.0, wait_s)
@@ -978,6 +991,10 @@ class PlayerViewStreamReceiver:
             self._stats.inc("tcp_errors")
             self._schedule_backoff(time.monotonic())
             return False
+        finally:
+            self._last_select_wait_ms += max(
+                0.0, (time.perf_counter() - t_sel0) * 1000.0
+            )
         did_work = False
         for sock in readable:
             if sock is self._listener:
@@ -998,9 +1015,25 @@ class PlayerViewStreamReceiver:
             raise CompanionStreamError("receiver is not started")
         wait_timeout = _validate_positive(timeout, "timeout", allow_zero=True)
         deadline = time.monotonic() + wait_timeout
+        self._last_json_parse_ms = 0.0
+        self._last_select_wait_ms = 0.0
+        sleep_wait_ms = 0.0
+
+        def _finish_recv(result: dict[str, Any] | None) -> dict[str, Any] | None:
+            self._last_recv_timing = {
+                "recv_wait_ms": round(
+                    max(0.0, self._last_select_wait_ms + sleep_wait_ms), 3
+                ),
+                "json_parse_ms": round(max(0.0, self._last_json_parse_ms), 3),
+                "translate_ms": 0.0,
+                "resync_ms": 0.0,
+                "source": str(self._latest_source or "unknown"),
+            }
+            return result
+
         while True:
             if self._pending:
-                return self._pending.popleft()
+                return _finish_recv(self._pending.popleft())
             now = time.monotonic()
             remaining = deadline - now
             if remaining < 0.0:
@@ -1009,27 +1042,31 @@ class PlayerViewStreamReceiver:
                 # Always give ready TCP data priority over a possibly stale fallback file.
                 did_work = self._poll_tcp(0.0)
                 if self._pending:
-                    return self._pending.popleft()
+                    return _finish_recv(self._pending.popleft())
                 self._poll_fallback(now)
                 if self._pending:
-                    return self._pending.popleft()
+                    return _finish_recv(self._pending.popleft())
                 if did_work:
                     if time.monotonic() < deadline or wait_timeout == 0.0:
                         continue
                 if self._listener is None:
-                    return None
+                    return _finish_recv(None)
             if now < self._next_retry_at:
                 sleep_for = min(remaining, self._next_retry_at - now)
                 if sleep_for > 0.0:
+                    t_sl0 = time.perf_counter()
                     time.sleep(sleep_for)
+                    sleep_wait_ms += max(
+                        0.0, (time.perf_counter() - t_sl0) * 1000.0
+                    )
                 if time.monotonic() >= deadline:
                     self._poll_fallback(time.monotonic())
                     if self._pending:
-                        return self._pending.popleft()
-                    return None
+                        return _finish_recv(self._pending.popleft())
+                    return _finish_recv(None)
                 continue
             if time.monotonic() >= deadline:
-                return None
+                return _finish_recv(None)
             wait = min(self.config.poll_interval_s, max(0.0, deadline - time.monotonic()))
             if self._fallback_reader is not None and not self._clients:
                 wait = min(
@@ -1038,10 +1075,10 @@ class PlayerViewStreamReceiver:
                 )
             self._poll_tcp(wait)
             if self._pending:
-                return self._pending.popleft()
+                return _finish_recv(self._pending.popleft())
             if time.monotonic() >= deadline:
                 self._poll_fallback(time.monotonic())
-                return self._pending.popleft() if self._pending else None
+                return _finish_recv(self._pending.popleft() if self._pending else None)
 
     def receive(self, timeout: float = 0.0) -> dict[str, Any] | None:
         return self.poll(timeout=timeout)

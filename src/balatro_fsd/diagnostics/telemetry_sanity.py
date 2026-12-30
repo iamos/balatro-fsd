@@ -20,6 +20,58 @@ _UNIT_INTERVAL_SUBSTRINGS = ("_ece", "_brier")
 _SLACK = 1.0e-6
 _OVERLAP_SLACK = 1.0e-3
 _KL_T1_WARN_THRESHOLD = 10.0
+_LATENCY_BUDGET_T1_RPC_MS = 5.0
+_LATENCY_BUDGET_T2_POLICY_MS = 20.0
+_LATENCY_BUDGET_T3_STALL_MS = 30.0
+_LATENCY_BUDGET_T4_BLIND_BOUNDARY_MS = 80.0
+_LATENCY_QUANTILE_GROUPS = (
+    ("t1_rpc", "t1_rpc_p50_ms", "t1_rpc_p95_ms", "t1_rpc_p99_ms", "t1_rpc_n"),
+    (
+        "t2_policy",
+        "t2_policy_p50_ms",
+        "t2_policy_p95_ms",
+        "t2_policy_p99_ms",
+        "t2_policy_n",
+    ),
+    (
+        "t3_pimc_compute",
+        "t3_pimc_compute_p50_ms",
+        "t3_pimc_compute_p95_ms",
+        "t3_pimc_compute_p99_ms",
+        "t3_pimc_compute_n",
+    ),
+    (
+        "t3_pimc_stall",
+        "t3_pimc_stall_p50_ms",
+        "t3_pimc_stall_p95_ms",
+        "t3_pimc_stall_p99_ms",
+        "t3_pimc_stall_n",
+    ),
+    (
+        "t4_action_tempo_normal",
+        "t4_action_tempo_normal_p50_ms",
+        "t4_action_tempo_normal_p95_ms",
+        "t4_action_tempo_normal_p99_ms",
+        "t4_action_tempo_normal_n",
+    ),
+    (
+        "t4_blind_boundary",
+        "t4_blind_boundary_p50_ms",
+        "t4_blind_boundary_p95_ms",
+        "t4_blind_boundary_p99_ms",
+        "t4_blind_boundary_n",
+    ),
+)
+_LATENCY_BUDGET_SPECS = (
+    ("t1_rpc_p95_ms", "t1_rpc_n", _LATENCY_BUDGET_T1_RPC_MS),
+    ("t2_policy_p95_ms", "t2_policy_n", _LATENCY_BUDGET_T2_POLICY_MS),
+    ("t3_pimc_stall_p95_ms", "t3_pimc_stall_n", _LATENCY_BUDGET_T3_STALL_MS),
+    (
+        "t4_blind_boundary_p95_ms",
+        "t4_blind_boundary_n",
+        _LATENCY_BUDGET_T4_BLIND_BOUNDARY_MS,
+    ),
+)
 
 
 def _is_number(value: Any) -> bool:
@@ -109,6 +161,148 @@ def _check_kl_t1(obj: dict[str, Any], path: str, warnings: list[str]) -> None:
         )
 
 
+def _walk_latency_ms_nonneg(node: Any, path: str, warnings: list[str]) -> None:
+    if not isinstance(node, dict):
+        return
+    for key, val in node.items():
+        key_s = str(key)
+        child_path = f"{path}.{key_s}" if path else key_s
+        if isinstance(val, dict):
+            _walk_latency_ms_nonneg(val, child_path, warnings)
+        elif key_s.endswith("_ms") and _is_number(val):
+            fv = float(val)
+            if not math.isfinite(fv):
+                msg = f"{child_path} is non-finite ({val!r})"
+                if msg not in warnings:
+                    warnings.append(msg)
+            elif fv < -_SLACK:
+                warnings.append(f"{child_path}={val!r} must be >= 0")
+
+
+def _check_latency_tiers(
+    obj: dict[str, Any], path: str, warnings: list[str]
+) -> dict[str, Any] | None:
+    """Warn-only validator for additive ``latency_tiers`` telemetry."""
+    tiers = obj.get("latency_tiers")
+    if not isinstance(tiers, dict):
+        return None
+    prefix = f"{path}.latency_tiers" if path else "latency_tiers"
+    _walk_latency_ms_nonneg(tiers, prefix, warnings)
+
+    # Quantile monotonicity and sample-count consistency.
+    for label, k50, k95, k99, kn in _LATENCY_QUANTILE_GROUPS:
+        n_raw = tiers.get(kn)
+        n_val: int | None = None
+        if n_raw is not None:
+            if not _is_number(n_raw):
+                warnings.append(f"{prefix}.{kn}={n_raw!r} must be numeric")
+            else:
+                nf = float(n_raw)
+                if not math.isfinite(nf) or nf < 0 or nf != int(nf):
+                    warnings.append(
+                        f"{prefix}.{kn}={n_raw!r} must be a non-negative integer"
+                    )
+                else:
+                    n_val = int(nf)
+        vals: dict[str, float] = {}
+        present_any = False
+        for qk in (k50, k95, k99):
+            raw = tiers.get(qk)
+            if raw is not None:
+                present_any = True
+                if _is_number(raw):
+                    fv = float(raw)
+                    if math.isfinite(fv):
+                        vals[qk] = fv
+        if n_val == 0 and present_any:
+            warnings.append(
+                f"{prefix}.{label}: {kn}=0 but quantile values are present"
+            )
+        if k50 in vals and k95 in vals and vals[k50] > vals[k95] + _SLACK:
+            warnings.append(
+                f"{prefix}.{label}: quantile non-monotonic "
+                f"{k50}({vals[k50]}) > {k95}({vals[k95]})"
+            )
+        if k95 in vals and k99 in vals and vals[k95] > vals[k99] + _SLACK:
+            warnings.append(
+                f"{prefix}.{label}: quantile non-monotonic "
+                f"{k95}({vals[k95]}) > {k99}({vals[k99]})"
+            )
+        if k50 in vals and k99 in vals and vals[k50] > vals[k99] + _SLACK:
+            warnings.append(
+                f"{prefix}.{label}: quantile non-monotonic "
+                f"{k50}({vals[k50]}) > {k99}({vals[k99]})"
+            )
+
+    # Fallback rate and count consistency.
+    fb_rate_raw = tiers.get("t3_pimc_fallback_rate")
+    if _is_number(fb_rate_raw):
+        fb_rate = float(fb_rate_raw)
+        if math.isfinite(fb_rate) and (
+            fb_rate < -_SLACK or fb_rate > 1.0 + _SLACK
+        ):
+            msg = f"{prefix}.t3_pimc_fallback_rate={fb_rate_raw!r} outside [0, 1]"
+            if msg not in warnings:
+                warnings.append(msg)
+    for cnt_key in ("t3_pimc_fallback_count", "t3_pimc_deadline_exceeded_count"):
+        cnt_raw = tiers.get(cnt_key)
+        if cnt_raw is not None:
+            if not _is_number(cnt_raw):
+                warnings.append(f"{prefix}.{cnt_key}={cnt_raw!r} must be numeric")
+            else:
+                cf = float(cnt_raw)
+                if not math.isfinite(cf) or cf < 0 or cf != int(cf):
+                    warnings.append(
+                        f"{prefix}.{cnt_key}={cnt_raw!r} must be a non-negative integer"
+                    )
+    fb_cnt_raw = tiers.get("t3_pimc_fallback_count")
+    if _is_number(fb_cnt_raw) and math.isfinite(float(fb_cnt_raw)):
+        fb_cnt = int(float(fb_cnt_raw))
+        bounds: list[int] = []
+        for nk in ("t3_pimc_compute_n", "t3_pimc_stall_n"):
+            nr = tiers.get(nk)
+            if _is_number(nr) and math.isfinite(float(nr)) and float(nr) >= 0:
+                bounds.append(int(float(nr)))
+        if bounds and fb_cnt > max(bounds):
+            warnings.append(
+                f"{prefix}.t3_pimc_fallback_count({fb_cnt}) > "
+                f"max(compute_n, stall_n)({max(bounds)})"
+            )
+
+    mode = str(tiers.get("mode") or "").strip().lower()
+    is_arena_batch = mode == "arena_batch"
+    budget_checks: dict[str, dict[str, Any]] = {}
+    for metric_key, n_key, limit_ms in _LATENCY_BUDGET_SPECS:
+        raw_val = tiers.get(metric_key)
+        n_raw = tiers.get(n_key)
+        n_zero = _is_number(n_raw) and math.isfinite(float(n_raw)) and int(float(n_raw)) == 0
+        entry: dict[str, Any] = {"limit_ms": limit_ms}
+        if metric_key == "t2_policy_p95_ms":
+            entry["hard_limit_ms"] = 100.0
+        if metric_key == "t2_policy_p95_ms" and is_arena_batch:
+            entry["status"] = "SKIP"
+            entry["note"] = "arena_batch mode (batched wall time, not single-step k=1)"
+        elif raw_val is None or n_zero:
+            entry["status"] = "SKIP"
+        elif _is_number(raw_val) and math.isfinite(float(raw_val)):
+            fv = float(raw_val)
+            if fv > limit_ms:
+                entry["status"] = "WARN"
+                warnings.append(
+                    f"{prefix}.{metric_key}={fv:.4g}ms > warn budget {limit_ms}ms"
+                )
+            else:
+                entry["status"] = "PASS"
+        else:
+            entry["status"] = "SKIP"
+        budget_checks[metric_key] = entry
+    return {
+        "mode": mode or None,
+        "arena_batch_note": is_arena_batch,
+        "budget_checks_warn_only": budget_checks,
+    }
+
+
 def _walk(
     node: Any,
     path: str,
@@ -119,6 +313,7 @@ def _walk(
         _check_death_buckets(node, path or "root", warnings)
         _check_overlap(node, path or "root", warnings)
         _check_kl_t1(node, path or "root", warnings)
+        _check_latency_tiers(node, path, warnings)
         for k, v in node.items():
             key = str(k)
             child_path = f"{path}.{key}" if path else key
@@ -159,9 +354,15 @@ def telemetry_sanity_check(
             "checked_fields": 0,
         }
     _walk(payload, "", warnings, counters)
-    return {
+    out: dict[str, Any] = {
         "status": "PASS" if (not errors and not warnings) else "WARN",
         "errors": errors,
         "warnings": warnings,
         "checked_fields": int(counters[0]),
     }
+    if isinstance(payload.get("latency_tiers"), dict):
+        dummy_warnings: list[str] = []
+        tier_summary = _check_latency_tiers(payload, "", dummy_warnings)
+        if tier_summary is not None:
+            out["latency_tier_checks"] = tier_summary
+    return out

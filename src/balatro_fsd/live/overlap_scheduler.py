@@ -892,6 +892,11 @@ class SchedulerDecision:
     fingerprint: str = ""
     rollouts_done: int = 0
     join_wait_ms: float = 0.0
+    compute_elapsed_ms: float = 0.0
+    call_elapsed_ms: float = 0.0
+    lock_wait_ms: float = 0.0
+    unhidden_stall_ms: float = 0.0
+    pending_elapsed_ms: float = 0.0
     error: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -918,6 +923,11 @@ class SchedulerDecision:
             "fingerprint": self.fingerprint,
             "rollouts_done": int(self.rollouts_done),
             "join_wait_ms": float(self.join_wait_ms),
+            "compute_elapsed_ms": float(self.compute_elapsed_ms),
+            "call_elapsed_ms": float(self.call_elapsed_ms),
+            "lock_wait_ms": float(self.lock_wait_ms),
+            "unhidden_stall_ms": float(self.unhidden_stall_ms),
+            "pending_elapsed_ms": float(self.pending_elapsed_ms),
         }
         if self.scores is not None:
             data["scores"] = self.scores
@@ -1042,6 +1052,8 @@ class _BackgroundJob:
     result: Any = None
     error: BaseException | None = None
     cancel_requested: bool = False
+    lock_wait_ms: float = 0.0
+    call_elapsed_ms: float = 0.0
 
 
 class OverlapPimcScheduler:
@@ -1406,12 +1418,16 @@ class OverlapPimcScheduler:
             acquire_timeout = max(
                 0.0, float(self.config.worker_acquire_timeout_s)
             )
-            if not self._session_lock.acquire(timeout=acquire_timeout):
+            t_lock0 = time.perf_counter()
+            acquired = self._session_lock.acquire(timeout=acquire_timeout)
+            job.lock_wait_ms = max(0.0, (time.perf_counter() - t_lock0) * 1000.0)
+            if not acquired:
                 job.error = TimeoutError(
                     "session_busy: previous overlap PIMC worker still owns the "
                     f"session after {acquire_timeout:.3f}s"
                 )
                 return
+            t_call0 = time.perf_counter()
             try:
                 result = session.start_or_run_chunks(
                     job.obs_payload,
@@ -1423,6 +1439,9 @@ class OverlapPimcScheduler:
                 )
                 job.result = result
             finally:
+                job.call_elapsed_ms = max(
+                    0.0, (time.perf_counter() - t_call0) * 1000.0
+                )
                 self._session_lock.release()
         except BaseException as exc:  # noqa: BLE001 - worker must never crash game
             job.error = exc
@@ -1437,16 +1456,20 @@ class OverlapPimcScheduler:
         pacing_mode: str,
         anim_overlap_ms: float = 0.0,
     ) -> SchedulerDecision:
+        lock_wait_ms = 0.0
         with self._lock:
             job = self._active_job
             if job is not None and job.fingerprint == fingerprint:
                 anim_overlap_ms = self._job_overlap_ms(job, self._clock())
+                lock_wait_ms = max(0.0, float(job.lock_wait_ms))
         return SchedulerDecision(
             status="pending",
             pacing_mode=pacing_mode,
             anim_overlap_ms=anim_overlap_ms,
             phase=phase,
             fingerprint=fingerprint,
+            lock_wait_ms=lock_wait_ms,
+            pending_elapsed_ms=anim_overlap_ms,
         )
 
     def _cancel_job_handle(self, job: _BackgroundJob) -> None:
@@ -1509,6 +1532,10 @@ class OverlapPimcScheduler:
         cancel_requested: bool,
         cancelled_by_worker: bool = False,
     ) -> SchedulerDecision:
+        lock_wait_ms = max(0.0, float(job.lock_wait_ms))
+        job_call_ms = max(0.0, float(job.call_elapsed_ms))
+        unhidden_stall_ms = max(0.0, float(join_wait_ms))
+        pending_elapsed_ms = max(0.0, float(overlap_ms) + float(join_wait_ms))
         if job.error is not None:
             return self._policy_fallback_decision(
                 reason="worker_exception",
@@ -1518,6 +1545,11 @@ class OverlapPimcScheduler:
                 fingerprint=fingerprint,
                 overlap_ms=overlap_ms,
                 join_wait_ms=join_wait_ms,
+                compute_elapsed_ms=job_call_ms,
+                call_elapsed_ms=job_call_ms,
+                lock_wait_ms=lock_wait_ms,
+                unhidden_stall_ms=unhidden_stall_ms,
+                pending_elapsed_ms=pending_elapsed_ms,
                 error=f"{type(job.error).__name__}: {job.error}",
                 cancelled=bool(cancel_requested),
             )
@@ -1531,6 +1563,11 @@ class OverlapPimcScheduler:
                 fingerprint=fingerprint,
                 overlap_ms=overlap_ms,
                 join_wait_ms=join_wait_ms,
+                compute_elapsed_ms=job_call_ms,
+                call_elapsed_ms=job_call_ms,
+                lock_wait_ms=lock_wait_ms,
+                unhidden_stall_ms=unhidden_stall_ms,
+                pending_elapsed_ms=pending_elapsed_ms,
                 cancelled=bool(cancel_requested),
             )
         best_action = _result_get(result, "best_action", "action", default=None)
@@ -1542,6 +1579,16 @@ class OverlapPimcScheduler:
         chunks = _as_int(_result_get(result, "chunks_done", "chunks", default=0)) or 0
         rollouts = _as_int(_result_get(result, "rollouts_done", default=0)) or 0
         early = bool(_result_get(result, "early_stopped", default=False))
+        raw_compute_ms = _as_float(
+            _result_get(result, "elapsed_ms", "compute_elapsed_ms", default=None)
+        )
+        raw_call_ms = _as_float(_result_get(result, "call_elapsed_ms", default=None))
+        compute_elapsed_ms = (
+            max(0.0, raw_compute_ms) if raw_compute_ms is not None else job_call_ms
+        )
+        call_elapsed_ms = (
+            max(0.0, raw_call_ms) if raw_call_ms is not None else job_call_ms
+        )
         if best_action is None:
             return self._policy_fallback_decision(
                 reason="cancelled_no_action" if cancelled else "empty_action",
@@ -1551,6 +1598,11 @@ class OverlapPimcScheduler:
                 fingerprint=fingerprint,
                 overlap_ms=overlap_ms,
                 join_wait_ms=join_wait_ms,
+                compute_elapsed_ms=compute_elapsed_ms,
+                call_elapsed_ms=call_elapsed_ms,
+                lock_wait_ms=lock_wait_ms,
+                unhidden_stall_ms=unhidden_stall_ms,
+                pending_elapsed_ms=pending_elapsed_ms,
                 cancelled=cancelled,
                 chunks=chunks,
                 rollouts=rollouts,
@@ -1572,6 +1624,11 @@ class OverlapPimcScheduler:
             fingerprint=fingerprint,
             rollouts_done=rollouts,
             join_wait_ms=max(0.0, join_wait_ms),
+            compute_elapsed_ms=compute_elapsed_ms,
+            call_elapsed_ms=call_elapsed_ms,
+            lock_wait_ms=lock_wait_ms,
+            unhidden_stall_ms=unhidden_stall_ms,
+            pending_elapsed_ms=pending_elapsed_ms,
         )
 
     def _policy_fallback_decision(
@@ -1584,6 +1641,11 @@ class OverlapPimcScheduler:
         fingerprint: str,
         overlap_ms: float = 0.0,
         join_wait_ms: float = 0.0,
+        compute_elapsed_ms: float = 0.0,
+        call_elapsed_ms: float = 0.0,
+        lock_wait_ms: float = 0.0,
+        unhidden_stall_ms: float | None = None,
+        pending_elapsed_ms: float | None = None,
         bridge_action: Any = None,
         fingerprint_mismatch: bool = False,
         cancelled: bool = False,
@@ -1593,6 +1655,16 @@ class OverlapPimcScheduler:
         error: str | None = None,
     ) -> SchedulerDecision:
         best = bridge_action if bridge_action is not None else fallback_action
+        stall_ms = (
+            max(0.0, float(unhidden_stall_ms))
+            if unhidden_stall_ms is not None
+            else max(0.0, float(join_wait_ms))
+        )
+        pending_ms = (
+            max(0.0, float(pending_elapsed_ms))
+            if pending_elapsed_ms is not None
+            else max(0.0, float(overlap_ms) + float(join_wait_ms))
+        )
         return SchedulerDecision(
             status="fallback",
             best_action=best,
@@ -1608,6 +1680,11 @@ class OverlapPimcScheduler:
             fingerprint=fingerprint,
             rollouts_done=rollouts,
             join_wait_ms=max(0.0, join_wait_ms),
+            compute_elapsed_ms=max(0.0, float(compute_elapsed_ms)),
+            call_elapsed_ms=max(0.0, float(call_elapsed_ms)),
+            lock_wait_ms=max(0.0, float(lock_wait_ms)),
+            unhidden_stall_ms=stall_ms,
+            pending_elapsed_ms=pending_ms,
             error=error,
         )
 
@@ -1999,13 +2076,15 @@ class OverlapPimcScheduler:
                 cancelled=True,
                 error=self._session_error,
             )
-        fallback_result, error, timed_out = self._run_short_fallback(
+        fallback_result, error, timed_out, fb_timing = self._run_short_fallback_timed(
             session=session,
             obs_payload=obs_payload,
             legal_mask=legal_mask,
         )
         now = self._clock()
         total_join_ms = max(0.0, (now - stale_entry) * 1000.0)
+        fb_lock_wait_ms = max(0.0, float(fb_timing.get("lock_wait_ms", 0.0)))
+        fb_call_ms = max(0.0, float(fb_timing.get("call_elapsed_ms", 0.0)))
         if fallback_result is not None and error is None:
             best_action = _result_get(
                 fallback_result, "best_action", "action", default=None
@@ -2019,6 +2098,20 @@ class OverlapPimcScheduler:
             )
             early = bool(_result_get(fallback_result, "early_stopped", default=False))
             cancelled = bool(_result_get(fallback_result, "cancelled", default=False))
+            raw_compute_ms = _as_float(
+                _result_get(
+                    fallback_result, "elapsed_ms", "compute_elapsed_ms", default=None
+                )
+            )
+            raw_call_ms = _as_float(
+                _result_get(fallback_result, "call_elapsed_ms", default=None)
+            )
+            compute_elapsed_ms = (
+                max(0.0, raw_compute_ms) if raw_compute_ms is not None else fb_call_ms
+            )
+            call_elapsed_ms = (
+                max(0.0, raw_call_ms) if raw_call_ms is not None else fb_call_ms
+            )
             if best_action is not None:
                 return SchedulerDecision(
                     status="fallback",
@@ -2039,6 +2132,11 @@ class OverlapPimcScheduler:
                     fingerprint=fingerprint,
                     rollouts_done=rollouts,
                     join_wait_ms=total_join_ms,
+                    compute_elapsed_ms=compute_elapsed_ms,
+                    call_elapsed_ms=call_elapsed_ms,
+                    lock_wait_ms=fb_lock_wait_ms,
+                    unhidden_stall_ms=total_join_ms,
+                    pending_elapsed_ms=max(0.0, overlap_ms + total_join_ms),
                     extra={"fallback_ran": True},
                 )
         reason = "fingerprint_mismatch_timeout" if timed_out else (
@@ -2054,6 +2152,11 @@ class OverlapPimcScheduler:
             fingerprint=fingerprint,
             overlap_ms=overlap_ms,
             join_wait_ms=total_join_ms,
+            compute_elapsed_ms=fb_call_ms,
+            call_elapsed_ms=fb_call_ms,
+            lock_wait_ms=fb_lock_wait_ms,
+            unhidden_stall_ms=total_join_ms,
+            pending_elapsed_ms=max(0.0, overlap_ms + total_join_ms),
             fingerprint_mismatch=True,
             cancelled=True,
             error=error,
@@ -2067,18 +2170,43 @@ class OverlapPimcScheduler:
         legal_mask: Any,
     ) -> tuple[Any | None, str | None, bool]:
         """Run a bounded short PIMC fallback on the latest public state."""
+        result, error, timed_out, _timing = self._run_short_fallback_timed(
+            session=session,
+            obs_payload=obs_payload,
+            legal_mask=legal_mask,
+        )
+        return result, error, timed_out
+
+    def _run_short_fallback_timed(
+        self,
+        *,
+        session: Any,
+        obs_payload: Any,
+        legal_mask: Any,
+    ) -> tuple[Any | None, str | None, bool, dict[str, float]]:
+        """Run a bounded short PIMC fallback and return lock/call timing."""
         timeout_ms = float(self.config.fallback_timeout_ms)
         timeout_s = timeout_ms / 1000.0
         handle = self._new_cancel_handle()
-        box: dict[str, Any] = {"result": None, "error": None}
+        box: dict[str, Any] = {
+            "result": None,
+            "error": None,
+            "lock_wait_ms": 0.0,
+            "call_elapsed_ms": 0.0,
+        }
         done = threading.Event()
 
         def _run() -> None:
             try:
+                t_lock0 = time.perf_counter()
                 acquired = self._session_lock.acquire(timeout=max(0.0, timeout_s))
+                box["lock_wait_ms"] = max(
+                    0.0, (time.perf_counter() - t_lock0) * 1000.0
+                )
                 if not acquired:
                     box["error"] = "session_busy"
                     return
+                t_call0 = time.perf_counter()
                 try:
                     box["result"] = session.start_or_run_chunks(
                         obs_payload,
@@ -2089,6 +2217,9 @@ class OverlapPimcScheduler:
                         handle,
                     )
                 finally:
+                    box["call_elapsed_ms"] = max(
+                        0.0, (time.perf_counter() - t_call0) * 1000.0
+                    )
                     self._session_lock.release()
             except BaseException as exc:  # noqa: BLE001
                 box["error"] = f"{type(exc).__name__}: {exc}"
@@ -2102,18 +2233,26 @@ class OverlapPimcScheduler:
         )
         thread.start()
         finished = done.wait(timeout_s)
+        timing = {
+            "lock_wait_ms": float(box["lock_wait_ms"]),
+            "call_elapsed_ms": float(box["call_elapsed_ms"]),
+        }
         if not finished:
             _safe_call(getattr(handle, "cancel", None))
             _safe_call(getattr(thread, "join", None), self.config.cancel_join_timeout_s)
+            timing["lock_wait_ms"] = float(box["lock_wait_ms"])
+            timing["call_elapsed_ms"] = float(box["call_elapsed_ms"])
             if not done.is_set():
-                return None, None, True
+                return None, None, True, timing
             finished = True
         thread.join(0.0)
+        timing["lock_wait_ms"] = float(box["lock_wait_ms"])
+        timing["call_elapsed_ms"] = float(box["call_elapsed_ms"])
         if box["error"] is not None:
-            return None, str(box["error"]), False
+            return None, str(box["error"]), False, timing
         if box["result"] is None:
-            return None, None, False
-        return box["result"], None, False
+            return None, None, False, timing
+        return box["result"], None, False, timing
 
 
 __all__ = [

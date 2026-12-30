@@ -231,6 +231,141 @@ def _model_out(
 SLA_LATENCY_P95_LIMIT_MS = 100.0
 
 
+def _sync_device(device: torch.device | str | None) -> bool:
+    """Synchronize accelerator device before wall-clock timing; no-op on CPU."""
+    if device is None:
+        return False
+    dev_type = getattr(device, "type", None)
+    if dev_type is None:
+        dev_type = str(device).split(":", 1)[0].lower()
+    if dev_type == "mps":
+        mps_mod = getattr(torch, "mps", None)
+        sync_fn = getattr(mps_mod, "synchronize", None)
+        if callable(sync_fn):
+            sync_fn()
+            return True
+        return False
+    if dev_type == "cuda":
+        cuda_mod = getattr(torch, "cuda", None)
+        sync_fn = getattr(cuda_mod, "synchronize", None)
+        if callable(sync_fn):
+            sync_fn()
+            return True
+        return False
+    return False
+
+
+def _percentile_ms(samples: list[float], q: float) -> float | None:
+    """Compute non-negative linear-interpolated percentile in ms (or None)."""
+    clean = sorted(float(v) for v in samples if math.isfinite(float(v)) and float(v) >= 0.0)
+    if not clean:
+        return None
+    if len(clean) == 1:
+        return round(clean[0], 4)
+    pos = max(0.0, min(1.0, float(q))) * (len(clean) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(clean) - 1, lo + 1)
+    frac = pos - lo
+    return round(clean[lo] * (1.0 - frac) + clean[hi] * frac, 4)
+
+
+def _build_arena_latency_tiers(
+    *,
+    mode: str = "arena_batch",
+    batch_size_mean: float,
+    synced: bool,
+    t2_policy_ms: list[float],
+    native_encode_ms: list[float],
+    h2d_ms: list[float],
+    model_forward_ms: list[float],
+    mask_decode_ms: list[float],
+    diag_overhead_excluded_ms: list[float],
+) -> dict[str, Any]:
+    """Build additive Section 3 ``latency_tiers`` dict for offline Arena eval."""
+    t2_n = len(t2_policy_ms)
+    return {
+        "schema_version": "1.0.0",
+        "unit": "ms",
+        "mode": str(mode),
+        "batch_size_mean": round(float(batch_size_mean), 4),
+        "t1_rpc_p50_ms": None,
+        "t1_rpc_p95_ms": None,
+        "t1_rpc_p99_ms": None,
+        "t1_rpc_n": 0,
+        "t1_rpc_breakdown_p95_ms": {
+            "lua_export_ms": None,
+            "recv_wait_ms": None,
+            "json_parse_ms": None,
+            "adapter_translate_ms": None,
+            "poll_sleep_excluded_ms": None,
+        },
+        "t2_policy_p50_ms": _percentile_ms(t2_policy_ms, 0.50),
+        "t2_policy_p95_ms": _percentile_ms(t2_policy_ms, 0.95),
+        "t2_policy_p99_ms": _percentile_ms(t2_policy_ms, 0.99),
+        "t2_policy_n": int(t2_n),
+        "t2_policy_synced": bool(synced),
+        "t2_policy_breakdown_p95_ms": {
+            "native_encode_ms": _percentile_ms(native_encode_ms, 0.95),
+            "h2d_ms": _percentile_ms(h2d_ms, 0.95),
+            "model_forward_ms": _percentile_ms(model_forward_ms, 0.95),
+            "mask_decode_ms": _percentile_ms(mask_decode_ms, 0.95),
+            "diag_overhead_excluded_ms": _percentile_ms(
+                diag_overhead_excluded_ms, 0.95
+            ),
+        },
+        "t3_pimc_compute_p50_ms": None,
+        "t3_pimc_compute_p95_ms": None,
+        "t3_pimc_compute_p99_ms": None,
+        "t3_pimc_compute_n": 0,
+        "t3_pimc_stall_p50_ms": None,
+        "t3_pimc_stall_p95_ms": None,
+        "t3_pimc_stall_p99_ms": None,
+        "t3_pimc_stall_n": 0,
+        "t3_pimc_fallback_count": 0,
+        "t3_pimc_fallback_rate": 0.0,
+        "t3_pimc_deadline_exceeded_count": 0,
+        "t3_pimc_lock_wait_p95_ms": None,
+        "t3_pimc_dwell_pad_p95_ms": None,
+        "t4_action_tempo_normal_p50_ms": None,
+        "t4_action_tempo_normal_p95_ms": None,
+        "t4_action_tempo_normal_p99_ms": None,
+        "t4_action_tempo_normal_n": 0,
+        "t4_blind_boundary_p50_ms": None,
+        "t4_blind_boundary_p95_ms": None,
+        "t4_blind_boundary_p99_ms": None,
+        "t4_blind_boundary_n": 0,
+        "t4_barrier_breakdown_p95_ms": {
+            "pre_dispatch_hold_ms": None,
+            "debounce_sleep_ms": None,
+            "rpc_ack_ms": None,
+            "commit_to_settle_ms": None,
+            "ui_retry_wait_ms": None,
+        },
+        "budget_checks_warn_only": {
+            "t1_rpc_p95_ms": {"limit_ms": 5.0, "status": "SKIP"},
+            "t2_policy_p95_ms": {
+                "limit_ms": 20.0,
+                "hard_limit_ms": float(SLA_LATENCY_P95_LIMIT_MS),
+                "status": "SKIP" if mode == "arena_batch" else (
+                    "WARN"
+                    if (
+                        (_percentile_ms(t2_policy_ms, 0.95) or 0.0) > 20.0
+                        and t2_n > 0
+                    )
+                    else ("PASS" if t2_n > 0 else "SKIP")
+                ),
+                **(
+                    {"note": "arena_batch mode (batched wall time, not single-step k=1)"}
+                    if mode == "arena_batch"
+                    else {}
+                ),
+            },
+            "t3_pimc_stall_p95_ms": {"limit_ms": 30.0, "status": "SKIP"},
+            "t4_blind_boundary_p95_ms": {"limit_ms": 80.0, "status": "SKIP"},
+        },
+    }
+
+
 def build_sla_report(
     *,
     softlocks: int,
@@ -457,23 +592,48 @@ def _run_student_native(
     play_clear_misses = 0
     pair_play_count = 0
     pair_play_ge3_count = 0
+    t2_policy_samples: list[float] = []
+    t2_encode_samples: list[float] = []
+    t2_h2d_samples: list[float] = []
+    t2_forward_samples: list[float] = []
+    t2_mask_samples: list[float] = []
+    t2_diag_samples: list[float] = []
+    t2_synced = False
     parity_model = parity_model if subset_mode else None
     if parity_model is not None:
         parity_model.eval()
     while not arena.is_done:
+        t_enc0 = time.perf_counter()
         k = int(arena.write_batch_into(obs, masks))
         if k <= 0:
             break
         kt = int(arena.write_token_batch_into(global_f, group_f, cat_f, pad_f))
         if kt != k:
             raise RuntimeError(f"arena token batch size mismatch: {kt} != {k}")
-        ps_t = None
         if physics_skip:
             ks_ps = int(arena.write_physics_summary_into(physics_summary_f))
             if ks_ps != k:
                 raise RuntimeError(
                     f"arena physics_summary batch size mismatch: {ks_ps} != {k}"
                 )
+        play_m_k = disc_m_k = play_c_k = disc_c_k = None
+        if subset_mode:
+            ks = int(
+                arena.write_combat_subsets_into(
+                    play_m, play_f, play_c, disc_m, disc_f, disc_c
+                )
+            )
+            if ks != k:
+                raise RuntimeError(f"arena subset batch size mismatch: {ks} != {k}")
+            play_m_k = play_m[:k]
+            play_c_k = play_c[:k]
+            disc_m_k = disc_m[:k]
+            disc_c_k = disc_c[:k]
+        enc_ms = max(0.0, (time.perf_counter() - t_enc0) * 1000.0)
+
+        t_h2d0 = time.perf_counter()
+        ps_t = None
+        if physics_skip:
             ps_t = torch.from_numpy(
                 np.ascontiguousarray(
                     physics_summary_f[:k, :physics_skip_dim], dtype=np.float32
@@ -489,19 +649,9 @@ def _run_student_native(
         )
         mask_t = torch.from_numpy(masks[:k].view(np.bool_)).to(device)
         subset_kwargs: dict[str, Any] = {}
-        play_m_k = disc_m_k = play_c_k = disc_c_k = None
         if subset_mode:
-            ks = int(
-                arena.write_combat_subsets_into(
-                    play_m, play_f, play_c, disc_m, disc_f, disc_c
-                )
-            )
-            if ks != k:
-                raise RuntimeError(f"arena subset batch size mismatch: {ks} != {k}")
-            play_m_k = play_m[:k]
-            play_c_k = play_c[:k]
-            disc_m_k = disc_m[:k]
-            disc_c_k = disc_c[:k]
+            assert play_m_k is not None and play_c_k is not None
+            assert disc_m_k is not None and disc_c_k is not None
             subset_kwargs = {
                 "play_masks": torch.from_numpy(
                     np.ascontiguousarray(play_m_k, dtype=np.int64)
@@ -518,21 +668,20 @@ def _run_student_native(
                     np.ascontiguousarray(disc_c_k, dtype=np.int64)
                 ).to(device),
             }
+        t2_synced = _sync_device(device) or t2_synced
+        h2d_ms = max(0.0, (time.perf_counter() - t_h2d0) * 1000.0)
         t_dec = time.perf_counter()
+        diag_ms = 0.0
         with torch.no_grad():
+            t_fwd0 = time.perf_counter()
             out = _model_out(
                 model, g_t, grp_t, cat_t, pad_t,
                 physics_summary=ps_t, **subset_kwargs
             )
+            t2_synced = _sync_device(device) or t2_synced
+            fwd_ms = max(0.0, (time.perf_counter() - t_fwd0) * 1000.0)
             logits = out["policy_logits"]
-            if parity_model is not None:
-                ref_logits = _model_out(
-                    parity_model, g_t, grp_t, cat_t, pad_t,
-                    physics_summary=ps_t,
-                )["policy_logits"]
-                diff = float((logits - ref_logits).abs().max().item())
-                if diff > runtime_max_logit_diff:
-                    runtime_max_logit_diff = diff
+            t_mask0 = time.perf_counter()
             actions_t = logits.masked_fill(~mask_t, -1e9).argmax(dim=-1)
             actions_np = actions_t.detach().cpu().numpy().astype(np.int64, copy=False)
             card_masks = np.zeros(k, dtype=np.uint32)
@@ -575,7 +724,24 @@ def _run_student_native(
                     slot = int(np.argmax(disc_logits_np[row, :cnt]))
                     card_masks[row] = int(disc_m_k[row, slot])
                     disc_slot_counts[slot] += 1
-        batch_ms = (time.perf_counter() - t_dec) * 1000.0
+            mask_ms = max(0.0, (time.perf_counter() - t_mask0) * 1000.0)
+            batch_ms = (time.perf_counter() - t_dec) * 1000.0
+            if parity_model is not None:
+                t_diag0 = time.perf_counter()
+                ref_logits = _model_out(
+                    parity_model, g_t, grp_t, cat_t, pad_t,
+                    physics_summary=ps_t,
+                )["policy_logits"]
+                diff = float((logits - ref_logits).abs().max().item())
+                if diff > runtime_max_logit_diff:
+                    runtime_max_logit_diff = diff
+                diag_ms = max(0.0, (time.perf_counter() - t_diag0) * 1000.0)
+        t2_encode_samples.append(enc_ms)
+        t2_h2d_samples.append(h2d_ms)
+        t2_forward_samples.append(fwd_ms)
+        t2_mask_samples.append(mask_ms)
+        t2_diag_samples.append(diag_ms)
+        t2_policy_samples.append(enc_ms + h2d_ms + fwd_ms + mask_ms)
         if subset_mode:
             arena.step_batch_with_cards_i64(
                 actions_np, np.ascontiguousarray(card_masks), batch_latency_ms=batch_ms
@@ -704,6 +870,17 @@ def _run_student_native(
         latency_p95_ms=float(result["latency_p95_ms"]),
         nan_count=int(result.get("nan_count", 0)),
         inf_count=int(result.get("inf_count", 0)),
+    )
+    result["latency_tiers"] = _build_arena_latency_tiers(
+        mode="arena_batch",
+        batch_size_mean=float(result["batch_mean_size"]),
+        synced=t2_synced,
+        t2_policy_ms=t2_policy_samples,
+        native_encode_ms=t2_encode_samples,
+        h2d_ms=t2_h2d_samples,
+        model_forward_ms=t2_forward_samples,
+        mask_decode_ms=t2_mask_samples,
+        diag_overhead_excluded_ms=t2_diag_samples,
     )
     result["strategic_diversity"] = compute_strategic_diversity_scorecard(result)
     result["telemetry_sanity"] = telemetry_sanity_check(result, kind="eval")
@@ -1315,25 +1492,27 @@ def _run_student_pointer_native(
             write_postmortem_record(pm_fh, pm_record)
             pm_written += 1
 
+    pt_t2_policy_samples: list[float] = []
+    pt_t2_encode_samples: list[float] = []
+    pt_t2_h2d_samples: list[float] = []
+    pt_t2_forward_samples: list[float] = []
+    pt_t2_mask_samples: list[float] = []
+    pt_t2_diag_samples: list[float] = []
+    pt_t2_synced = False
     while not arena.is_done:
+        t_enc0 = time.perf_counter()
         k = int(arena.write_batch_into(obs, masks))
         if k <= 0:
             break
         kt = int(arena.write_token_batch_into(global_f, group_f, cat_f, pad_f))
         if kt != k:
             raise RuntimeError(f"arena token batch size mismatch: {kt} != {k}")
-        ps_t = None
         if physics_skip:
             ks_ps = int(arena.write_physics_summary_into(physics_summary_f))
             if ks_ps != k:
                 raise RuntimeError(
                     f"arena physics_summary batch size mismatch: {ks_ps} != {k}"
                 )
-            ps_t = torch.from_numpy(
-                np.ascontiguousarray(
-                    physics_summary_f[:k, :physics_skip_dim], dtype=np.float32
-                )
-            ).to(device)
         ks = int(
             arena.write_combat_subsets_into(
                 play_m, play_f, play_c, disc_m, disc_f, disc_c
@@ -1354,6 +1533,16 @@ def _run_student_pointer_native(
         )
         if kp != k:
             raise RuntimeError(f"arena pointer-mask batch size mismatch: {kp} != {k}")
+        enc_ms = max(0.0, (time.perf_counter() - t_enc0) * 1000.0)
+
+        t_h2d0 = time.perf_counter()
+        ps_t = None
+        if physics_skip:
+            ps_t = torch.from_numpy(
+                np.ascontiguousarray(
+                    physics_summary_f[:k, :physics_skip_dim], dtype=np.float32
+                )
+            ).to(device)
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
             global_f[:k],
             group_f[:k],
@@ -1362,19 +1551,6 @@ def _run_student_pointer_native(
             device=device,
             obs_version=requested_version,
         )
-        if not v42_branch_norms_attempted and k > 0:
-            v42_branch_norms_attempted = True
-            try:
-                v42_branch_norms = v42_readout_branch_norms_for_batch(
-                    model,
-                    g_t,
-                    grp_t,
-                    cat_t,
-                    pad_t,
-                    max_batch=32,
-                )
-            except Exception:
-                v42_branch_norms = None
         subset_kwargs = {
             "play_masks": torch.from_numpy(
                 np.ascontiguousarray(play_m[:k], dtype=np.int64)
@@ -1409,8 +1585,24 @@ def _run_student_pointer_native(
             card_allowed_buf[:k].astype(np.int64)
         ).to(device)
         card_forced_t = torch.from_numpy(card_forced_buf[:k].astype(np.int64)).to(device)
+        pt_t2_synced = _sync_device(device) or pt_t2_synced
+        h2d_ms = max(0.0, (time.perf_counter() - t_h2d0) * 1000.0)
+        if not v42_branch_norms_attempted and k > 0:
+            v42_branch_norms_attempted = True
+            try:
+                v42_branch_norms = v42_readout_branch_norms_for_batch(
+                    model,
+                    g_t,
+                    grp_t,
+                    cat_t,
+                    pad_t,
+                    max_batch=32,
+                )
+            except Exception:
+                v42_branch_norms = None
         t_dec = time.perf_counter()
         with torch.no_grad():
+            t_fwd0 = time.perf_counter()
             out = _model_out(
                 model,
                 g_t,
@@ -1421,29 +1613,10 @@ def _run_student_pointer_native(
                 entity_mask=entity_mask_t,
                 physics_summary=ps_t,
             )
+            pt_t2_synced = _sync_device(device) or pt_t2_synced
+            fwd_ms = max(0.0, (time.perf_counter() - t_fwd0) * 1000.0)
             logits = out["policy_logits"].float()
-            row_nan = torch.zeros(k, dtype=torch.bool, device=device)
-            row_inf = torch.zeros(k, dtype=torch.bool, device=device)
-            for tensor in (
-                logits,
-                out["pointer_entity_logits"].float(),
-                out["play_subset_logits"].float(),
-                out["disc_subset_logits"].float(),
-                out["value"].float().reshape(k, -1),
-            ):
-                flat = tensor.reshape(k, -1)
-                row_nan |= torch.isnan(flat).any(dim=1)
-                row_inf |= torch.isinf(flat).any(dim=1)
-            nan_count += int(row_nan.sum().item())
-            inf_count += int(row_inf.sum().item())
-            if parity_model is not None:
-                ref_logits = _model_out(
-                    parity_model, g_t, grp_t, cat_t, pad_t, **subset_kwargs,
-                    physics_summary=ps_t,
-                )["policy_logits"].float()
-                diff = float((logits - ref_logits).abs().max().item())
-                if diff > runtime_max_logit_diff:
-                    runtime_max_logit_diff = diff
+            t_mask0 = time.perf_counter()
             pointer_sample = sample_pointer_policy(
                 model,
                 out,
@@ -1482,21 +1655,6 @@ def _run_student_pointer_native(
             play_logits_np = out["play_subset_logits"].detach().float().cpu().numpy()
             disc_logits_np = out["disc_subset_logits"].detach().float().cpu().numpy()
             selecting = global_f[:k, :6].argmax(axis=1) == 1
-            phases_k = global_f[:k, :6].argmax(axis=1)
-            hands_left_k = np.rint(global_f[:k, 10] * 6.0).astype(np.int64)
-            # Default-on public-state cSell metadata: global g[6]=ante/8,
-            # g[9]=dollars/25, boss token[56]=blind.is_boss, and jokers group
-            # sticker flags at the selected SellJoker pointer entity slot.
-            csell_meta = extract_csell_public_metadata(
-                global_f,
-                group_f,
-                k,
-                boss_group_offset=boss_group_offset,
-                jokers_group_offset=jokers_group_offset,
-                jokers_group_dim=jokers_group_dim,
-                entity_slots_np=entity_slots_np,
-                token_pad_np=pad_f,
-            )
             chosen_play_slot_by_row: dict[int, int] = {}
             play_rows = np.nonzero(selecting & (actions_np == 3))[0]
             disc_rows = np.nonzero(selecting & (actions_np == 4))[0]
@@ -1533,6 +1691,48 @@ def _run_student_pointer_native(
                 slot = int(np.argmax(disc_logits_np[row, :cnt]))
                 card_masks[row] = int(disc_m[row, slot])
                 disc_slot_counts[slot] += 1
+            mask_ms = max(0.0, (time.perf_counter() - t_mask0) * 1000.0)
+            batch_ms = (time.perf_counter() - t_dec) * 1000.0
+
+            # Offline diagnostic / safety collectors excluded from pure t2 timing.
+            t_diag0 = time.perf_counter()
+            row_nan = torch.zeros(k, dtype=torch.bool, device=device)
+            row_inf = torch.zeros(k, dtype=torch.bool, device=device)
+            for tensor in (
+                logits,
+                out["pointer_entity_logits"].float(),
+                out["play_subset_logits"].float(),
+                out["disc_subset_logits"].float(),
+                out["value"].float().reshape(k, -1),
+            ):
+                flat = tensor.reshape(k, -1)
+                row_nan |= torch.isnan(flat).any(dim=1)
+                row_inf |= torch.isinf(flat).any(dim=1)
+            nan_count += int(row_nan.sum().item())
+            inf_count += int(row_inf.sum().item())
+            if parity_model is not None:
+                ref_logits = _model_out(
+                    parity_model, g_t, grp_t, cat_t, pad_t, **subset_kwargs,
+                    physics_summary=ps_t,
+                )["policy_logits"].float()
+                diff = float((logits - ref_logits).abs().max().item())
+                if diff > runtime_max_logit_diff:
+                    runtime_max_logit_diff = diff
+            phases_k = global_f[:k, :6].argmax(axis=1)
+            hands_left_k = np.rint(global_f[:k, 10] * 6.0).astype(np.int64)
+            # Default-on public-state cSell metadata: global g[6]=ante/8,
+            # g[9]=dollars/25, boss token[56]=blind.is_boss, and jokers group
+            # sticker flags at the selected SellJoker pointer entity slot.
+            csell_meta = extract_csell_public_metadata(
+                global_f,
+                group_f,
+                k,
+                boss_group_offset=boss_group_offset,
+                jokers_group_offset=jokers_group_offset,
+                jokers_group_dim=jokers_group_dim,
+                entity_slots_np=entity_slots_np,
+                token_pad_np=pad_f,
+            )
             for at_val in actions_np:
                 pointer_type_counts[int(at_val)] += 1
             active_entity_rows = np.isin(
@@ -1640,7 +1840,13 @@ def _run_student_pointer_native(
                             "target_mask": int(np.uint32(card_targets_np[row])),
                         }
                     )
-        batch_ms = (time.perf_counter() - t_dec) * 1000.0
+            diag_ms = max(0.0, (time.perf_counter() - t_diag0) * 1000.0)
+        pt_t2_encode_samples.append(enc_ms)
+        pt_t2_h2d_samples.append(h2d_ms)
+        pt_t2_forward_samples.append(fwd_ms)
+        pt_t2_mask_samples.append(mask_ms)
+        pt_t2_diag_samples.append(diag_ms)
+        pt_t2_policy_samples.append(enc_ms + h2d_ms + fwd_ms + mask_ms)
         arena.step_batch_pointer(
             actions_np.astype(np.uint8),
             entity_slots_np.astype(np.uint8),
@@ -1896,6 +2102,17 @@ def _run_student_pointer_native(
         latency_p95_ms=float(result["latency_p95_ms"]),
         nan_count=int(result.get("nan_count", 0)),
         inf_count=int(result.get("inf_count", 0)),
+    )
+    result["latency_tiers"] = _build_arena_latency_tiers(
+        mode="arena_batch",
+        batch_size_mean=float(result["batch_mean_size"]),
+        synced=pt_t2_synced,
+        t2_policy_ms=pt_t2_policy_samples,
+        native_encode_ms=pt_t2_encode_samples,
+        h2d_ms=pt_t2_h2d_samples,
+        model_forward_ms=pt_t2_forward_samples,
+        mask_decode_ms=pt_t2_mask_samples,
+        diag_overhead_excluded_ms=pt_t2_diag_samples,
     )
     effort_payload = summarize_effort_records(
         effort_records, enabled=effort_metrics_enabled

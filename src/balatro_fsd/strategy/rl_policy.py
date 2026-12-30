@@ -853,6 +853,10 @@ class TokenTransformerPolicy:
         probe_ms = 0.0
         subset_ms = 0.0
         model_ms = 0.0
+        boss_impact_ms = 0.0
+        encode_ms = 0.0
+        mask_ms = 0.0
+        candidate_extract_ms = 0.0
         pimc_candidates: list[PimcCandidate] = []
         play_logits_np: Any = None
         disc_logits_np: Any = None
@@ -890,12 +894,15 @@ class TokenTransformerPolicy:
                 disc_subsets = build_discard_subsets_py(snapshot, mask)
             subset_ms = (time.perf_counter() - t_subset0) * 1000.0
 
+        t_boss0 = time.perf_counter()
         boss_detail: dict[str, float] | None = None
         if boss_impact is None:
             boss_impact = _boss_impact_for_snapshot(snapshot)
         if self.use_physics_skip and physics_summary is None:
             _, boss_detail = estimate_boss_impact_py(snapshot)
+        boss_impact_ms = (time.perf_counter() - t_boss0) * 1000.0
 
+        t_enc0 = time.perf_counter()
         obs_vec, amask = encode_hybrid_obs_and_mask(snapshot, mask, combat)
         payload = encode_entity_tokens(
             snapshot,
@@ -915,18 +922,21 @@ class TokenTransformerPolicy:
             probe_detail=probe_detail,
             override=physics_summary,
         )
+        encode_ms = (time.perf_counter() - t_enc0) * 1000.0
         is_pointer = self.policy_head_mode == "pointer_v1"
         at_mask_np: list[bool] = []
         ent_mask_np: list[list[bool]] = []
         card_meta: dict[str, list[int]] | None = None
         card_meta_tensors: dict[str, torch.Tensor] | None = None
         if is_pointer:
+            t_mask0 = time.perf_counter()
             at_mask_np, ent_mask_np = _pointer_legal_masks(snapshot, amask, mask)
             card_meta = build_pointer_card_metadata(snapshot, mask)
             card_meta_tensors = {
                 key: torch.tensor([values], dtype=torch.long, device=self.device)
                 for key, values in card_meta.items()
             }
+            mask_ms = (time.perf_counter() - t_mask0) * 1000.0
 
         play_bundle = play_subsets if play_subsets is not None else _empty_subset_bundle()
         disc_bundle = disc_subsets if disc_subsets is not None else _empty_subset_bundle()
@@ -1206,6 +1216,7 @@ class TokenTransformerPolicy:
             and baseline_action is not None
             and baseline_pointer_key is not None
         ):
+            t_cand0 = time.perf_counter()
             try:
                 with torch.no_grad():
                     pimc_candidates = self._collect_pimc_candidates(
@@ -1233,6 +1244,7 @@ class TokenTransformerPolicy:
             except Exception:
                 # Candidate extraction is diagnostic/opt-in; never break baseline decide.
                 pimc_candidates = []
+            candidate_extract_ms = (time.perf_counter() - t_cand0) * 1000.0
         if is_shop:
             if chosen_action and str(chosen_action[0]) == "Reroll":
                 self.rerolls_this_shop += 1
@@ -1258,6 +1270,10 @@ class TokenTransformerPolicy:
             "probe_ms": float(probe_ms),
             "subset_ms": float(subset_ms),
             "model_ms": float(model_ms),
+            "boss_impact_ms": float(boss_impact_ms),
+            "encode_ms": float(encode_ms),
+            "mask_ms": float(mask_ms),
+            "candidate_extract_ms": float(candidate_extract_ms),
         }
         decision = ActionDecision(
             schema_version=SCHEMA_VERSION,

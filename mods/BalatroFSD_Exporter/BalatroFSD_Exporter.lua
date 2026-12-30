@@ -116,6 +116,9 @@ E._frame_id = E._frame_id or 0
 E._last_delivered_board_fp = nil
 E._last_delivered_ui_fp = nil
 E._last_delivered_phase = nil
+E._last_export_ms = nil
+E._last_send_ms = nil
+E._last_seq_t = nil
 E._next_connect_at = 0
 E._connect_deadline = nil
 E._last_payload = nil
@@ -3551,6 +3554,17 @@ local function build_fsd_meta(g, phase, now, frame_id_override)
     meta.settings_paused = life.settings_paused == true
     meta.endless = life.endless == true
     meta.win_screen = life.win_screen == true
+    if E.config.emit_timing_meta == true then
+        if type(E._last_export_ms) == "number" and E._last_export_ms == E._last_export_ms then
+            meta.export_ms = math.max(0, E._last_export_ms)
+        end
+        if type(E._last_send_ms) == "number" and E._last_send_ms == E._last_send_ms then
+            meta.send_ms = math.max(0, E._last_send_ms)
+        end
+        if type(now) == "number" and now == now then
+            meta.export_ts_s = now
+        end
+    end
     return meta
 end
 
@@ -3918,6 +3932,9 @@ function E.reset_transport()
     E._last_delivered_board_fp = nil
     E._last_delivered_ui_fp = nil
     E._last_delivered_phase = nil
+    E._last_export_ms = nil
+    E._last_send_ms = nil
+    E._last_seq_t = nil
     local bus = init_bus()
     bus.tcp_connected = false
     bus.last_inbound_t = 0
@@ -4654,7 +4671,12 @@ end
 
 function E.deliver(payload, now, state_key)
     now = now or 0
+    local t_send0 = now_seconds()
     local tcp_ok, tcp_err, tcp_status = E.send_line(payload, now)
+    local t_send1 = now_seconds()
+    if type(t_send0) == "number" and type(t_send1) == "number" then
+        E._last_send_ms = math.max(0, (t_send1 - t_send0) * 1000.0)
+    end
     if tcp_ok then
         E._last_tcp_heartbeat_t = now
         local need_file = E.config.always_write_file == true
@@ -4697,6 +4719,7 @@ function E.deliver(payload, now, state_key)
 end
 
 local function export_document(root, now, frame_id_override)
+    local t_exp0 = now_seconds()
     local view = E.serialize_player_view(root, now, frame_id_override)
     local phase = type(view.phase) == "string" and view.phase or current_phase(root)
     local game = is_table(view.game) and view.game or {}
@@ -4704,7 +4727,13 @@ local function export_document(root, now, frame_id_override)
         .. "|" .. tostring(game.ante or 0)
         .. "|" .. tostring(game.round or 0)
     local meta = is_table(view.fsd_meta) and view.fsd_meta or {}
-    return E.encode_json(view), state_key, phase, meta.board_fingerprint, meta.ui_fingerprint
+    local encoded = E.encode_json(view)
+    local t_exp1 = now_seconds()
+    if type(t_exp0) == "number" and type(t_exp1) == "number" then
+        E._last_export_ms = math.max(0, (t_exp1 - t_exp0) * 1000.0)
+        E._last_seq_t = t_exp1
+    end
+    return encoded, state_key, phase, meta.board_fingerprint, meta.ui_fingerprint
 end
 
 function E.push_once(g, now)
