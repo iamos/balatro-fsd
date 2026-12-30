@@ -496,3 +496,78 @@
   - BalatroBot을 완전히 떼어내려면 **Action Dispatcher 신규 구현(16-action 의미론 + ack/refusal + ActionBarrier 보존)** 이 핵심 선행 조건이며, 그때까지는 “Exporter 상태 + BalatroBot 제어” 이중 경계가 불가피하다.
   - PyTorch 제거는 단기에는 비권장(토치 유지 + import/facade/lazy/optional 정리로 즉시 축소 가능). ONNX/Rust 추론은 pointer card 5-step/bitwise/nonzero 및 fp32 parity 때문에 중·장기 과제다.
 - **실행 순서 요약**: **S2** 패키지 경계/SMODS·Lovely 격리/import trim → **S3** 최소 Action Dispatcher 전환 및 BalatroBot 유저 런타임 제거(dev 백엔드 보존) → **S4** ONNX/Rust 추론 전환 및 최종 Standalone 릴리스. 각 단계는 opt-in flag·즉시 rollback·기존 dev 경로 무변경을 전제로 하며, `0.38ms`/`0ms tempo` 등 현재 미검증 수치는 S2/S3에서 실측 게이트로 재정립해야 한다.
+
+
+---
+
+## 부록 A. Lovely / SMODS 실현 가능성 & 원클릭 배포 설계 (`LOVELY-SMODS-FEASIBILITY`)
+
+- **검증 기준**: 저장소 정적 코드/문서 읽기 전용 (코드/빌드/학습/GPU 변경 0건). `third_party/balatrobot`은 루트가 아니라 `vendor/jackdaw-balatro/third_party/balatrobot/v1.5.2/`에 위치.
+
+### A.1 BalatroBot v1.5.2의 Steamodded (`SMODS`) 의존성 판정 — **강결합 (필수)**
+
+| 의존 유형 | 근거 (`file:line`) | 내용 |
+|---|---|---|
+| Manifest 의존 선언 | `vendor/jackdaw-balatro/third_party/balatrobot/v1.5.2/balatrobot.json:19-21` | `"dependencies": ["Steamodded (>=1.~)"]` (`version: "1.5.1"` 표기 vs pinned v1.5.2 드리프트) |
+| 로더 API (`SMODS.load_file`) | `balatrobot.lua:2,48,53-54,57-58`; `src/lua/core/dispatcher.lua:8,10,90`; `src/lua/endpoints/{discard,play,use,pack}.lua:4` | 모든 핵심 모듈·엔드포인트 로딩을 `SMODS.load_file`로 수행 |
+| 모드 메타 (`SMODS.current_mod`) | `balatrobot.lua:80` (`version`); `src/lua/core/server.lua:122` (`path`) | OpenRPC spec 로딩 및 부팅 로그 |
+| 로깅 전역 (`send*Message`) | `balatrobot.lua:80`, `src/lua/core/server.lua:98-469`, `src/lua/core/dispatcher.lua:78-197`, 엔드포인트 전반 | Steamodded 제공 로깅 헬퍼 직접 호출 |
+| SMODS 전용 상태 상수 | `buy.lua:246`, `pack.lua:81,255`, `rearrange.lua:44,71,88-89,213,218,224`, `save.lua:50`, `load.lua:151`, `enums.lua:50` | `G.STATES.SMODS_BOOSTER_OPENED` 하드코딩 (바닐라는 `TAROT_PACK`/`PLANET_PACK`/`SPECTRAL_PACK`/`STANDARD_PACK`/`BUFFOON_PACK`) |
+| SMODS 게임플레이 API | `src/lua/endpoints/add.lua:431,434` | `SMODS.add_booster_to_shop`, `SMODS.add_card` (`add`는 FSD 미사용) |
+| `lovely.toml` 유무 | `vendor/jackdaw-balatro/third_party/balatrobot/v1.5.2/` | **없음** |
+
+> **판정: (B) S2 + S3 모두 완료해야 SMODS와 BalatroBot을 동시에 제거할 수 있다.**
+> S2 단독으로는 `BalatroFSD_Exporter`/`BalatroFSD_HUD`의 `SMODS.current_mod.path` 2곳만 제거되지만, 제어 경로가 BalatroBot v1.5.2에 묶여 있는 한 SMODS 설치가 필수다.
+
+### A.2 실사용 16개 표준 JSON-RPC 메서드 전수 매핑
+
+Lua 구현 경로 prefix: `vendor/jackdaw-balatro/third_party/balatrobot/v1.5.2/src/lua/endpoints/`.
+
+| Method | Caller (`file:line`) | Lua Internal Impl (`G.FUNCS` / API) | Key Params | Ack / Refusal Contract | `ActionBarrierFSM` Interaction |
+|---|---|---|---|---|---|
+| `health` | `balatrobot_adapter.py:1356-1362`; `run_balatrobot_agent.py:3274-3280` | `health.lua` (`status: "ok"`) | `{}` | `status!="ok"` 시 프로토콜 오류 | Barrier 외부 (헬스체크) |
+| `gamestate` | `balatrobot_adapter.py:1364-1365`; `run_balatrobot_agent.py:2316,3082,4284,4806,6158,8030,8529` | `gamestate.lua` (`BB_GAMESTATE`) | `{}` | 상태 JSON 반환 | `action_backend=lua` 시 대체/제거 대상 |
+| `start` | `balatrobot_adapter.py:1367-1377`; `run_balatrobot_agent.py:2421` | `start.lua:106-156` (`setup_run`, `exit_overlay_menu`, `change_to`, `start_run`) | `{deck, stake, seed?}` | `blind_on_deck~=nil` 대기 | Auto-restart/Barrier reset |
+| `menu` | `balatrobot_adapter.py:1469-1470`; `run_balatrobot_agent.py:2299` | `menu.lua:28-38` (`go_to_menu`) | `{}` | `G.STATE==MENU` 대기 | Auto-restart/Barrier reset |
+| `select` | `balatrobot_adapter.py:1379-1380`; `run_balatrobot_agent.py:7880-7884` | `select.lua:29-53` (`select_blind`) | `{}` | 미준비 시 refusal | `BLIND_BOUNDARY`: 60–80ms debounce, refusal breaker |
+| `skip` | `balatrobot_adapter.py:1382-1383`; `run_balatrobot_agent.py:7880-7884` | `skip.lua:30-65` (`skip_blind`) | `{}` | 미준비 시 refusal | `BLIND_BOUNDARY`: 60–80ms debounce, refusal breaker |
+| `play` | `balatrobot_adapter.py:1385-1387`; `run_balatrobot_agent.py:7880-7884` | `play.lua:68-154` (`play_cards_from_highlighted`) | `{cards:[int]}` | 인덱스/상태 검증 | 일반: 0.0ms debounce, FSM commit/settle |
+| `discard` | `balatrobot_adapter.py:1389-1391`; `run_balatrobot_agent.py:7880-7884` | `discard.lua:47-97` (`discard_cards_from_highlighted`) | `{cards:[int]}` | `discards_left<=0` refusal | 일반: 0.0ms debounce |
+| `cash_out` | `balatrobot_adapter.py:1393-1394`; `run_balatrobot_agent.py:7871-7884` | `cash_out.lua:28-51` (`cash_out`) | `{}` | `-32001..-32003` 시 key discard | 일반: 0.0ms debounce |
+| `buy` | `balatrobot_adapter.py:1396-1418`; `run_balatrobot_agent.py:7880-7884` | `buy.lua:180-262` (`use_card` / `buy_from_shop`) | `{card?\|voucher?\|pack?}` | 잔액/슬롯 refusal | 일반: 0.0ms debounce |
+| `reroll` | `balatrobot_adapter.py:1420-1421`; `run_balatrobot_agent.py:7880-7884` | `reroll.lua:41-48` (`reroll_shop`) | `{}` | 비용/상태 refusal | 일반: 0.0ms debounce |
+| `next_round` | `balatrobot_adapter.py:1423-1424`; `run_balatrobot_agent.py:7880-7884` | `next_round.lua:28-36` (`toggle_shop`) | `{}` | 상태 불일치 refusal | 일반: 0.0ms debounce |
+| `sell` | `balatrobot_adapter.py:1426-1437`; `run_balatrobot_agent.py:7880-7884` | `sell.lua:109-147` (`sell_card`) | `{joker?\|consumable?}` | 대상/Eternal refusal | 일반: 0.0ms debounce |
+| `use` | `balatrobot_adapter.py:1439-1445`; `run_balatrobot_agent.py:7880-7884` | `use.lua:154-207` (`use_card`) | `{consumable, cards?}` | 대상 수/상태 refusal | 일반: 0.0ms debounce |
+| `pack` | `balatrobot_adapter.py:1447-1461`; `run_balatrobot_agent.py:7873-7884` | `pack.lua:114-323` (`use_card` / `skip_booster`) | `{card?, targets?, skip?}` | `pack_skip_timeout` 적용 | 일반: 0.0ms debounce |
+| `rearrange` | `balatrobot_adapter.py:1463-1467`; `run_balatrobot_agent.py:7666,7880-7884` | `rearrange.lua:44-229` (순열 재정렬) | `{hand\|jokers\|consumables:[int]}` | 1개 타입만 허용 | 일반: 0.0ms debounce |
+
+- **S3 구현 난이도 (추정)**: 기존 loopback TCP(`127.0.0.1:47830`, `BalatroFSD_Exporter.lua:4390-4505`)를 확장해 `action_command`/`action_ack`/`action_refusal`을 추가하면 신규 `BalatroFSD_ActionDispatcher.lua` **약 700–1,000 Lua LOC**, `action_dispatcher.py` **250–350줄**, `run_balatrobot_agent.py` **150–250줄** 수정으로 대체 가능 `[추론]`.
+- **핵심 기술 리스크**: `G.E_MANAGER` 비동기 타이밍(`GAME_OVER` 시 큐 정지), 바닐라 부스터 상태 분기(`is_pack_state()`), `start`/`menu` 초기화 순서, UI mock 객체, Fallback safety net 단일화.
+
+### A.3 표준 Lovely 원클릭 자동 설치 / 공존 / 제거 설계 스펙
+
+- **현행 파일명 불일치 발견 (`winmm.dll` vs `version.dll`)**: 현재 `scripts/win11/install.ps1:41-47,309-379`와 `scripts/win11/preflight_win11.py:49-56,867-913`는 모두 Lovely `v0.10.0` **`winmm.dll`** (SHA-256 `6f707d32...`) 기준 고정. 실제 배포할 Lovely 버전의 DLL 명칭은 `LOVELY_LOADER_DLL` 매니페스트 상수로 추상화 권장 (`version.dll` 여부 `[확인 필요]`).
+- **(a) Steam `libraryfolders.vdf` 탐지**: 레지스트리(`SteamPath`/`InstallPath`) → 신형(`"path"`) + 구형(`"\d+"`) VDF 정규식 병행 파싱 → `steamapps\common\Balatro\Balatro.exe` 실존 검증 → 실패 시 대화형 폴더 선택 prompt(비대화형은 fail-closed).
+- **(b) 공식 릴리스 자동 다운로드(+이중 SHA-256) 권장**: 재배포 이슈 회피(저장소 내 Lovely LICENSE 미존재, `[확인 필요]`), 기존 `install.ps1:345-362` zip+DLL SHA-256 검증 재사용, 오프라인 사용자용 `-LovelyZipPath` 옵션 제공.
+- **(c) 공존 · 비파괴 · 클린 제거**:
+  - 기존 Lovely DLL 해시가 다르면 **무음 덮어쓰기 금지** → 사용자 명시 동의(`-ReplaceLovely`) 시에만 `<dll>.fsd_backup.<timestamp>` 백업 후 atomic 교체.
+  - 동일 모드 폴더에 `lovely.toml`과 SMODS `*.json` 동시 배포 금지 (Standalone=`lovely.toml`-only, Legacy=`*.json`-only). `fsd_hud_config.json` 병합 보존(`install_hud_mod.ps1:54-100`).
+  - `%APPDATA%\Balatro\Mods\.balatro_fsd_install_manifest.json`에 `installed_by_fsd` 기록 → `uninstall.ps1`이 FSD 설치분만 삭제 + 백업 DLL 복원.
+
+### A.4 일반 사용자 설치 UX Before vs After (S2/S3/S4)
+
+| 단계 | Before (현행) | After (S2+S3 완료) |
+|---|---|---|
+| 게임 경로 탐색 | 미탐지 시 경고 후 중단 | `libraryfolders.vdf` 신/구형 자동 탐지 + 폴더 선택 prompt |
+| 모드로더 | Lovely + Steamodded 강제 설치/교체 | **Lovely 단독** 자동 다운로드(+SHA-256) 또는 비파괴 공존 |
+| 제어 모드 | BalatroBot 모드 + 별도 서버 기동 | **제거** (내장 Action Dispatcher + TCP `47830`) |
+| FSD 모드 | SMODS `*.json` 필수 | `lovely.toml`-only (SMODS 불필요) |
+| 제거/롤백 | 수동 삭제, 원본 DLL 복원 불가 | 매니페스트 기반 `uninstall.ps1` 자동 원복 |
+| **사용자 체감** | **git + Python + PyTorch + Lovely + SMODS + BalatroBot 6종** | **단일 인스톨러 실행 → Balatro 실행 즉시 사용** *(이후 S4에서 ONNX/Rust 추론 경량화 연결)* |
+
+### A.5 `[확인 필요]` 항목
+1. 대상 Lovely 릴리스 실제 DLL 파일명(`winmm.dll` vs `version.dll`).
+2. Lovely Injector 라이선스 유형 및 재배포 조항 (저장소 내 LICENSE/언급 0건).
+3. Lovely `v0.10.0` `lovely.toml` 정확한 스키마 및 Balatro 1.0.1 vanilla `main.lua` patch anchor 문자열.
+4. 기존 `winmm.dll` + SMODS 공존 실기 스모크 테스트.
