@@ -139,6 +139,18 @@
   - **Synergy boundary with `V42-R2`**: decoupling creates a clean structural boundary so stronger S&P on Value (`λ = 0.6–0.8`) does not propagate backward interference into the Policy readout path.
   - Checkpoint compatibility: mirror `pol_readout_proj` / `val_readout_proj` in `checkpoint.py` allow-list and warm-start clone from `v41_cls_readout_proj`.
 
+## Live Bridge / Standalone Decoupling (S2→S3→S4)
+
+> Read-only 정적 감사: `docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md`. 기존 RL 학습 문서의 `Step 0~4`와 혼동을 피하기 위해 제안 단계는 `S2`/`S3`/`S4`로 표기한다. 전 구간에서 `vendor/jackdaw-balatro`의 `jackdaw-core`/`jackdaw-data`와 PlayerView/public-reseed/`_native` 개발·학습·검증 의존성은 100% 보존한다. `0.38ms exporter overhead`는 저장소 증빙 미발견이므로 릴리스 전 신규 실측 게이트가 필요하다.
+
+- [ ] [Full-stack | live] **S2 — 패키지 경계·SMODS/Lovely 격리·dead-weight trim** (after: V42 P0 안정화):
+  - `bridge/__init__.py` lazy import + `balatrobot_adapter` 공용 정책 helper 승격(`player_view_adapter.py:18-22`, `rl_policy.py:17-20`)으로 exporter-only 경로의 adapter 5,220줄 eager 유입 차단.
+  - `rl_policy.py:74` `token_online` facade 제거 → `policy_math.py:788` 직접 import로 `metrics.py`(536줄)+`rollout_buffer.py`(1,470줄) 유입 제거.
+  - 순수 Lovely용 `lovely.toml`/경로 fallback 및 단일 로더 채널(JSON-only 또는 lovely.toml-only) 확정; 기존 SMODS 사용자 공존(중복 로드/전역 7개 누출/키바인드/설정 보존) 검증. `install.ps1`/`preflight_win11.py` standalone 프로필 분리.
+- [ ] [Full-stack | live] **S3 — 최소 Action Dispatcher 전환**(after: S2): Exporter read-only 상태 + versioned action command/ack/refusal envelope + `ActionBarrierFSM`(normal 0ms/blind 60–80ms/breaker) 유지, canonical action 16종 + `menu`/`start` 재시작 + 타겟팅 커버. `--action-backend balatrobot|lua` opt-in, dev/legacy는 `balatrobot` 유지; standalone에서만 BalatroBot 모드/서버/health/`viewed_back` shim 제거. 레거시 `mods/balatro_fsd_bridge`(6 action만 구현)는 대체재로 부족하므로 제외/폐기.
+- [ ] [Python-only | live] **S4-short — torch 유지 경량화**: lazy/optional torch import, `--live-pimc` Python 체인 번들 제외(native overlap 유지 시 `_native.pyd` 필수), CPU-only torch 옵션, native tokenizer/physics JSON 채택 검토 및 실측 latency/refused/softlock/ActionBarrier 회귀 게이트.
+- [ ] [Full-stack | live] **S4-long — ONNX/Rust 추론 전환**(after: S3, S4-short): 체크포인트별 B=1/seq49/subset256 fp32 정적 그래프 export(우선 deterministic argmax), pointer card 5-step autoregressive/bitwise/scatter/nonzero rewrite, fp32 parity·calibration·value/p_win 검증, preflight/bootstrap torch pin 조건부 제거 및 Windows 실기 release 검증.
+
 ## Next Rust Rebuild Cycle
 
 > Deferred `Rust-rebuild` items grouped for the next single `_native.abi3.so` build, PGO, and 256×128 bit-exact verification cycle.
