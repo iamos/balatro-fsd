@@ -1637,6 +1637,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         tap_hidden: list[torch.Tensor],
         encoded: torch.Tensor,
         full_pad_mask: torch.Tensor,
+        *,
+        normalize_branches: bool = False,
     ) -> torch.Tensor:
         """Masked Mean+Max residual readout over L0..L2 taps + final L3 tokens."""
         assert (
@@ -1664,6 +1666,9 @@ class BalatroEntityTokenTransformer(nn.Module):
                 dim=1
             )
             max_pool = torch.where(has_valid, max_pool, torch.zeros_like(max_pool))
+            if normalize_branches:
+                mean_pool = F.layer_norm(mean_pool, (mean_pool.shape[-1],))
+                max_pool = F.layer_norm(max_pool, (max_pool.shape[-1],))
             pool_parts.append(mean_pool)
             pool_parts.append(max_pool)
         pooled = torch.cat(pool_parts, dim=-1).to(dtype=dtype)
@@ -1884,9 +1889,13 @@ class BalatroEntityTokenTransformer(nn.Module):
             ctx_fuse_res = self.context_fuse(ctx_out.to(dtype=encoded.dtype)).to(
                 encoded.dtype
             )
+        norm_branches = self.v42_readout_mode != "legacy"
         if self.v42_readout_mode == "replace":
             pooled_out = self._compute_v41_cls_readout(
-                v41_taps, encoded, full_pad_mask
+                v41_taps,
+                encoded,
+                full_pad_mask,
+                normalize_branches=norm_branches,
             ).to(dtype=encoded.dtype)
             cls_out = pooled_out
             if ctx_fuse_res is not None:
@@ -1897,17 +1906,25 @@ class BalatroEntityTokenTransformer(nn.Module):
             if ctx_fuse_res is not None:
                 cls_out = cls_out + ctx_fuse_res
             pooled_out = self._compute_v41_cls_readout(
-                v41_taps, encoded, full_pad_mask
+                v41_taps,
+                encoded,
+                full_pad_mask,
+                normalize_branches=norm_branches,
             ).to(dtype=cls_out.dtype)
+            cls_norm = F.layer_norm(cls_out, (self.d_model,))
+            pool_norm = F.layer_norm(pooled_out, (self.d_model,))
             g = torch.sigmoid(self.v42_readout_gate).to(dtype=cls_out.dtype)
-            cls_out = (1.0 - g) * cls_out + g * pooled_out
+            cls_out = (1.0 - g) * cls_norm + g * pool_norm
         else:
             cls_out = encoded[:, 0, :]
             if ctx_fuse_res is not None:
                 cls_out = cls_out + ctx_fuse_res
             if self.use_v41_cls_readout:
                 cls_out = cls_out + self._compute_v41_cls_readout(
-                    v41_taps, encoded, full_pad_mask
+                    v41_taps,
+                    encoded,
+                    full_pad_mask,
+                    normalize_branches=norm_branches,
                 ).to(dtype=cls_out.dtype)
         cls_out = self.norm(cls_out)
         hand_out = None
