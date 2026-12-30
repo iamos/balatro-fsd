@@ -39,12 +39,18 @@ from typing import Any
 from urllib.parse import urlsplit
 
 PREFLIGHT_SCHEMA = "balatro_fsd.win11_preflight/1"
+PREFLIGHT_PROFILES = ("dev", "standalone")
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_ASSET_NAME = "_native.pyd"
 DEFAULT_EXPECTED_OBS_VERSION = "v9_all_deck"
 DEFAULT_BALATROBOT_URL = "http://127.0.0.1:12346"
 DEFAULT_EXPORTER_HOST = "127.0.0.1"
 DEFAULT_EXPORTER_PORT = 47830
+
+LOVELY_LOADER_DLL = "winmm.dll"
+LOVELY_LOADER_DLL_ENV = "BALATRO_FSD_LOVELY_LOADER_DLL"
+CONFLICTING_LOVELY_LOADER_DLLS = ("winmm.dll", "version.dll", "dinput8.dll")
+DEFAULT_ANCHOR_MANIFEST = Path(__file__).resolve().with_name("steam_1_0_1_anchors.json")
 
 PINNED_LOVELY_TAG = "v0.10.0"
 PINNED_LOVELY_DLL_SHA256 = (
@@ -80,6 +86,53 @@ def _load_bootstrap_module():
     return module
 
 
+def _load_lovely_anchor_module():
+    """Load the sibling lovely_anchor validator without mutating sys.path."""
+    path = Path(__file__).resolve().with_name("lovely_anchor.py")
+    name = "_win11_preflight_lovely_anchor"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load lovely_anchor module from {path.name}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def validate_lovely_loader_dll_name(name: str) -> str:
+    """Validate that a Lovely loader DLL override is a safe bare *.dll filename."""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        raise ValueError("Lovely loader DLL name must not be empty")
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned or Path(cleaned).name != cleaned:
+        raise ValueError(
+            f"invalid Lovely loader DLL name {cleaned!r}: must be a bare filename without path separators"
+        )
+    if not cleaned.lower().endswith(".dll"):
+        raise ValueError(
+            f"invalid Lovely loader DLL name {cleaned!r}: filename must end with .dll"
+        )
+    return cleaned
+
+
+def resolve_lovely_loader_dll(
+    explicit: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Resolve the active Lovely loader DLL filename and its source (cli|env|default)."""
+    if explicit is not None and str(explicit).strip():
+        return validate_lovely_loader_dll_name(explicit), "cli"
+    source_env = os.environ if env is None else env
+    env_value = source_env.get(LOVELY_LOADER_DLL_ENV)
+    if env_value is not None and str(env_value).strip():
+        return validate_lovely_loader_dll_name(env_value), "env"
+    return LOVELY_LOADER_DLL, "default"
+
+
 @dataclass(frozen=True)
 class CheckResult:
     name: str
@@ -106,6 +159,7 @@ class CheckResult:
 @dataclass
 class PreflightConfig:
     repo_root: Path = DEFAULT_REPO_ROOT
+    profile: str = "dev"
     native_path: Path | None = None
     native_sha256: str | None = None
     native_sums: Path | None = None
@@ -127,6 +181,10 @@ class PreflightConfig:
     allow_blocking_failures: bool = False
     json_out: Path | None = None
     pinned_lovely_dll_sha256: str = PINNED_LOVELY_DLL_SHA256
+    lovely_loader_dll: str = LOVELY_LOADER_DLL
+    lovely_loader_dll_source: str = ""
+    balatro_main_lua: Path | None = None
+    anchor_manifest: Path | None = None
 
 
 def _sanitize_value(value: Any, repo_root: Path | None) -> Any:
@@ -729,7 +787,16 @@ def check_runtime(
             )
 
     package_version = info.get("balatrobot_package_version")
-    if package_version is None:
+    if config.profile == "standalone":
+        checks.append(
+            CheckResult(
+                "runtime_balatrobot_package",
+                "skip",
+                "skipped in standalone profile (balatrobot package not required)",
+                details={"profile": config.profile},
+            )
+        )
+    elif package_version is None:
         checks.append(
             CheckResult(
                 "runtime_balatrobot_package",
@@ -864,54 +931,258 @@ def detect_balatro_dir() -> Path | None:
     return None
 
 
+def _find_conflicting_loader_dlls(balatro_dir: Path, active_dll: str) -> list[str]:
+    active_lower = active_dll.lower()
+    conflicts: list[str] = []
+    for candidate in CONFLICTING_LOVELY_LOADER_DLLS:
+        if candidate.lower() == active_lower:
+            continue
+        if (balatro_dir / candidate).is_file():
+            conflicts.append(candidate)
+    return conflicts
+
+
+def _effective_loader_source(config: PreflightConfig, loader_dll: str) -> str:
+    if config.lovely_loader_dll_source:
+        return str(config.lovely_loader_dll_source)
+    return "override" if loader_dll.lower() != LOVELY_LOADER_DLL.lower() else "default"
+
+
 def _check_lovely(config: PreflightConfig, balatro_dir: Path | None) -> CheckResult:
+    try:
+        loader_dll = validate_lovely_loader_dll_name(config.lovely_loader_dll)
+    except ValueError as exc:
+        return CheckResult(
+            "lovely_injector",
+            "fail",
+            f"invalid Lovely loader DLL override: {exc}",
+            blocking=True,
+            details={
+                "loader_dll": config.lovely_loader_dll,
+                "remediation": (
+                    f"pass --lovely-loader-dll {LOVELY_LOADER_DLL} or unset {LOVELY_LOADER_DLL_ENV}"
+                ),
+            },
+        )
+    loader_source = _effective_loader_source(config, loader_dll)
     if balatro_dir is None or not balatro_dir.is_dir():
         return CheckResult(
             "lovely_injector",
             "fail",
-            "Balatro install directory not found; cannot verify winmm.dll",
+            f"Balatro install directory not found; cannot verify {loader_dll}",
             blocking=True,
-            details={"expected_tag": PINNED_LOVELY_TAG},
+            details={
+                "expected_tag": PINNED_LOVELY_TAG,
+                "loader_dll": loader_dll,
+                "loader_source": loader_source,
+                "remediation": "pass --balatro-dir <path> or set BALATRO_DIR",
+            },
         )
-    winmm = balatro_dir / "winmm.dll"
-    if not winmm.is_file():
+    loader_path = balatro_dir / loader_dll
+    if not loader_path.is_file():
+        conflicts = _find_conflicting_loader_dlls(balatro_dir, loader_dll)
+        remediation = (
+            f"run scripts\\win11\\install.ps1 -LovelyLoaderDll {loader_dll} "
+            f"(or override via --lovely-loader-dll / {LOVELY_LOADER_DLL_ENV})"
+        )
+        message = f"Lovely Injector {loader_dll} not installed"
+        if conflicts:
+            joined = ", ".join(conflicts)
+            message = f"{message} (found other loader DLL: {joined})"
+            remediation = (
+                f"found {joined} instead of {loader_dll}; pass --lovely-loader-dll "
+                f"{conflicts[0]} or set {LOVELY_LOADER_DLL_ENV}={conflicts[0]}, "
+                f"or reinstall {loader_dll} via install.ps1 -LovelyLoaderDll {loader_dll}"
+            )
         return CheckResult(
             "lovely_injector",
             "fail",
-            "Lovely Injector winmm.dll not installed",
+            message,
             blocking=True,
-            details={"path": winmm, "expected_tag": PINNED_LOVELY_TAG},
+            details={
+                "path": loader_path,
+                "loader_dll": loader_dll,
+                "loader_source": loader_source,
+                "other_loader_dlls": conflicts,
+                "expected_tag": PINNED_LOVELY_TAG,
+                "remediation": remediation,
+            },
         )
     try:
-        digest = _sha256_file(winmm)
+        digest = _sha256_file(loader_path)
     except OSError as exc:
         return CheckResult(
             "lovely_injector",
             "fail",
-            f"unable to hash winmm.dll: {exc}",
+            f"unable to hash {loader_dll}: {exc}",
             blocking=True,
-            details={"path": winmm},
+            details={
+                "path": loader_path,
+                "loader_dll": loader_dll,
+                "loader_source": loader_source,
+                "remediation": f"close Balatro and check read permissions on {loader_dll}",
+            },
         )
     expected = config.pinned_lovely_dll_sha256
     if digest != expected:
         return CheckResult(
             "lovely_injector",
             "fail",
-            f"winmm.dll SHA-256 does not match pinned Lovely {PINNED_LOVELY_TAG}",
+            f"{loader_dll} SHA-256 does not match pinned Lovely {PINNED_LOVELY_TAG}",
             blocking=True,
             details={
-                "path": winmm,
+                "path": loader_path,
+                "loader_dll": loader_dll,
+                "loader_source": loader_source,
                 "expected_sha256": expected,
                 "actual_sha256": digest,
                 "expected_tag": PINNED_LOVELY_TAG,
+                "remediation": (
+                    f"re-run scripts\\win11\\install.ps1 -ReplaceLovely "
+                    f"-LovelyLoaderDll {loader_dll} to back up and replace it"
+                ),
             },
         )
     return CheckResult(
         "lovely_injector",
         "pass",
-        f"Lovely Injector {PINNED_LOVELY_TAG} winmm.dll verified",
-        details={"path": winmm, "sha256": digest, "version": PINNED_LOVELY_TAG},
+        f"Lovely Injector {PINNED_LOVELY_TAG} {loader_dll} verified",
+        details={
+            "path": loader_path,
+            "loader_dll": loader_dll,
+            "loader_source": loader_source,
+            "sha256": digest,
+            "version": PINNED_LOVELY_TAG,
+        },
     )
+
+
+def _check_lovely_diagnostics(
+    config: PreflightConfig, balatro_dir: Path | None
+) -> list[CheckResult]:
+    diagnostics: list[CheckResult] = []
+    try:
+        loader_dll = validate_lovely_loader_dll_name(config.lovely_loader_dll)
+    except ValueError:
+        return diagnostics
+    loader_source = _effective_loader_source(config, loader_dll)
+    if loader_dll.lower() != LOVELY_LOADER_DLL.lower():
+        diagnostics.append(
+            CheckResult(
+                "lovely_loader_override",
+                "warn",
+                f"non-default Lovely loader DLL override active: {loader_dll} "
+                f"(source={loader_source}, default={LOVELY_LOADER_DLL})",
+                details={
+                    "loader_dll": loader_dll,
+                    "loader_source": loader_source,
+                    "default_loader_dll": LOVELY_LOADER_DLL,
+                    "remediation": (
+                        f"ensure {LOVELY_LOADER_DLL_ENV}={loader_dll} or "
+                        f"-LovelyLoaderDll {loader_dll} is used consistently across install/preflight"
+                    ),
+                },
+            )
+        )
+    if balatro_dir is not None and balatro_dir.is_dir():
+        conflicts = _find_conflicting_loader_dlls(balatro_dir, loader_dll)
+        if conflicts:
+            joined = ", ".join(conflicts)
+            diagnostics.append(
+                CheckResult(
+                    "lovely_loader_conflict",
+                    "warn",
+                    f"conflicting proxy loader DLL(s) present alongside {loader_dll}: {joined}",
+                    details={
+                        "active_loader_dll": loader_dll,
+                        "conflicting_dlls": conflicts,
+                        "remediation": (
+                            f"remove duplicate loader DLL(s) ({joined}) from the Balatro folder "
+                            "to avoid double-injection or hook conflicts"
+                        ),
+                    },
+                )
+            )
+    return diagnostics
+
+
+def _check_lovely_anchors(config: PreflightConfig) -> list[CheckResult]:
+    anchors_path = config.anchor_manifest or DEFAULT_ANCHOR_MANIFEST
+    try:
+        anchor_mod = _load_lovely_anchor_module()
+    except Exception as exc:  # noqa: BLE001
+        return [
+            CheckResult(
+                "lovely_anchor_manifests",
+                "fail",
+                f"unable to load lovely_anchor validator: {type(exc).__name__}: {exc}",
+                blocking=True,
+                details={"anchors_path": anchors_path},
+            )
+        ]
+
+    checks: list[CheckResult] = []
+    manifest_res = anchor_mod.validate_all_manifests(
+        repo_root=config.repo_root,
+        anchors_path=anchors_path,
+    )
+    if manifest_res.ok:
+        checks.append(
+            CheckResult(
+                "lovely_anchor_manifests",
+                "pass",
+                f"lovely.toml manifests match Steam {manifest_res.target_version} anchor spec",
+                details=manifest_res.details,
+            )
+        )
+    else:
+        first_err = manifest_res.errors[0].message if manifest_res.errors else "invalid anchor manifest"
+        checks.append(
+            CheckResult(
+                "lovely_anchor_manifests",
+                "fail",
+                f"lovely anchor manifest validation failed: {first_err}",
+                blocking=True,
+                details=manifest_res.as_dict(),
+            )
+        )
+
+    if config.balatro_main_lua is None:
+        checks.append(
+            CheckResult(
+                "lovely_main_lua_anchors",
+                "skip",
+                "live main.lua not supplied (pass --balatro-main-lua to verify Steam 1.0.1 anchors)",
+                details={"anchors_path": anchors_path},
+            )
+        )
+        return checks
+
+    main_res = anchor_mod.validate_main_lua_path(
+        config.balatro_main_lua,
+        anchors_path=anchors_path,
+    )
+    if main_res.ok:
+        checks.append(
+            CheckResult(
+                "lovely_main_lua_anchors",
+                "pass",
+                f"Balatro {main_res.target_file} anchors verified for {main_res.target_version}",
+                details=main_res.details,
+            )
+        )
+    else:
+        first_err = main_res.errors[0].message if main_res.errors else "anchor mismatch"
+        checks.append(
+            CheckResult(
+                "lovely_main_lua_anchors",
+                "fail",
+                f"Steam {main_res.target_version} anchor validation failed: {first_err}",
+                blocking=True,
+                details=main_res.as_dict(),
+            )
+        )
+    return checks
 
 
 def _check_steamodded(mods_dir: Path) -> CheckResult:
@@ -1168,12 +1439,33 @@ def check_mods(
             "Balatro Mods directory found",
             details={"mods_dir": mods_dir},
         ),
-        _check_balatrobot_mod(mods_dir),
-        _check_steamodded(mods_dir),
-        _check_lovely(config, balatro_dir),
     ]
+    if config.profile == "standalone":
+        checks.append(
+            CheckResult(
+                "balatrobot_mod",
+                "skip",
+                "skipped in standalone profile (BalatroBot not required)",
+                details={"profile": config.profile},
+            )
+        )
+        checks.append(
+            CheckResult(
+                "steamodded",
+                "skip",
+                "skipped in standalone profile (Steamodded not required)",
+                details={"profile": config.profile},
+            )
+        )
+    else:
+        checks.append(_check_balatrobot_mod(mods_dir))
+        checks.append(_check_steamodded(mods_dir))
+    checks.append(_check_lovely(config, balatro_dir))
+    checks.extend(_check_lovely_diagnostics(config, balatro_dir))
     for folder, manifest_name in FSD_MODS:
         checks.append(_check_fsd_mod(mods_dir, config.repo_root, folder, manifest_name))
+    if config.profile == "standalone" or config.balatro_main_lua is not None:
+        checks.extend(_check_lovely_anchors(config))
     return checks
 
 
@@ -1218,39 +1510,49 @@ def _tcp_bind_probe(host: str, port: int, timeout_s: float) -> tuple[bool, str |
 def check_ports(config: PreflightConfig) -> list[CheckResult]:
     checks: list[CheckResult] = []
     timeout_s = max(0.05, float(config.port_timeout_s))
-    connected, error = _tcp_connect_probe(
-        config.balatrobot_host, int(config.balatrobot_port), timeout_s
-    )
-    if connected:
+    if config.profile == "standalone":
         checks.append(
             CheckResult(
                 "tcp_balatrobot_port",
-                "pass",
-                f"BalatroBot JSON-RPC port accepting connections "
-                f"({config.balatrobot_host}:{config.balatrobot_port})",
-                details={
-                    "host": config.balatrobot_host,
-                    "port": int(config.balatrobot_port),
-                    "state": "listening",
-                },
+                "skip",
+                "skipped in standalone profile (BalatroBot port 12346 not required)",
+                details={"profile": config.profile, "port": int(config.balatrobot_port)},
             )
         )
     else:
-        checks.append(
-            CheckResult(
-                "tcp_balatrobot_port",
-                "fail",
-                f"BalatroBot JSON-RPC port not reachable "
-                f"({config.balatrobot_host}:{config.balatrobot_port}): {error}",
-                blocking=True,
-                details={
-                    "host": config.balatrobot_host,
-                    "port": int(config.balatrobot_port),
-                    "state": "closed_or_unreachable",
-                    "error": error,
-                },
-            )
+        connected, error = _tcp_connect_probe(
+            config.balatrobot_host, int(config.balatrobot_port), timeout_s
         )
+        if connected:
+            checks.append(
+                CheckResult(
+                    "tcp_balatrobot_port",
+                    "pass",
+                    f"BalatroBot JSON-RPC port accepting connections "
+                    f"({config.balatrobot_host}:{config.balatrobot_port})",
+                    details={
+                        "host": config.balatrobot_host,
+                        "port": int(config.balatrobot_port),
+                        "state": "listening",
+                    },
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    "tcp_balatrobot_port",
+                    "fail",
+                    f"BalatroBot JSON-RPC port not reachable "
+                    f"({config.balatrobot_host}:{config.balatrobot_port}): {error}",
+                    blocking=True,
+                    details={
+                        "host": config.balatrobot_host,
+                        "port": int(config.balatrobot_port),
+                        "state": "closed_or_unreachable",
+                        "error": error,
+                    },
+                )
+            )
 
     exporter_port = int(config.exporter_port)
     exporter_connected, _ = _tcp_connect_probe(
@@ -1365,6 +1667,7 @@ def run_preflight(
     status = "fail" if blocking_failures else ("warn" if warnings else "pass")
     report: dict[str, Any] = {
         "schema": PREFLIGHT_SCHEMA,
+        "profile": config.profile,
         "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "platform": {
             "system": platform.system(),
@@ -1487,6 +1790,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repository root (default: detected from this script location).",
     )
     parser.add_argument(
+        "--profile",
+        choices=PREFLIGHT_PROFILES,
+        default="dev",
+        help=(
+            "Preflight profile: 'dev' checks Steamodded/BalatroBot/port 12346 "
+            "(default); 'standalone' skips SMODS/BalatroBot checks and validates "
+            "Lovely manifests + anchor manifest."
+        ),
+    )
+    parser.add_argument(
         "--native-path",
         default=None,
         metavar="PATH",
@@ -1541,7 +1854,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--balatro-dir",
         default=None,
         metavar="DIR",
-        help="Balatro install directory containing winmm.dll (auto-detected if omitted).",
+        help=(
+            "Balatro install directory containing the Lovely loader DLL "
+            f"(default: {LOVELY_LOADER_DLL}; auto-detected if omitted)."
+        ),
+    )
+    parser.add_argument(
+        "--lovely-loader-dll",
+        default=None,
+        metavar="DLL",
+        help=(
+            f"Lovely proxy loader DLL filename (default: {LOVELY_LOADER_DLL}; "
+            f"also overridable via {LOVELY_LOADER_DLL_ENV}, e.g. version.dll)."
+        ),
+    )
+    parser.add_argument(
+        "--balatro-main-lua",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Optional path to extracted main.lua, Balatro.love, Balatro.exe, "
+            "or Balatro install directory for Steam 1.0.1 anchor verification."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-manifest",
+        default=None,
+        metavar="JSON",
+        help="Optional override path for steam_1_0_1_anchors.json.",
     )
     parser.add_argument(
         "--balatrobot-url",
@@ -1595,8 +1935,10 @@ def config_from_args(args: argparse.Namespace) -> PreflightConfig:
     expected_obs = args.expected_obs_version
     if expected_obs is not None and not str(expected_obs).strip():
         expected_obs = None
+    loader_dll, loader_source = resolve_lovely_loader_dll(args.lovely_loader_dll)
     return PreflightConfig(
         repo_root=repo_root,
+        profile=str(args.profile),
         native_path=Path(args.native_path) if args.native_path else None,
         native_sha256=args.native_sha256,
         native_sums=Path(args.native_sums) if args.native_sums else None,
@@ -1614,6 +1956,10 @@ def config_from_args(args: argparse.Namespace) -> PreflightConfig:
         require_cuda=bool(args.require_cuda),
         allow_blocking_failures=bool(args.allow_blocking_failures),
         json_out=Path(args.json_out) if args.json_out else None,
+        lovely_loader_dll=loader_dll,
+        lovely_loader_dll_source=loader_source,
+        balatro_main_lua=Path(args.balatro_main_lua) if args.balatro_main_lua else None,
+        anchor_manifest=Path(args.anchor_manifest) if args.anchor_manifest else None,
     )
 
 

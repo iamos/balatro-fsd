@@ -1,8 +1,9 @@
 # Standalone SMODS-free Lovely v0.10.0 manifest for BalatroFSD_HUD.
 #
-# NOTE (Steam Balatro 1.0.1 anchor verification pending):
-# Verify that `main.lua` contains `function love.load()` after the `love.update`
-# definition on live Steam Balatro 1.0.1 before enabling Lovely-only distribution.
+# Anchor Contract: aligned with scripts/win11/steam_1_0_1_anchors.json
+# (target_version = "1.0.1", target_file = "main.lua", anchor_id = "love_load_entry").
+# Validate against a real Steam Balatro 1.0.1 archive before Lovely-only distribution:
+#   python scripts/win11/lovely_anchor.py --balatro-main-lua <Balatro.exe|main.lua>
 #
 # Coexistence: BalatroFSD_HUD.lua carries an idempotent double-load guard
 # (`_G._BALATRO_FSD_HUD_LOADED`) so SMODS + Lovely coexistence cannot
@@ -25,7 +26,7 @@ target = "main.lua"
 pattern = "function love.load()"
 position = "after"
 payload = '''
--- Standalone Lovely bootstrap (verify anchor after love.update definition on Steam Balatro 1.0.1).
+-- Standalone Lovely bootstrap (anchor love_load_entry; Steam Balatro 1.0.1).
 pcall(require, "balatro_fsd_hud")
 '''
 match_indent = true
