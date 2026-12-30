@@ -90,9 +90,8 @@ class TestBacklogContractsXfail(unittest.TestCase):
             "native_collector.py must consume terminal_value/truncated_value for TimeLimit.truncated",
         )
 
-    @unittest.expectedFailure
     def test_eval_arena_generated_card_counter_identity(self) -> None:
-        """BACKLOG-XFAIL-2: Track generated cards separately from picks in eval_arena.
+        """BACKLOG-XFAIL-2 (promoted): Track generated cards separately from picks in eval_arena.
 
         Pass condition:
             - ``crates/balatro-infer/src/eval_arena/metrics.rs`` declares and
@@ -102,24 +101,14 @@ class TestBacklogContractsXfail(unittest.TestCase):
               ``card_generated`` in ``telemetry_keys`` and emits a ``"generated"``
               JSON field so the conservation identity
               ``used <= picks + generated`` is observable and verifiable.
-
-        Current gaps (verified lines):
-            - ``crates/balatro-infer/src/eval_arena/metrics.rs:108-115``
-              (``ArenaMetrics`` has ``card_offers``, ``card_picks``,
-              ``card_used``, but no ``card_generated``).
-            - ``crates/balatro-infer/src/eval_arena/metrics.rs:351-355``
-              (``merge_from`` has no ``card_generated`` merge).
-            - ``crates/balatro-infer/src/eval_arena/arena.rs:1441-1479``
-              (JSON entry emits ``offers``, ``picks``, ``used``, but no
-              ``"generated"`` field).
         """
         metrics_rs = _read_text("crates/balatro-infer/src/eval_arena/metrics.rs")
         arena_rs = _read_text("crates/balatro-infer/src/eval_arena/arena.rs")
 
         self.assertRegex(
             metrics_rs,
-            re.compile(r"\bcard_generated\s*:\s*BTreeMap<String,\s*usize>"),
-            "ArenaMetrics must declare card_generated: BTreeMap<String, usize>",
+            re.compile(r"\bcard_generated\s*:\s*(?:BTreeMap|FxHashMap)<String,\s*usize>"),
+            "ArenaMetrics must declare card_generated: BTreeMap|FxHashMap<String, usize>",
         )
         self.assertRegex(
             metrics_rs,

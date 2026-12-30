@@ -1217,8 +1217,10 @@ class RunnerPacingAndOverlapTest(unittest.TestCase):
             "anim_idle": False,
             "state_fingerprint": "fp-state-A",
         }
+        # Omit phase_ready so ActionBarrierFSM allows RPC dispatch (explicit
+        # False blocks) while OverlapScheduler still routes through
+        # _handle_mismatch (True replaces job A in _maybe_start_background).
         meta_b = {
-            "phase_ready": False,
             "anim_idle": True,
             "state_fingerprint": "fp-state-B",
         }

@@ -1020,13 +1020,21 @@ class AgentAnte8ConsensusAndLoggingTest(_AgentHarness):
             round_num=12,
             blinds=_blinds(small_status="DEFEATED"),
         )
-        ante9 = _base_gamestate(
-            state="SHOP",
+        ante9_blind = _base_gamestate(
+            state="BLIND_SELECT",
             ante_num=9,
             round_num=1,
-            blinds=_blinds(small_status="DEFEATED"),
+            blinds=_blinds(small_status="SELECT"),
         )
-        ante9["won"] = True
+        ante9_blind["won"] = True
+        ante9_hand = _base_gamestate(
+            state="SELECTING_HAND",
+            ante_num=9,
+            round_num=1,
+            hand=_hand_cards_from_fixture(),
+            blinds=_blinds(small_status="CURRENT"),
+        )
+        ante9_hand["won"] = True
         game_won = _base_gamestate(
             state="GAME_WON",
             ante_num=9,
@@ -1034,7 +1042,7 @@ class AgentAnte8ConsensusAndLoggingTest(_AgentHarness):
             blinds=_blinds(small_status="DEFEATED"),
         )
         game_won["won"] = True
-        handler, _events = _make_handler([ante8, ante9, ante9, game_won])
+        handler, _events = _make_handler([ante8, ante9_blind, ante9_hand, game_won])
         with tempfile.TemporaryDirectory() as tmp:
             auto_dir = Path(tmp) / "live_logs"
             with mock.patch.object(rotator_mod, "DEFAULT_LIVE_LOG_DIR", auto_dir):

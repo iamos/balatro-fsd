@@ -240,9 +240,9 @@ class TestLive1LuaEndToEndPath(unittest.TestCase):
                 mousereleased = function() end,
             }
             os.time = function() return MOCK_WALL end
-            local real_open = io.open
             io.open = function(path, mode)
-                if type(mode) == "string" and mode:find("r", 1, true) then
+                local m = type(mode) == "string" and mode or "r"
+                if m:find("r", 1, true) and not m:find("+", 1, true) then
                     local content = MOCK_FILES[path]
                     if content == nil then return nil, "no such file" end
                     return {
@@ -250,7 +250,27 @@ class TestLive1LuaEndToEndPath(unittest.TestCase):
                         close = function() end,
                     }
                 end
-                return real_open(path, mode)
+                if m:find("w", 1, true) or m:find("a", 1, true) then
+                    local buf = m:find("a", 1, true) and (MOCK_FILES[path] or "") or ""
+                    return {
+                        write = function(_, ...)
+                            local args = { ... }
+                            for i = 1, #args do
+                                buf = buf .. tostring(args[i])
+                            end
+                            return true
+                        end,
+                        flush = function()
+                            MOCK_FILES[path] = buf
+                            return true
+                        end,
+                        close = function()
+                            MOCK_FILES[path] = buf
+                            return true
+                        end,
+                    }
+                end
+                return nil, "mock io.open blocked mode: " .. m
             end
             package.preload["socket"] = function()
                 return {

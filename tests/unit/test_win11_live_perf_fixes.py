@@ -172,6 +172,20 @@ def _load_hud_lua_real(mod_dir: Path):
     love["mousemoved"] = noop
     love["mousereleased"] = noop
     lua.globals().love = love
+    # Redirect load-time relative opens (e.g. fsd_hud_launch.log from
+    # maybe_launch_auto_sync before _mod_dir is assigned) into mod_dir.
+    lua.globals()._TEST_MOD_DIR = str(mod_dir) + "/"
+    lua.execute(
+        r"""
+local _real_open = io.open
+io.open = function(path, mode)
+    if type(path) == "string" and not path:match("^/") and not path:match("^%a:[/\\]") then
+        path = _TEST_MOD_DIR .. path
+    end
+    return _real_open(path, mode)
+end
+"""
+    )
     lua.execute(HUD_LUA.read_text(encoding="utf-8"))
     lua.globals().BalatroFSD_HUD._mod_dir = str(mod_dir) + "/"
     return lua, lua.globals().BalatroFSD_HUD
@@ -870,16 +884,61 @@ class AgentPerfFixTest(unittest.TestCase):
         self.assertTrue(all(g >= 0.13 for g in gaps), gaps)
 
         # Normal auto loop with --delay-ms 0 still sleeps between gamestate polls.
-        from tests.unit.test_balatrobot_adapter import _base_gamestate
+        from tests.unit.test_balatrobot_adapter import (
+            _base_gamestate,
+            _blinds,
+            _hand_cards_from_fixture,
+        )
+
+        class _PollPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, snap: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                phase = snap.get("phase")
+                if phase == "shop":
+                    action = ["NextRound"]
+                elif phase == "blind_select":
+                    action = ["SelectBlind"]
+                else:
+                    action = ["PlayHand", [0]]
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=action,
+                    proposals=[],
+                    p_win=0.5,
+                )
 
         times2: list[float] = []
+        poll_phase = {"state": "SHOP"}
 
         def shop_handler(method: str, _params: dict[str, Any]) -> Any:
             if method == "health":
                 return {"status": "ok"}
             if method == "gamestate":
                 times2.append(time.monotonic())
+                if poll_phase["state"] == "BLIND_SELECT":
+                    return _base_gamestate(
+                        state="BLIND_SELECT",
+                        blinds=_blinds(small_status="SELECT"),
+                    )
+                if poll_phase["state"] == "SELECTING_HAND":
+                    return _base_gamestate(
+                        state="SELECTING_HAND",
+                        hand=_hand_cards_from_fixture(),
+                        blinds=_blinds(small_status="CURRENT"),
+                    )
                 return _base_gamestate(state="SHOP")
+            if method == "next_round":
+                poll_phase["state"] = "BLIND_SELECT"
+            elif method == "select":
+                poll_phase["state"] = "SELECTING_HAND"
             return {"ok": True}
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -889,6 +948,7 @@ class AgentPerfFixTest(unittest.TestCase):
                 max_steps=3,
                 mode="auto",
                 delay_ms="0",
+                policy_cls=_PollPolicy,
             )
         self.assertEqual(code2, 0, err2)
         self.assertEqual(len(times2), 3)
@@ -1058,9 +1118,18 @@ class AgentPerfFixTest(unittest.TestCase):
         self.assertGreaterEqual(len(writes), 2)
         self.assertLessEqual(len(writes), 5)
         self.assertEqual(writes[-1][1]["status"], "DISCONNECTED")
-        idle_writes = [t for t, p in writes if p["status"] == "IDLE"]
-        if len(idle_writes) >= 2:
-            self.assertGreaterEqual(idle_writes[1] - idle_writes[0], 0.8)
+        # Startup emits IDLE/waiting before the first MENU poll transitions to
+        # IDLE/menu/waiting_for_run; repeated unchanged MENU payloads must wait
+        # for the ~1Hz heartbeat cadence.
+        idle_menu_writes = [
+            t
+            for t, p in writes
+            if p["status"] == "IDLE"
+            and p.get("lifecycle") == "menu"
+            and p.get("wait_reason") == "waiting_for_run"
+        ]
+        self.assertGreaterEqual(len(idle_menu_writes), 2, writes)
+        self.assertGreaterEqual(idle_menu_writes[1] - idle_menu_writes[0], 0.8, writes)
 
 
 @unittest.skipUnless(HAS_LUPA, "lupa unavailable")
@@ -1644,7 +1713,36 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
 
     def test_ante8_to_endless_logs_single_win_across_repeats_and_game_won(self) -> None:
         import balatro_fsd.bridge.live_log_rotator as rotator_mod
-        from tests.unit.test_balatrobot_adapter import _base_gamestate, _blinds
+        from tests.unit.test_balatrobot_adapter import (
+            _base_gamestate,
+            _blinds,
+            _hand_cards_from_fixture,
+        )
+
+        class _EndlessFlowPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, snap: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                phase = snap.get("phase")
+                if phase == "shop":
+                    action = ["NextRound"]
+                elif phase == "blind_select":
+                    action = ["SelectBlind"]
+                else:
+                    action = ["PlayHand", [0]]
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=action,
+                    proposals=[],
+                    p_win=0.5,
+                )
 
         _load_cli_module()
         ante8 = _base_gamestate(
@@ -1653,11 +1751,18 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
             round_num=1,
             blinds=_blinds(small_status="DEFEATED"),
         )
-        ante9 = _base_gamestate(
-            state="SHOP",
+        ante9_blind = _base_gamestate(
+            state="BLIND_SELECT",
             ante_num=9,
             round_num=1,
-            blinds=_blinds(small_status="DEFEATED"),
+            blinds=_blinds(small_status="SELECT"),
+        )
+        ante9_hand = _base_gamestate(
+            state="SELECTING_HAND",
+            ante_num=9,
+            round_num=1,
+            hand=_hand_cards_from_fixture(),
+            blinds=_blinds(small_status="CURRENT"),
         )
         game_won = _base_gamestate(
             state="GAME_WON",
@@ -1666,7 +1771,7 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
             blinds=_blinds(small_status="DEFEATED"),
         )
         game_won["won"] = True
-        states = [ante8, ante9, ante9, game_won]
+        states = [ante8, ante9_blind, ante9_hand, game_won]
         calls = {"gamestate": 0}
 
         def handler(method: str, _params: dict[str, Any]) -> Any:
@@ -1686,6 +1791,7 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
                     handler,
                     ["--hud-dir", str(Path(tmp) / "hud")],
                     max_steps=4,
+                    policy_cls=_EndlessFlowPolicy,
                 )
             files = sorted(log_dir.glob("*.jsonl"))
             self.assertEqual(len(files), 1, out + err)
