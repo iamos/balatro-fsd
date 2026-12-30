@@ -469,7 +469,9 @@ _PUBLIC_JOKER_ARITHMETIC_HINTS: dict[str, tuple[str, float]] = {
     "j_triboulet": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
     "j_drivers_license": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
     "j_photograph": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
-    "j_baseball": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
+    # j_baseball is omitted intentionally: its 1.5x fires once per OTHER Uncommon
+    # joker (OtherJoker pass), so a flat 1.5x hint overestimates at 0 and
+    # underestimates at >=2 Uncommons.
     "j_bloodstone": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
     "j_acrobat": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
 }
