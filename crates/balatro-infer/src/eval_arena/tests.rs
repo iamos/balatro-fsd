@@ -550,9 +550,10 @@ fn shop_lookahead_is_hidden_rng_and_deck_order_invariant() {
         let order: Vec<usize> = (0..n_deck).rev().collect();
         alt.gs.areas.reorder(AreaId::Deck, &order);
     }
+    let base_snap = extract_snapshot(&game);
     let alt_snap = extract_snapshot(&alt);
     assert_eq!(
-        serde_json::to_vec(&snap).expect("snap json"),
+        serde_json::to_vec(&base_snap).expect("snap json"),
         serde_json::to_vec(&alt_snap).expect("alt snap json"),
         "hidden RNG/deck order mutation must not change public snapshot"
     );
