@@ -164,6 +164,15 @@ PACK_TIMEOUT_PROBE_ATTEMPTS = 2
 PACK_TIMEOUT_RETRY_WAIT_S = 0.2
 ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS = 3
 ACTION_TRANSPORT_RECOVERY_INTERVAL_S = 0.5
+# BalatroBot action endpoints (play/discard/cash_out) can withhold their HTTP
+# response while the game plays scoring/shop animations.  Wait only a short
+# bounded ack window on the RPC, then reconcile the public state transition
+# (round_eval/game_over/same-phase fingerprint+readiness) with bounded polling.
+ACTION_TRANSITION_ACK_METHODS = frozenset({"play", "discard", "cash_out"})
+ACTION_RPC_ACK_TIMEOUT_S = 2.0
+ACTION_TRANSITION_RECONCILE_POLL_S = 0.05
+ACTION_TRANSITION_RECONCILE_MAX_S = 30.0
+ACTION_TRANSITION_IMMEDIATE_ERROR_FRACTION = 0.25
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
 TRANSIENT_UI_RETRY_WAIT_MS = 200.0
 ROUND_EVAL_CASH_OUT_SETTLE_S = 0.8
@@ -3348,6 +3357,112 @@ def _pack_skip_call_timeout_s(
     return PACK_SKIP_CALL_TIMEOUT_S
 
 
+def _action_transition_ack_timeout_s(
+    client: Any,
+    method: str,
+    *,
+    default_timeout_s: float | None = None,
+) -> float | None:
+    """Bounded RPC ack timeout for animation-blocking action endpoints.
+
+    BalatroBot's ``play``/``discard``/``cash_out`` endpoints return only after
+    the resulting animation/UI state is fully settled (``play.lua`` waits for
+    ROUND_EVAL UI or ``on_game_over``; ``cash_out.lua`` waits for SHOP).
+    Keeping the full 30s HTTP timeout turns a slow blind-clear scoring
+    animation (or a missed UI-ready condition) into an exact 30s transport
+    timeout.  Use a short bounded ack wait and reconcile the public transition
+    in the caller instead.  Return ``None`` when the configured timeout is
+    already within the ack bound so existing call contracts stay unchanged.
+    """
+    if method not in ACTION_TRANSITION_ACK_METHODS:
+        return None
+    existing = getattr(client, "timeout", default_timeout_s)
+    if existing is None:
+        existing = default_timeout_s
+    if isinstance(existing, bool) or not isinstance(existing, (int, float)):
+        return None
+    try:
+        baseline = float(existing)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(baseline) or baseline <= 0.0:
+        return None
+    if baseline <= float(ACTION_RPC_ACK_TIMEOUT_S):
+        return None
+    return float(ACTION_RPC_ACK_TIMEOUT_S)
+
+
+def _is_action_ack_timeout_error(exc: BaseException) -> bool:
+    """True for transport errors caused by an action ack timeout."""
+    if not isinstance(exc, BalatroBotTransportError):
+        return False
+    return "timeout" in str(exc).lower()
+
+
+def _sample_fsd_meta(sample: Any) -> Mapping[str, Any] | None:
+    meta = getattr(sample, "fsd_meta", None)
+    if isinstance(meta, Mapping):
+        return meta
+    player_view = getattr(sample, "player_view", None)
+    if isinstance(player_view, Mapping):
+        extracted = extract_fsd_meta(player_view)
+        if isinstance(extracted, Mapping):
+            return extracted
+    return None
+
+
+def _action_transition_observed(
+    old_phase: str,
+    old_state_fp: str,
+    sample: Any,
+    *,
+    method: str | None = None,
+    snapshot: Mapping[str, Any] | None = None,
+    fsd_meta: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when a public state sample proves an action advanced.
+
+    A phase change (especially ``selecting_hand -> round_eval/game_over``)
+    or a same-phase fingerprint change after exporter readiness
+    (``phase_ready``/``anim_idle``) counts as the transition.  Transient raw
+    states with no canonical phase are ignored.  ``cash_out`` must reach a
+    new phase (shop/next round); same-phase dollar/fingerprint updates while
+    still in ``round_eval`` do not count as a cash-out transition.
+    """
+    if not isinstance(snapshot, Mapping):
+        snapshot = getattr(sample, "snapshot", None)
+    if not isinstance(snapshot, Mapping):
+        return False
+    raw_phase = snapshot.get("phase")
+    normalized = normalize_session_phase(raw_phase)
+    if normalized is None:
+        return False
+    new_phase = normalized.value
+    if new_phase != old_phase and new_phase in {
+        "blind_select",
+        "selecting_hand",
+        "round_eval",
+        "shop",
+        "pack_opening",
+        "game_over",
+    }:
+        return True
+    if method == "cash_out":
+        return False
+    new_state_fp = _gamestate_fingerprint(snapshot)
+    if new_state_fp == old_state_fp:
+        return False
+    meta = fsd_meta if isinstance(fsd_meta, Mapping) else _sample_fsd_meta(sample)
+    if isinstance(meta, Mapping) and (
+        "phase_ready" in meta or "anim_idle" in meta
+    ):
+        if not bool(meta.get("phase_ready", True)):
+            return False
+        if not bool(meta.get("anim_idle", True)):
+            return False
+    return True
+
+
 def _dump_gamestate(client: Any, out_path: str) -> int:
     try:
         gamestate = client.gamestate()
@@ -3736,6 +3851,8 @@ def _run_agent_locked(
     action_translator = ActionTranslator()
     amber_acorn_tracker = AmberAcornTracker()
     step = 0
+    poll_step = 0
+    loop_budget_step = 0
     hud_step = 0
     wins = 0
     losses = 0
@@ -4538,6 +4655,7 @@ def _run_agent_locked(
                 {
                     "timestamp": _utc_now(),
                     "step": step,
+                    "poll_step": poll_step,
                     "action": None,
                     "wait": "waiting_for_last_run_identity",
                     "reason": reason,
@@ -4555,6 +4673,7 @@ def _run_agent_locked(
                 {
                     "timestamp": _utc_now(),
                     "step": step,
+                    "poll_step": poll_step,
                     "action": None,
                     "wait": "restart_blocked_by_transition_guard",
                     "reason": reason,
@@ -4582,6 +4701,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "action": None,
                         "wait": (
                             "paused_no_restart"
@@ -4617,6 +4737,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "action": None,
                         "wait": "restart_failed",
                         "reason": reason,
@@ -4642,6 +4763,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "action": None,
                         "wait": "auto_restart_cancelled_manual_run",
                         "reason": reason,
@@ -4731,6 +4853,7 @@ def _run_agent_locked(
                 {
                     "timestamp": _utc_now(),
                     "step": step,
+                    "poll_step": poll_step,
                     "action": None,
                     "wait": "restart_failed",
                     "reason": reason,
@@ -4773,6 +4896,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "action": None,
                         "wait": "auto_restart_cancelled_manual_run",
                         "reason": reason,
@@ -4792,6 +4916,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "action": None,
                         "wait": (
                             "paused_no_restart"
@@ -4812,6 +4937,7 @@ def _run_agent_locked(
                 {
                     "timestamp": _utc_now(),
                     "step": step,
+                    "poll_step": poll_step,
                     "action": None,
                     "wait": "restart_blocked_by_transition_guard",
                     "reason": reason,
@@ -4898,6 +5024,7 @@ def _run_agent_locked(
                 {
                     "timestamp": _utc_now(),
                     "step": step,
+                    "poll_step": poll_step,
                     "action": None,
                     "wait": "auto_restart_cancelled_manual_run",
                     "reason": "active_in_run_state",
@@ -5151,6 +5278,7 @@ def _run_agent_locked(
         record: dict[str, Any] = {
             "timestamp": _utc_now(),
             "step": step,
+            "poll_step": poll_step,
             "state": summary,
             "action": list(action) if isinstance(action, (list, tuple)) else action,
             "wait": wait_label,
@@ -5674,7 +5802,7 @@ def _run_agent_locked(
     overlap_pending_since = 0.0
     overlap_pending_polls = 0
     try:
-        while args.max_steps == 0 or step < args.max_steps:
+        while args.max_steps == 0 or loop_budget_step < args.max_steps:
             _sync_hud_control()
             _watchdog_tick()
             while paused:
@@ -5686,7 +5814,8 @@ def _run_agent_locked(
             now_loop = time.monotonic()
             _refresh_lock(now_loop)
 
-            step += 1
+            loop_budget_step += 1
+            poll_step += 1
             t_step0 = time.perf_counter()
             state_sample = None
             t_gs0 = time.perf_counter()
@@ -5723,6 +5852,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "error": f"state_source: {exc}",
                     },
                 )
@@ -5765,6 +5895,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
@@ -5887,6 +6018,7 @@ def _run_agent_locked(
                             {
                                 "timestamp": _utc_now(),
                                 "step": step,
+                                "poll_step": poll_step,
                                 "state": {"phase": raw_state.lower()},
                                 "action": None,
                                 "wait": "manual_menu_wait",
@@ -5984,6 +6116,7 @@ def _run_agent_locked(
                         {
                             "timestamp": _utc_now(),
                             "step": step,
+                            "poll_step": poll_step,
                             "state": {"phase": raw_state.lower()},
                             "action": None,
                             "wait": wait_label,
@@ -6044,6 +6177,7 @@ def _run_agent_locked(
                         {
                             "timestamp": _utc_now(),
                             "step": step,
+                            "poll_step": poll_step,
                             "state": {"phase": raw_state.lower()},
                             "action": None,
                             "startup_transition": "menu_start",
@@ -6084,6 +6218,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "state": {"phase": raw_state.lower()},
                         "action": None,
                         "wait": wait_label,
@@ -6127,6 +6262,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "state": {"phase": raw_state.lower() if raw_state else "unknown"},
                         "action": None,
                         "wait": "unsupported_gamestate_phase",
@@ -6150,6 +6286,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "error": f"state_translation: {type(exc).__name__}: {exc}",
                     },
                 )
@@ -6325,6 +6462,7 @@ def _run_agent_locked(
                         {
                             "timestamp": _utc_now(),
                             "step": step,
+                            "poll_step": poll_step,
                             "state": _state_summary(snapshot),
                             "action": None,
                             "wait": "pack_cards_empty",
@@ -6499,7 +6637,7 @@ def _run_agent_locked(
                         )
                         action_barrier.force_reset()
                 if action_barrier.is_blocking:
-                    step = max(0, step - 1)
+                    loop_budget_step = max(0, loop_budget_step - 1)
                     time.sleep(0.02)
                     continue
             overlay_hold = _overlay_hold_reason(
@@ -6533,6 +6671,7 @@ def _run_agent_locked(
                         {
                             "timestamp": _utc_now(),
                             "step": step,
+                            "poll_step": poll_step,
                             "state": summary,
                             "action": None,
                             "wait": "overlay_hold",
@@ -6599,6 +6738,7 @@ def _run_agent_locked(
                         {
                             "timestamp": _utc_now(),
                             "step": step,
+                            "poll_step": poll_step,
                             "state": summary,
                             "action": None,
                             "wait": cash_block_reason,
@@ -6635,6 +6775,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "state": summary,
                         "action": None,
                         "wait": "post_start_cooldown_terminal_suppressed",
@@ -6679,6 +6820,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "state": summary,
                         "action": None,
                         "wait": "non_terminal_game_over_phase",
@@ -6743,6 +6885,7 @@ def _run_agent_locked(
                             {
                                 "timestamp": _utc_now(),
                                 "step": step,
+                                "poll_step": poll_step,
                                 "state": summary,
                                 "action": last_action,
                                 "inference_ms": 0.0,
@@ -6819,6 +6962,7 @@ def _run_agent_locked(
                             {
                                 "timestamp": _utc_now(),
                                 "step": step,
+                                "poll_step": poll_step,
                                 "state": summary,
                                 "action": None,
                                 "wait": wait_label,
@@ -6850,6 +6994,7 @@ def _run_agent_locked(
                             {
                                 "timestamp": _utc_now(),
                                 "step": step,
+                                "poll_step": poll_step,
                                 "state": summary,
                                 "action": None,
                                 "wait": (
@@ -6885,6 +7030,7 @@ def _run_agent_locked(
                             {
                                 "timestamp": _utc_now(),
                                 "step": step,
+                                "poll_step": poll_step,
                                 "state": summary,
                                 "action": None,
                                 "wait": "waiting_for_last_run_identity",
@@ -6908,6 +7054,7 @@ def _run_agent_locked(
                             {
                                 "timestamp": _utc_now(),
                                 "step": step,
+                                "poll_step": poll_step,
                                 "state": summary,
                                 "action": None,
                                 "wait": "waiting_active_run",
@@ -6987,6 +7134,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "state": summary,
                         "action": None,
                         "inference_ms": round(float(last_inference_ms), 3),
@@ -7093,6 +7241,10 @@ def _run_agent_locked(
             pimc_status = "-"
             overlap_pending = False
             overlap_pending_timeout_fallback = False
+            # Decision-step counter: advances only when a real policy decision
+            # is evaluated.  Transition/wait polls increment ``poll_step`` only
+            # so decision logs stay continuous (no 43->49 jumps from waits).
+            step += 1
             _set_hud_busy_status("THINKING")
             _emit_hud("THINKING")
             try:
@@ -7335,6 +7487,7 @@ def _run_agent_locked(
                                         {
                                             "timestamp": _utc_now(),
                                             "step": step,
+                                            "poll_step": poll_step,
                                             "state": summary,
                                             "action": None,
                                             "wait": "overlap_pimc_pending_timeout",
@@ -7503,6 +7656,7 @@ def _run_agent_locked(
                 inference_error_record = {
                     "timestamp": _utc_now(),
                     "step": step,
+                    "poll_step": poll_step,
                     "state": summary,
                     "error": f"inference: {type(exc).__name__}: {exc}",
                     "probe_ms": round(probe_ms, 3),
@@ -7552,6 +7706,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "state": summary,
                         "action": None,
                         "wait": "overlap_pimc_pending",
@@ -7671,6 +7826,7 @@ def _run_agent_locked(
                         {
                             "timestamp": _utc_now(),
                             "step": step,
+                            "poll_step": poll_step,
                             "state": summary,
                             "model_action": decision.action,
                             "action": None,
@@ -7893,11 +8049,11 @@ def _run_agent_locked(
                                     fsd_meta=state_fsd_meta,
                                     held_s=held_s,
                                 )
-                            # Preserve the step budget only for a bounded
-                            # blind_on_deck_missing settle window; timeout and
-                            # other reasons consume step rather than looping.
+                            # Preserve only the loop-budget behavior for a
+                            # bounded blind_on_deck_missing settle window;
+                            # decision-step numbering is never decremented.
                             if pre_dispatch_reason == "blind_on_deck_missing":
-                                step = max(0, step - 1)
+                                loop_budget_step = max(0, loop_budget_step - 1)
                             time.sleep(BLIND_SELECT_PRECONDITION_HOLD_POLL_S)
                         else:
                             resync_ok, resync_error = (
@@ -8081,6 +8237,7 @@ def _run_agent_locked(
                         {
                             "timestamp": _utc_now(),
                             "step": step,
+                            "poll_step": poll_step,
                             "state": summary,
                             "model_action": decision.action,
                             "action": chosen_action,
@@ -8165,6 +8322,11 @@ def _run_agent_locked(
                         return exit_code
 
                 t_act0 = time.perf_counter()
+                old_action_phase = str(phase_now)
+                old_action_state_fp = str(state_fp)
+                action_transition_reconciled = False
+                action_transition_reconcile_polls = 0
+                action_transition_reconcile_error: str | None = None
                 refusal_error: str | None = None
                 transport_error: str | None = None
                 transport_recoverable = False
@@ -8194,6 +8356,8 @@ def _run_agent_locked(
                     )
                     while True:
                         call_attempt = ui_retry_retries_used + 1
+                        t_cmd0 = time.perf_counter()
+                        action_call_timeout: float | None = None
                         try:
                             if cmd.method == "cash_out":
                                 cash_out_sent_keys.add((last_ante, last_round))
@@ -8203,11 +8367,20 @@ def _run_agent_locked(
                                 cmd.params,
                                 default_timeout_s=float(args.timeout_s),
                             )
+                            action_call_timeout = pack_skip_timeout
+                            if action_call_timeout is None:
+                                action_call_timeout = (
+                                    _action_transition_ack_timeout_s(
+                                        client,
+                                        cmd.method,
+                                        default_timeout_s=float(args.timeout_s),
+                                    )
+                                )
                             dispatch_action_command(
                                 client,
                                 cmd.method,
                                 cmd.params,
-                                timeout=pack_skip_timeout,
+                                timeout=action_call_timeout,
                             )
                         except BalatroBotRPCError as exc:
                             ui_class = classify_transient_ui_error(exc)
@@ -8411,6 +8584,148 @@ def _run_agent_locked(
                                         flush=True,
                                     )
                                     continue
+                            if (
+                                cmd.method in ACTION_TRANSITION_ACK_METHODS
+                                and _is_action_ack_timeout_error(exc)
+                            ):
+                                effective_ack_timeout = float(
+                                    action_call_timeout
+                                    if action_call_timeout is not None
+                                    else args.timeout_s
+                                )
+                                reconcile_deadline = t_cmd0 + min(
+                                    float(args.timeout_s),
+                                    float(ACTION_TRANSITION_RECONCILE_MAX_S),
+                                )
+                                call_elapsed_s = time.perf_counter() - t_cmd0
+                                immediate_error = call_elapsed_s < max(
+                                    0.0,
+                                    effective_ack_timeout
+                                    * float(ACTION_TRANSITION_IMMEDIATE_ERROR_FRACTION),
+                                )
+                                reconciled = False
+                                reconciled_phase = ""
+                                reconciled_elapsed_ms = 0.0
+                                if not immediate_error:
+                                    while True:
+                                        action_transition_reconcile_polls += 1
+                                        _sync_hud_control()
+                                        _heartbeat_tick()
+                                        probe_sample: Any = None
+                                        probe_reason: str | None = None
+                                        try:
+                                            if (
+                                                str(
+                                                    getattr(
+                                                        args,
+                                                        "state_source",
+                                                        STATE_SOURCE_BALATROBOT,
+                                                    )
+                                                )
+                                                == STATE_SOURCE_EXPORTER
+                                            ):
+                                                exporter_probe = getattr(
+                                                    live_state_source,
+                                                    "_exporter_sample",
+                                                    None,
+                                                )
+                                                if callable(exporter_probe):
+                                                    (
+                                                        probe_sample,
+                                                        probe_reason,
+                                                        _probe_src,
+                                                    ) = exporter_probe(
+                                                        receive_timeout_s=ACTION_TRANSITION_RECONCILE_POLL_S,
+                                                        allow_cached_replay=False,
+                                                    )
+                                                    if probe_sample is None and (
+                                                        "receiver is not started"
+                                                        in str(probe_reason or "")
+                                                    ):
+                                                        probe_sample = (
+                                                            live_state_source.fetch()
+                                                        )
+                                                else:
+                                                    probe_sample = (
+                                                        live_state_source.fetch()
+                                                    )
+                                            else:
+                                                probe_sample = live_state_source.fetch()
+                                        except Exception as probe_exc:  # noqa: BLE001
+                                            action_transition_reconcile_error = (
+                                                f"{type(probe_exc).__name__}: "
+                                                f"{probe_exc}"
+                                            )
+                                            probe_sample = None
+                                        if probe_sample is not None:
+                                            probe_snapshot = getattr(
+                                                probe_sample, "snapshot", None
+                                            )
+                                            if not isinstance(
+                                                probe_snapshot, Mapping
+                                            ):
+                                                probe_gs = getattr(
+                                                    probe_sample, "gamestate", None
+                                                )
+                                                if isinstance(probe_gs, Mapping):
+                                                    try:
+                                                        probe_snapshot, _ = (
+                                                            state_translator.translate(
+                                                                probe_gs
+                                                            )
+                                                        )
+                                                    except Exception as probe_exc:  # noqa: BLE001
+                                                        action_transition_reconcile_error = (
+                                                            "translate: "
+                                                            f"{type(probe_exc).__name__}: "
+                                                            f"{probe_exc}"
+                                                        )
+                                                        probe_snapshot = None
+                                            if isinstance(probe_snapshot, Mapping):
+                                                reconciled_phase = str(
+                                                    probe_snapshot.get("phase") or ""
+                                                )
+                                                if _action_transition_observed(
+                                                    old_action_phase,
+                                                    old_action_state_fp,
+                                                    probe_sample,
+                                                    method=cmd.method,
+                                                    snapshot=probe_snapshot,
+                                                ):
+                                                    reconciled = True
+                                                    reconciled_elapsed_ms = (
+                                                        time.perf_counter() - t_cmd0
+                                                    ) * 1000.0
+                                                    break
+                                        remaining_s = (
+                                            reconcile_deadline - time.perf_counter()
+                                        )
+                                        if remaining_s <= 0.0:
+                                            break
+                                        sleep_s = min(
+                                            float(
+                                                ACTION_TRANSITION_RECONCILE_POLL_S
+                                            ),
+                                            remaining_s,
+                                        )
+                                        if sleep_s > 0.0:
+                                            threading.Event().wait(sleep_s)
+                                if reconciled:
+                                    _note_rpc_success()
+                                    _anomaly_call("observe_rpc_success")
+                                    action_transition_reconciled = True
+                                    transport_error = None
+                                    print(
+                                        "[balatrobot] action ack timeout auto-recovered "
+                                        f"on public transition: method={cmd.method!r} "
+                                        f"from_phase={old_action_phase} "
+                                        f"to_phase={reconciled_phase} "
+                                        f"elapsed_ms={reconciled_elapsed_ms:.3f} "
+                                        f"polls={action_transition_reconcile_polls}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                    break
                             transport_recoverable = isinstance(
                                 exc, BalatroBotTransportError
                             )
@@ -8692,6 +9007,7 @@ def _run_agent_locked(
                     {
                         "timestamp": _utc_now(),
                         "step": step,
+                        "poll_step": poll_step,
                         "state": summary,
                         "model_action": decision.action,
                         "action": chosen_action,
@@ -8731,6 +9047,12 @@ def _run_agent_locked(
                         "fallback": used_fallback,
                         "fallback_note": note,
                         "error": refusal_error or transport_error,
+                        "action_transition_reconciled": bool(
+                            action_transition_reconciled
+                        ),
+                        "action_transition_reconcile_polls": int(
+                            action_transition_reconcile_polls
+                        ),
                         "ui_retry": ui_retry_telemetry,
                         "ui_retry_attempts": int(
                             ui_retry_telemetry["attempts"]
