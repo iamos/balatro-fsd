@@ -805,14 +805,17 @@ impl EvalSlot {
                 .unzip(),
             _ => (None, None),
         };
-        let used_card: Option<(String, String)> = if chosen_op_str == "UseConsumable" {
+        let used_card: Option<(String, String, String)> = if chosen_op_str == "UseConsumable" {
             snap.consumables
                 .iter()
                 .find(|c| c.index == macro_id - 31)
-                .map(|c| (c.key.to_string(), c.name.to_string()))
+                .map(|c| (c.key.to_string(), c.name.to_string(), c.set.to_string()))
         } else {
             resolve_direct_use_card(chosen_op_str, pick_offer.as_ref(), pick_set.as_deref())
+                .map(|(key, name)| (key, name, pick_set.clone().unwrap_or_else(String::new)))
         };
+        let pick_offer =
+            pick_offer.map(|(key, name)| (key, name, pick_set.clone().unwrap_or_else(String::new)));
         self.finish_action_execution(
             action,
             Some(legacy_action),
@@ -1073,16 +1076,19 @@ impl EvalSlot {
                         .unzip(),
                     _ => (None, None),
                 };
-            let used_card: Option<(String, String)> = if chosen_op_str == "UseConsumable" {
+            let used_card: Option<(String, String, String)> = if chosen_op_str == "UseConsumable" {
                 use_index.and_then(|idx| {
                     snap.consumables
                         .iter()
                         .find(|c| c.index == idx)
-                        .map(|c| (c.key.to_string(), c.name.to_string()))
+                        .map(|c| (c.key.to_string(), c.name.to_string(), c.set.to_string()))
                 })
             } else {
                 resolve_direct_use_card(chosen_op_str, pick_offer.as_ref(), pick_set.as_deref())
+                    .map(|(key, name)| (key, name, pick_set.clone().unwrap_or_else(String::new)))
             };
+            let pick_offer = pick_offer
+                .map(|(key, name)| (key, name, pick_set.clone().unwrap_or_else(String::new)));
             (pick_offer, used_card)
         };
 
@@ -1111,8 +1117,8 @@ impl EvalSlot {
         chosen_op_str: &'static str,
         cur_phase: Phase,
         shop_dollars: i64,
-        pick_offer: Option<(String, String)>,
-        used_card: Option<(String, String)>,
+        pick_offer: Option<(String, String, String)>,
+        used_card: Option<(String, String, String)>,
         card_mask_attempt: bool,
         mut card_mask_fallback: bool,
         order_telemetry: Option<(f64, f64, bool, bool)>,
@@ -1168,11 +1174,11 @@ impl EvalSlot {
                         self.auto_swap_this_hand = false;
                     }
                 }
-                if let Some((key, name)) = &pick_offer {
-                    record_card_pick(&mut self.metrics, key, name);
+                if let Some((key, name, card_set)) = &pick_offer {
+                    record_card_pick(&mut self.metrics, key, name, card_set);
                 }
-                if let Some((key, name)) = &used_card {
-                    record_card_used(&mut self.metrics, key, name);
+                if let Some((key, name, card_set)) = &used_card {
+                    record_card_used(&mut self.metrics, key, name, card_set);
                 }
                 if !card_mask_fallback
                     && let Some((base_score, optimized_score, joker_re, card_re)) = order_telemetry

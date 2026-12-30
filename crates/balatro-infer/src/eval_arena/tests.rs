@@ -1861,28 +1861,31 @@ fn eval_arena_direct_use_consumables_increment_card_used_without_double_count() 
     // 1. PickPackCard on Spectral c_soul: increments card_picks and card_used once each.
     let pick = Some(spectral.clone());
     if let Some((k, n)) = &pick {
-        record_card_pick(&mut metrics, k, n);
+        record_card_pick(&mut metrics, k, n, "Spectral");
     }
     if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick.as_ref(), Some("Spectral"))
     {
-        record_card_used(&mut metrics, k, n);
+        record_card_used(&mut metrics, k, n, "Spectral");
     }
     // 2. PickPackCard on Buffoon pack j_joker: increments only card_picks.
     let pick_j = Some(joker.clone());
     if let Some((k, n)) = &pick_j {
-        record_card_pick(&mut metrics, k, n);
+        record_card_pick(&mut metrics, k, n, "Joker");
     }
     if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick_j.as_ref(), Some("Joker")) {
-        record_card_used(&mut metrics, k, n);
+        record_card_used(&mut metrics, k, n, "Joker");
     }
-    // 3. PickPackCard on Standard pack c_base: must NOT increment card_used.
+    // 3. PickPackCard on Standard pack c_base: must NOT increment card picks/used.
     let pick_p = Some(playing_card.clone());
+    if let Some((k, n)) = &pick_p {
+        record_card_pick(&mut metrics, k, n, "Default");
+    }
     if let Some((k, n)) = &resolve_direct_use_card("PickPackCard", pick_p.as_ref(), Some("Default"))
     {
-        record_card_used(&mut metrics, k, n);
+        record_card_used(&mut metrics, k, n, "Default");
     }
     // 4. UseConsumable on c_hermit: increments card_used once (no pick, no double-count).
-    record_card_used(&mut metrics, &tarot.0, &tarot.1);
+    record_card_used(&mut metrics, &tarot.0, &tarot.1, "Tarot");
     assert_eq!(
         resolve_direct_use_card("UseConsumable", Some(&tarot), Some("Tarot")),
         None
@@ -1892,6 +1895,7 @@ fn eval_arena_direct_use_consumables_increment_card_used_without_double_count() 
     assert_eq!(metrics.card_used.get("c_soul").copied(), Some(1));
     assert_eq!(metrics.card_picks.get("j_joker").copied(), Some(1));
     assert_eq!(metrics.card_used.get("j_joker").copied(), None);
+    assert_eq!(metrics.card_picks.get("c_base").copied(), None);
     assert_eq!(metrics.card_used.get("c_base").copied(), None);
     assert_eq!(metrics.card_picks.get("c_hermit").copied(), None);
     assert_eq!(metrics.card_used.get("c_hermit").copied(), Some(1));
@@ -1970,8 +1974,8 @@ fn eval_arena_winning_hand_type_counts_only_records_won_runs() {
 }
 
 #[test]
-fn card_telemetry_key_and_set_exclude_standard_pack_playing_card_base() {
-    assert!(!is_card_telemetry_key("c_base"));
+fn card_telemetry_key_prefix_and_set_accept_only_card_sets() {
+    assert!(is_card_telemetry_key("c_base"));
     assert!(is_card_telemetry_key("j_joker"));
     assert!(is_card_telemetry_key("j_blackboard"));
     assert!(is_card_telemetry_key("c_hermit"));
@@ -1987,28 +1991,39 @@ fn card_telemetry_key_and_set_exclude_standard_pack_playing_card_base() {
     assert!(is_card_telemetry_set("Planet"));
     assert!(is_card_telemetry_set("Spectral"));
     assert!(!is_card_telemetry_set("Default"));
+    assert!(!is_card_telemetry_set("Default Base"));
     assert!(!is_card_telemetry_set("Enhanced"));
     assert!(!is_card_telemetry_set("Back"));
+    assert!(!is_card_telemetry_set(""));
 }
 
 #[test]
-fn card_telemetry_ignores_c_base_and_summary_has_only_classified_consumables() {
+fn card_telemetry_ignores_c_base_by_set_and_summary_has_only_classified_consumables() {
     let mut metrics = ArenaMetrics::default();
-    record_card_offer(&mut metrics, "c_base", "Default Base");
-    record_card_pick(&mut metrics, "c_base", "Default Base");
-    record_card_used(&mut metrics, "c_base", "Default Base");
+    for card_set in ["Default", "Default Base", "Enhanced"] {
+        record_card_offer(&mut metrics, "c_base", "Default Base", card_set);
+        record_card_pick(&mut metrics, "c_base", "Default Base", card_set);
+        record_card_used(&mut metrics, "c_base", "Default Base", card_set);
+    }
+    // Prefix-only and set-only matches must both be rejected.
+    record_card_offer(&mut metrics, "c_hermit", "The Hermit", "Default");
+    record_card_pick(&mut metrics, "c_hermit", "The Hermit", "Default");
+    record_card_used(&mut metrics, "c_hermit", "The Hermit", "Default");
+    record_card_offer(&mut metrics, "m_bonus", "Bonus", "Joker");
+    record_card_pick(&mut metrics, "m_bonus", "Bonus", "Joker");
+    record_card_used(&mut metrics, "m_bonus", "Bonus", "Joker");
     assert!(metrics.card_offers.is_empty());
     assert!(metrics.card_picks.is_empty());
     assert!(metrics.card_used.is_empty());
     assert!(metrics.card_names.is_empty());
 
-    record_card_offer(&mut metrics, "j_joker", "Joker");
-    record_card_pick(&mut metrics, "j_joker", "Joker");
-    record_card_offer(&mut metrics, "c_hermit", "The Hermit");
-    record_card_pick(&mut metrics, "c_hermit", "The Hermit");
-    record_card_used(&mut metrics, "c_hermit", "The Hermit");
-    record_card_offer(&mut metrics, "c_mercury", "Mercury");
-    record_card_pick(&mut metrics, "c_mercury", "Mercury");
+    record_card_offer(&mut metrics, "j_joker", "Joker", "Joker");
+    record_card_pick(&mut metrics, "j_joker", "Joker", "Joker");
+    record_card_offer(&mut metrics, "c_hermit", "The Hermit", "Tarot");
+    record_card_pick(&mut metrics, "c_hermit", "The Hermit", "Tarot");
+    record_card_used(&mut metrics, "c_hermit", "The Hermit", "Tarot");
+    record_card_offer(&mut metrics, "c_mercury", "Mercury", "Planet");
+    record_card_pick(&mut metrics, "c_mercury", "Mercury", "Planet");
 
     let mut slot = EvalSlot::new();
     slot.metrics = metrics;
@@ -2051,7 +2066,7 @@ fn card_telemetry_ignores_c_base_and_summary_has_only_classified_consumables() {
 #[test]
 fn eval_arena_fx_hash_collections_merge_totals_deterministically() {
     let mut a = ArenaMetrics::default();
-    record_card_offer(&mut a, "c_base", "Default Base");
+    record_card_offer(&mut a, "c_base", "Default Base", "Default");
     *a.boss_deaths.entry("The Wall".to_string()).or_insert(0) += 2;
     let mut b = ArenaMetrics::default();
     *b.boss_deaths.entry("The Wall".to_string()).or_insert(0) += 3;
