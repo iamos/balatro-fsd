@@ -39,6 +39,10 @@ pub(super) struct NativePoolStepReport {
     pub(super) initialized: usize,
     #[pyo3(get)]
     pub(super) active_slots: usize,
+    #[pyo3(get)]
+    pub(super) init_ms: f64,
+    #[pyo3(get)]
+    pub(super) step_ms: f64,
 }
 
 impl From<StepReport> for NativePoolStepReport {
@@ -63,6 +67,8 @@ impl From<StepReport> for NativePoolStepReport {
             guard_overrides: report.guard_overrides,
             initialized: report.initialized,
             active_slots: report.active_slots,
+            init_ms: report.init_ms,
+            step_ms: report.step_ms,
         }
     }
 }
