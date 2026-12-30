@@ -25,6 +25,11 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from balatro_fsd.diagnostics.eval_breakdowns import (  # noqa: E402
+    compute_combat_sell_attribution,
+    compute_reroll_boss_audit,
+    format_postmortem_audits_text,
+)
 from balatro_fsd.review.postmortem import (  # noqa: E402
     diff_postmortem,
     format_diff_text,
@@ -266,12 +271,20 @@ def main(argv: list[str] | None = None) -> int:
                 print(format_single_record_text(payload))
             return 0
         summary = summarize_postmortem(records)
+        summary["reroll_boss_audit"] = compute_reroll_boss_audit(records)
+        summary["combat_sell_attribution"] = compute_combat_sell_attribution(records)
         summary["file"] = _display(path)
         if args.json:
             print(json.dumps(summary, indent=2, ensure_ascii=False, sort_keys=True))
         else:
             print(f"# {_display(path)}")
             print(format_summary_text(summary))
+            print(
+                format_postmortem_audits_text(
+                    summary["reroll_boss_audit"],
+                    summary["combat_sell_attribution"],
+                )
+            )
         return 0
     except (ValueError, FileNotFoundError, RuntimeError, OSError, json.JSONDecodeError) as exc:
         print(f"[postmortem] rejected: {exc}", file=sys.stderr)
