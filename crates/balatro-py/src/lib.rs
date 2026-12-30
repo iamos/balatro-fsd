@@ -22,7 +22,7 @@ use balatro_core::{ActionMask, StateSnapshot};
 use balatro_infer::eval_arena::NativeEvalArenaCore;
 use balatro_infer::hybrid_env::{
     FdrConfig, HybridVecEnvCore, PrivilegedBatchOut, RewardConfig, StepOutcome, TokenBatchOut,
-    parse_deck_back,
+    parse_deck_back, parse_deck_mixture,
 };
 use balatro_infer::{DISC_CAND_FEAT_DIM, K_DISC};
 use balatro_solver::{

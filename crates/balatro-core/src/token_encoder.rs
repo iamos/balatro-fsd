@@ -1595,6 +1595,93 @@ mod tests {
     }
 
     #[test]
+    fn f5_shop_overflow_preserves_canonical_item_voucher_booster_order_and_telemetry() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/shop.json"))
+                .expect("fixture json");
+        let base: StateSnapshot =
+            serde_json::from_value(fixture["snapshot"].clone()).expect("fixture snapshot");
+        let item = base.shop_items[0].clone();
+        let voucher = base.shop_vouchers[0].clone();
+        let booster = base.shop_boosters[0].clone();
+
+        // 8 items fill the shop region; voucher + boosters overflow and are counted.
+        let mut snap = base.clone();
+        snap.shop_items = (0..8)
+            .map(|i| {
+                let mut it = item.clone();
+                it.index = i;
+                it.cost = 1 + i as i64;
+                it
+            })
+            .collect();
+        snap.shop_vouchers = vec![voucher.clone()];
+        snap.shop_boosters = vec![booster.clone(), booster.clone()];
+        let tokens = encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &snap, None, None, None);
+        assert_eq!(tokens.version, TokenVersion::V11ZeroDropP2);
+        assert_eq!(tokens.global_active().len(), 252);
+        assert_eq!(tokens.group_active().len(), 1497);
+        assert_eq!(tokens.truncation[3], 3, "1 voucher + 2 boosters truncated");
+        assert_eq!(tokens.truncation.iter().sum::<u32>(), 3);
+        let shop_slot_base = GROUP_SLOT_OFFSETS[3];
+        for slot in 0..8 {
+            let subtype = tokens.cat_ids[(shop_slot_base + slot) * NUM_CAT_FIELDS + 1];
+            assert_ne!(subtype, SUBTYPE_VOUCHER);
+            assert_ne!(subtype, SUBTYPE_BOOSTER);
+            assert_eq!(tokens.pad_mask[1 + shop_slot_base + slot], 0);
+        }
+
+        // Mixed overflow: 2 items + 1 voucher + 6 boosters (9 total) keeps first 5 boosters.
+        let mut mixed = base.clone();
+        mixed.shop_items = (0..2)
+            .map(|i| {
+                let mut it = item.clone();
+                it.index = i;
+                it
+            })
+            .collect();
+        mixed.shop_vouchers = vec![voucher.clone()];
+        mixed.shop_boosters = (0..6)
+            .map(|i| {
+                let mut b = booster.clone();
+                b.index = i;
+                b.key = format!("p_arcana_normal_{}", i + 1).into();
+                b
+            })
+            .collect();
+        let mixed_tokens =
+            encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &mixed, None, None, None);
+        assert_eq!(
+            mixed_tokens.truncation[3], 1,
+            "9 shop entries -> 1 truncated"
+        );
+        assert_eq!(mixed_tokens.truncation.iter().sum::<u32>(), 1);
+        let subtype =
+            |slot: usize| mixed_tokens.cat_ids[(shop_slot_base + slot) * NUM_CAT_FIELDS + 1];
+        assert_eq!(
+            subtype(2),
+            SUBTYPE_VOUCHER,
+            "voucher occupies shop offset 2"
+        );
+        for slot in 3..8 {
+            assert_eq!(
+                subtype(slot),
+                SUBTYPE_BOOSTER,
+                "booster occupies shop offset {slot}"
+            );
+        }
+        // Shop feature flags at slots 2/3 indicate voucher/booster subtype respectively.
+        let shop_off = GROUP_FLAT_OFFSETS_V11[3];
+        let shop_dim = GROUP_DIMS_V11[3];
+        assert_eq!(mixed_tokens.group_feats[shop_off + 2 * shop_dim + 6], 1.0);
+        assert_eq!(mixed_tokens.group_feats[shop_off + 3 * shop_dim + 7], 1.0);
+        // No layout dimension changes for v11 (append-only invariant).
+        assert_eq!(GROUP_MAX_SLOTS, [16, 10, 4, 8, 5, 1, 1, 1, 1, 1]);
+        assert_eq!(GROUP_FLAT_OFFSETS_V11, GROUP_FLAT_OFFSETS_V10);
+        assert_eq!(GROUP_DIMS_V11, GROUP_DIMS_V10);
+    }
+
+    #[test]
     fn fixture_tokens_have_zero_truncation_and_expected_padding() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/shop.json"))

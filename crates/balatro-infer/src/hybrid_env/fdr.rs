@@ -9,7 +9,7 @@
 //! reset the engine RNG and shuffle the hidden remaining draw pile from that fresh seed. No
 //! strategy or card-value logic lives here.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::{lock_unpoisoned, sanitize_game_sort_ids};
@@ -37,6 +37,9 @@ pub struct FdrConfig {
     pub ring_cap: usize,
     /// Maximum number of times one stored snapshot may be restored.
     pub max_replays: u32,
+    /// Opt-in PLR weighted snapshot selection (priority * staleness).
+    /// Default `false` keeps the exact legacy uniform selection path.
+    pub weighted_selection: bool,
 }
 
 impl Default for FdrConfig {
@@ -47,6 +50,7 @@ impl Default for FdrConfig {
             max_ante: 5,
             ring_cap: 512,
             max_replays: 4,
+            weighted_selection: false,
         }
     }
 }
@@ -101,17 +105,29 @@ impl FdrConfig {
 #[derive(Clone, Copy, Debug)]
 pub struct FdrRestoreMeta {
     pub source_ante: u8,
+    /// Snapshot PLR priority metadata (default 1.0; settable via `set_fdr_priority`).
+    pub priority: f64,
+    /// Number of ring clock ticks since this snapshot was last captured/restored.
+    pub staleness: u32,
+    /// Ring clock value when this snapshot was last captured/restored.
+    pub last_generation: u64,
+    /// Deck metadata captured with the snapshot (if known).
+    pub deck: Option<CenterId>,
 }
 
 struct PendingFdrSnapshot {
     snapshot: PublicSnapshot,
     source_ante: u8,
+    deck: Option<CenterId>,
 }
 
 struct FdrSnapshot {
     snapshot: PublicSnapshot,
     source_ante: u8,
     replays: u32,
+    priority: f64,
+    last_generation: u64,
+    deck: Option<CenterId>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -129,6 +145,12 @@ pub(super) struct FdrSnapshotRing {
     max_replays: u32,
     entries: VecDeque<FdrSnapshot>,
     stats: FdrRingStats,
+    /// Monotonic ring clock advanced on every capture/restore (staleness source).
+    generation: u64,
+    /// Priority applied to snapshots captured without a matching deck-specific override.
+    default_priority: f64,
+    /// Per-deck priority overrides (key = canonical deck key).
+    deck_priorities: BTreeMap<String, f64>,
 }
 
 impl FdrSnapshotRing {
@@ -138,6 +160,9 @@ impl FdrSnapshotRing {
             max_replays,
             entries: VecDeque::with_capacity(cap),
             stats: FdrRingStats::default(),
+            generation: 0,
+            default_priority: 1.0,
+            deck_priorities: BTreeMap::new(),
         }
     }
 
@@ -149,10 +174,24 @@ impl FdrSnapshotRing {
         self.entries.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn push(&mut self, snapshot: PublicSnapshot, source_ante: u8) {
+        self.push_with_deck(snapshot, source_ante, None);
+    }
+
+    pub(super) fn push_with_deck(
+        &mut self,
+        snapshot: PublicSnapshot,
+        source_ante: u8,
+        deck: Option<CenterId>,
+    ) {
         if self.cap == 0 {
             return;
         }
+        self.generation = self.generation.saturating_add(1);
+        let priority = deck
+            .and_then(|d| self.deck_priorities.get(d.key()).copied())
+            .unwrap_or(self.default_priority);
         if self.entries.len() >= self.cap {
             self.entries.pop_front();
             self.stats.evicted += 1;
@@ -161,8 +200,44 @@ impl FdrSnapshotRing {
             snapshot,
             source_ante,
             replays: 0,
+            priority,
+            last_generation: self.generation,
+            deck,
         });
         self.stats.captured += 1;
+    }
+
+    /// Set PLR priority metadata for existing snapshots and future captures.
+    /// `deck = None` updates the global default (and all existing entries); `deck = Some(id)`
+    /// updates entries captured on that deck and records a future per-deck override.
+    /// Returns the number of existing snapshots updated.
+    pub(super) fn set_priority(&mut self, priority: f64, deck: Option<CenterId>) -> usize {
+        let mut updated = 0usize;
+        match deck {
+            Some(id) => {
+                for entry in &mut self.entries {
+                    if entry.deck == Some(id) {
+                        entry.priority = priority;
+                        updated += 1;
+                    }
+                }
+                self.deck_priorities.insert(id.key().to_string(), priority);
+            }
+            None => {
+                self.default_priority = priority;
+                for entry in &mut self.entries {
+                    entry.priority = priority;
+                    updated += 1;
+                }
+            }
+        }
+        updated
+    }
+
+    #[inline]
+    fn entry_weight(&self, entry: &FdrSnapshot) -> f64 {
+        let staleness = self.generation.saturating_sub(entry.last_generation) as f64;
+        (entry.priority.max(0.0) + 1.0) * (1.0 + staleness)
     }
 
     pub(super) fn note_discarded_win(&mut self) {
@@ -186,20 +261,58 @@ impl FdrSnapshotRing {
         Some(((u * n as f64) as usize).min(n - 1))
     }
 
+    /// Opt-in PLR weighted selection: weight = `(max(priority, 0) + 1) * (1 + staleness)`.
+    /// Deterministic given `unit`; falls back to uniform when total weight is non-positive.
+    pub(super) fn pick_index_weighted(&self, unit: f64) -> Option<usize> {
+        let n = self.entries.len();
+        if n == 0 {
+            return None;
+        }
+        let u = if unit.is_finite() {
+            unit.clamp(0.0, 1.0 - f64::EPSILON)
+        } else {
+            0.0
+        };
+        let total: f64 = self.entries.iter().map(|e| self.entry_weight(e)).sum();
+        if !total.is_finite() || total <= 0.0 {
+            return self.pick_index(u);
+        }
+        let target = u * total;
+        let mut acc = 0.0;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            acc += self.entry_weight(entry);
+            if target < acc {
+                return Some(idx);
+            }
+        }
+        Some(n - 1)
+    }
+
     /// Take a copy of `entries[idx]` for a restore, increment its replay count, and remove it
     /// once `max_replays` restores have been consumed.
     pub(super) fn take_restore(&mut self, idx: usize) -> Option<(PublicSnapshot, FdrRestoreMeta)> {
-        let (snapshot, source_ante, replays) = {
+        let current_generation = self.generation;
+        let (snapshot, meta, replays) = {
             let entry = self.entries.get_mut(idx)?;
             entry.replays += 1;
-            (entry.snapshot.clone(), entry.source_ante, entry.replays)
+            let staleness = current_generation.saturating_sub(entry.last_generation);
+            let meta = FdrRestoreMeta {
+                source_ante: entry.source_ante,
+                priority: entry.priority,
+                staleness: staleness.min(u64::from(u32::MAX)) as u32,
+                last_generation: entry.last_generation,
+                deck: entry.deck,
+            };
+            entry.last_generation = current_generation;
+            (entry.snapshot.clone(), meta, entry.replays)
         };
+        self.generation = self.generation.saturating_add(1);
         self.stats.sampled += 1;
         if self.max_replays == 0 || replays >= self.max_replays {
             self.entries.remove(idx);
             self.stats.expired += 1;
         }
-        Some((snapshot, FdrRestoreMeta { source_ante }))
+        Some((snapshot, meta))
     }
 
     /// Remove a snapshot whose restore failed so it cannot be retried forever. Matches the
@@ -256,7 +369,21 @@ impl FdrSnapshotRing {
             "evicted": self.stats.evicted,
             "discarded_wins": self.stats.discarded_wins,
             "discarded_truncated": self.stats.discarded_truncated,
+            "weighted_selection": config.weighted_selection,
+            "generation": self.generation,
+            "default_priority": self.default_priority,
+            "deck_priorities": self.deck_priorities,
+            "ring_by_deck": self.ring_by_deck(),
         })
+    }
+
+    fn ring_by_deck(&self) -> BTreeMap<String, u64> {
+        let mut out = BTreeMap::new();
+        for entry in &self.entries {
+            let key = entry.deck.map_or("unknown", |d| d.key());
+            *out.entry(key.to_string()).or_insert(0) += 1;
+        }
+        out
     }
 }
 
@@ -321,10 +448,21 @@ impl FdrRuntime {
         value
     }
 
+    #[cfg(test)]
     pub(super) fn snapshot_game(&mut self, game: &Game, ante: u32) {
+        self.snapshot_game_with_deck(game, ante, None);
+    }
+
+    pub(super) fn snapshot_game_with_deck(
+        &mut self,
+        game: &Game,
+        ante: u32,
+        deck: Option<CenterId>,
+    ) {
         self.pending = Some(PendingFdrSnapshot {
             snapshot: PublicSnapshot::capture_default(game),
             source_ante: ante.min(u32::from(u8::MAX)) as u8,
+            deck,
         });
     }
 
@@ -334,7 +472,7 @@ impl FdrRuntime {
         };
         let mut ring = lock_unpoisoned(&self.ring);
         if done && !won {
-            ring.push(pending.snapshot, pending.source_ante);
+            ring.push_with_deck(pending.snapshot, pending.source_ante, pending.deck);
         } else if truncated {
             ring.note_discarded_truncated();
         } else {
@@ -404,6 +542,11 @@ pub(super) fn fdr_disabled_stats_json(config: FdrConfig) -> Value {
         "discarded_truncated": 0,
         "pending": false,
         "pending_source_ante": Value::Null,
+        "weighted_selection": config.weighted_selection,
+        "generation": 0,
+        "default_priority": 1.0,
+        "deck_priorities": {},
+        "ring_by_deck": {},
     })
 }
 
@@ -429,7 +572,12 @@ pub(super) fn try_restore_fdr_snapshot(
         let roll = FdrRuntime::draw_unit(&mut state);
         if roll < config.mix_ratio {
             let pick = FdrRuntime::draw_unit(&mut state);
-            if let Some(idx) = ring.pick_index(pick) {
+            let picked_idx = if config.weighted_selection {
+                ring.pick_index_weighted(pick)
+            } else {
+                ring.pick_index(pick)
+            };
+            if let Some(idx) = picked_idx {
                 picked = ring.take_restore(idx);
             }
         }
@@ -518,6 +666,7 @@ mod tests {
             max_ante: 5,
             ring_cap: 4,
             max_replays: 2,
+            weighted_selection: false,
         };
         // Shop entry inside the window.
         assert!(should_capture_fdr_snapshot(
@@ -704,6 +853,7 @@ mod tests {
             max_ante: 5,
             ring_cap: 4,
             max_replays: 3,
+            weighted_selection: false,
         };
         let mut runtime = FdrRuntime::new(cfg, "FDR_UT_", None).expect("enabled runtime");
         let src = sample_game("FDR_RING_SRC");
@@ -760,6 +910,7 @@ mod tests {
             max_ante: 5,
             ring_cap: 4,
             max_replays: 64,
+            weighted_selection: false,
         };
         let mut runtime = FdrRuntime::new(cfg, "FDR_HIDDEN_", None).expect("enabled runtime");
         runtime.snapshot_game(&src, 3);
@@ -839,6 +990,7 @@ mod tests {
             max_ante: 5,
             ring_cap: 4,
             max_replays: 4,
+            weighted_selection: false,
         };
         let mut runtime = FdrRuntime::new(cfg, "FDR_CORRUPT_", None).expect("enabled runtime");
         let corrupt = corrupt_public_snapshot();
@@ -886,5 +1038,117 @@ mod tests {
             ..FdrConfig::default()
         };
         assert!(bad.validated().is_err());
+    }
+
+    #[test]
+    fn weighted_selection_metadata_priority_staleness_and_uniform_default() {
+        let mut ring = FdrSnapshotRing::new(4, 10);
+        ring.set_priority(10.0, Some(centers::B_RED));
+        ring.set_priority(0.0, Some(centers::B_BLUE));
+        // Future captures of each deck inherit the per-deck priority override.
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("WEIGHT_A")),
+            2,
+            Some(centers::B_RED),
+        );
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("WEIGHT_B")),
+            3,
+            Some(centers::B_BLUE),
+        );
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.entries[0].priority, 10.0);
+        assert_eq!(ring.entries[0].last_generation, 1);
+        assert_eq!(ring.entries[0].deck, Some(centers::B_RED));
+        assert_eq!(ring.entries[1].priority, 0.0);
+        assert_eq!(ring.entries[1].last_generation, 2);
+        // Red stale=(2-1)=1 weight=(10+1)*(1+1)=22; blue stale=0 weight=(0+1)*(1+0)=1.
+        // Uniform index for unit 0.5 is 1 (blue); weighted picks 0 (red).
+        assert_eq!(ring.pick_index(0.5), Some(1));
+        assert_eq!(ring.pick_index_weighted(0.5), Some(0));
+        assert_eq!(ring.pick_index_weighted(0.9), Some(0));
+        assert_eq!(ring.pick_index_weighted(0.99), Some(1));
+        assert_eq!(ring.pick_index_weighted(f64::NAN), Some(0));
+
+        // Restoring consumes clock advancement and reports snapshot metadata.
+        let (_, meta) = ring.take_restore(0).expect("restore");
+        assert_eq!(meta.source_ante, 2);
+        assert_eq!(meta.priority, 10.0);
+        assert_eq!(meta.staleness, 1);
+        assert_eq!(meta.last_generation, 1);
+        assert_eq!(meta.deck, Some(centers::B_RED));
+        assert_eq!(ring.generation, 3);
+        assert_eq!(ring.entries[0].last_generation, 2);
+        // Blue now has staleness (3-2)=1 while red was just sampled.
+        assert_eq!(ring.pick_index_weighted(0.0), Some(0));
+
+        // Global set_priority updates every existing snapshot and the default.
+        assert_eq!(ring.set_priority(2.0, None), 2);
+        assert_eq!(ring.entries[0].priority, 2.0);
+        assert_eq!(ring.entries[1].priority, 2.0);
+        assert_eq!(ring.default_priority, 2.0);
+        // Per-deck setter updates only matching entries.
+        assert_eq!(ring.set_priority(7.0, Some(centers::B_BLUE)), 1);
+        assert_eq!(ring.entries[0].priority, 2.0);
+        assert_eq!(ring.entries[1].priority, 7.0);
+
+        let stats = ring.stats_json(FdrConfig::default());
+        assert_eq!(stats["weighted_selection"], false);
+        assert_eq!(stats["generation"], 3);
+        assert_eq!(stats["default_priority"], 2.0);
+        assert_eq!(stats["deck_priorities"]["b_red"], 10.0);
+        assert_eq!(stats["deck_priorities"]["b_blue"], 7.0);
+        assert_eq!(stats["ring_by_deck"]["b_red"], 1);
+        assert_eq!(stats["ring_by_deck"]["b_blue"], 1);
+    }
+
+    #[test]
+    fn runtime_captures_deck_metadata_and_weighted_restore_selects_high_priority() {
+        let cfg = FdrConfig {
+            mix_ratio: 1.0,
+            min_ante: 1,
+            max_ante: 8,
+            ring_cap: 4,
+            max_replays: 8,
+            weighted_selection: true,
+        };
+        let mut runtime = FdrRuntime::new(cfg, "FDR_W_", None).expect("runtime");
+        let red_game = sample_game("FDR_W_RED");
+        let blue_game = Game::new_run(&RunSpec {
+            back: centers::B_BLUE,
+            stake: 1,
+            seed: "FDR_W_BLUE".to_string(),
+            challenge: None,
+        })
+        .expect("blue game");
+        // Capture both as pending snapshots and finalize as losses.
+        runtime.snapshot_game_with_deck(&red_game, 2, Some(centers::B_RED));
+        runtime.finalize_episode(true, false, false);
+        runtime.snapshot_game_with_deck(&blue_game, 3, Some(centers::B_BLUE));
+        runtime.finalize_episode(true, false, false);
+        {
+            let mut ring = runtime.ring.lock().unwrap();
+            assert_eq!(ring.len(), 2);
+            assert_eq!(ring.entries[0].deck, Some(centers::B_RED));
+            assert_eq!(ring.entries[1].deck, Some(centers::B_BLUE));
+            // Make red much higher priority than blue.
+            ring.set_priority(20.0, Some(centers::B_RED));
+            ring.set_priority(0.0, Some(centers::B_BLUE));
+        }
+        let stats = runtime.stats_json();
+        assert_eq!(stats["weighted_selection"], true);
+        assert_eq!(stats["ring_by_deck"]["b_red"], 1);
+        assert_eq!(stats["ring_by_deck"]["b_blue"], 1);
+        // Deterministically picks red at unit=0.5 with weighted selection.
+        let mut old = None;
+        let (game, meta) =
+            try_restore_fdr_snapshot(&mut runtime, "FDR_W_NEXT", &mut old, centers::B_RED, 1)
+                .expect("restore")
+                .expect("snapshot");
+        assert_eq!(meta.deck, Some(centers::B_RED));
+        assert_eq!(meta.priority, 20.0);
+        assert_eq!(meta.source_ante, 2);
+        assert_eq!(meta.staleness, 1);
+        assert_eq!(game.gs.back, centers::B_RED);
     }
 }

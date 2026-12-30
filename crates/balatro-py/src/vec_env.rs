@@ -30,7 +30,9 @@ impl NativeHybridVecEnv {
         fdr_min_ante = 2,
         fdr_max_ante = 5,
         fdr_ring_cap = 512,
-        fdr_max_replays = 4
+        fdr_max_replays = 4,
+        deck_mixture = None,
+        fdr_weighted_selection = false
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -55,11 +57,15 @@ impl NativeHybridVecEnv {
         fdr_max_ante: u8,
         fdr_ring_cap: usize,
         fdr_max_replays: u32,
+        deck_mixture: Option<Vec<(String, f64)>>,
+        fdr_weighted_selection: bool,
     ) -> PyResult<Self> {
         let token_version = TokenVersion::parse(&obs_version)
             .ok_or_else(|| value_error(format!("unknown obs_version: {obs_version}")))?;
         let back_id =
             parse_deck_back(back.as_deref().unwrap_or(deck.as_str())).map_err(value_error)?;
+        let deck_mixture =
+            parse_deck_mixture(deck_mixture.unwrap_or_default()).map_err(value_error)?;
         let reward_cfg: RewardConfig = match reward_config_json {
             Some(ref s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(value_error)?,
             _ => RewardConfig::default(),
@@ -70,6 +76,7 @@ impl NativeHybridVecEnv {
             max_ante: fdr_max_ante,
             ring_cap: fdr_ring_cap,
             max_replays: fdr_max_replays,
+            weighted_selection: fdr_weighted_selection,
         }
         .validated()
         .map_err(value_error)?;
@@ -82,7 +89,7 @@ impl NativeHybridVecEnv {
         let mixture = stake_mixture.unwrap_or_default();
         let inner = py
             .detach(|| {
-                HybridVecEnvCore::new_with_back_fdr(
+                HybridVecEnvCore::new_with_back_fdr_and_deck_mixture(
                     n_envs,
                     threads,
                     stake,
@@ -98,6 +105,7 @@ impl NativeHybridVecEnv {
                     token_version,
                     Some(back_id),
                     fdr_config,
+                    deck_mixture,
                 )
             })
             .map_err(value_error)?;
@@ -1124,16 +1132,39 @@ impl NativeHybridVecEnv {
         self.inner.steering_metrics_json()
     }
 
-    /// Training-infrastructure hook for PLR: enqueue an explicit `(seed, stake)`
+    /// Training-infrastructure hook for PLR: enqueue an explicit `(seed, stake[, deck])`
     /// for the next auto-reset of `env_idx`. No game/strategy logic.
+    #[pyo3(signature = (env_idx, seed, stake, deck = None))]
     pub(super) fn push_reset_seed(
         &mut self,
         env_idx: usize,
         seed: String,
         stake: u8,
+        deck: Option<String>,
     ) -> PyResult<usize> {
+        let deck_id = match deck.as_deref() {
+            Some(key) => Some(parse_deck_back(key).map_err(value_error)?),
+            None => None,
+        };
         self.inner
-            .push_reset_seed(env_idx, seed, stake)
+            .push_reset_seed_with_deck(env_idx, seed, stake, deck_id)
+            .map_err(value_error)
+    }
+
+    /// Training-infrastructure PLR hook: set FDR snapshot priority metadata (optionally
+    /// scoped to one deck key). Returns the number of existing snapshots updated.
+    #[pyo3(signature = (priority, deck = None))]
+    pub(super) fn set_fdr_priority(
+        &mut self,
+        priority: f64,
+        deck: Option<String>,
+    ) -> PyResult<usize> {
+        let deck_id = match deck.as_deref() {
+            Some(key) => Some(parse_deck_back(key).map_err(value_error)?),
+            None => None,
+        };
+        self.inner
+            .set_fdr_priority(priority, deck_id)
             .map_err(value_error)
     }
 
