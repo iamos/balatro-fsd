@@ -134,14 +134,17 @@ def masked_type_teacher_kl(
     """Per-sample KL(teacher || student) over the 17 pointer action types."""
     device = student_logits.device
     mask = type_mask.to(device=device, dtype=torch.bool)
-    t = teacher_log_probs.to(device=device, dtype=torch.float32)
-    t = t.masked_fill(~mask, -1e9)
-    s = student_logits.float().masked_fill(~mask, -1e9)
+    has_valid = mask.any(dim=-1)
+    t_raw = teacher_log_probs.to(device=device, dtype=torch.float32)
+    s_raw = student_logits.float()
+    t = torch.where(mask, t_raw, torch.full_like(t_raw, -1e9))
+    s = torch.where(mask, s_raw, torch.full_like(s_raw, -1e9))
     inv_t = 1.0 / float(temperature)
     t_scaled = F.log_softmax(t * inv_t, dim=-1)
     s_scaled = F.log_softmax(s * inv_t, dim=-1)
     kl = (t_scaled.exp() * (t_scaled - s_scaled)).sum(dim=-1)
-    return kl * (float(temperature) ** 2)
+    kl = kl * (float(temperature) ** 2)
+    return torch.where(has_valid, kl, torch.zeros_like(kl))
 
 
 def masked_row_teacher_kl(
@@ -665,15 +668,22 @@ def pointer_entity_log_prob_and_entropy(
     use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
     for t in POINTER_ENTITY_ACTION_TYPES:
         use_entity = use_entity | (at == t)
-    log_probs = F.log_softmax(
-        selected_logits.masked_fill(~selected_mask, -1e9), dim=-1
+    has_valid_entity = selected_mask.any(dim=-1)
+    keep = use_entity & has_valid_entity
+    keep_mask = selected_mask & keep.unsqueeze(-1)
+    safe_logits = torch.where(
+        keep_mask, selected_logits, torch.full_like(selected_logits, -1e9)
     )
+    log_probs = F.log_softmax(safe_logits, dim=-1)
     probs = log_probs.exp()
     slot_safe = slot.clamp(0, POINTER_ENTITY_SEQ_LEN - 1)
     lp = log_probs.gather(1, slot_safe.unsqueeze(1)).squeeze(1)
     ent = -(probs * log_probs).sum(dim=-1)
-    active = use_entity.to(dtype=torch.float32)
-    return lp * active, ent * active, use_entity
+    return (
+        torch.where(keep, lp, torch.zeros_like(lp)),
+        torch.where(keep, ent, torch.zeros_like(ent)),
+        use_entity,
+    )
 
 def teacher_logits_and_value(
     policy: Any,
@@ -891,12 +901,17 @@ def masked_distribution(
 
     The cast is deliberate: softmax/log-probability math must stay fp32 even
     when callers pass bf16 logits from a torch.amp.autocast forward pass.
+    All-False mask rows return exact zeros with zero gradient.
     """
-    masked = logits.float().masked_fill(~action_mask, -1e9)
+    has_valid = action_mask.any(dim=-1, keepdim=True)
+    logits_f = logits.float()
+    masked = torch.where(action_mask, logits_f, torch.full_like(logits_f, -1e9))
     log_probs = F.log_softmax(masked / float(temperature), dim=-1)
+    log_probs = torch.where(has_valid, log_probs, torch.zeros_like(log_probs))
     if not need_probs:
         return log_probs, None
-    return log_probs, log_probs.exp()
+    probs = torch.where(has_valid, log_probs.exp(), torch.zeros_like(log_probs))
+    return log_probs, probs
 
 
 def masked_teacher_kl(
@@ -907,20 +922,26 @@ def masked_teacher_kl(
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """Per-sample fp32 ``KL(teacher || student)`` with masking and temperature scaling."""
-    s_masked = student_logits.float().masked_fill(~action_mask, -1e9)
-    t_masked = teacher_logits.float().masked_fill(~action_mask, -1e9)
+    has_valid = action_mask.any(dim=-1)
+    s_f = student_logits.float()
+    t_f = teacher_logits.float()
+    s_masked = torch.where(action_mask, s_f, torch.full_like(s_f, -1e9))
+    t_masked = torch.where(action_mask, t_f, torch.full_like(t_f, -1e9))
     log_s = F.log_softmax(s_masked / float(temperature), dim=-1)
     log_t = F.log_softmax(t_masked / float(temperature), dim=-1)
     kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1)
-    return kl * (float(temperature) ** 2)
+    kl = kl * (float(temperature) ** 2)
+    return torch.where(has_valid, kl, torch.zeros_like(kl))
 
 
 def masked_entropy(logits: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
-    """fp32 masked categorical entropy."""
-    log_p = F.log_softmax(
-        logits.float().masked_fill(~action_mask, -1e9), dim=-1
-    )
-    return -(log_p.exp() * log_p).sum(dim=-1)
+    """fp32 masked categorical entropy (0 on all-False mask rows)."""
+    has_valid = action_mask.any(dim=-1)
+    logits_f = logits.float()
+    masked = torch.where(action_mask, logits_f, torch.full_like(logits_f, -1e9))
+    log_p = F.log_softmax(masked, dim=-1)
+    ent = -(log_p.exp() * log_p).sum(dim=-1)
+    return torch.where(has_valid, ent, torch.zeros_like(ent))
 
 
 # Keep the module importable without a hard dependency on the model constants.
@@ -2109,6 +2130,8 @@ def hl_gauss_target_probs(
     """Project scalar targets onto HL-Gauss categorical probabilities over `[vmin, vmax]`."""
     if not (math.isfinite(float(sigma_ratio)) and float(sigma_ratio) > 0.0):
         raise ValueError(f"HL-Gauss sigma_ratio must be > 0, got {sigma_ratio}")
+    if not bool(torch.isfinite(targets).all()):
+        raise ValueError("hl_gauss_target_probs received non-finite target values")
     edges, _ = hl_gauss_bin_edges_and_centers(
         num_bins=num_bins,
         vmin=vmin,

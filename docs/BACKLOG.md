@@ -145,3 +145,17 @@
 
 - [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/hybrid_env/fdr.rs`: replace unbounded multiplicative PLR weight `(max(priority,0)+1)*(1+staleness)` with canonical additive mixture `(1 - ρ) * P_S + ρ * P_C` (or bounded staleness) per Jiang et al. (2021) so staleness cannot overwhelm priority.
 - [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/eval_arena/metrics.rs`: exclude Standard Pack playing card `c_base` from `offers`/`picks` via `is_card_telemetry_set` (`"Joker" | "Tarot" | "Planet" | "Spectral"`), closing the remaining `unclassified_keys=1` (`c_base used=0` already fixed on `5fb0fa2`).
+- [ ] [Rust-rebuild | core-infer] `TimeLimit.truncated` pre-reset bootstrap capture (`single.rs:1885-1895` + `native_collector.py:543-548` — `P0-MathBug`: capture `V(s_final_truncated)` before auto-reset instead of bootstrapping `V(s_0_of_next_episode)`).
+- [ ] [Rust-rebuild | core-infer] `reward.rs:103-112` `loss_terminal_score_penalty` `inf/inf -> NaN` guard (`is_finite()`).
+- [ ] [Rust-rebuild | core-infer] `extract.rs` finite/range checks on `f64::round() as i64/i32/u32` casts + `single.rs:703` `sample_stake` 53-bit `f64` shift.
+- [ ] [Rust-rebuild | core-infer] `eval_arena` `FxHashMap`/`FxHashSet` + `&str` check before `to_string()` (`metrics.rs:37,189-205`, `slot.rs:72-73`) & optional PyO3 input-action borrow.
+
+## Python P2-LibOpt (Low Priority)
+
+> Deferred low-priority library/sync micro-optimizations from `docs/architecture/MATH_AND_LIBRARY_AUDIT.md`.
+
+- [ ] [Python-only | train] `Categorical(validate_args=False)` where logits/probs are already sanitized.
+- [ ] [Python-only | train] CPU PMA `.item()` host sync avoidance.
+- [ ] [Python-only | train] V41 block-util telemetry sync consolidation.
+- [ ] [Python-only | train] Collector D2H `.astype(copy=True)` redundant copy reduction.
+- [ ] [Python-only | train] Shared-memory staging copy consolidation.

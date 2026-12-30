@@ -2395,15 +2395,18 @@ class BalatroEntityTokenTransformer(nn.Module):
                 step_active,
             )
             logits = self._pointer_card_step_logits(q_base, prev_sum, hand_key, t).float()
-            logits = logits.masked_fill(~choice_mask, -1e9)
+            logits = torch.where(choice_mask, logits, torch.full_like(logits, -1e9))
             log_probs = F.log_softmax(logits, dim=-1)
             probs = log_probs.exp()
             tgt = slots[:, t].clamp(0, POINTER_CARD_STOP_INDEX)
             lp_t = log_probs.gather(1, tgt.unsqueeze(1)).squeeze(1)
             ent_t = -(probs * log_probs).sum(dim=-1)
-            active_f = step_active.to(dtype=torch.float32)
-            total_logp = total_logp + lp_t * active_f
-            total_ent = total_ent + ent_t * active_f
+            total_logp = total_logp + torch.where(
+                step_active, lp_t, torch.zeros_like(lp_t)
+            )
+            total_ent = total_ent + torch.where(
+                step_active, ent_t, torch.zeros_like(ent_t)
+            )
             take_slot = step_active & (tgt < 16)
             bit = torch.bitwise_left_shift(
                 self._card_one_long, tgt.clamp(0, 15)
@@ -2587,7 +2590,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                 step_active,
             )
             logits = self._pointer_card_step_logits(q_base, prev_sum, hand_key, t)
-            logits_f = logits.float().masked_fill(~choice_mask, -1e9)
+            logits_f = logits.float()
+            logits_f = torch.where(choice_mask, logits_f, torch.full_like(logits_f, -1e9))
             log_probs = F.log_softmax(logits_f, dim=-1)
             probs = log_probs.exp() if need_probs else None
             if action_mode == "argmax":
@@ -2603,12 +2607,15 @@ class BalatroEntityTokenTransformer(nn.Module):
                     log_probs + gumbel_all[t]
                 ).masked_fill(~choice_mask, -1e9).argmax(dim=-1)
             lp_t = log_probs.gather(1, choice.unsqueeze(1)).squeeze(1)
-            active_f = step_active.to(dtype=torch.float32)
-            total_logp = total_logp + lp_t * active_f
+            total_logp = total_logp + torch.where(
+                step_active, lp_t, torch.zeros_like(lp_t)
+            )
             if need_entropy:
                 assert probs is not None and total_ent is not None
                 ent_t = -(probs * log_probs).sum(dim=-1)
-                total_ent = total_ent + ent_t * active_f
+                total_ent = total_ent + torch.where(
+                    step_active, ent_t, torch.zeros_like(ent_t)
+                )
             is_stop = choice == POINTER_CARD_STOP_INDEX
             take_slot = step_active & ~is_stop
             bit = torch.bitwise_left_shift(
