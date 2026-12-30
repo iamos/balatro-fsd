@@ -24,6 +24,14 @@ use serde_json::{Value, json};
 
 use super::stable_seed_u64;
 
+/// Staleness weight `rho` in the canonical additive PLR mixture
+/// `(1 - rho) * P_S + rho * P_C`. Keeping `rho < 0.5` guarantees that the normalized
+/// priority mass strictly dominates the staleness component.
+const FDR_STALENESS_MIX_RHO: f64 = 0.25;
+/// Upper bound applied to sanitized priority scores before normalization so ring sums
+/// stay finite even for adversarial external priority values.
+const FDR_PRIORITY_SCORE_CAP: f64 = 1e12;
+
 /// Runtime configuration for Rust-internal Failure-Driven Restart.
 #[derive(Clone, Copy, Debug)]
 pub struct FdrConfig {
@@ -234,10 +242,73 @@ impl FdrSnapshotRing {
         updated
     }
 
+    /// Sanitized priority score used by the normalized priority distribution `P_S`.
+    /// Non-finite priorities are treated as zero; negative values are clamped to zero.
+    /// The `+1` smoothing mirrors the legacy formula and keeps every snapshot selectable.
     #[inline]
-    fn entry_weight(&self, entry: &FdrSnapshot) -> f64 {
-        let staleness = self.generation.saturating_sub(entry.last_generation) as f64;
-        (entry.priority.max(0.0) + 1.0) * (1.0 + staleness)
+    fn priority_mass(priority: f64) -> f64 {
+        let sanitized = if priority.is_finite() {
+            priority.max(0.0)
+        } else {
+            0.0
+        };
+        // Bound the score so a huge external priority cannot overflow the ring sum.
+        sanitized.min(FDR_PRIORITY_SCORE_CAP) + 1.0
+    }
+
+    /// Staleness score used by the normalized staleness distribution `P_C`.
+    /// Bounded to the same `u32` range reported in `FdrRestoreMeta::staleness`.
+    #[inline]
+    fn staleness_mass(staleness: u64) -> f64 {
+        let capped = staleness.min(u64::from(u32::MAX));
+        1.0 + capped as f64
+    }
+
+    /// `(priority_total, staleness_total)` normalized to finite positive sums.
+    fn selection_masses(&self) -> (f64, f64) {
+        let mut priority_total = 0.0;
+        let mut staleness_total = 0.0;
+        for entry in &self.entries {
+            priority_total += Self::priority_mass(entry.priority);
+            staleness_total +=
+                Self::staleness_mass(self.generation.saturating_sub(entry.last_generation));
+        }
+        (priority_total, staleness_total)
+    }
+
+    /// Canonical additive PLR mixture weight:
+    /// `(1 - rho) * P_S + rho * P_C` where `P_S` and `P_C` are normalized priority and
+    /// staleness distributions. With `rho = 0.25`, priority carries 75% of the mass and
+    /// staleness is bounded at 25%, so staleness alone can never overwhelm priority.
+    #[inline]
+    fn mixed_weight(
+        entry: &FdrSnapshot,
+        generation: u64,
+        priority_total: f64,
+        staleness_total: f64,
+    ) -> f64 {
+        if !priority_total.is_finite()
+            || priority_total <= 0.0
+            || !staleness_total.is_finite()
+            || staleness_total <= 0.0
+        {
+            return 0.0;
+        }
+        let priority_prob = Self::priority_mass(entry.priority) / priority_total;
+        let staleness_prob = Self::staleness_mass(generation.saturating_sub(entry.last_generation))
+            / staleness_total;
+        (1.0 - FDR_STALENESS_MIX_RHO) * priority_prob + FDR_STALENESS_MIX_RHO * staleness_prob
+    }
+
+    #[cfg(test)]
+    fn mixed_weights(&self) -> Vec<f64> {
+        let (priority_total, staleness_total) = self.selection_masses();
+        self.entries
+            .iter()
+            .map(|entry| {
+                Self::mixed_weight(entry, self.generation, priority_total, staleness_total)
+            })
+            .collect()
     }
 
     pub(super) fn note_discarded_win(&mut self) {
@@ -261,8 +332,10 @@ impl FdrSnapshotRing {
         Some(((u * n as f64) as usize).min(n - 1))
     }
 
-    /// Opt-in PLR weighted selection: weight = `(max(priority, 0) + 1) * (1 + staleness)`.
-    /// Deterministic given `unit`; falls back to uniform when total weight is non-positive.
+    /// Opt-in PLR weighted selection using the canonical additive mixture
+    /// `weight_i = (1 - rho) * P_S(i) + rho * P_C(i)` with normalized priority `P_S`
+    /// and normalized staleness `P_C` (`rho = 0.25` bounded so priority dominates).
+    /// Deterministic given `unit`; falls back to uniform when weights are invalid.
     pub(super) fn pick_index_weighted(&self, unit: f64) -> Option<usize> {
         let n = self.entries.len();
         if n == 0 {
@@ -273,14 +346,21 @@ impl FdrSnapshotRing {
         } else {
             0.0
         };
-        let total: f64 = self.entries.iter().map(|e| self.entry_weight(e)).sum();
+        let (priority_total, staleness_total) = self.selection_masses();
+        let total: f64 = self
+            .entries
+            .iter()
+            .map(|entry| {
+                Self::mixed_weight(entry, self.generation, priority_total, staleness_total)
+            })
+            .sum();
         if !total.is_finite() || total <= 0.0 {
             return self.pick_index(u);
         }
         let target = u * total;
         let mut acc = 0.0;
         for (idx, entry) in self.entries.iter().enumerate() {
-            acc += self.entry_weight(entry);
+            acc += Self::mixed_weight(entry, self.generation, priority_total, staleness_total);
             if target < acc {
                 return Some(idx);
             }
@@ -1062,11 +1142,17 @@ mod tests {
         assert_eq!(ring.entries[0].deck, Some(centers::B_RED));
         assert_eq!(ring.entries[1].priority, 0.0);
         assert_eq!(ring.entries[1].last_generation, 2);
-        // Red stale=(2-1)=1 weight=(10+1)*(1+1)=22; blue stale=0 weight=(0+1)*(1+0)=1.
+        // Additive mixture (rho=0.25):
+        // P_S red=11/12, blue=1/12; P_C red=2/3, blue=1/3.
+        // w_red = 0.75*(11/12) + 0.25*(2/3) = 0.8541667; w_blue = 0.1458333.
+        let weights = ring.mixed_weights();
+        assert!((weights[0] - 0.854_166_666_666_666_7).abs() < 1e-12);
+        assert!((weights[1] - 0.145_833_333_333_333_33).abs() < 1e-12);
         // Uniform index for unit 0.5 is 1 (blue); weighted picks 0 (red).
         assert_eq!(ring.pick_index(0.5), Some(1));
         assert_eq!(ring.pick_index_weighted(0.5), Some(0));
-        assert_eq!(ring.pick_index_weighted(0.9), Some(0));
+        assert_eq!(ring.pick_index_weighted(0.85), Some(0));
+        assert_eq!(ring.pick_index_weighted(0.9), Some(1));
         assert_eq!(ring.pick_index_weighted(0.99), Some(1));
         assert_eq!(ring.pick_index_weighted(f64::NAN), Some(0));
 
@@ -1080,7 +1166,11 @@ mod tests {
         assert_eq!(ring.generation, 3);
         assert_eq!(ring.entries[0].last_generation, 2);
         // Blue now has staleness (3-2)=1 while red was just sampled.
+        // P_S red=11/12, blue=1/12; P_C red=1/2, blue=1/2.
+        // w_red = 0.75*(11/12)+0.25*0.5 = 0.8125 > w_blue = 0.1875.
         assert_eq!(ring.pick_index_weighted(0.0), Some(0));
+        assert_eq!(ring.pick_index_weighted(0.81), Some(0));
+        assert_eq!(ring.pick_index_weighted(0.82), Some(1));
 
         // Global set_priority updates every existing snapshot and the default.
         assert_eq!(ring.set_priority(2.0, None), 2);
@@ -1150,5 +1240,138 @@ mod tests {
         assert_eq!(meta.source_ante, 2);
         assert_eq!(meta.staleness, 1);
         assert_eq!(game.gs.back, centers::B_RED);
+    }
+
+    #[test]
+    fn weighted_mixture_weights_are_finite_positive_and_normalized() {
+        let mut ring = FdrSnapshotRing::new(8, 4);
+        assert!(ring.mixed_weights().is_empty(), "empty ring has no weights");
+        assert_eq!(ring.pick_index_weighted(0.5), None);
+
+        ring.set_priority(100.0, Some(centers::B_RED));
+        ring.set_priority(0.0, Some(centers::B_BLUE));
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("MIX_RED")),
+            2,
+            Some(centers::B_RED),
+        );
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("MIX_BLUE")),
+            3,
+            Some(centers::B_BLUE),
+        );
+        // Third entry has the default priority 1.0 and no deck override.
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("MIX_DEFAULT")),
+            4,
+            None,
+        );
+        let weights = ring.mixed_weights();
+        assert_eq!(weights.len(), 3);
+        assert!(weights.iter().all(|w| w.is_finite() && *w > 0.0));
+        let sum: f64 = weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-12, "mixture weights must sum to 1");
+        assert!(weights[0] > weights[1] && weights[0] > weights[2]);
+        assert!(
+            weights[0] > 0.7,
+            "high-priority entry must retain dominant mass, got {}",
+            weights[0]
+        );
+
+        // Deterministic ordering and total coverage over a unit grid.
+        let mut prev = 0usize;
+        for step in 0..=1000 {
+            let unit = f64::from(step) / 1000.0;
+            let idx = ring.pick_index_weighted(unit).expect("index");
+            assert!(idx >= prev, "weighted selection must be monotone in unit");
+            assert_eq!(idx, ring.pick_index_weighted(unit).expect("repeat"));
+            prev = idx;
+        }
+        assert_eq!(
+            ring.pick_index_weighted(f64::NAN),
+            ring.pick_index_weighted(0.0)
+        );
+        assert_eq!(
+            ring.pick_index_weighted(f64::INFINITY),
+            ring.pick_index_weighted(0.0)
+        );
+        assert_eq!(
+            ring.pick_index_weighted(f64::NEG_INFINITY),
+            ring.pick_index_weighted(0.0)
+        );
+    }
+
+    #[test]
+    fn weighted_mixture_staleness_cannot_overwhelm_priority() {
+        let mut ring = FdrSnapshotRing::new(4, 4);
+        ring.set_priority(0.0, Some(centers::B_BLUE));
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("STALE_HIGH_PRIORITY")),
+            2,
+            Some(centers::B_RED),
+        );
+        ring.entries[0].priority = 100.0;
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("FRESH_LOW_PRIORITY")),
+            3,
+            Some(centers::B_BLUE),
+        );
+        // Priority entry is freshly captured; low-priority entry is maximally stale.
+        ring.generation = 1_000_000_000;
+        ring.entries[0].last_generation = ring.generation;
+        ring.entries[1].last_generation = 0;
+        let weights = ring.mixed_weights();
+        assert!(weights.iter().all(|w| w.is_finite() && *w > 0.0));
+        assert!(
+            weights[0] > weights[1],
+            "priority must dominate unbounded staleness: {weights:?}"
+        );
+        assert!(
+            weights[1] < FDR_STALENESS_MIX_RHO + 0.02,
+            "staleness component is bounded by rho: {weights:?}"
+        );
+        assert_eq!(ring.pick_index_weighted(0.5), Some(0));
+    }
+
+    #[test]
+    fn weighted_mixture_sanitizes_negative_nonfinite_and_huge_scores() {
+        assert_eq!(FdrSnapshotRing::priority_mass(f64::NAN), 1.0);
+        assert_eq!(FdrSnapshotRing::priority_mass(f64::INFINITY), 1.0);
+        assert_eq!(FdrSnapshotRing::priority_mass(f64::NEG_INFINITY), 1.0);
+        assert_eq!(FdrSnapshotRing::priority_mass(-5.0), 1.0);
+        assert_eq!(FdrSnapshotRing::priority_mass(0.0), 1.0);
+        assert_eq!(FdrSnapshotRing::priority_mass(10.0), 11.0);
+        let huge = FdrSnapshotRing::priority_mass(f64::MAX);
+        assert!(huge.is_finite());
+        assert_eq!(huge, FDR_PRIORITY_SCORE_CAP + 1.0);
+        assert_eq!(FdrSnapshotRing::staleness_mass(0), 1.0);
+        assert_eq!(FdrSnapshotRing::staleness_mass(u64::MAX), 4_294_967_296.0);
+
+        let mut ring = FdrSnapshotRing::new(4, 4);
+        ring.push(
+            PublicSnapshot::capture_default(&sample_game("MIX_SINGLE")),
+            2,
+        );
+        assert_eq!(ring.mixed_weights(), vec![1.0]);
+        for unit in [0.0, 0.5, 0.999999] {
+            assert_eq!(ring.pick_index_weighted(unit), Some(0));
+        }
+
+        ring.set_priority(f64::MAX, None);
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("MIX_HUGE_A")),
+            3,
+            None,
+        );
+        ring.push_with_deck(
+            PublicSnapshot::capture_default(&sample_game("MIX_NAN_B")),
+            4,
+            None,
+        );
+        ring.entries[2].priority = f64::NAN;
+        let weights = ring.mixed_weights();
+        assert!(weights.iter().all(|w| w.is_finite() && *w > 0.0));
+        assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert_eq!(ring.pick_index_weighted(0.25), Some(0));
     }
 }

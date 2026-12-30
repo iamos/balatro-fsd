@@ -1968,3 +1968,96 @@ fn eval_arena_winning_hand_type_counts_only_records_won_runs() {
             .is_none()
     );
 }
+
+#[test]
+fn card_telemetry_key_and_set_exclude_standard_pack_playing_card_base() {
+    assert!(!is_card_telemetry_key("c_base"));
+    assert!(is_card_telemetry_key("j_joker"));
+    assert!(is_card_telemetry_key("j_blackboard"));
+    assert!(is_card_telemetry_key("c_hermit"));
+    assert!(is_card_telemetry_key("c_mercury"));
+    assert!(is_card_telemetry_key("c_soul"));
+    assert!(is_card_telemetry_key("c_wraith"));
+    assert!(!is_card_telemetry_key("m_bonus"));
+    assert!(!is_card_telemetry_key("b_red"));
+    assert!(!is_card_telemetry_key(""));
+
+    assert!(is_card_telemetry_set("Joker"));
+    assert!(is_card_telemetry_set("Tarot"));
+    assert!(is_card_telemetry_set("Planet"));
+    assert!(is_card_telemetry_set("Spectral"));
+    assert!(!is_card_telemetry_set("Default"));
+    assert!(!is_card_telemetry_set("Enhanced"));
+    assert!(!is_card_telemetry_set("Back"));
+}
+
+#[test]
+fn card_telemetry_ignores_c_base_and_summary_has_only_classified_consumables() {
+    let mut metrics = ArenaMetrics::default();
+    record_card_offer(&mut metrics, "c_base", "Default Base");
+    record_card_pick(&mut metrics, "c_base", "Default Base");
+    record_card_used(&mut metrics, "c_base", "Default Base");
+    assert!(metrics.card_offers.is_empty());
+    assert!(metrics.card_picks.is_empty());
+    assert!(metrics.card_used.is_empty());
+    assert!(metrics.card_names.is_empty());
+
+    record_card_offer(&mut metrics, "j_joker", "Joker");
+    record_card_pick(&mut metrics, "j_joker", "Joker");
+    record_card_offer(&mut metrics, "c_hermit", "The Hermit");
+    record_card_pick(&mut metrics, "c_hermit", "The Hermit");
+    record_card_used(&mut metrics, "c_hermit", "The Hermit");
+    record_card_offer(&mut metrics, "c_mercury", "Mercury");
+    record_card_pick(&mut metrics, "c_mercury", "Mercury");
+
+    let mut slot = EvalSlot::new();
+    slot.metrics = metrics;
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        1,
+        0,
+        "ARENA_TEL_".to_string(),
+        1,
+        1,
+        1,
+        1500,
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V7,
+    )
+    .expect("arena init");
+    arena.slots[0] = slot;
+    let summary: Value = serde_json::from_str(&arena.summary_json()).expect("summary json");
+    let jokers = summary["card_telemetry"]["jokers"]
+        .as_object()
+        .expect("joker telemetry");
+    let consumables = summary["card_telemetry"]["consumables"]
+        .as_object()
+        .expect("consumable telemetry");
+    assert!(jokers.contains_key("j_joker"));
+    assert!(consumables.contains_key("c_hermit"));
+    assert!(consumables.contains_key("c_mercury"));
+    assert!(!consumables.contains_key("c_base"));
+    assert!(!jokers.contains_key("c_base"));
+    assert!(
+        summary["card_telemetry"]
+            .to_string()
+            .find("c_base")
+            .is_none(),
+        "c_base must not leak into card telemetry offers/picks/names"
+    );
+}
+
+#[test]
+fn eval_arena_fx_hash_collections_merge_totals_deterministically() {
+    let mut a = ArenaMetrics::default();
+    record_card_offer(&mut a, "c_base", "Default Base");
+    *a.boss_deaths.entry("The Wall".to_string()).or_insert(0) += 2;
+    let mut b = ArenaMetrics::default();
+    *b.boss_deaths.entry("The Wall".to_string()).or_insert(0) += 3;
+    *b.boss_deaths.entry("The Hook".to_string()).or_insert(0) += 1;
+    a.merge_from(b);
+    assert_eq!(a.boss_deaths.get("The Wall").copied(), Some(5));
+    assert_eq!(a.boss_deaths.get("The Hook").copied(), Some(1));
+    assert!(a.card_offers.is_empty());
+}

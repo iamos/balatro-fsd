@@ -248,6 +248,13 @@ pub(super) fn stable_seed_u64(seed: &str) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Convert a 64-bit hash to a uniform `[0, 1)` f64 using the top 53 bits so the
+/// mantissa is exact and the result can never round up to `1.0`.
+#[inline]
+pub(super) fn unit_from_u64(value: u64) -> f64 {
+    ((value >> 11) as f64) * (1.0 / 9_007_199_254_740_992.0)
+}
+
 /// Parse a deck/back center key (`b_red`, ..., `b_erratic`) into its `CenterId`.
 /// Only the 15 standard deck backs are accepted; invalid keys return an error.
 pub fn parse_deck_back(key: &str) -> Result<CenterId, String> {
@@ -700,7 +707,7 @@ impl HybridEnvCore {
         if total <= 0.0 {
             return self.stake;
         }
-        let unit = (stable_seed_u64(run_seed) as f64) / (u64::MAX as f64 + 1.0);
+        let unit = unit_from_u64(stable_seed_u64(run_seed));
         let target = unit * total;
         let mut acc = 0.0;
         for &(stake, weight) in &self.stake_mixture {
@@ -730,7 +737,7 @@ impl HybridEnvCore {
         hash_input.push_str(run_seed);
         hash_input.push('\u{001f}');
         hash_input.push_str("deck");
-        let unit = (stable_seed_u64(&hash_input) as f64) / (u64::MAX as f64 + 1.0);
+        let unit = unit_from_u64(stable_seed_u64(&hash_input));
         let target = unit * total;
         let mut acc = 0.0;
         for &(deck, weight) in &self.deck_mixture {
