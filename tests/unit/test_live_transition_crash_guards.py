@@ -295,6 +295,8 @@ class AgentTransitionAndCooldownTest(unittest.TestCase):
                     p_win=0.5,
                 )
 
+        import balatro_fsd.strategy.rl_policy  # noqa: F401 - ensure submodule attribute for mock.patch
+
         stdout = StringIO()
         stderr = StringIO()
         with (

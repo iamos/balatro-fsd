@@ -501,6 +501,8 @@ class AgentFailSafeBoundaryTest(unittest.TestCase):
         self.addCleanup(server.close)
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "boundary.jsonl"
+            import balatro_fsd.strategy.rl_policy  # noqa: F401 - ensure submodule attribute for mock.patch
+
             with mock.patch(
                 "balatro_fsd.strategy.rl_policy.TokenTransformerPolicy",
                 self._fake_policy_cls(),
@@ -564,6 +566,8 @@ class AgentFailSafeBoundaryTest(unittest.TestCase):
 
         def fake_sleep(seconds: float) -> None:
             sleeps.append(float(seconds))
+
+        import balatro_fsd.strategy.rl_policy  # noqa: F401 - ensure submodule attribute for mock.patch
 
         with (
             mock.patch(
