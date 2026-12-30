@@ -12,15 +12,31 @@
 - **선행 조건**: `after: ...` (선행 항목 완료 후 착수)
 - **갱신 규칙**: main 머지 완료 시 해당 항목을 `[x]`로 바꾸고 커밋 해시를 기록한다.
 
-## 차기 실행 큐 (우선순위 순)
+## 우선순위·중요도·영향도 마스터 로드맵 (2026-12-30 전수 감사 반영)
 
-1. **학습 기반 복구 (최우선)**:
-   - `[x]` Readout Collapse 수정 (`feat/readout-collapse-fix` merged: `f4114fd`)
-   - `[~]` 무결성 강화 (`fix/integrity-hardening`, `61d546f`, QA in flight — 2회 Read-Only 전수 감사 기반 Python-only 무결성 수정 5건)
-   - `[ ]` `v40` 정량 진단 기반 `v41` 학습 기반 개선 (`MACRO_MISS` Discard-over-Lethal, Normal-Joker `cSell`, `p_win_calib_head` FDR base-rate bias, `near_loss`/`reroll_boss` — 상세는 Wave 3.8)
-2. **Wave 2 / CI 오라클 마무리**: `chore/remove-legacy-plr-pingpong` (merged: `2e12695`), `compare_checkpoints` 공식 500판 승격 기준 감사 완료, `.github/workflows/ci.yml` `luajit-oracles` fast gate 배선 완료 (commit: `9551df1`), `actions/checkout@v6` SHA-256 CI fix (`099003d`; merge: `9dc2c59`), `verify_sim2sim_diff.py`
-3. **Wave 3.9 라이브 패리티 마무리**: F1/F2/F3/F6/F8/F10 시뮬·인코더 폐쇄 완료; `player_view_adapter.py` P1 라이브 패리티 수정 완료 (`2c3df41`)
-4. **Wave 4 확장**: 원클릭 배포·패키징, Tier 2 라이브 PIMC, 15 Decks x 8 Stakes (Win11 양방향 TCP/Lua 버스·HUD/Agent FSM·Steam 프로세스 정리 완료: `2e2257c`)
+> 기준: `main` @ `84d7330` (실측: `v41_main_seg6` Gold-500 `27.2%` / White-100 `91.0%` / `val_ece_pwin_g=0.0387`, `v42_highlr` s2 Gold-500 `29.0%`, `v42_r1_pma` s2 White-100 `92.0%` / `val_ece_pwin_g=0.0162`, Zero-shot Plasma `7.0%` / Green `17.0%`).
+> 3-way read-only 감사(`Backlog & Audit Reconciler`, `Tech Debt & Test Hygiene Auditor`, `North-Star Strategy Researcher`) 결과를 반영해 중복·stale 항목을 정리하고 P0/P1/P2 실행 순서를 확정한다.
+
+| 순위 | 우선순위 | 중요도 | 영향도 | 난이도 | 빌드 유형 | 과제 | 선행 조건 |
+|---:|:---:|:---:|---|:---:|:---:|---|---|
+| **1** | **P0** | 5/5 | **`+5–10pp` Gold-500** 즉시 검증 (`val_ece_pwin_g` 이미 `0.016–0.039`) | S | `Python-only` | 교정된 Tier-2/3 탐색 해금·벤치마크 (`eval_closed_loop_search.py --leaf-value-source p_win` Gold-500 A/B + `eval_shop_search.py` `p_win_prob` ~30줄 배선) | 즉시 실행 가능 |
+| **2** | **P0** | 5/5 | **`+4–8pp` Gold-500**, `hl1_fatal`/`cSell` 반감, `D1-3 < 24%` | M | `Python-only` | `MACRO_MISS` (`Discard` 78.5–83%) + 비-Verdant `cSell` (45–52% 런) + **Spectral `1,755`픽 / `0`사용(`0.0%`)** 원인 감사·학습 수정 (`combat_ent_mult`, Spectral 마스크 감사, `dignity_guard` block) | 즉시 실행 가능 |
+| **3** | **P0** | 5/5 | `polE90 >= 30`, `cls/pool >= 0.70`, `cos(B,S) < 0.85` → `6L` 해금 | M | `Python-only` | V42 Readout Collapse 해소 (`V42-R1` gate-free + `V42-R3` decoupled + `V42-R2` 3-tier S&P, V41 정렬 목적함수) | `gate_free_2seg` 완료 |
+| **4** | **P0** | 5/5 | NaN / `-1e9` sentinel 및 `0 * NaN` 역전파 차단 | S | `Python-only` | `_safe_masked_teacher_kl`를 `policy_math.py`로 단일화 (`rollout_buffer.py:1387-1411`, `ppo_trainer.py:3630` pointer entity KL 보호) | 즉시 실행 가능 |
+| **5** | **P0** | 4/5 | 실패 테스트 9건·계약 드리프트·CWD 오염 일괄 해소 | S | `Python-only` | 테스트/계약 위생 sweep (`rl_policy` `mock.patch` 4건 `AttributeError`, `BACKLOG-XFAIL-2` `FxHashMap` regex 승격, `test_live1_hud_disconnected_fix.py` `fsd_hud_launch.log` CWD 누출, `test_win11_pacing_overlap_integration.py:1219` `meta_b["phase_ready"]`, Win11 HTTP 하네스 4건) | 즉시 실행 가능 |
+| **6** | **P0** | 4/5 | `TimeLimit.truncated` GAE 부트스트랩 편향 제거 (`P0-MathBug`) | M | `Python-only` *(+옵션 Rust)* | Python 측 `V(s_final_truncated)` 리셋 전 부트스트랩 연결 (`native_collector.py:539-551`, `BACKLOG-XFAIL-1`; Rust `terminal_obs`는 `0966ff4` 완료) | 즉시 실행 가능 |
+| **7** | **P1** | 5/5 | Plasma(`7%`)/Green(`17%`) 포함 전 15덱 Gold `35–50%+` | L | `Python-only` | 15-Deck × 8-Stake Tier-1(5덱) → Tier-2(15덱) 다중 덱 PLR 커리큘럼 학습 (`deck_mixture`/additive PLR 배선 완료) | #3 (readout) |
+| **8** | **P1** | 5/5 | SMODS 독립 완성 + Sim2Live 어댑터 드리프트 제거 | M | `Full-stack` | S2 마무리 및 어댑터 통합 (`install.ps1`/`preflight_win11.py` standalone 프로필, `LOVELY_LOADER_DLL`, Steam 1.0.1 `main.lua` anchor, `SHOP_REROLL_CAP` + 중복 규칙 19개 `bridge/rules.py` 추출, `probabilities_normal` 전달) | 즉시 실행 가능 |
+| **9** | **P1** | 5/5 | 일반 유저 BalatroBot·SMODS 완전 제거 (Standalone 핵심) | L | `Full-stack` | S3 TCP Action Dispatcher (`BalatroFSD_ActionDispatcher.lua` 16액션 + `run_balatrobot_agent.py`에서 `live_runner.py` 분리, `BACKLOG-XFAIL-4`) | #8 (S2 마무리) |
+| **10** | **P1** | 4/5 | **`+3–6pp` Greedy Gold-500** (교정 탐색·상점 피벗 증류) | M | `Python-only` | ExIt Gen2 + `positive_mining` 재분석 (`EXIT_TRAIN_0..1999`, 교정 `p_win_calib_head` + 탐색 오버라이드) | #1 (탐색 검증) |
+| **11** | **P1** | 4/5 | 무설정 Windows 배포·관전 UX 완성 | M | `Full-stack` | S4-short 경량 패키징 & CI 릴리스 (`windows-latest` baseline x86-64 `_native.pyd` + `.pt` + CPU-torch + `SHA256SUMS.txt` + 원클릭 런처) | #8, #9 (S2+S3) |
+| **12** | **P1** | 4/5 | Tier 1~4 지연 분리 계측 완성 + Rust 미세 최적화 | M | `Rust-rebuild` | 차기 단일 Rust 리빌드 묶음 (Latency 4-Tier Phase B `R1`–`R3`, PyO3 input-action borrow, `live_order.rs:604`/`discard_subsets.rs:280` + `rl_policy.py` `encode_live_frame_json` 전환) | 학습 유휴 시 |
+| **13** | **P2** | 3/5 | 희소 overflow 완전 제거 (`0/164,200` eval, 학습 `<=0.00342%`) | M | `Rust-rebuild` | `v12` 관측 스펙(`docs/plans/V42_V12_SPEC.md`) + F5 상점 overflow(`>8`) 및 Painted `hand > 16` u32/u64 비트마스크 | v42 라인 종료 후 |
+| **14** | **P2** | 4/5 | 학습 SPS `+8–16%` + 용량 천장 확장 | M | `Python-only` | 하드웨어 SPS & `Python P2-LibOpt` (`priv_buf`/`phys_summary_buf` D2H 융합, `--profile-collector`, `Categorical(validate_args=False)`, CPU PMA `.item()`, MPS memory JSON) + `6L × d=256` A/B | `6L`은 #3 충족 후 |
+| **15** | **P2** | 3/5 | 저장소 위생·유지보수성 대폭 개선 | L | `Python-only` | 저장소/모놀리식 정리 (`git worktree prune` 33건 + 병합 브랜치 70건 삭제, `postgame_review.py` 11.2k / `ppo_trainer.py` 9.2k / `run_balatrobot_agent.py` 9.2k 분할, `eval_token_transformer.py` 구 36-macro 분기 정리) | 단계적 수행 |
+| **16** | **P2** | 3/5 | PyTorch 무의존 추론 + 장기 쇼케이스/실게임 검증 | L | `Full-stack` | S4-long ONNX/Rust fp32 전환 + Wave 4.5 Cyber Aquarium(Endless Ante 12+) + Windows Steam 리플레이 점수 Differential 테스트 | #9, #11 |
+
+> **상세 참고**: 최근 병합 완료 5트랙 — Sim2Live `combat_physics.py`(`4ecd57a`), 테스트/경합(`3f598ee`), S2 Pure Lovely(`ee348ec` + `b5f6cc0`), Telemetry 무결성(`c0cbbc0`), Eval/Postmortem 진단(`9fcebc9`).
 
 ## Wave 1 — v39a 안정화 (Python-only)
 
@@ -64,7 +80,7 @@
 - [x] [Rust-rebuild | core-infer] PublicView `from_player_view` 공통 reseed/hydration API + FDR hidden-state 누수 봉합 + opt-in `RecentAnteRing = PublicSnapshotRing<3>` 프리미티브 (WT-E1; commits: `90b15c9`, `d21f507`, `42cfbf2`; merge: 2035d51; FDR restore 실패 fail-safe 폴백 포함)
 - [x] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) 검증 게이트 + CI 워크플로우 배선 완료: `scripts/verify_luajit_oracles.py --mode fast|full` + `crates/balatro-core/tests/luajit_oracles.rs` (commit: `d21f507`; merge: `2035d51`; pinned SHA-256 manifest 15종, fast ~2.1s/full ~55s) + `.github/workflows/ci.yml` `luajit-oracles` job 배선 (commit: `9551df1`; `ubuntu-latest` + Rust + Python 3.14 + `cargo fetch --locked`, 외부 `luajit` 바이너리 불필요) + `actions/checkout@v6` SHA-256 CI fix (`099003d`; merge: `9dc2c59`)
 - [x] [Rust-rebuild | core-infer] Step 2-1 5-way 통합(cleanup/vendor/WT-E1/WT-A/WT-D) + 단일 PGO 빌드·전수 게이트: merges `2e12695`, `a2f5610`, `2035d51`, `4872044`, `332b750`; native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes); bit-exact 20/20, solver signoff PASS, R1/R2 PASS, H3/parity 83 tests OK, Python full suite 677 OK (skipped=1)
-- [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` (Phase 4 확정: full PlayerView snapshot 기반 자동 차분 검증) — 차기 실행 큐 2순위
+- [x] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` (commits: `c59d52a`, `8b3561d`; `scripts/verify_sim2sim_diff.py`)
 
 ## Wave 3.8 — v39c Teacher Signal Phase 2 (Python-only, after: v39b)
 
@@ -72,10 +88,10 @@
 - [x] [Python-only | review] v39c exit review window hardening + `RerollBoss` 포함 (feat/v39c-exit-hardening-reroll-boss; commit: `bc84723`; merge: 4872044)
 - [x] [Full-stack | core-infer] v39c 사전 게이트 차단 P1 수정: GRVC sub-window validator 정합화 + positive_mining final cluster pruning (commit: `f0f1a1c`; merge: d6ab669; origin/main: 9a1813e)
 - [x] [Python-only | review] v39c 사전 게이트 재검증 PASS: GRVC 1600/400 gap 0.019684, audit PASS (accepted 383/11,800, combat_panic_sell 30, noncombat induced 0.0%, guard override 0.0%); positive_mining 최종 0행(미달 4클러스터 8행 prune) — 현 audit PASS dataset으로 v39c 본 학습 진행
-- [~] [Python-only | review] v39c Seg1..12 학습 detached 실행 중 (베이스라인 v39a_seg4, `EXIT_TRAIN_18000..19999`, 재사용 GRVC 1600/400 + audit PASS exit dataset, default pwin replay pending 512, dignity-aware BEST guard ON) + 완료 후 Unseen-500 비교 (Release 자동 업로드 금지; WT-Z 계약 테스트 스위트는 워크트리 QA PASS·v39c 종료 후 머지 대기)
+- [x] [Python-only | review] v39c Seg1..12 학습 (아카이브 — 이후 V40/V41/V42 학습 라인으로 대체됨)
 - [ ] [Python-only | review] v39d: positive_mining 선정량/클러스터 커버리지 확장 (audit min visit 3 / seed support 3 유지; v39c는 clean audit PASS dataset·positive 0행으로 본 학습 진행, v39d는 별도 실험)
 - [x] [Python-only | train-review] Readout Collapse 수정 (`feat/readout-collapse-fix`, merged: `f4114fd`)
-- [~] [Python-only | train-review] 무결성 강화 (`fix/integrity-hardening`, commit: `61d546f`, QA in flight — 2회 Read-Only 전수 감사 기반 Python-only 무결성 수정 5건)
+- [x] [Python-only | train-review] 무결성 강화 (`fix/integrity-hardening`, commit: `61d546f`, merge: `0958c61`; `tests/unit/test_integrity_hardening.py`)
 - [ ] [Python-only | train-review] **`v40` 정량 진단 기반 `v41` 학습 기반 개선** (Read-Only 감사 완료 — 차기 실행 큐 최우선):
   - **P0 — `MACRO_MISS` Discard-over-Lethal**: `macro_miss_share` `94.28%–95.63%` (`Discard` 단독 `76.1%–78.6%` of `mTot`; `seg6->seg9` 동안 `subset` 미스는 `5.7% -> 4.4%` 개선된 반면 `Discard`는 `30.09% -> 32.51% -> 34.51%` 악화). `hands_left == 1` lethal 1-shot 가능 상황에서도 Discard **`29.3%–30.9%`** 선택 (`hl1_fatal` = `403–515`, 0점 버림 낭비 `40.5%`). Subtask: `[x]` `missed_oneshot_audit` eval JSON에 `by_ante`/`by_hands_left`/`by_blind_type`/`macro_other_breakdown` 분해 추가 완료 (feature: `a95282d`; merge: `9fcebc9`; `eval_breakdowns.py` + `eval_token_transformer.py`); `[ ]` dominance invariance를 깨지 않는 `v41` macro/lethal credit assignment 실험.
   - **P0 — Normal-Joker Combat Selling (`cSell`)**: `47.6% -> 55.6% -> 56.6%` (`seg6->seg8->seg9`) 상승. Verdant Leaf 아님(`0–3`건, `<0.5%`), 빈곤 패닉 매각 아님(중앙값 `$15–$16`, `60%–66%`가 `hl > 1`): **`65.1%–68.9%`가 스티커 없는 일반 조커**(`eternal=0`). `seg6->seg8` Gold 하락(`27.0%->22.4%`)이 Ante 6+ `cSell` 급증, `joker_count_drop` 피크 `0.570`(패배 런 `32.2%`), `final_hand_effort_retained < 0.5` 급증(`9.30% -> 13.17%`)과 정렬됨. Subtask: `[x]` `inspect_postmortem.py` blind-entry 기준 비-Verdant Leaf 일반 조커 `combat_sell_attribution` + joint effort 요약 추가 완료 (feature: `a95282d`; merge: `9fcebc9`); `[ ]` `dignity_guard` 체크포인트 선택 차단 평가.
@@ -98,11 +114,11 @@
 - [ ] [Python-only | live] 외부 사용자 원클릭 배포·패키징(확정): 전체 repo를 `%AppData%/Balatro/Mods/`에 clone 금지 — 임의 경로 clone + 원클릭 런처가 `mods/BalatroFSD*`만 자동 설치·버전 체크; GitHub Release에 `.pt` + prebuilt Windows `_native.pyd`(PyO3 abi3, `target-cpu=native` 금지, baseline x86-64) + `SHA256SUMS.txt` 동봉; release tag 기반 GitHub Actions(`windows-latest`) 자동 빌드; BalatroBot v1.5.2 호환을 위해 현재 pinned Steamodded(smods)+Lovely 버전 유지
 - [x] [Python-only | review] 승리 런 Ante 2~5 상점 피벗 positive mining (Stage 2B 구현 완료: 128cee9; merge: 7beb384; 공식 ON 및 2세대 검증은 Wave 3.8 v39c)
 - [x] [Full-stack] 15 Decks x 8 Stakes 사전 격차 감사 (Read-Only 감사 완료: `P0: 3 | P1: 5 | P2: 3`; 단일 덱 15종 실행, `v9/v11` deck one-hot + 6개 룰 스칼라, Plasma 스코어링, Erratic >4-rank discard 수식은 이미 배선됨)
-  - [ ] [Python-only | eval/pipeline] `src/balatro_fsd/eval/checkpoint_compare.py:155`의 하드코딩 `b_red` 제거(`NativeEvalArena`에 `deck` 파라미터 노출) 및 `scripts/run_v38_pipeline.py:766` (`"--deck", "b_red"`) 하드코딩 제거
+  - [x] [Python-only | eval/pipeline] `src/balatro_fsd/eval/checkpoint_compare.py` (`deck` param -> `NativeEvalArena`) 및 `scripts/run_v38_pipeline.py` (`--deck`) 하드코딩 `b_red` 제거 완료 (commit: `c1140bb`)
   - [x] [Python-only | live/strategy] `src/balatro_fsd/strategy/combat_physics.py` Sim-to-Live 잔존 버그 및 패리티 보완 완료: Foil/Holo/Polychrome 이중 적용 제거(`_split_joker_edition_stats`), Lucky 기대값(`j_oops` 대응), Retrigger 6종(`j_sock_and_buskin`/`j_hack`/`j_dusk`/`j_selzer`/`j_hanging_chad`/`j_mime`), Blueprint/Brainstorm 복사(사이클 가드·대상 에디션 미복사), Plasma 대소문자 정합 확인, `vocab.rs` 72키 일치 테스트 (feature: `a3b0cc2`; merge: `4ecd57a`; `test_combat_physics_parity` 18/18 OK, `test_sim2live_python_fix` OK)
   - [x] [Python-only + Rust-test | test] 기존 테스트 2건 정리 완료: `test_live_loop_pacing_transitions` `--max-steps 1->2` (`action_barrier` 재폴링 계약 정합화) + `closed_loop_pool::tests` 전역 `AtomicBool`/뮤텍스 제거 및 `#[cfg(test)]` 인스턴스 필드(`panic_next_step`/`panic_next_init`) 격리 (feature: `6e8f603`; merge: `3f598ee`; 13/13 OK, `closed_loop_pool` `--test-threads=8` 5/5 연속 OK, `clippy --tests -D warnings` exit 0)
-  - [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/hybrid_env/{single.rs,vec_pool.rs}`에 `stake_mixture`와 대칭인 `deck_mixture: Vec<(CenterId, f64)>` 추가 (+ Python `ppo_trainer`/`shared_ring`/`native_collector`/`cli_presets` 배선) — 단일 체크포인트 15-deck × 8-stake 학습 해제
-  - [ ] [Rust-rebuild | core-infer] Painted `hand > 16` (`types.rs`/`combat.rs`/`discard_subsets.rs` `u16` subset bitmasks), Black+Neg `jokers > 10`, Magic/Perkeo `consumables > 4` (`pointer.rs`/`token_encoder.rs`/`card_targets.py` `GROUP_MAX_SLOTS`) overflow 텔레메트리/assert 추가
+  - [x] [Rust-rebuild | core-infer] `crates/balatro-infer/src/hybrid_env/{single.rs,vec_pool.rs}`에 `stake_mixture`와 대칭인 `deck_mixture: Vec<(CenterId, f64)>` 추가 + Python(`ppo_trainer`/`shared_ring`/`native_collector`/`segment_runner`/`run_v32a_converge`/`run_v42`) 배선 완료 (Rust: `3c9dbd9`; Python: `723e3bb`, `2f15ca1`)
+  - [~] [Rust-rebuild | core-infer] Painted `hand > 16`, Black+Neg `jokers > 10`, Magic/Perkeo `consumables > 4`, `shop > 8` overflow: F5 `token_truncation` 텔레메트리 배선 완료 (`3c9dbd9`); 실측 eval 164,200판 `shop=0` / 학습 78.64M스텝 `shop=22`(`<=0.00342%` 에피소드)로 하드 assert·슬롯 확장은 `v12` 스펙으로 보류
   - [ ] [Python-only | live] (선택) Erratic fallback deck summary (`balatrobot_adapter.py:3021-3043`) 및 라이브 `joker_limit`/`hand_size` sanity 테스트
 - [ ] [Full-stack] 15 Decks x 8 Stakes 전체 확장 — 차기 실행 큐 4순위
 
@@ -112,38 +128,12 @@
 - [ ] [Full-stack | live] **HUD Spectator / Pivot Highlight Overlay**: 0ms Lua 인메모리 버스(`_G.BALATRO_FSD_BUS`) 위에서 고레버리지 순간만 강조(`+10%p P(Win)` pivot 배지, peak hand 추정치, diegetic Top-1 오버레이).
 - [ ] [Python-only | live] **`--aquarium-mode`**: 15-deck 모델 준비 후 Endless Ante 12+ 자동 실행 및 다중 덱 로테이션 지원.
 
-## V42 Readout Follow-Up (Conditional)
+## V42 Readout Follow-Up (구현 완료 — `gate_free_2seg` 실전 검증 중)
 
-> Triggered only if the V42 Readout A/B pilot finishes with `policy_head_in_e90 < 20` or `blind_shop_cos >= 0.85` (implementation decision deferred until `task-770` `--compare` completes).
-
-- [ ] [Python-only | train] `V42-R1`: **L0–L3 Multi-Layer Multi-Query PMA** (Layer-Fused Set Transformer Pooling):
-  - **Background**: existing `use_post_readout_queries` is L3-only and inherits `L3 ffn_delta` collapse (`e90: 15->7`); fusing high-rank `L0–L2` (`e90=22–25`) with `L3` context addresses the root bottleneck.
-  - **Recommended design (Layer-Fused PMA)**: apply per-layer `F.layer_norm` to `encoder.layers[0..3]` tokens, combine via learnable `layer-mix` weighted sum into a unified `L0..L3` token sequence, then run Cross-Attention with `K=4–8` learnable readout queries (strict padding/token masks; existing L3-only and `legacy` paths stay 0-ULP non-regressed).
-
-## Next Rust Rebuild Cycle
-
-- [ ] [Rust-rebuild | core-infer] Telemetry `generated` counter for card-generation paths: `consumables used > picks` and `j_blackboard picks > offers` are legitimate card-generation paths (not pick/offer accounting bugs); queue explicit `generated` counters in the next Rust rebuild cycle.
-- [ ] [Ops | cleanup] Post-`task-848` orphaned idle `multiprocessing` worker (`1.85 GB` RSS) cleanup reminder before launching the next long training run.
-  - **Integration with `V42-R3`**: design query groups / projections so Policy and Value can use separate query groups or decoupled projections when combined with `V42-R3`.
-  - **Cost & compatibility target**: opt-in flag, V40/V41 checkpoint load compatibility preserved, added inference latency `+0.2–0.5 ms` (`Arena p95 <= 100 ms` SLA).
-  - **Activation triggers**:
-    1. `task-770` A/B shows `direct_pool_replace` falls short on `policy_head_in_e90` lift or `GOLD_BENCH` recovery, OR
-    2. V42 multi-deck (Tier-1/Tier-2) training plateaus due to Mean+Max pooling signal dilution (start immediately as the next single-variable experiment).
-- [ ] [Python-only | train] `V42-R2`: Selective Asymmetric Shrink-and-Perturb (`apply_warmstart_shrink_perturb` in `src/balatro_fsd/training/ppo_trainer.py`, extended with `include_prefixes`):
-  - **Whitelist**: Attention (`Wq`, `Wk`, `Wv`, `Wo`), MLP/FFN weights, Policy/Value Readout & Head linear weights.
-  - **Blacklist (explicitly excluded)**: LayerNorm (`weight`/`bias`), Positional Embedding, Token Embedding tables, `p_win_calib_head`.
-  - **3-tier asymmetric λ** (weight retention ratio via `include_prefixes`):
-    - L0–L2 backbone (`encoder.layers.0..2.`): preserve or minimal perturb (`λ = 0.95–1.0`, already healthy at `e90=22–25`).
-    - L3 block (`encoder.layers.3.`, especially `ffn_delta` collapse) + Value Readout/Head: stronger perturb (`λ = 0.6–0.8`).
-    - Policy Readout/Head: gentle perturb (`λ = 0.85–0.95`, optional `1.0` on warm-start).
-  - **Mandatory safety guards (3)**:
-    - `critic_warmup_updates >= 2–5` immediately after S&P (protect policy while Value recovers).
-    - Partial Adam optimizer state reset for perturbed parameters (especially Value/L3).
-    - EMA re-clone guard (prevent stale unperturbed disk EMA from overwriting S&P weights when `reset_online_state=False` and `init_from_ema=False`).
-- [ ] [Python-only | train] `V42-R3`: Policy / Value Decoupled Readout (**next top-priority single-variable candidate**):
-  - Reuse the already-computed `2048d` multi-layer pooled vector inside `_compute_v41_cls_readout` and split into separate `pol_readout_proj` (feeds `policy_logits`, `pointer_entity_query`, `play_scorer`/`disc_scorer`) and `val_readout_proj` (feeds `value_head*`, `p_win_calib_head`, `aux_survival_head`) — `+524.5K params`, `<0.05 ms` p95 impact.
-  - **Synergy boundary with `V42-R2`**: decoupling creates a clean structural boundary so stronger S&P on Value (`λ = 0.6–0.8`) does not propagate backward interference into the Policy readout path.
-  - Checkpoint compatibility: mirror `pol_readout_proj` / `val_readout_proj` in `checkpoint.py` allow-list and warm-start clone from `v41_cls_readout_proj`.
+- [x] [Python-only | train] `V42-R1`: **L0–L3 Multi-Layer Multi-Query PMA** (opt-in 구현 완료; commits: `66e2a99`, `597f23e`; merge: `846dfef`; `tests/unit/test_v42_layer_fused_pma.py`; `V42-R3` 연동 및 V40/V41 호환 설계 유지).
+- [x] [Python-only | train] `V42-R2`: **Selective Asymmetric Shrink-and-Perturb** (opt-in 구현 완료; commits: `e3ba3b2`, `597f23e`; merge: `846dfef`; `tests/unit/test_v42_asymmetric_sp.py`; 3-tier λ + critic warmup/Adam reset/EMA re-clone 안전 가드 포함).
+- [x] [Python-only | train] `V42-R3`: **Policy / Value Decoupled Readout** (opt-in 구현 완료; commits: `a848374`, `1d0523e`; merge: `101f120`; `token_model.py:1383,1417,1879`, `tests/unit/test_v42_readout_ab.py`).
+- [~] [Python-only | train] **Gate-Free 실전 A/B 및 `V42-R1+R3+R2` 통합 검증**: `balance_gate`가 `sigmoid(-2.0)≈0.12`에 고정되어 `polE90=13`/`clsE90=9` 유지 → V41 정렬 목적함수 하 `gate_free_2seg` 실측 후 `AGENTS.md §8.3` 게이트 통과 시 `6L × d=256` 확장 착수.
 
 ## Live Bridge / Standalone Decoupling (S2→S3→S4)
 
@@ -161,14 +151,18 @@
 
 ## Next Rust Rebuild Cycle
 
-> Deferred `Rust-rebuild` items grouped for the next single `_native.abi3.so` build, PGO, and 256×128 bit-exact verification cycle.
+> 기완료 항목은 `[x]`로 대조 갱신했으며, 미완료 항목과 Latency 4-Tier Phase B 등 신규 발굴 항목을 차기 단일 `_native.abi3.so` 빌드/PGO/256×128 bit-exact 사이클로 묶는다.
 
-- [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/hybrid_env/fdr.rs`: replace unbounded multiplicative PLR weight `(max(priority,0)+1)*(1+staleness)` with canonical additive mixture `(1 - ρ) * P_S + ρ * P_C` (or bounded staleness) per Jiang et al. (2021) so staleness cannot overwhelm priority.
-- [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/eval_arena/metrics.rs`: exclude Standard Pack playing card `c_base` from `offers`/`picks` via `is_card_telemetry_set` (`"Joker" | "Tarot" | "Planet" | "Spectral"`), closing the remaining `unclassified_keys=1` (`c_base used=0` already fixed on `5fb0fa2`).
-- [ ] [Rust-rebuild | core-infer] `TimeLimit.truncated` pre-reset bootstrap capture (`single.rs:1885-1895` + `native_collector.py:543-548` — `P0-MathBug`: capture `V(s_final_truncated)` before auto-reset instead of bootstrapping `V(s_0_of_next_episode)`).
-- [ ] [Rust-rebuild | core-infer] `reward.rs:103-112` `loss_terminal_score_penalty` `inf/inf -> NaN` guard (`is_finite()`).
-- [ ] [Rust-rebuild | core-infer] `extract.rs` finite/range checks on `f64::round() as i64/i32/u32` casts + `single.rs:703` `sample_stake` 53-bit `f64` shift.
-- [ ] [Rust-rebuild | core-infer] `eval_arena` `FxHashMap`/`FxHashSet` + `&str` check before `to_string()` (`metrics.rs:37,189-205`, `slot.rs:72-73`) & optional PyO3 input-action borrow.
+- [x] [Rust-rebuild | core-infer] Telemetry `generated` counter (`card_generated`) 및 `j_blackboard picks > offers` 처리 완료 (commit: `0966ff4`; merge: `ab7daa0`; `eval_arena/{metrics.rs:110, arena.rs:1458,1467,1477}`)
+- [x] [Rust-rebuild | core-infer] `fdr.rs` canonical additive PLR `(1 - ρ) * P_S + ρ * P_C` 교체 완료 (commit: `e1fd4ad`; merge: `b2b72e0`; `fdr.rs:27-28,245-337`)
+- [x] [Rust-rebuild | core-infer] `eval_arena/metrics.rs` `c_base` 제외 (`is_card_telemetry_set`) 완료 (commits: `e1fd4ad`, `0834f0c`; merges: `b2b72e0`, `4906fe2`)
+- [~] [Full-stack | core-infer] `TimeLimit.truncated` pre-reset bootstrap capture: Rust `terminal_obs` 캡처 완료 (`0966ff4`, `single.rs:1901-1906`); Python `native_collector.py:539-551` `V(s_final_truncated)` 부트스트랩 연결 잔여 (`BACKLOG-XFAIL-1`)
+- [x] [Rust-rebuild | core-infer] `reward.rs:104-119` `loss_terminal_score_penalty` `is_finite()` 가드 완료 (commit: `e1fd4ad`; merge: `b2b72e0`)
+- [x] [Rust-rebuild | core-infer] `extract.rs` finite/range casts + `single.rs:711` `unit_from_u64` 53-bit `f64` shift 수정 완료 (commit: `e1fd4ad`; merge: `b2b72e0`)
+- [x] [Rust-rebuild | core-infer] `eval_arena` `FxHashMap`/`FxHashSet` + `&str` check 완료 (commits: `e1fd4ad`, `0966ff4`; merges: `b2b72e0`, `ab7daa0`)
+- [ ] [Rust-rebuild | core-infer] **Latency 4-Tier Phase B (`R1`–`R3`)** (`docs/architecture/LATENCY_SLA_4TIER_AUDIT.md` §4): `R1` `eval_arena` `encode_ms`/`step_physics_ms`/`mean_batch_latency_ms`, `R2` `anytime_pimc.rs` `world_init_ms`/`eval_ms`/`early_stop_check_ms`, `R3` `closed_loop_pool.rs` `init_ms`/`step_ms`
+- [ ] [Rust-rebuild | core-infer] 소규모 Rust 감사 정리: optional PyO3 input-action borrow, `live_order.rs:604` `.unwrap_or(cur)`, `discard_subsets.rs:280` `if n > 8` `high_lut`
+- [ ] [Rust-rebuild | core-infer] `v12` 관측 스펙(`docs/plans/V42_V12_SPEC.md`) + F5 상점 `>8` 바우처/부스터 예약·확장 + Painted `hand > 16` u32/u64 subset bitmask (v42 라인 종료 후 착수)
 
 ## Python P2-LibOpt (Low Priority)
 
@@ -184,16 +178,29 @@
 
 > Source: [`docs/architecture/HARDWARE_UTILIZATION_PROFILE.md`](architecture/HARDWARE_UTILIZATION_PROFILE.md).
 
-- [ ] [Python-only | train] `hardware.py:86-94`: M5 Ultra `--auto-hw` Rayon thread cap sweep (`20 -> 24–28`, expected `+5–12%` SPS, caps `~16%` when producer matches learner `8.84s`).
-- [ ] [Python-only | train] `native_collector.py:868-915, 959-964, 1024-1052`: remove redundant per-step `np.ascontiguousarray` copies & fuse producer D2H syncs (`+2–6%` SPS).
-- [ ] [Python-only | train] `ppo_trainer.py:6831, 7290-7299` / `shared_ring.py:125-141`: 1-cycle `--profile-collector` sub-timer breakdown + `write_state_dict_to_shared` copy trim + clean up orphaned idle `mp` worker (`1.85 GB` RSS).
+- [x] [Python-only | train] `hardware.py:87-102`: M5 Ultra `--auto-hw` Rayon thread cap `20 -> 24` + `BFSD_APPLE_MAX_THREADS` override 반영 완료 (commit: `77ecefe`; merge: `0c25a76`; `24–28` 실측 sweep 선택).
+- [~] [Python-only | train] `native_collector.py`: 포인터/마스크 버퍼 사전 할당 완료 (`8746186`, merge: `758ddfb`); `priv_buf`/`phys_summary_buf` `np.ascontiguousarray` 및 D2H 융합 잔여.
+- [ ] [Python-only | train] `ppo_trainer.py` / `shared_ring.py`: 1-cycle `--profile-collector` sub-timer breakdown + `write_state_dict_to_shared` copy trim + MPS memory JSON 직렬화.
 
 ## Telemetry Integrity Hardening
 
 > Source: [`docs/architecture/TELEMETRY_INTEGRITY_AUDIT.md`](architecture/TELEMETRY_INTEGRITY_AUDIT.md).
 
-- [x] [Python-only | train-review] Fix/diagnose `metrics_post.overall.kl_t1` `87.2M` stale-reference anomaly (`v41_pilot_seg2` cycle 900): `metrics_post`/non-async `metrics_pre`의 `evaluate_buffer`→`eval_pre_and_staleness(..., has_teacher=has_teacher_cycle, compute_staleness=False)` 교체로 차단 (feature: `06d73ca`; merge: `c0cbbc0`; `$TORCH_PY` 런타임 테스트 OK; `rollout_buffer.py`/`policy_math.py` 외부 호출자 하드닝은 후속 권장).
-- [~] [Python-only | train-review] Emit `fresh_episodes` / `fresh_wins` / `fresh_win_rate_pct` alongside combined FDR-mixed win rate (`ppo_trainer.py:489-491` 구현 완료).
-- [x] [Python-only | train-review] Wire `repr_health.v42_readout_branch_norms` (`eval_token_transformer.py:1222,1593`), serialize `value_loss_priv`/`value_loss_pub`, `ppo_update_s`, `async_ring_wait_ratio`, `critic_warmup_updates_done`, and fix `ppo.pwin_calib_ece` gate (`p_win_active or use_mc_pwin_adv`, FDR mask) (feature: `06d73ca`; merge: `c0cbbc0`; MPS memory JSON 직렬화는 후속 잔여).
-- [ ] [Rust-rebuild | core-infer] Investigate `j_blackboard` `picks > offers` (7 White-100 evals) alongside `c_base` telemetry cleanup.
-- [ ] [Python-only | test] Add lightweight `<1s` `telemetry_sanity_check` validator per `docs/architecture/TELEMETRY_INTEGRITY_AUDIT.md` §4.
+- [x] [Python-only | train-review] Fix/diagnose `metrics_post.overall.kl_t1` `87.2M` stale-reference anomaly (`v41_pilot_seg2` cycle 900): `metrics_post`/non-async `metrics_pre`의 `evaluate_buffer`→`eval_pre_and_staleness(..., has_teacher=has_teacher_cycle, compute_staleness=False)` 교체로 차단 (feature: `06d73ca`; merge: `c0cbbc0`; `$TORCH_PY` 런타임 테스트 OK).
+- [x] [Python-only | train-review] Emit `fresh_episodes` / `fresh_wins` / `fresh_win_rate_pct` alongside combined FDR-mixed win rate (commit: `77ecefe`; merge: `0c25a76`; `ppo_trainer.py:474-491,537,560`).
+- [x] [Python-only | train-review] Wire `repr_health.v42_readout_branch_norms` (`eval_token_transformer.py:1222,1593`), serialize `value_loss_priv`/`value_loss_pub`, `ppo_update_s`, `async_ring_wait_ratio`, `critic_warmup_updates_done`, and fix `ppo.pwin_calib_ece` gate (`p_win_active or use_mc_pwin_adv`, FDR mask) (feature: `06d73ca`; merge: `c0cbbc0`).
+- [x] [Rust-rebuild | core-infer] Investigate `j_blackboard` `picks > offers` (7 White-100 evals) alongside `c_base` telemetry cleanup (`0966ff4`, merge: `ab7daa0`).
+- [x] [Python-only | test] Add lightweight `<1s` `telemetry_sanity_check` validator (`77ecefe`, `c09dc2c`; merges: `0c25a76`, `45a507f`; `src/balatro_fsd/diagnostics/telemetry_sanity.py:341`).
+
+## 기술부채 & 테스트 위생 (2026-12-30 감사)
+
+- [ ] **[P0 | Python-only]** `_safe_masked_teacher_kl` 단일화: `policy_math.py:127-173,917-933` (`masked_type_teacher_kl`, `masked_row_teacher_kl`, `masked_teacher_kl`)에 `torch.isfinite`/`-1e8` 가드 통합 → `rollout_buffer.py:1387-1411` 및 `ppo_trainer.py:3630` pointer entity KL 보호.
+- [ ] **[P0 | Python-only]** `rl_policy` `mock.patch` `AttributeError` 4건 수정 (`test_live_transition_crash_guards.py:302`, `test_live_boundary_hardening.py:505,570` — `strategy/__init__.py` torch-free 유지, 패치 전 import 또는 `patch.object`).
+- [ ] **[P1 | Python-only]** `BACKLOG-XFAIL-2` regex 드리프트 해소 및 승격 (`test_backlog_contracts_xfail.py:113`: `BTreeMap` → `(?:BTreeMap|FxHashMap)` — `metrics.rs:110`에 이미 구현됨).
+- [ ] **[P1 | Python-only]** `test_live1_hud_disconnected_fix.py:225-237,271-272` mock `io.open` write/append CWD 누출 수정 (`fsd_hud_launch.log` 생성 방지).
+- [ ] **[P1 | Python-only]** `test_win11_pacing_overlap_integration.py:1219` `meta_b["phase_ready"] = True` 정합화 및 `test_win11_ante8_cashout_logging_fixes.py` / `test_win11_live_perf_fixes.py` HTTP 하네스 4건 재검증·수정.
+- [ ] **[P1 | Python-only]** `probabilities_normal` 어댑터 전달 (`player_view_adapter.py`, `balatrobot_adapter.py` → 정규화 스냅샷; `combat_physics.py:251-253`에서 이미 소비 중).
+- [ ] **[P1 | Python-only]** `player_view_adapter.py` ↔ `balatrobot_adapter.py` 중복 규칙 19개 및 `rl_policy.py:18-19` `SHOP_REROLL_CAP`/`apply_shop_reroll_guard`를 공용 `bridge/rules.py`로 추출 (+ `rl_policy.py:865-916` Rust `encode_live_frame_json` 전환 검토).
+- [ ] **[P2 | Python-only]** `eval_shop_search.py:1656-1660` `--critic-source p_win_prob` 지원 추가 (~30줄) + `eval_closed_loop_search.py --leaf-value-source p_win` Gold-500 재벤치마크.
+- [ ] **[P2 | Ops]** `git worktree prune` (33 prunable worktrees) + 병합 완료 로컬 브랜치 70개 정리.
+- [ ] **[P2 | Refactor]** 모놀리식 상위 파일 점진 분할 (`postgame_review.py` 11,235L, `ppo_trainer.py` 9,234L, `run_balatrobot_agent.py` 9,189L, `BalatroFSD_HUD.lua` 5,784L, `BalatroFSD_Exporter.lua` 5,264L, `balatrobot_adapter.py` 5,222L) + `eval_token_transformer.py` 레거시 36-macro 분기 정리 + `try/except: pass` 157건 점진 감사.
