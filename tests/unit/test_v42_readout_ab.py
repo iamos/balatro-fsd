@@ -18,6 +18,10 @@ from balatro_fsd.training.checkpoint import (
     load_token_checkpoint,
     save_token_checkpoint,
 )
+from balatro_fsd.training.ppo_trainer import (
+    _classify_param_module,
+    build_ppo_optimizer,
+)
 from balatro_fsd.training.token_model import (
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,
@@ -672,6 +676,390 @@ class TestV42EncoderSymmetryAndReinit(unittest.TestCase):
                 float(gate_reset.v41_cls_readout_proj.bias.detach().abs().max().item()),
                 0.0,
             )
+
+
+class TestV42DecoupledReadout(unittest.TestCase):
+    @staticmethod
+    def _decoupled_cfg(**overrides: object) -> dict[str, object]:
+        cfg = _base_cfg(
+            v42_readout_mode="balance_gate",
+            v42_readout_gate_init=-2.0,
+            v41_cls_readout_init_std=0.02,
+            use_v42_decoupled_readout=True,
+        )
+        cfg.update(overrides)
+        return cfg
+
+    def test_decoupled_validation_modes_and_state_keys(self) -> None:
+        for mode in ("legacy", "replace", "balance_gate"):
+            with self.subTest(mode=mode):
+                cfg = self._decoupled_cfg(v42_readout_mode=mode)
+                model = _build_model(cfg, seed=211).eval()
+                self.assertTrue(model.use_v42_decoupled_readout)
+                self.assertTrue(model.use_v41_cls_readout)
+                self.assertIsNone(model.v41_cls_readout_proj)
+                self.assertIsNotNone(model.pol_readout_proj)
+                self.assertIsNotNone(model.val_readout_proj)
+                keys = set(model.state_dict().keys())
+                self.assertIn("pol_readout_proj.weight", keys)
+                self.assertIn("val_readout_proj.weight", keys)
+                self.assertNotIn("v41_cls_readout_proj.weight", keys)
+                if mode == "balance_gate":
+                    self.assertIsNone(model.v42_readout_gate)
+                    self.assertIsNotNone(model.v42_pol_readout_gate)
+                    self.assertIsNotNone(model.v42_val_readout_gate)
+                    self.assertIn("v42_pol_readout_gate", keys)
+                    self.assertIn("v42_val_readout_gate", keys)
+                    self.assertNotIn("v42_readout_gate", keys)
+                else:
+                    self.assertIsNone(model.v42_pol_readout_gate)
+                    self.assertIsNone(model.v42_val_readout_gate)
+                inp = _inputs(model, batch_size=3, seed=223)
+                with torch.no_grad():
+                    out = model(**inp, compute_aux_heads=False)
+                for key in ("features", "policy_logits", "value", "pol_head_in", "val_head_in"):
+                    self.assertTrue(torch.isfinite(out[key]).all(), f"{mode}:{key}")
+
+        # Decoupled legacy auto-enables use_v41_cls_readout even if caller passed False.
+        cfg = self._decoupled_cfg(v42_readout_mode="legacy", use_v41_cls_readout=False)
+        model = _build_model(cfg, seed=227)
+        self.assertTrue(model.use_v41_cls_readout)
+
+    def test_reinit_from_v41_checkpoint_and_gradient_decoupling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v41_cfg = _base_cfg(
+                use_v41_cls_readout=True,
+                v41_cls_readout_init_std=0.02,
+            )
+            v41_model = _build_model(v41_cfg, seed=229).eval()
+            assert v41_model.v41_cls_readout_proj is not None
+            assert v41_model.v41_cls_readout_ln is not None
+            with torch.no_grad():
+                v41_model.v41_cls_readout_ln.weight.fill_(1.75)
+                v41_model.v41_cls_readout_ln.bias.fill_(-0.25)
+                v41_model.v41_cls_readout_proj.weight.fill_(0.1234)
+                v41_model.v41_cls_readout_proj.bias.fill_(0.5678)
+            ckpt = Path(td) / "v41.pt"
+            save_token_checkpoint(ckpt, v41_model, v41_cfg, {}, {})
+
+            model, cfg, *_ = load_token_checkpoint(
+                ckpt,
+                device="cpu",
+                v42_readout_mode="balance_gate",
+                v42_readout_gate_init=-2.0,
+                use_v42_decoupled_readout=True,
+                reinit_v42_readout=True,
+                v41_cls_readout_init_std=0.02,
+            )
+            self.assertTrue(model.use_v42_decoupled_readout)
+            self.assertTrue(model.use_v41_cls_readout)
+            self.assertTrue(cfg["use_v42_decoupled_readout"])
+            assert model.pol_readout_proj is not None
+            assert model.val_readout_proj is not None
+            assert model.v42_pol_readout_gate is not None
+            assert model.v42_val_readout_gate is not None
+            assert model.v41_cls_readout_ln is not None
+            self.assertIsNone(model.v41_cls_readout_proj)
+            self.assertIsNone(model.v42_readout_gate)
+            for proj in (model.pol_readout_proj, model.val_readout_proj):
+                w = proj.weight.detach()
+                self.assertGreater(float(w.norm().item()), 0.0)
+                self.assertAlmostEqual(float(w.std().item()), 0.02, delta=0.01)
+                self.assertEqual(float(proj.bias.detach().abs().max().item()), 0.0)
+            self.assertTrue(
+                torch.equal(
+                    model.v42_pol_readout_gate,
+                    torch.full_like(model.v42_pol_readout_gate, -2.0),
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    model.v42_val_readout_gate,
+                    torch.full_like(model.v42_val_readout_gate, -2.0),
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    model.v41_cls_readout_ln.weight,
+                    torch.ones_like(model.v41_cls_readout_ln.weight),
+                )
+            )
+            self.assertEqual(
+                float(model.v41_cls_readout_ln.bias.detach().abs().max().item()),
+                0.0,
+            )
+
+            inp = _inputs(model, batch_size=4, seed=233)
+            model.train()
+            model.zero_grad(set_to_none=True)
+            out = model(**inp, compute_aux_heads=False)
+            policy_loss = out["policy_logits"].pow(2).mean() + out["features"].pow(2).mean()
+            policy_loss.backward()
+            pol_grad = model.pol_readout_proj.weight.grad
+            self.assertIsNotNone(pol_grad)
+            assert pol_grad is not None
+            self.assertTrue(torch.isfinite(pol_grad).all())
+            self.assertGreater(float(pol_grad.abs().max().item()), 0.0)
+            pol_gate_grad = model.v42_pol_readout_gate.grad
+            self.assertIsNotNone(pol_gate_grad)
+            assert pol_gate_grad is not None
+            self.assertTrue(torch.isfinite(pol_gate_grad).all())
+            self.assertGreater(float(pol_gate_grad.abs().max().item()), 0.0)
+            self.assertTrue(
+                model.val_readout_proj.weight.grad is None
+                or float(model.val_readout_proj.weight.grad.abs().max().item()) == 0.0
+            )
+            self.assertTrue(
+                model.v42_val_readout_gate.grad is None
+                or float(model.v42_val_readout_gate.grad.abs().max().item()) == 0.0
+            )
+
+            model.zero_grad(set_to_none=True)
+            out = model(**inp, compute_aux_heads=False)
+            value_loss = out["value"].pow(2).mean() + out["value_logits"].pow(2).mean()
+            value_loss.backward()
+            val_grad = model.val_readout_proj.weight.grad
+            self.assertIsNotNone(val_grad)
+            assert val_grad is not None
+            self.assertTrue(torch.isfinite(val_grad).all())
+            self.assertGreater(float(val_grad.abs().max().item()), 0.0)
+            val_gate_grad = model.v42_val_readout_gate.grad
+            self.assertIsNotNone(val_gate_grad)
+            assert val_gate_grad is not None
+            self.assertTrue(torch.isfinite(val_gate_grad).all())
+            self.assertGreater(float(val_gate_grad.abs().max().item()), 0.0)
+            self.assertTrue(
+                model.pol_readout_proj.weight.grad is None
+                or float(model.pol_readout_proj.weight.grad.abs().max().item()) == 0.0
+            )
+            self.assertTrue(
+                model.v42_pol_readout_gate.grad is None
+                or float(model.v42_pol_readout_gate.grad.abs().max().item()) == 0.0
+            )
+
+    def test_decoupled_optimizer_groups_step_and_module_classification(self) -> None:
+        model = _build_model(self._decoupled_cfg(), seed=239)
+        for name in (
+            "pol_readout_proj.weight",
+            "val_readout_proj.weight",
+            "v42_pol_readout_gate",
+            "v42_val_readout_gate",
+        ):
+            self.assertEqual(_classify_param_module(name), "readout", name)
+
+        opt = build_ppo_optimizer(
+            model,
+            lr=1.5e-6,
+            device=torch.device("cpu"),
+            v41_adapter_lr_mult=5.0,
+            base_weight_decay=1e-4,
+        )
+        meta: dict[int, tuple[float, float, float]] = {}
+        for group in opt.param_groups:
+            for param in group["params"]:
+                meta[id(param)] = (
+                    float(group["lr"]),
+                    float(group["lr_mult"]),
+                    float(group["weight_decay"]),
+                )
+        named = dict(model.named_parameters())
+        for name in ("pol_readout_proj.weight", "val_readout_proj.weight"):
+            lr, lr_mult, wd = meta[id(named[name])]
+            self.assertAlmostEqual(lr, 7.5e-6)
+            self.assertAlmostEqual(lr_mult, 5.0)
+            self.assertAlmostEqual(wd, 1e-4)
+        for name in (
+            "pol_readout_proj.bias",
+            "val_readout_proj.bias",
+            "v42_pol_readout_gate",
+            "v42_val_readout_gate",
+        ):
+            lr, lr_mult, wd = meta[id(named[name])]
+            self.assertAlmostEqual(lr, 7.5e-6)
+            self.assertAlmostEqual(lr_mult, 5.0)
+            self.assertEqual(wd, 0.0)
+        for name in ("v41_cls_readout_ln.weight", "v41_cls_readout_ln.bias"):
+            lr, lr_mult, wd = meta[id(named[name])]
+            self.assertAlmostEqual(lr, 7.5e-6)
+            self.assertEqual(wd, 0.0)
+
+        before = {
+            name: named[name].detach().clone()
+            for name in (
+                "pol_readout_proj.weight",
+                "val_readout_proj.weight",
+                "v42_pol_readout_gate",
+                "v42_val_readout_gate",
+            )
+        }
+        inp = _inputs(model, batch_size=4, seed=241)
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        out = model(**inp, compute_aux_heads=False)
+        loss = (
+            out["policy_logits"].pow(2).mean()
+            + out["features"].pow(2).mean()
+            + out["value"].pow(2).mean()
+            + out["value_logits"].pow(2).mean()
+        )
+        loss.backward()
+        for name in before:
+            grad = named[name].grad
+            self.assertIsNotNone(grad, name)
+            assert grad is not None
+            self.assertTrue(torch.isfinite(grad).all(), name)
+            self.assertGreater(float(grad.abs().max().item()), 0.0, name)
+        opt.step()
+        for name, old in before.items():
+            delta = float((named[name].detach() - old).abs().max().item())
+            self.assertGreater(delta, 0.0, name)
+            self.assertTrue(torch.isfinite(named[name]).all(), name)
+
+    def test_decoupled_resume_preserves_weights_and_outputs_bit_exact(self) -> None:
+        cfg = self._decoupled_cfg()
+        model = _build_model(cfg, seed=251).eval()
+        assert model.v42_pol_readout_gate is not None
+        assert model.v42_val_readout_gate is not None
+        with torch.no_grad():
+            model.v42_pol_readout_gate.copy_(
+                torch.linspace(-1.5, -0.5, model.v42_pol_readout_gate.numel())
+            )
+            model.v42_val_readout_gate.copy_(
+                torch.linspace(0.5, 1.5, model.v42_val_readout_gate.numel())
+            )
+        inp = _inputs(model, batch_size=4, seed=257)
+        with torch.no_grad():
+            out_before = model(**inp, compute_aux_heads=False)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "decoupled_seg1.pt"
+            save_token_checkpoint(path, model, cfg, {}, {})
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            self.assertTrue(payload["config"]["use_v42_decoupled_readout"])
+            reloaded, cfg2, *_ = load_token_checkpoint(
+                path, device="cpu", reinit_v42_readout=False
+            )
+            self.assertTrue(reloaded.use_v42_decoupled_readout)
+            self.assertTrue(cfg2["use_v42_decoupled_readout"])
+            for key, tensor in model.state_dict().items():
+                self.assertTrue(
+                    torch.equal(tensor, reloaded.state_dict()[key]), key
+                )
+            with torch.no_grad():
+                out_after = reloaded(**inp, compute_aux_heads=False)
+            for key in out_before:
+                if isinstance(out_before[key], torch.Tensor):
+                    self.assertTrue(
+                        torch.equal(out_before[key], out_after[key]), key
+                    )
+
+    def test_decoupled_legacy_proj_and_gate_warmstart_without_reinit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            legacy_cfg = _base_cfg(
+                use_v41_cls_readout=True,
+                v41_cls_readout_init_std=0.02,
+                v42_readout_mode="balance_gate",
+                v42_readout_gate_init=-2.0,
+            )
+            legacy_model = _build_model(legacy_cfg, seed=263).eval()
+            assert legacy_model.v41_cls_readout_proj is not None
+            assert legacy_model.v42_readout_gate is not None
+            with torch.no_grad():
+                legacy_model.v41_cls_readout_proj.weight.fill_(0.03125)
+                legacy_model.v41_cls_readout_proj.bias.fill_(0.0625)
+                legacy_model.v42_readout_gate.fill_(2.5)
+            ckpt = Path(td) / "legacy_balance_gate.pt"
+            save_token_checkpoint(ckpt, legacy_model, legacy_cfg, {}, {})
+
+            model, *_ = load_token_checkpoint(
+                ckpt,
+                device="cpu",
+                use_v42_decoupled_readout=True,
+                v42_readout_gate_init=-1.25,
+                reinit_v42_readout=False,
+            )
+            assert model.pol_readout_proj is not None
+            assert model.val_readout_proj is not None
+            assert model.v42_pol_readout_gate is not None
+            assert model.v42_val_readout_gate is not None
+            for proj in (model.pol_readout_proj, model.val_readout_proj):
+                self.assertTrue(
+                    torch.equal(
+                        proj.weight,
+                        torch.full_like(proj.weight, 0.03125),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(proj.bias, torch.full_like(proj.bias, 0.0625))
+                )
+            for gate in (model.v42_pol_readout_gate, model.v42_val_readout_gate):
+                self.assertTrue(torch.equal(gate, torch.full_like(gate, 2.5)))
+
+    def test_decoupled_telemetry_stats_and_branch_norms(self) -> None:
+        model = _build_model(self._decoupled_cfg(), seed=269).eval()
+        assert model.v42_pol_readout_gate is not None
+        assert model.v42_val_readout_gate is not None
+        with torch.no_grad():
+            model.v42_pol_readout_gate.fill_(-1.0)
+            model.v42_val_readout_gate.fill_(1.0)
+        stats = v42_readout_gate_stats(model)
+        self.assertTrue(stats["enabled"])
+        self.assertTrue(stats["decoupled"])
+        self.assertEqual(stats["mode"], "balance_gate")
+        g_pol = 1.0 / (1.0 + math.exp(1.0))
+        g_val = 1.0 / (1.0 + math.exp(-1.0))
+        self.assertAlmostEqual(float(stats["pol_mean"]), g_pol, delta=1e-6)
+        self.assertAlmostEqual(float(stats["val_mean"]), g_val, delta=1e-6)
+        self.assertAlmostEqual(float(stats["mean"]), (g_pol + g_val) / 2.0, delta=1e-6)
+        self.assertAlmostEqual(float(stats["pol_pct_above_50"]), 0.0)
+        self.assertAlmostEqual(float(stats["val_pct_above_50"]), 100.0)
+
+        inp = _inputs(model, batch_size=4, seed=271)
+        norms = v42_readout_branch_norms(
+            model,
+            inp["global_feats"],
+            inp["group_feats"],
+            inp["cat_ids"],
+            inp["pad_mask"],
+        )
+        self.assertTrue(norms["decoupled"])
+        for key in (
+            "mode",
+            "cls_l3_norm",
+            "pooled_norm",
+            "final_cls_norm",
+            "pooled_to_cls_ratio",
+            "pol_pooled_norm",
+            "val_pooled_norm",
+            "pol_final_cls_norm",
+            "val_final_cls_norm",
+        ):
+            self.assertIn(key, norms)
+        for key in (
+            "cls_l3_norm",
+            "pooled_norm",
+            "final_cls_norm",
+            "pooled_to_cls_ratio",
+            "pol_pooled_norm",
+            "val_pooled_norm",
+            "pol_final_cls_norm",
+            "val_final_cls_norm",
+        ):
+            val = float(norms[key])
+            self.assertTrue(math.isfinite(val), f"{key}={val}")
+            self.assertGreater(val, 0.0, f"{key}={val}")
+
+    def test_decoupled_checkpoint_rejects_non_bool_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            model = _build_model(self._decoupled_cfg(), seed=277)
+            path = Path(td) / "valid.pt"
+            save_token_checkpoint(path, model, self._decoupled_cfg(), {}, {})
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            for bad in (1, "true", None):
+                payload["config"]["use_v42_decoupled_readout"] = bad
+                bad_path = Path(td) / f"bad_{type(bad).__name__}.pt"
+                torch.save(payload, bad_path)
+                with self.assertRaises(CheckpointFormatError):
+                    load_token_checkpoint(bad_path, device="cpu")
 
 
 if __name__ == "__main__":

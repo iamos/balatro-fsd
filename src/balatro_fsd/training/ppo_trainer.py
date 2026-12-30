@@ -51,6 +51,8 @@ from balatro_fsd.training.token_model import (
     SUBSET_MAX,
     BalatroEntityTokenTransformer,
     PHYSICS_SKIP_PARAM_PREFIXES,
+    V41_DEFAULT_CLS_READOUT_INIT_STD,
+    V41_DEFAULT_NEW_FEATURE_INIT_STD,
     V42_DEFAULT_READOUT_GATE_INIT,
     V42_DEFAULT_READOUT_MODE,
     compute_l2_readout_skip_l2_ratios,
@@ -211,7 +213,11 @@ SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
 V41_ADAPTER_PARAM_PREFIXES: tuple[str, ...] = (
     "v41_cls_readout_ln.",
     "v41_cls_readout_proj.",
+    "pol_readout_proj.",
+    "val_readout_proj.",
     "v42_readout_gate",
+    "v42_pol_readout_gate",
+    "v42_val_readout_gate",
     "new_feat_global_proj.",
     "new_feat_group_projs.",
 )
@@ -408,7 +414,10 @@ def _is_weight_decay_excluded(
     if lower.endswith(".bias") or lower == "bias":
         return True
     tokens = [tok for part in lower.split(".") for tok in part.split("_")]
-    return any(tok in ("norm", "ln", "emb", "embed", "embedding") for tok in tokens)
+    return any(
+        tok in ("norm", "ln", "emb", "embed", "embedding", "gate")
+        for tok in tokens
+    )
 
 
 def _adamw_fused_enabled(
@@ -749,7 +758,11 @@ def _classify_param_module(name: str) -> str:
             "phase_readout_",
             "v41_cls_readout_ln.",
             "v41_cls_readout_proj.",
+            "pol_readout_proj.",
+            "val_readout_proj.",
             "v42_readout_gate",
+            "v42_pol_readout_gate",
+            "v42_val_readout_gate",
             "norm.",
         )
     ):
@@ -5147,8 +5160,13 @@ def fresh_token_config(
     use_l2_readout_skip: bool = False,
     use_phase_readout_adapter: bool = False,
     use_dual_privileged_critic: bool = False,
+    use_v41_new_feature_adapter: bool = False,
+    v41_new_feature_init_std: float = V41_DEFAULT_NEW_FEATURE_INIT_STD,
+    use_v41_cls_readout: bool = False,
+    v41_cls_readout_init_std: float = V41_DEFAULT_CLS_READOUT_INIT_STD,
     v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
     v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
+    use_v42_decoupled_readout: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     layout = obs_layout_for_version(obs_version)
@@ -5209,8 +5227,13 @@ def fresh_token_config(
         "use_l2_readout_skip": bool(use_l2_readout_skip),
         "use_phase_readout_adapter": bool(use_phase_readout_adapter),
         "use_dual_privileged_critic": bool(use_dual_privileged_critic),
+        "use_v41_new_feature_adapter": bool(use_v41_new_feature_adapter),
+        "v41_new_feature_init_std": float(v41_new_feature_init_std),
+        "use_v41_cls_readout": bool(use_v41_cls_readout),
+        "v41_cls_readout_init_std": float(v41_cls_readout_init_std),
         "v42_readout_mode": normalize_v42_readout_mode(v42_readout_mode),
         "v42_readout_gate_init": float(v42_readout_gate_init),
+        "use_v42_decoupled_readout": bool(use_v42_decoupled_readout),
     }
 
 
@@ -5245,8 +5268,13 @@ def init_fresh_token_model(
     use_l2_readout_skip: bool = False,
     use_phase_readout_adapter: bool = False,
     use_dual_privileged_critic: bool = False,
+    use_v41_new_feature_adapter: bool = False,
+    v41_new_feature_init_std: float = V41_DEFAULT_NEW_FEATURE_INIT_STD,
+    use_v41_cls_readout: bool = False,
+    v41_cls_readout_init_std: float = V41_DEFAULT_CLS_READOUT_INIT_STD,
     v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
     v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
+    use_v42_decoupled_readout: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -5280,8 +5308,13 @@ def init_fresh_token_model(
         use_l2_readout_skip=use_l2_readout_skip,
         use_phase_readout_adapter=use_phase_readout_adapter,
         use_dual_privileged_critic=use_dual_privileged_critic,
+        use_v41_new_feature_adapter=use_v41_new_feature_adapter,
+        v41_new_feature_init_std=v41_new_feature_init_std,
+        use_v41_cls_readout=use_v41_cls_readout,
+        v41_cls_readout_init_std=v41_cls_readout_init_std,
         v42_readout_mode=v42_readout_mode,
         v42_readout_gate_init=v42_readout_gate_init,
+        use_v42_decoupled_readout=use_v42_decoupled_readout,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -5334,6 +5367,21 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     )
     kwargs["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
+    )
+    kwargs["use_v41_cls_readout"] = bool(
+        getattr(model, "use_v41_cls_readout", False)
+    )
+    kwargs["v41_cls_readout_init_std"] = float(
+        getattr(model, "v41_cls_readout_init_std", V41_DEFAULT_CLS_READOUT_INIT_STD)
+    )
+    kwargs["use_v41_new_feature_adapter"] = bool(
+        getattr(model, "use_v41_new_feature_adapter", False)
+    )
+    kwargs["v41_new_feature_init_std"] = float(
+        getattr(model, "v41_new_feature_init_std", V41_DEFAULT_NEW_FEATURE_INIT_STD)
+    )
+    kwargs["use_v42_decoupled_readout"] = bool(
+        getattr(model, "use_v42_decoupled_readout", False)
     )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
@@ -5710,6 +5758,7 @@ def run_ppo(
     want_v42_gate_init = (
         float(raw_v42_gate_init) if raw_v42_gate_init is not None else None
     )
+    want_v42_decoupled = bool(getattr(args, "v42_decoupled_readout", False))
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     v41_adapter_lr_mult = float(getattr(args, "v41_adapter_lr_mult", 1.0) or 1.0)
@@ -5797,6 +5846,7 @@ def run_ppo(
                 if want_v42_gate_init is not None
                 else V42_DEFAULT_READOUT_GATE_INIT
             ),
+            use_v42_decoupled_readout=want_v42_decoupled,
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -5872,6 +5922,7 @@ def run_ppo(
             ),
             v42_readout_mode=want_v42_readout_mode,
             v42_readout_gate_init=want_v42_gate_init,
+            use_v42_decoupled_readout=(True if want_v42_decoupled else None),
             reinit_v42_readout=bool(getattr(args, "reinit_v42_readout", False)),
             use_dual_privileged_critic=True if want_dual_priv else None,
             value_v_min=value_v_min_arg,
@@ -5957,6 +6008,9 @@ def run_ppo(
     )
     cfg["v42_readout_gate_init"] = float(
         getattr(model, "v42_readout_gate_init", V42_DEFAULT_READOUT_GATE_INIT)
+    )
+    cfg["use_v42_decoupled_readout"] = bool(
+        getattr(model, "use_v42_decoupled_readout", False)
     )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)

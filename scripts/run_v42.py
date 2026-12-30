@@ -29,6 +29,9 @@ DEFAULT_AB_START_CHECKPOINT = "artifacts/v41_run/main/entity_token_v41_main_seg6
 EXPECTED_AB_START_SHA256_PREFIX = "8ce70ae7"
 DEFAULT_AB_OUT_DIR = "artifacts/v42_readout_ab"
 DEFAULT_MAIN_OUT_DIR = "artifacts/v42_main"
+DEFAULT_R3_PILOT_OUT_ROOT = "artifacts/v42_r3_pilot"
+R3_BALANCE_GATE_DECOUPLED_DIR = "balance_gate_decoupled"
+R3_BALANCE_GATE_DECOUPLED_PREFIX = "entity_token_v42_balance_gate_decoupled"
 
 ARM_DIRECT_POOL_REPLACE = "direct_pool_replace"
 ARM_BALANCE_GATE = "balance_gate"
@@ -151,12 +154,17 @@ def build_readout_ab_command(
     cycles_per_segment: int,
     python: str | None = None,
     seed_prefix: str = "TOKEN_TRAIN_V42_AB_",
+    v42_decoupled_readout: bool = False,
+    arm_subdir: str | None = None,
+    artifact_prefix: str | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build exact ``run_v32a_converge.py`` command for one V42 Readout A/B arm."""
     cfg = _arm_config(arm)
     py = python or resolve_python()
-    arm_dir = str(Path(out_dir) / arm)
-    artifact_prefix = f"entity_token_v42_{arm}"
+    arm_dir = str(Path(out_dir) / (arm_subdir or arm))
+    resolved_artifact_prefix = (
+        artifact_prefix if artifact_prefix is not None else f"entity_token_v42_{arm}"
+    )
     extra_train_tokens = [
         "--clip-range",
         repr(float(DEFAULT_CLIP_RANGE)),
@@ -197,7 +205,7 @@ def build_readout_ab_command(
         "--steering-report-out",
         str(Path(arm_dir) / "steering_report.txt"),
         "--artifact-prefix",
-        artifact_prefix,
+        resolved_artifact_prefix,
         "--start-segment",
         "1",
         "--end-segment",
@@ -247,6 +255,8 @@ def build_readout_ab_command(
         "--v42-head-lr-mult",
         str(cfg["v42_head_lr_mult"]),
     ]
+    if v42_decoupled_readout:
+        cmd.append("--v42-decoupled-readout")
     cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if cfg["v41_cls_readout_init_std"] is not None:
         cmd.extend(
@@ -272,7 +282,9 @@ def build_readout_ab_command(
         "v41_new_feature_init_std": DEFAULT_V41_NEW_FEATURE_INIT_STD,
         "pwin_replay_max_pending_per_env": DEFAULT_PWIN_PENDING_PER_ENV,
         "out_dir": arm_dir,
-        "artifact_prefix": artifact_prefix,
+        "artifact_prefix": resolved_artifact_prefix,
+        "seed_prefix": str(seed_prefix),
+        "use_v42_decoupled_readout": bool(v42_decoupled_readout),
         "start_checkpoint": str(start_checkpoint),
         "segments": int(segments),
         "cycles_per_segment": int(cycles_per_segment),
@@ -291,6 +303,41 @@ def build_readout_ab_command(
         "reinit_v42_readout": True,
         "command": cmd,
     }
+    return cmd, meta
+
+
+def build_r3_pilot_command(
+    *,
+    start_checkpoint: str,
+    out_dir: str,
+    segments: int,
+    cycles_per_segment: int,
+    python: str | None = None,
+    seed_prefix: str = "TOKEN_TRAIN_V42_AB_",
+) -> tuple[list[str], dict[str, Any]]:
+    """Build the V42-R3 single-variable balance_gate + decoupled pilot command.
+
+    Identical to the task-848 ``balance_gate`` readout-ab arm except for the
+    ``--v42-decoupled-readout`` flag and its dedicated output dir/prefix.
+    """
+    cmd, meta = build_readout_ab_command(
+        arm=ARM_BALANCE_GATE,
+        start_checkpoint=start_checkpoint,
+        out_dir=out_dir,
+        segments=segments,
+        cycles_per_segment=cycles_per_segment,
+        python=python,
+        seed_prefix=seed_prefix,
+        v42_decoupled_readout=True,
+        arm_subdir=R3_BALANCE_GATE_DECOUPLED_DIR,
+        artifact_prefix=R3_BALANCE_GATE_DECOUPLED_PREFIX,
+    )
+    meta = dict(meta)
+    meta["mode"] = "r3-pilot"
+    meta["pilot_variant"] = R3_BALANCE_GATE_DECOUPLED_DIR
+    meta["arm"] = R3_BALANCE_GATE_DECOUPLED_DIR
+    meta["use_v42_decoupled_readout"] = True
+    meta["command"] = cmd
     return cmd, meta
 
 
@@ -313,6 +360,7 @@ def build_main_command(
     stake_mix: str = DEFAULT_STAKE_MIX,
     python: str | None = None,
     seed_prefix: str = "TOKEN_TRAIN_V42_MAIN_",
+    v42_decoupled_readout: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build exact ``run_v32a_converge.py`` command for V42 Tier-1 multi-deck + PLR main."""
     py = python or resolve_python()
@@ -394,6 +442,8 @@ def build_main_command(
         "--v42-readout-mode",
         str(v42_readout_mode),
     ]
+    if v42_decoupled_readout:
+        cmd.append("--v42-decoupled-readout")
     cmd.extend(f"--extra-train-flag={tok}" for tok in extra_train_tokens)
     if deck_mixture:
         cmd.extend(["--deck-mixture", str(deck_mixture)])
@@ -415,6 +465,7 @@ def build_main_command(
         "obs_version": str(obs_version),
         "physics_summary_version": int(physics_summary_version),
         "v42_readout_mode": str(v42_readout_mode),
+        "use_v42_decoupled_readout": bool(v42_decoupled_readout),
         "deck_mixture": deck_mixture,
         "fdr_weighted_selection": bool(fdr_weighted_selection),
         "fdr_min_ante": int(fdr_min_ante),
@@ -954,9 +1005,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Unified V42 Readout A/B & Main driver")
     p.add_argument(
         "--mode",
-        choices=("readout-ab", "main"),
+        choices=("readout-ab", "main", "r3-pilot"),
         required=True,
-        help="Execution mode: readout-ab pilot or Tier-1 multi-deck + PLR main.",
+        help=(
+            "Execution mode: readout-ab pilot, r3-pilot (balance_gate + "
+            "decoupled readout single-variable pilot), or Tier-1 main."
+        ),
     )
     p.add_argument(
         "--start-checkpoint",
@@ -996,6 +1050,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=ARM_DIRECT_POOL_REPLACE,
         help="Winning readout mode for --mode main.",
     )
+    p.add_argument(
+        "--v42-decoupled-readout",
+        action="store_true",
+        default=False,
+        help="Pass --v42-decoupled-readout to training (readout-ab/main/r3-pilot).",
+    )
     p.add_argument("--deck-mixture", default=None)
     p.add_argument(
         "--fdr-weighted-selection",
@@ -1021,6 +1081,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     py = resolve_python()
+
+    if args.mode == "r3-pilot":
+        out_dir = Path(args.out_dir or DEFAULT_R3_PILOT_OUT_ROOT)
+        sha_info = verify_start_checkpoint_sha(
+            Path(args.start_checkpoint),
+            skip_sha_check=bool(args.skip_sha_check),
+        )
+        cmd, meta = build_r3_pilot_command(
+            start_checkpoint=str(args.start_checkpoint),
+            out_dir=str(out_dir),
+            segments=int(args.segments),
+            cycles_per_segment=int(args.cycles_per_segment),
+            python=py,
+        )
+        meta["start_checkpoint_check"] = sha_info
+        if args.dry_run:
+            print(json.dumps(meta, indent=2), flush=True)
+            return 0
+        env = dict(os.environ)
+        env.setdefault("PYTHONPATH", "src")
+        proc = subprocess.run(cmd, cwd=str(ROOT), env=env, check=False)
+        return int(proc.returncode)
 
     if args.mode == "readout-ab":
         out_dir = Path(args.out_dir or DEFAULT_AB_OUT_DIR)
@@ -1055,6 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
                 segments=int(args.segments),
                 cycles_per_segment=int(args.cycles_per_segment),
                 python=py,
+                v42_decoupled_readout=bool(args.v42_decoupled_readout),
             )
             plan["arms"][arm] = meta
             cmds.append((arm, cmd))
@@ -1108,6 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
         obs_version=str(args.obs_version),
         physics_summary_version=int(args.physics_summary_version),
         python=py,
+        v42_decoupled_readout=bool(args.v42_decoupled_readout),
     )
     if args.dry_run:
         print(json.dumps(meta, indent=2), flush=True)

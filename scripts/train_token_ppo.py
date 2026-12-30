@@ -361,6 +361,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--v42-decoupled-readout",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in V42-R3: split the shared v41_cls_readout_proj into separate "
+            "pol_readout_proj / val_readout_proj and per-channel Policy/Value "
+            "balance gates (auto-enables use_v41_cls_readout; default OFF)."
+        ),
+    )
+    parser.add_argument(
         "--v42-backbone-lr-mult",
         type=float,
         default=1.0,

@@ -29,6 +29,7 @@ class ModelInvariantsUnitTest(unittest.TestCase):
         use_dual_privileged_critic: bool = False,
         use_p_win_head: bool = True,
         use_v41_cls_readout: bool = False,
+        use_v42_decoupled_readout: bool = False,
         seed: int = 7,
     ):
         import torch
@@ -54,6 +55,7 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             "use_v41_new_feature_adapter": True,
             "v42_readout_mode": v42_readout_mode,
             "v42_readout_gate_init": -0.5,
+            "use_v42_decoupled_readout": use_v42_decoupled_readout,
             "use_dual_privileged_critic": use_dual_privileged_critic,
             "use_p_win_head": use_p_win_head,
             "critic_mode": "hl_gauss",
@@ -175,11 +177,20 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             "play_subset_logits",
             "disc_subset_logits",
         )
-        for mode in ("legacy", "replace", "balance_gate"):
-            with self.subTest(v42_readout_mode=mode):
+        cases = (
+            ("legacy", False),
+            ("replace", False),
+            ("balance_gate", False),
+            ("balance_gate", True),
+            ("replace", True),
+            ("legacy", True),
+        )
+        for mode, decoupled in cases:
+            with self.subTest(v42_readout_mode=mode, decoupled=decoupled):
                 model = self._make_model(
                     v42_readout_mode=mode,
                     use_v41_cls_readout=(mode != "legacy"),
+                    use_v42_decoupled_readout=decoupled,
                     seed=13,
                 )
                 batch = self._make_batch(model, batch=3, seed=21)
@@ -224,16 +235,25 @@ class ModelInvariantsUnitTest(unittest.TestCase):
                     self.assertEqual(
                         diff,
                         0.0,
-                        msg=f"mode={mode} key={key} padding max_abs_diff={diff}",
+                        msg=(
+                            f"mode={mode} decoupled={decoupled} key={key} "
+                            f"padding max_abs_diff={diff}"
+                        ),
                     )
 
     def test_slot_permutation_invariance_and_equivariance(self) -> None:
+        for decoupled in (False, True):
+            with self.subTest(decoupled=decoupled):
+                self._check_slot_permutation_invariance(decoupled=decoupled)
+
+    def _check_slot_permutation_invariance(self, *, decoupled: bool) -> None:
         import torch
 
         model = self._make_model(
             v42_readout_mode="balance_gate",
             use_pos_embedding=False,
             use_v41_cls_readout=True,
+            use_v42_decoupled_readout=decoupled,
             seed=29,
         )
         batch = self._make_batch(model, batch=3, seed=31)
@@ -307,6 +327,7 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             v42_readout_mode="balance_gate",
             use_pos_embedding=True,
             use_v41_cls_readout=True,
+            use_v42_decoupled_readout=decoupled,
             seed=29,
         )
         pos_base = self._forward(pos_model, batch)
@@ -331,6 +352,11 @@ class ModelInvariantsUnitTest(unittest.TestCase):
         )
 
     def test_asymmetric_critic_zero_leakage(self) -> None:
+        for decoupled in (False, True):
+            with self.subTest(decoupled=decoupled):
+                self._check_asymmetric_critic_zero_leakage(decoupled=decoupled)
+
+    def _check_asymmetric_critic_zero_leakage(self, *, decoupled: bool) -> None:
         import torch
 
         model = self._make_model(
@@ -338,6 +364,7 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             use_dual_privileged_critic=True,
             use_p_win_head=True,
             use_v41_cls_readout=True,
+            use_v42_decoupled_readout=decoupled,
             seed=43,
         )
         # Privileged weight slices are zero-initialized at creation so dual critic
@@ -382,7 +409,10 @@ class ModelInvariantsUnitTest(unittest.TestCase):
                 self.assertEqual(
                     diff,
                     0.0,
-                    msg=f"asymmetric critic leak on key={key} (none vs {label}): {diff}",
+                    msg=(
+                        f"decoupled={decoupled} asymmetric critic leak on "
+                        f"key={key} (none vs {label}): {diff}"
+                    ),
                 )
 
         priv_delta = float((out_zeros["value"] - out_large["value"]).abs().max().item())
@@ -391,6 +421,41 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             1e-4,
             msg="privileged critic value did not respond to privileged feature changes",
         )
+
+    def test_illegal_action_probability_zero(self) -> None:
+        import torch
+
+        from balatro_fsd.training.policy_math import masked_distribution
+
+        for decoupled in (False, True):
+            with self.subTest(decoupled=decoupled):
+                model = self._make_model(
+                    v42_readout_mode="balance_gate",
+                    use_v41_cls_readout=True,
+                    use_v42_decoupled_readout=decoupled,
+                    seed=71,
+                )
+                batch = self._make_batch(model, batch=3, seed=73)
+                out = self._forward(model, batch)
+                logits = out["policy_logits"]
+                action_mask = torch.zeros_like(logits, dtype=torch.bool)
+                action_mask[:, 0] = True
+                action_mask[:, 1] = True
+                _, probs = masked_distribution(logits, action_mask)
+                self.assertTrue(torch.isfinite(probs).all())
+                illegal_probs = probs.masked_fill(action_mask, 0.0)
+                self.assertEqual(
+                    float(illegal_probs.abs().max().item()),
+                    0.0,
+                    msg=f"decoupled={decoupled} illegal action prob nonzero",
+                )
+                self.assertTrue(
+                    torch.allclose(
+                        probs.sum(dim=-1),
+                        torch.ones(probs.shape[0]),
+                        atol=1e-6,
+                    )
+                )
 
     def test_bf16_pooler_safety(self) -> None:
         import torch
