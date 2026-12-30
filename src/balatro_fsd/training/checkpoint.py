@@ -1210,6 +1210,7 @@ _STRICT_BOOL_CONFIG_KEYS: tuple[str, ...] = (
     "use_dual_privileged_critic",
     "use_v41_new_feature_adapter",
     "use_v41_cls_readout",
+    "use_v42_decoupled_readout",
     "reset_critic_head",
     "reset_calibration_heads",
     "freeze_policy_encoder",
@@ -1568,6 +1569,7 @@ def load_token_checkpoint(
     v41_cls_readout_init_std: float | None = None,
     v42_readout_mode: str | None = None,
     v42_readout_gate_init: float | None = None,
+    use_v42_decoupled_readout: bool | None = None,
     reinit_v42_readout: bool = False,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
@@ -1915,6 +1917,9 @@ def load_token_checkpoint(
         )
         kwargs["v42_readout_gate_init"] = val
         cfg["v42_readout_gate_init"] = val
+    if use_v42_decoupled_readout is not None:
+        kwargs["use_v42_decoupled_readout"] = bool(use_v42_decoupled_readout)
+        cfg["use_v42_decoupled_readout"] = bool(use_v42_decoupled_readout)
     resolved_new_feature_init_scale = float(
         kwargs.get(
             "v41_new_feature_init_scale",
@@ -1976,6 +1981,24 @@ def load_token_checkpoint(
             ),
             use_p_win_head=bool(getattr(model, "use_p_win_head", False)),
         )
+    legacy_cls_readout_proj_state: dict[str, torch.Tensor] | None = None
+    legacy_v42_readout_gate_state: torch.Tensor | None = None
+    if bool(getattr(model, "use_v42_decoupled_readout", False)):
+        # Legacy V40/V41 checkpoints store a single shared v41_cls_readout_proj
+        # (and may store legacy v42_readout_gate). Drop those keys before load so
+        # they are not rejected as unexpected; they are optionally warm-started
+        # into the decoupled projections/gates below unless reinit is requested.
+        state_dict = dict(state_dict)
+        legacy_proj: dict[str, torch.Tensor] = {}
+        for suffix in ("weight", "bias"):
+            key = f"v41_cls_readout_proj.{suffix}"
+            if key in state_dict:
+                legacy_proj[suffix] = state_dict.pop(key)
+        if legacy_proj:
+            legacy_cls_readout_proj_state = legacy_proj
+        legacy_gate = state_dict.pop("v42_readout_gate", None)
+        if isinstance(legacy_gate, torch.Tensor):
+            legacy_v42_readout_gate_state = legacy_gate
     try:
         model.load_state_dict(state_dict)
     except RuntimeError:
@@ -2063,6 +2086,23 @@ def load_token_checkpoint(
             and getattr(model, "v42_readout_mode", "legacy") == "balance_gate"
             and getattr(model, "v42_readout_gate", None) is not None
         ]
+        decoupled_readout_missing = [
+            k
+            for k in missing
+            if bool(getattr(model, "use_v42_decoupled_readout", False))
+            and (
+                k.startswith(("pol_readout_proj.", "val_readout_proj."))
+                or (
+                    k
+                    in (
+                        "v42_pol_readout_gate",
+                        "v42_val_readout_gate",
+                    )
+                    and getattr(model, "v42_readout_mode", "legacy")
+                    == "balance_gate"
+                )
+            )
+        ]
         subset_missing = [
             k
             for k in missing
@@ -2084,6 +2124,7 @@ def load_token_checkpoint(
             and k not in v41_feature_adapter_missing
             and k not in v41_cls_readout_missing
             and k not in v42_readout_gate_missing
+            and k not in decoupled_readout_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -2146,51 +2187,122 @@ def load_token_checkpoint(
                 model.critic_mlp.residual[-1].weight.zero_()
                 model.critic_mlp.residual[-1].bias.zero_()
     v42_mode = getattr(model, "v42_readout_mode", "legacy")
+    decoupled_readout = bool(getattr(model, "use_v42_decoupled_readout", False))
+    if decoupled_readout:
+        cfg["use_v42_decoupled_readout"] = True
+        cfg["use_v41_cls_readout"] = True
+
+    def _reinit_v42_cls_proj(proj: Any) -> None:
+        if proj is None:
+            return
+        init_std = float(getattr(model, "v41_cls_readout_init_std", 0.0) or 0.0)
+        if v42_mode == "replace":
+            if init_std > 0.0:
+                torch.nn.init.normal_(proj.weight, mean=0.0, std=init_std)
+            else:
+                torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
+        else:
+            torch.nn.init.normal_(
+                proj.weight,
+                mean=0.0,
+                std=(init_std if init_std > 0.0 else 0.02),
+            )
+        if proj.bias is not None:
+            proj.bias.zero_()
+
     if reinit_v42_readout and v42_mode in ("replace", "balance_gate"):
         with torch.no_grad():
             if getattr(model, "v41_cls_readout_ln", None) is not None:
                 model.v41_cls_readout_ln.reset_parameters()
-            if getattr(model, "v41_cls_readout_proj", None) is not None:
-                init_std = float(
-                    getattr(model, "v41_cls_readout_init_std", 0.0) or 0.0
-                )
-                if v42_mode == "replace":
-                    if init_std > 0.0:
-                        torch.nn.init.normal_(
-                            model.v41_cls_readout_proj.weight,
-                            mean=0.0,
-                            std=init_std,
-                        )
-                    else:
-                        torch.nn.init.xavier_normal_(
-                            model.v41_cls_readout_proj.weight, gain=0.5
-                        )
+            if decoupled_readout:
+                # Reinitialize both decoupled Policy/Value projections.
+                _reinit_v42_cls_proj(getattr(model, "pol_readout_proj", None))
+                _reinit_v42_cls_proj(getattr(model, "val_readout_proj", None))
+            else:
+                _reinit_v42_cls_proj(getattr(model, "v41_cls_readout_proj", None))
+            if v42_mode == "balance_gate":
+                gate_init = float(getattr(model, "v42_readout_gate_init", -2.0))
+                if decoupled_readout:
+                    for gate_name in (
+                        "v42_pol_readout_gate",
+                        "v42_val_readout_gate",
+                    ):
+                        gate = getattr(model, gate_name, None)
+                        if gate is not None:
+                            gate.fill_(gate_init)
                 else:
-                    torch.nn.init.normal_(
-                        model.v41_cls_readout_proj.weight,
-                        mean=0.0,
-                        std=(init_std if init_std > 0.0 else 0.02),
-                    )
-                if model.v41_cls_readout_proj.bias is not None:
-                    model.v41_cls_readout_proj.bias.zero_()
-            if (
-                v42_mode == "balance_gate"
-                and getattr(model, "v42_readout_gate", None) is not None
-            ):
-                model.v42_readout_gate.fill_(
-                    float(getattr(model, "v42_readout_gate_init", -2.0))
-                )
-    elif (
-        v42_mode == "replace"
-        and getattr(model, "v41_cls_readout_proj", None) is not None
-        and bool((model.v41_cls_readout_proj.weight.detach() == 0).all().item())
-    ):
-        with torch.no_grad():
-            torch.nn.init.xavier_normal_(
-                model.v41_cls_readout_proj.weight, gain=0.5
-            )
-            if model.v41_cls_readout_proj.bias is not None:
-                model.v41_cls_readout_proj.bias.zero_()
+                    gate = getattr(model, "v42_readout_gate", None)
+                    if gate is not None:
+                        gate.fill_(gate_init)
+    else:
+        # Warm-start migration from a legacy shared v41_cls_readout_proj (and
+        # legacy v42_readout_gate) only when reinit_v42_readout is False.
+        if (
+            decoupled_readout
+            and legacy_cls_readout_proj_state is not None
+            and "weight" in legacy_cls_readout_proj_state
+        ):
+            legacy_w = legacy_cls_readout_proj_state["weight"]
+            if bool((legacy_w != 0).any().item()):
+                with torch.no_grad():
+                    for attr in ("pol_readout_proj", "val_readout_proj"):
+                        proj = getattr(model, attr, None)
+                        if proj is None:
+                            continue
+                        if tuple(proj.weight.shape) == tuple(legacy_w.shape):
+                            proj.weight.copy_(
+                                legacy_w.to(
+                                    device=proj.weight.device,
+                                    dtype=proj.weight.dtype,
+                                )
+                            )
+                            legacy_b = legacy_cls_readout_proj_state.get("bias")
+                            if (
+                                legacy_b is not None
+                                and proj.bias is not None
+                                and tuple(proj.bias.shape) == tuple(legacy_b.shape)
+                            ):
+                                proj.bias.copy_(
+                                    legacy_b.to(
+                                        device=proj.bias.device,
+                                        dtype=proj.bias.dtype,
+                                    )
+                                )
+        if (
+            decoupled_readout
+            and v42_mode == "balance_gate"
+            and legacy_v42_readout_gate_state is not None
+        ):
+            with torch.no_grad():
+                for gate_name in ("v42_pol_readout_gate", "v42_val_readout_gate"):
+                    gate = getattr(model, gate_name, None)
+                    if gate is not None and tuple(gate.shape) == tuple(
+                        legacy_v42_readout_gate_state.shape
+                    ):
+                        gate.copy_(
+                            legacy_v42_readout_gate_state.to(
+                                device=gate.device, dtype=gate.dtype
+                            )
+                        )
+        if v42_mode == "replace":
+            with torch.no_grad():
+                if decoupled_readout:
+                    for attr in ("pol_readout_proj", "val_readout_proj"):
+                        proj = getattr(model, attr, None)
+                        if proj is not None and bool(
+                            (proj.weight.detach() == 0).all().item()
+                        ):
+                            torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
+                            if proj.bias is not None:
+                                proj.bias.zero_()
+                else:
+                    proj = getattr(model, "v41_cls_readout_proj", None)
+                    if proj is not None and bool(
+                        (proj.weight.detach() == 0).all().item()
+                    ):
+                        torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
+                        if proj.bias is not None:
+                            proj.bias.zero_()
     model.to(device)
     model.eval()
     if upgrade_v10_to_v11:
@@ -2541,6 +2653,7 @@ _V41_MODEL_CONFIG_FIELDS: tuple[tuple[str, str, object], ...] = (
         "v42_readout_gate_init",
         V42_DEFAULT_READOUT_GATE_INIT,
     ),
+    ("use_v42_decoupled_readout", "use_v42_decoupled_readout", False),
 )
 
 

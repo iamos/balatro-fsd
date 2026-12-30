@@ -2135,6 +2135,71 @@ def evaluate_neural_utilization_gate(
 def v42_readout_gate_stats(model: Any) -> dict[str, Any]:
     """Return sigmoid gate summary statistics for v42 ``balance_gate`` readout."""
     mode = str(getattr(model, "v42_readout_mode", "legacy"))
+    decoupled = bool(getattr(model, "use_v42_decoupled_readout", False))
+    if decoupled:
+        import torch
+
+        pol_gate = getattr(model, "v42_pol_readout_gate", None)
+        val_gate = getattr(model, "v42_val_readout_gate", None)
+        if pol_gate is None and val_gate is None:
+            return {
+                "enabled": False,
+                "mode": mode,
+                "decoupled": True,
+                "mean": None,
+                "min": None,
+                "max": None,
+                "pct_above_50": None,
+                "pol_mean": None,
+                "pol_min": None,
+                "pol_max": None,
+                "pol_pct_above_50": None,
+                "val_mean": None,
+                "val_min": None,
+                "val_max": None,
+                "val_pct_above_50": None,
+            }
+
+        def _summary(gate: Any) -> dict[str, float] | None:
+            if gate is None:
+                return None
+            g = torch.sigmoid(gate.detach().float())
+            return {
+                "mean": round(float(g.mean().item()), 6),
+                "min": round(float(g.min().item()), 6),
+                "max": round(float(g.max().item()), 6),
+                "pct_above_50": round(
+                    float((g > 0.5).float().mean().item() * 100.0), 2
+                ),
+            }
+
+        pol = _summary(pol_gate)
+        val = _summary(val_gate)
+        parts = [gate for gate in (pol_gate, val_gate) if gate is not None]
+        g_all = torch.sigmoid(torch.cat([g.detach().float().reshape(-1) for g in parts]))
+        return {
+            "enabled": True,
+            "mode": mode,
+            "decoupled": True,
+            "mean": round(float(g_all.mean().item()), 6),
+            "min": round(float(g_all.min().item()), 6),
+            "max": round(float(g_all.max().item()), 6),
+            "pct_above_50": round(
+                float((g_all > 0.5).float().mean().item() * 100.0), 2
+            ),
+            "pol_mean": pol["mean"] if pol is not None else None,
+            "pol_min": pol["min"] if pol is not None else None,
+            "pol_max": pol["max"] if pol is not None else None,
+            "pol_pct_above_50": (
+                pol["pct_above_50"] if pol is not None else None
+            ),
+            "val_mean": val["mean"] if val is not None else None,
+            "val_min": val["min"] if val is not None else None,
+            "val_max": val["max"] if val is not None else None,
+            "val_pct_above_50": (
+                val["pct_above_50"] if val is not None else None
+            ),
+        }
     gate = getattr(model, "v42_readout_gate", None)
     if gate is None:
         return {
@@ -2173,14 +2238,26 @@ def v42_readout_branch_norms(
     import torch
 
     mode = str(getattr(model, "v42_readout_mode", "legacy"))
+    decoupled = bool(getattr(model, "use_v42_decoupled_readout", False))
     if int(global_feats.shape[0]) == 0:
-        return {
+        out: dict[str, Any] = {
             "mode": mode,
             "cls_l3_norm": 0.0,
             "pooled_norm": 0.0,
             "final_cls_norm": 0.0,
             "pooled_to_cls_ratio": 0.0,
         }
+        if decoupled:
+            out.update(
+                {
+                    "decoupled": True,
+                    "pol_pooled_norm": 0.0,
+                    "val_pooled_norm": 0.0,
+                    "pol_final_cls_norm": 0.0,
+                    "val_final_cls_norm": 0.0,
+                }
+            )
+        return out
     captured: dict[str, torch.Tensor] = {}
     hooks: list[Any] = []
 
@@ -2193,37 +2270,107 @@ def v42_readout_branch_norms(
 
         hooks.append(readout_proj.register_forward_hook(_capture_pooled))
 
+    if decoupled:
+        for key, attr in (
+            ("pol_pooled", "pol_readout_proj"),
+            ("val_pooled", "val_readout_proj"),
+        ):
+            proj = getattr(model, attr, None)
+            if proj is not None and hasattr(proj, "register_forward_hook"):
+
+                def _capture_branch(
+                    _mod: Any,
+                    _inp: Any,
+                    out: Any,
+                    *,
+                    _key: str = key,
+                ) -> None:
+                    if isinstance(out, torch.Tensor):
+                        captured[_key] = out.detach().float()
+
+                hooks.append(proj.register_forward_hook(_capture_branch))
+
     try:
         with torch.no_grad():
-            cls_out, _hand_out, _hand_pad, encoded, full_pad_mask, _l2_enc = (
-                model._encode_sequence_raw(
+            if decoupled:
+                (
+                    pol_out,
+                    _hand_out,
+                    _hand_pad,
+                    encoded,
+                    full_pad_mask,
+                    _l2_enc,
+                    val_out,
+                ) = model._encode_sequence_raw_full(
                     global_feats, group_feats, cat_ids, pad_mask
                 )
-            )
-            cls_l3 = encoded[:, 0, :].detach().float()
-            final_cls = cls_out.detach().float()
-            pooled = captured.get("pooled")
-            if pooled is None:
-                ent = encoded[:, 1:, :].detach().float()
-                valid = (
-                    (~full_pad_mask[:, 1:].to(device=ent.device, dtype=torch.bool))
-                    .float()
-                    .unsqueeze(-1)
+                cls_l3 = encoded[:, 0, :].detach().float()
+                final_cls = pol_out.detach().float()
+                val_final_cls = val_out.detach().float()
+                pol_pooled = captured.get("pol_pooled")
+                val_pooled = captured.get("val_pooled")
+                if pol_pooled is None or val_pooled is None:
+                    ent = encoded[:, 1:, :].detach().float()
+                    valid = (
+                        (~full_pad_mask[:, 1:].to(device=ent.device, dtype=torch.bool))
+                        .float()
+                        .unsqueeze(-1)
+                    )
+                    fallback_pooled = (ent * valid).sum(dim=1) / valid.sum(
+                        dim=1
+                    ).clamp(min=1.0)
+                    if pol_pooled is None:
+                        pol_pooled = fallback_pooled
+                    if val_pooled is None:
+                        val_pooled = fallback_pooled
+                cls_l3_norm = float(cls_l3.norm(dim=-1).mean().item())
+                pol_pooled_norm = float(pol_pooled.norm(dim=-1).mean().item())
+                val_pooled_norm = float(val_pooled.norm(dim=-1).mean().item())
+                pol_final_norm = float(final_cls.norm(dim=-1).mean().item())
+                val_final_norm = float(val_final_cls.norm(dim=-1).mean().item())
+                pooled_norm = pol_pooled_norm
+                final_cls_norm = pol_final_norm
+            else:
+                cls_out, _hand_out, _hand_pad, encoded, full_pad_mask, _l2_enc = (
+                    model._encode_sequence_raw(
+                        global_feats, group_feats, cat_ids, pad_mask
+                    )
                 )
-                pooled = (ent * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
-            cls_l3_norm = float(cls_l3.norm(dim=-1).mean().item())
-            pooled_norm = float(pooled.norm(dim=-1).mean().item())
-            final_cls_norm = float(final_cls.norm(dim=-1).mean().item())
+                cls_l3 = encoded[:, 0, :].detach().float()
+                final_cls = cls_out.detach().float()
+                pooled = captured.get("pooled")
+                if pooled is None:
+                    ent = encoded[:, 1:, :].detach().float()
+                    valid = (
+                        (~full_pad_mask[:, 1:].to(device=ent.device, dtype=torch.bool))
+                        .float()
+                        .unsqueeze(-1)
+                    )
+                    pooled = (ent * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+                cls_l3_norm = float(cls_l3.norm(dim=-1).mean().item())
+                pooled_norm = float(pooled.norm(dim=-1).mean().item())
+                final_cls_norm = float(final_cls.norm(dim=-1).mean().item())
     finally:
         for hk in hooks:
             with contextlib.suppress(Exception):
                 hk.remove()
 
     pooled_to_cls_ratio = pooled_norm / max(cls_l3_norm, 1e-12)
-    return {
+    out = {
         "mode": mode,
         "cls_l3_norm": round(cls_l3_norm, 6),
         "pooled_norm": round(pooled_norm, 6),
         "final_cls_norm": round(final_cls_norm, 6),
         "pooled_to_cls_ratio": round(pooled_to_cls_ratio, 6),
     }
+    if decoupled:
+        out.update(
+            {
+                "decoupled": True,
+                "pol_pooled_norm": round(pol_pooled_norm, 6),
+                "val_pooled_norm": round(val_pooled_norm, 6),
+                "pol_final_cls_norm": round(pol_final_norm, 6),
+                "val_final_cls_norm": round(val_final_norm, 6),
+            }
+        )
+    return out
