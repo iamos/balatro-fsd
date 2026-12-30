@@ -148,9 +148,8 @@ class TestBacklogContractsXfail(unittest.TestCase):
                 f"Missing Lovely manifest: {toml_rel}",
             )
 
-    @unittest.expectedFailure
     def test_standalone_s3_action_dispatcher_16_commands(self) -> None:
-        """BACKLOG-XFAIL-4: Add standalone ActionDispatcher covering 16 RPC actions.
+        """BACKLOG-XFAIL-4 (promoted): Standalone ActionDispatcher covering 16 RPC actions.
 
         Pass condition:
             - ``mods/BalatroFSD_ActionDispatcher/BalatroFSD_ActionDispatcher.lua``
@@ -161,10 +160,7 @@ class TestBacklogContractsXfail(unittest.TestCase):
               ``reroll``, ``next_round``, ``sell``, ``use``, ``pack``,
               ``rearrange``.
 
-        Current gaps (verified):
-            - ``mods/BalatroFSD_ActionDispatcher/BalatroFSD_ActionDispatcher.lua``
-              does not exist yet.
-            - Reference: ``docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md:21-24,209-231``.
+        Reference: ``docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md:21-24,209-231``.
         """
         dispatcher_path = (
             REPO_ROOT

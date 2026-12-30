@@ -1,0 +1,32 @@
+# Standalone Lovely v0.10.0 manifest for BalatroFSD_ActionDispatcher.
+#
+# NOTE (Steam Balatro 1.0.1 anchor verification pending):
+# Verify that `main.lua` contains `function love.load()` after the `love.update`
+# definition on live Steam Balatro 1.0.1 before enabling Lovely-only distribution.
+#
+# Coexistence: BalatroFSD_ActionDispatcher.lua carries an idempotent double-load
+# guard (`_G._BALATRO_FSD_ACTION_DISPATCHER_LOADED`) so repeated loads cannot
+# double-hook `love.update`.
+
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 250
+
+[[patches]]
+[patches.module]
+source = "BalatroFSD_ActionDispatcher.lua"
+before = "main.lua"
+name = "balatro_fsd_action_dispatcher"
+
+[[patches]]
+[patches.pattern]
+target = "main.lua"
+pattern = "function love.load()"
+position = "after"
+payload = '''
+-- Standalone Lovely bootstrap (verify anchor after love.update definition on Steam Balatro 1.0.1).
+pcall(require, "balatro_fsd_action_dispatcher")
+'''
+match_indent = true
+times = 1

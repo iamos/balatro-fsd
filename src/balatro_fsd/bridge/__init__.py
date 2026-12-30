@@ -12,6 +12,15 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from balatro_fsd.bridge.action_dispatcher import (
+        REQUIRED_DISPATCHER_ACTIONS,
+        ActionDispatcherError,
+        ActionProtocolError,
+        ActionRefusalError,
+        ActionTransportError,
+        ActionValidationError,
+        TcpActionDispatcher,
+    )
     from balatro_fsd.bridge.balatrobot_adapter import (
         ActionTranslator,
         BalatroBotProtocolError,
@@ -34,6 +43,15 @@ if TYPE_CHECKING:
         decode_player_view_line,
         write_atomic_json,
     )
+    from balatro_fsd.bridge.live_runner import (
+        ActionBackend,
+        BackendConfig,
+        BalatroBotBackend,
+        LiveDispatchMetrics,
+        create_action_backend,
+        dispatch_action_command,
+        run_dispatch_turn,
+    )
     from balatro_fsd.bridge.live_state_source import (
         LiveStateError,
         LiveStateSample,
@@ -52,7 +70,30 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ActionBackend": ("balatro_fsd.bridge.live_runner", "ActionBackend"),
+    "ActionDispatcherError": (
+        "balatro_fsd.bridge.action_dispatcher",
+        "ActionDispatcherError",
+    ),
+    "ActionProtocolError": (
+        "balatro_fsd.bridge.action_dispatcher",
+        "ActionProtocolError",
+    ),
+    "ActionRefusalError": (
+        "balatro_fsd.bridge.action_dispatcher",
+        "ActionRefusalError",
+    ),
     "ActionTranslator": ("balatro_fsd.bridge.balatrobot_adapter", "ActionTranslator"),
+    "ActionTransportError": (
+        "balatro_fsd.bridge.action_dispatcher",
+        "ActionTransportError",
+    ),
+    "ActionValidationError": (
+        "balatro_fsd.bridge.action_dispatcher",
+        "ActionValidationError",
+    ),
+    "BackendConfig": ("balatro_fsd.bridge.live_runner", "BackendConfig"),
+    "BalatroBotBackend": ("balatro_fsd.bridge.live_runner", "BalatroBotBackend"),
     "BalatroBotProtocolError": (
         "balatro_fsd.bridge.balatrobot_adapter",
         "BalatroBotProtocolError",
@@ -73,7 +114,27 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "balatro_fsd.bridge.balatrobot_adapter",
         "IllegalActionError",
     ),
+    "REQUIRED_DISPATCHER_ACTIONS": (
+        "balatro_fsd.bridge.action_dispatcher",
+        "REQUIRED_DISPATCHER_ACTIONS",
+    ),
     "RPCCommand": ("balatro_fsd.bridge.balatrobot_adapter", "RPCCommand"),
+    "TcpActionDispatcher": (
+        "balatro_fsd.bridge.action_dispatcher",
+        "TcpActionDispatcher",
+    ),
+    "create_action_backend": (
+        "balatro_fsd.bridge.live_runner",
+        "create_action_backend",
+    ),
+    "dispatch_action_command": (
+        "balatro_fsd.bridge.live_runner",
+        "dispatch_action_command",
+    ),
+    "run_dispatch_turn": (
+        "balatro_fsd.bridge.live_runner",
+        "run_dispatch_turn",
+    ),
     "StateTranslationError": (
         "balatro_fsd.bridge.balatrobot_adapter",
         "StateTranslationError",
@@ -112,6 +173,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "decode_player_view_line",
     ),
     "write_atomic_json": ("balatro_fsd.bridge.companion_stream", "write_atomic_json"),
+    "LiveDispatchMetrics": (
+        "balatro_fsd.bridge.live_runner",
+        "LiveDispatchMetrics",
+    ),
     "LiveStateError": ("balatro_fsd.bridge.live_state_source", "LiveStateError"),
     "LiveStateSample": ("balatro_fsd.bridge.live_state_source", "LiveStateSample"),
     "LiveStateSource": ("balatro_fsd.bridge.live_state_source", "LiveStateSource"),
@@ -154,8 +219,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "ActionBackend",
+    "ActionDispatcherError",
+    "ActionProtocolError",
+    "ActionRefusalError",
     "ActionTranslator",
+    "ActionTransportError",
+    "ActionValidationError",
     "AtomicJsonFallbackReader",
+    "BackendConfig",
+    "BalatroBotBackend",
     "BalatroBotProtocolError",
     "BalatroBotRPCClient",
     "BalatroBotRPCError",
@@ -164,6 +237,7 @@ __all__ = [
     "CompanionStreamError",
     "CompanionStreamProtocolError",
     "IllegalActionError",
+    "LiveDispatchMetrics",
     "LiveStateError",
     "LiveStateSample",
     "LiveStateSource",
@@ -172,16 +246,21 @@ __all__ = [
     "PlayerViewStreamReceiver",
     "PlayerViewTcpClient",
     "PlayerViewTranslationError",
+    "REQUIRED_DISPATCHER_ACTIONS",
     "RPCCommand",
     "StateTranslationError",
     "StateTranslator",
+    "TcpActionDispatcher",
     "UnsupportedActionError",
+    "create_action_backend",
     "decode_player_view_line",
     "default_exporter_fallback_path",
+    "dispatch_action_command",
     "exporter_inactive_phase",
     "exporter_view_to_gamestate",
     "normalize_mask_dict",
     "normalize_snapshot_dict",
+    "run_dispatch_turn",
     "validate_player_view",
     "write_atomic_json",
 ]
