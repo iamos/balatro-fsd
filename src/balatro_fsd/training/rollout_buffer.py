@@ -1337,6 +1337,7 @@ def evaluate_buffer(
     batch_size: int = 4096,
     eval_temp: float = 1.5,
     staged: dict[str, Any] | None = None,
+    has_teacher: bool = True,
 ) -> dict[str, Any]:
     """Run masked teacher/value metrics over a rollout buffer with the current model."""
     metrics = PhaseMetrics()
@@ -1377,43 +1378,93 @@ def evaluate_buffer(
                 **fwd_kwargs,
             )
             student_logits = out["policy_logits"]
+            logits_f = student_logits.float()
             if pointer_mode:
                 action_mask = batch["action_type_mask"]
-                teacher_log_probs = (
-                    batch["teacher_type_log_probs"]
-                    if staged is not None and "teacher_type_log_probs" in batch
-                    else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(device)
-                )
-                kl1 = masked_type_teacher_kl(
-                    student_logits, teacher_log_probs, action_mask, temperature=1.0
-                )
-                kl15 = masked_type_teacher_kl(
-                    student_logits, teacher_log_probs, action_mask, temperature=eval_temp
-                )
-                s_ent = masked_entropy(student_logits, action_mask)
-                t_logp = F.log_softmax(
-                    teacher_log_probs.float().masked_fill(~action_mask, -1e9), dim=-1
-                )
-                t_ent = -(t_logp.exp() * t_logp).sum(dim=-1)
-                s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(dim=-1)
-                t_argmax = teacher_log_probs.masked_fill(~action_mask, -1e9).argmax(
-                    dim=-1
-                )
-                top1 = (s_argmax == t_argmax).float()
+                s_ent = masked_entropy(logits_f, action_mask)
+                if has_teacher:
+                    teacher_log_probs = (
+                        batch["teacher_type_log_probs"]
+                        if staged is not None and "teacher_type_log_probs" in batch
+                        else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(
+                            device
+                        )
+                    )
+                    kl1 = masked_type_teacher_kl(
+                        logits_f, teacher_log_probs, action_mask, temperature=1.0
+                    )
+                    kl15 = masked_type_teacher_kl(
+                        logits_f,
+                        teacher_log_probs,
+                        action_mask,
+                        temperature=eval_temp,
+                    )
+                    t_has_valid = action_mask.any(dim=-1)
+                    t_lp_in = teacher_log_probs.to(device=device, dtype=torch.float32)
+                    t_logp = F.log_softmax(
+                        torch.where(
+                            action_mask,
+                            t_lp_in,
+                            torch.full_like(t_lp_in, -1e9),
+                        ),
+                        dim=-1,
+                    )
+                    t_ent = torch.where(
+                        t_has_valid,
+                        -(t_logp.exp() * t_logp).sum(dim=-1),
+                        torch.zeros_like(s_ent),
+                    )
+                    s_argmax = torch.where(
+                        action_mask, logits_f, torch.full_like(logits_f, -1e9)
+                    ).argmax(dim=-1)
+                    t_argmax = torch.where(
+                        action_mask, t_lp_in, torch.full_like(t_lp_in, -1e9)
+                    ).argmax(dim=-1)
+                    top1 = torch.where(
+                        t_has_valid,
+                        (s_argmax == t_argmax).float(),
+                        torch.zeros_like(s_ent),
+                    )
+                else:
+                    z = logits_f.new_zeros(logits_f.shape[0])
+                    kl1 = z
+                    kl15 = z
+                    t_ent = z
+                    top1 = z
             else:
                 action_mask = batch["action_mask"]
-                teacher_logits = (
-                    batch["teacher_logits"]
-                    if staged is not None and "teacher_logits" in batch
-                    else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
-                )
-                kl1 = masked_teacher_kl(student_logits, teacher_logits, action_mask, temperature=1.0)
-                kl15 = masked_teacher_kl(student_logits, teacher_logits, action_mask, temperature=eval_temp)
-                s_ent = masked_entropy(student_logits, action_mask)
-                t_ent = masked_entropy(teacher_logits, action_mask)
-                s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(dim=-1)
-                t_argmax = teacher_logits.masked_fill(~action_mask, -1e9).argmax(dim=-1)
-                top1 = (s_argmax == t_argmax).float()
+                s_ent = masked_entropy(logits_f, action_mask)
+                if has_teacher:
+                    teacher_logits = (
+                        batch["teacher_logits"]
+                        if staged is not None and "teacher_logits" in batch
+                        else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
+                    )
+                    kl1 = masked_teacher_kl(
+                        logits_f, teacher_logits, action_mask, temperature=1.0
+                    )
+                    kl15 = masked_teacher_kl(
+                        logits_f, teacher_logits, action_mask, temperature=eval_temp
+                    )
+                    t_ent = masked_entropy(teacher_logits, action_mask)
+                    t_l_in = teacher_logits.to(device=device, dtype=torch.float32)
+                    s_argmax = torch.where(
+                        action_mask, logits_f, torch.full_like(logits_f, -1e9)
+                    ).argmax(dim=-1)
+                    t_argmax = torch.where(
+                        action_mask, t_l_in, torch.full_like(t_l_in, -1e9)
+                    ).argmax(dim=-1)
+                    top1 = torch.where(
+                        action_mask.any(dim=-1),
+                        (s_argmax == t_argmax).float(),
+                        torch.zeros_like(s_ent),
+                    )
+                else:
+                    z = logits_f.new_zeros(logits_f.shape[0])
+                    kl1 = z
+                    kl15 = z
+                    t_ent = z
+                    top1 = z
             values = out["value"].reshape(-1)
             target_t = torch.from_numpy(np.asarray(targets_norm[idx], dtype=np.float32)).to(device)
             # Single host transfer per batch instead of 7 separate .cpu().numpy() syncs.
