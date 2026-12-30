@@ -97,12 +97,8 @@ fn validate_world_seeds(world_seeds: &[String], worlds_per_candidate: usize) -> 
     Ok(())
 }
 
-/// Build an owned closed-loop pool task from a public-only `PlayerView` snapshot JSON plus
-/// explicit candidate-independent paired-CRN world seeds. No raw `Game` or hidden state is
-/// accepted; every world restore uses `PublicSnapshot::restore_for_rollout(world_seeds[k])`.
 #[allow(clippy::too_many_arguments)]
-pub fn snapshot_closed_loop_task(
-    snapshot_json: &str,
+fn validate_snapshot_task_args(
     mode: ClosedLoopMode,
     action_types: &[u8],
     entity_slots: &[u8],
@@ -110,14 +106,10 @@ pub fn snapshot_closed_loop_task(
     target_masks: &[u32],
     max_candidates: usize,
     worlds_per_candidate: usize,
-    max_play_actions: u32,
-    max_steps: u32,
     budget_ms: f64,
-    seed_index: u32,
-    decision_index: u32,
-    inflection_idx: u16,
     world_seeds: &[String],
-) -> Result<ClosedLoopTaskSpec, String> {
+) -> Result<(), String> {
+    let _ = mode;
     if !budget_ms.is_finite() || budget_ms < 0.0 {
         return Err("closed-loop task budget_ms must be finite and >= 0".to_string());
     }
@@ -156,8 +148,27 @@ pub fn snapshot_closed_loop_task(
         return Err("closed-loop task pointer action type out of range".to_string());
     }
     validate_world_seeds(world_seeds, worlds_per_candidate)?;
-    let view: serde_json::Value = serde_json::from_str(snapshot_json)
-        .map_err(|err| format!("snapshot_json is not valid JSON: {err}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot_closed_loop_task_from_view_validated(
+    view: serde_json::Value,
+    mode: ClosedLoopMode,
+    action_types: &[u8],
+    entity_slots: &[u8],
+    card_masks: &[u32],
+    target_masks: &[u32],
+    max_candidates: usize,
+    worlds_per_candidate: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    budget_ms: f64,
+    seed_index: u32,
+    decision_index: u32,
+    inflection_idx: u16,
+    world_seeds: &[String],
+) -> Result<ClosedLoopTaskSpec, String> {
     let snapshot = PublicSnapshot::from_view(view).map_err(|err| err.to_string())?;
     Ok(ClosedLoopTaskSpec {
         seed_index,
@@ -180,6 +191,109 @@ pub fn snapshot_closed_loop_task(
         },
         world_seeds: world_seeds.to_vec(),
     })
+}
+
+/// Build an owned closed-loop pool task directly from a parsed `serde_json::Value`
+/// `PlayerView`, avoiding JSON re-serialization and re-parsing round-trips.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_closed_loop_task_from_view(
+    view: serde_json::Value,
+    mode: ClosedLoopMode,
+    action_types: &[u8],
+    entity_slots: &[u8],
+    card_masks: &[u32],
+    target_masks: &[u32],
+    max_candidates: usize,
+    worlds_per_candidate: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    budget_ms: f64,
+    seed_index: u32,
+    decision_index: u32,
+    inflection_idx: u16,
+    world_seeds: &[String],
+) -> Result<ClosedLoopTaskSpec, String> {
+    validate_snapshot_task_args(
+        mode,
+        action_types,
+        entity_slots,
+        card_masks,
+        target_masks,
+        max_candidates,
+        worlds_per_candidate,
+        budget_ms,
+        world_seeds,
+    )?;
+    snapshot_closed_loop_task_from_view_validated(
+        view,
+        mode,
+        action_types,
+        entity_slots,
+        card_masks,
+        target_masks,
+        max_candidates,
+        worlds_per_candidate,
+        max_play_actions,
+        max_steps,
+        budget_ms,
+        seed_index,
+        decision_index,
+        inflection_idx,
+        world_seeds,
+    )
+}
+
+/// Build an owned closed-loop pool task from a public-only `PlayerView` snapshot JSON plus
+/// explicit candidate-independent paired-CRN world seeds. No raw `Game` or hidden state is
+/// accepted; every world restore uses `PublicSnapshot::restore_for_rollout(world_seeds[k])`.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_closed_loop_task(
+    snapshot_json: &str,
+    mode: ClosedLoopMode,
+    action_types: &[u8],
+    entity_slots: &[u8],
+    card_masks: &[u32],
+    target_masks: &[u32],
+    max_candidates: usize,
+    worlds_per_candidate: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    budget_ms: f64,
+    seed_index: u32,
+    decision_index: u32,
+    inflection_idx: u16,
+    world_seeds: &[String],
+) -> Result<ClosedLoopTaskSpec, String> {
+    validate_snapshot_task_args(
+        mode,
+        action_types,
+        entity_slots,
+        card_masks,
+        target_masks,
+        max_candidates,
+        worlds_per_candidate,
+        budget_ms,
+        world_seeds,
+    )?;
+    let view: serde_json::Value = serde_json::from_str(snapshot_json)
+        .map_err(|err| format!("snapshot_json is not valid JSON: {err}"))?;
+    snapshot_closed_loop_task_from_view_validated(
+        view,
+        mode,
+        action_types,
+        entity_slots,
+        card_masks,
+        target_masks,
+        max_candidates,
+        worlds_per_candidate,
+        max_play_actions,
+        max_steps,
+        budget_ms,
+        seed_index,
+        decision_index,
+        inflection_idx,
+        world_seeds,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]

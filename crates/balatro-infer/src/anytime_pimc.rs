@@ -20,14 +20,15 @@ use std::time::{Duration, Instant};
 
 use balatro_core::pointer::NUM_POINTER_ACTION_TYPES;
 use balatro_core::token_encoder::TokenVersion;
-use serde_json::{Value, json};
+use rayon::prelude::*;
+use serde_json::Value;
 
 use crate::MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE;
 use crate::closed_loop::{
     CL_STATUS_ABORTED, CL_STATUS_CLEARED, CL_STATUS_INVALID, CL_STATUS_LOST, CL_STATUS_RUNNING,
     ClosedLoopBase, ClosedLoopMode, RolloutWorld, init_rollout_world_into, world_final_score_ratio,
 };
-use crate::closed_loop_pool::snapshot_closed_loop_task;
+use crate::closed_loop_pool::snapshot_closed_loop_task_from_view;
 use crate::lookahead::LookaheadLeafScratch;
 
 pub const DEFAULT_WORLDS_PER_CANDIDATE: usize = 16;
@@ -116,8 +117,29 @@ impl CandidateAcc {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestKey {
+    view_hash: u64,
+    view_bytes: Vec<u8>,
+    mode: ClosedLoopMode,
+    candidates: Vec<PimcAction>,
+    legal: Vec<bool>,
+    world_seeds: Vec<String>,
+    max_play_actions: u32,
+    max_steps: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UnitOutcome {
+    executed: bool,
+    cand_idx: usize,
+    status: u8,
+    guard_overrides: usize,
+    score: f64,
+}
+
 struct ParsedRequest {
-    key: String,
+    key: RequestKey,
     base: ClosedLoopBase,
     mode: ClosedLoopMode,
     candidates: Vec<PimcAction>,
@@ -127,11 +149,10 @@ struct ParsedRequest {
     max_play_actions: u32,
     max_steps: u32,
     budget_ms: f64,
-    seed_index: u32,
 }
 
 struct ActiveSearch {
-    key: String,
+    key: RequestKey,
     base: ClosedLoopBase,
     mode: ClosedLoopMode,
     candidates: Vec<PimcAction>,
@@ -312,30 +333,52 @@ impl ActiveSearch {
 pub struct AnytimePimcSession {
     version: TokenVersion,
     seed_max_index: u32,
+    rayon_threads: usize,
+    thread_pool: Option<rayon::ThreadPool>,
     active: Option<ActiveSearch>,
     world_scratch: RolloutWorld,
     leaf_scratch: LookaheadLeafScratch,
+    chunk_outcomes: Vec<UnitOutcome>,
 }
 
 impl AnytimePimcSession {
     pub fn new(
         version: TokenVersion,
         seed_max_index: u32,
-        _rayon_threads: usize,
+        rayon_threads: usize,
     ) -> Result<Self, String> {
-        if _rayon_threads == 0 || _rayon_threads > crate::MAX_THREAD_COUNT {
+        if rayon_threads == 0 || rayon_threads > crate::MAX_THREAD_COUNT {
             return Err(format!(
-                "anytime PIMC rayon_threads must be in 1..={}, got {_rayon_threads}",
+                "anytime PIMC rayon_threads must be in 1..={}, got {rayon_threads}",
                 crate::MAX_THREAD_COUNT
             ));
         }
+        let thread_pool = if rayon_threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(rayon_threads)
+                    .stack_size(8 * 1024 * 1024)
+                    .thread_name(|i| format!("anytime-pimc-{i}"))
+                    .build()
+                    .map_err(|err| format!("anytime PIMC rayon init failed: {err}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             version,
             seed_max_index,
+            rayon_threads,
+            thread_pool,
             active: None,
             world_scratch: RolloutWorld::empty(version, CL_STATUS_INVALID),
             leaf_scratch: LookaheadLeafScratch::default(),
+            chunk_outcomes: Vec::new(),
         })
+    }
+
+    pub fn rayon_threads(&self) -> usize {
+        self.rayon_threads
     }
 
     /// Drop the active search state while keeping reusable scratch buffers for the next call.
@@ -345,6 +388,55 @@ impl AnytimePimcSession {
 
     pub fn has_active_search(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Pre-parse and install an active search without running any rollouts.
+    ///
+    /// Returns `Ok(true)` if an existing unfinished search with an identical request key was
+    /// preserved (skipping `PublicSnapshot::from_view`), or `Ok(false)` if a new search was
+    /// installed.
+    pub fn prepare(
+        &mut self,
+        obs_payload: &Value,
+        legal_mask: Option<&Value>,
+    ) -> Result<bool, String> {
+        self.prepare_owned(obs_payload.clone(), legal_mask.cloned())
+    }
+
+    /// Owned variant of [`Self::prepare`] that avoids top-level `Value` cloning.
+    pub fn prepare_owned(
+        &mut self,
+        obs_payload: Value,
+        legal_mask: Option<Value>,
+    ) -> Result<bool, String> {
+        let active_key = self
+            .active
+            .as_ref()
+            .filter(|active| !active.is_finished())
+            .map(|active| &active.key);
+        match parse_request_owned(obs_payload, legal_mask, active_key, self.seed_max_index)? {
+            ParseOutcome::CacheHit => Ok(true),
+            ParseOutcome::NewSearch(parsed) => {
+                self.active = Some(ActiveSearch::from_parsed(*parsed));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Execute up to `max_chunks` continuation chunks against the already-prepared active
+    /// search without re-walking payloads, cloning snapshots, or re-parsing `PlayerView`.
+    pub fn run_prepared_chunks(
+        &mut self,
+        chunk_size: usize,
+        max_chunks: usize,
+        early_stop_margin: f64,
+        cancel: Option<&AnytimePimcCancel>,
+    ) -> Result<AnytimePimcResult, String> {
+        validate_run_args(chunk_size, early_stop_margin)?;
+        if self.active.is_none() {
+            return Err("anytime PIMC has no prepared active search".to_string());
+        }
+        self.run_active_chunks(chunk_size, max_chunks, early_stop_margin, cancel)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -357,31 +449,40 @@ impl AnytimePimcSession {
         early_stop_margin: f64,
         cancel: Option<&AnytimePimcCancel>,
     ) -> Result<AnytimePimcResult, String> {
-        if chunk_size == 0 {
-            return Err("chunk_size must be >= 1".to_string());
-        }
-        if early_stop_margin.is_nan() || early_stop_margin < 0.0 {
-            return Err("early_stop_margin must be non-negative and not NaN".to_string());
-        }
-        let parsed = parse_request(obs_payload, legal_mask)?;
-        if parsed.seed_index > self.seed_max_index {
-            return Err(format!(
-                "seed_index {} exceeds allowed max {}",
-                parsed.seed_index, self.seed_max_index
-            ));
-        }
-        let continue_existing = self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.key == parsed.key && !active.is_finished());
-        if !continue_existing {
-            self.active = Some(ActiveSearch::from_parsed(parsed));
-        }
+        validate_run_args(chunk_size, early_stop_margin)?;
+        let _ = self.prepare(obs_payload, legal_mask)?;
+        self.run_active_chunks(chunk_size, max_chunks, early_stop_margin, cancel)
+    }
+
+    /// Owned variant of [`Self::start_or_run_chunks`] that avoids top-level `Value` cloning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_or_run_chunks_owned(
+        &mut self,
+        obs_payload: Value,
+        legal_mask: Option<Value>,
+        chunk_size: usize,
+        max_chunks: usize,
+        early_stop_margin: f64,
+        cancel: Option<&AnytimePimcCancel>,
+    ) -> Result<AnytimePimcResult, String> {
+        validate_run_args(chunk_size, early_stop_margin)?;
+        let _ = self.prepare_owned(obs_payload, legal_mask)?;
+        self.run_active_chunks(chunk_size, max_chunks, early_stop_margin, cancel)
+    }
+
+    fn run_active_chunks(
+        &mut self,
+        chunk_size: usize,
+        max_chunks: usize,
+        early_stop_margin: f64,
+        cancel: Option<&AnytimePimcCancel>,
+    ) -> Result<AnytimePimcResult, String> {
         let call_start = Instant::now();
         let cancel_ref = cancel;
         let mut cancelled = cancel_ref.is_some_and(|c| c.is_cancelled());
         let mut chunks_this_call = 0usize;
         let mut rollouts_this_call = 0usize;
+        let version = self.version;
 
         {
             let active = self
@@ -399,54 +500,142 @@ impl AnytimePimcSession {
                     break;
                 }
                 let units_budget = chunk_size.min(active.total_units - active.next_unit);
-                let mut executed = 0usize;
-                while executed < units_budget {
-                    if cancel_ref.is_some_and(|c| c.is_cancelled()) {
-                        cancelled = true;
-                        break;
+                if let Some(pool) = self.thread_pool.as_ref()
+                    && units_budget > 1
+                {
+                    let start_unit = active.next_unit;
+                    let base = &active.base;
+                    let mode = active.mode;
+                    let candidates = &active.candidates;
+                    let legal_indices = &active.legal_indices;
+                    let world_seeds = &active.world_seeds;
+                    let max_play_actions = active.max_play_actions;
+                    let max_steps = active.max_steps;
+                    let budget_ms = active.budget_ms;
+                    let legal_count = legal_indices.len();
+                    let mut outcomes = std::mem::take(&mut self.chunk_outcomes);
+                    outcomes.clear();
+                    if outcomes.capacity() < units_budget {
+                        outcomes.reserve(units_budget - outcomes.capacity());
                     }
-                    let (world_idx, cand_idx) = active.unit_map(active.next_unit);
-                    let cand = active.candidates[cand_idx];
-                    let deadline = if active.budget_ms > 0.0 {
-                        Instant::now() + Duration::from_secs_f64(active.budget_ms / 1000.0)
-                    } else {
-                        Instant::now()
-                    };
-                    init_rollout_world_into(
-                        &mut self.world_scratch,
-                        &active.base,
-                        self.version,
-                        active.mode,
-                        cand.action_type,
-                        cand.entity_slot,
-                        cand.card_mask,
-                        cand.target_mask,
-                        0,
-                        Some(&active.world_seeds[world_idx]),
-                        active.max_play_actions,
-                        active.max_steps,
-                        deadline,
-                        &mut self.leaf_scratch,
-                        false,
-                    );
-                    let status = self.world_scratch.status;
-                    let guard_overrides = self.world_scratch.guard_overrides as usize;
-                    active.guard_overrides += guard_overrides;
-                    let acc = &mut active.acc[cand_idx];
-                    acc.attempts += 1;
-                    if status == CL_STATUS_INVALID {
-                        acc.invalid += 1;
-                    } else {
-                        acc.valid += 1;
-                        if status == CL_STATUS_CLEARED {
-                            acc.cleared += 1;
+                    pool.install(|| {
+                        (0..units_budget)
+                            .into_par_iter()
+                            .map_init(
+                                || {
+                                    (
+                                        RolloutWorld::empty(version, CL_STATUS_INVALID),
+                                        LookaheadLeafScratch::default(),
+                                    )
+                                },
+                                |(world_scratch, leaf_scratch), offset| {
+                                    if cancel_ref.is_some_and(|c| c.is_cancelled()) {
+                                        return UnitOutcome::default();
+                                    }
+                                    let unit_idx = start_unit + offset;
+                                    let world_idx = unit_idx / legal_count;
+                                    let cand_idx = legal_indices[unit_idx % legal_count];
+                                    let cand = candidates[cand_idx];
+                                    let deadline = if budget_ms > 0.0 {
+                                        Instant::now() + Duration::from_secs_f64(budget_ms / 1000.0)
+                                    } else {
+                                        Instant::now()
+                                    };
+                                    init_rollout_world_into(
+                                        world_scratch,
+                                        base,
+                                        version,
+                                        mode,
+                                        cand.action_type,
+                                        cand.entity_slot,
+                                        cand.card_mask,
+                                        cand.target_mask,
+                                        0,
+                                        Some(&world_seeds[world_idx]),
+                                        max_play_actions,
+                                        max_steps,
+                                        deadline,
+                                        leaf_scratch,
+                                        false,
+                                    );
+                                    let status = world_scratch.status;
+                                    let score = if status == CL_STATUS_INVALID {
+                                        0.0
+                                    } else {
+                                        leaf_score(world_scratch, status)
+                                    };
+                                    UnitOutcome {
+                                        executed: true,
+                                        cand_idx,
+                                        status,
+                                        guard_overrides: world_scratch.guard_overrides as usize,
+                                        score,
+                                    }
+                                },
+                            )
+                            .collect_into_vec(&mut outcomes);
+                    });
+                    // Reduce in exact world-major ascending order for bit-identical parity
+                    // with single-threaded execution and contiguous cancel prefix semantics.
+                    for outcome in &outcomes {
+                        if !outcome.executed {
+                            cancelled = true;
+                            break;
                         }
-                        acc.sum_score += leaf_score(&self.world_scratch, status);
+                        apply_outcome(active, *outcome);
+                        rollouts_this_call += 1;
                     }
-                    active.next_unit += 1;
-                    active.rollouts_done += 1;
-                    executed += 1;
-                    rollouts_this_call += 1;
+                    self.chunk_outcomes = outcomes;
+                } else {
+                    let mut executed = 0usize;
+                    while executed < units_budget {
+                        if cancel_ref.is_some_and(|c| c.is_cancelled()) {
+                            cancelled = true;
+                            break;
+                        }
+                        let (world_idx, cand_idx) = active.unit_map(active.next_unit);
+                        let cand = active.candidates[cand_idx];
+                        let deadline = if active.budget_ms > 0.0 {
+                            Instant::now() + Duration::from_secs_f64(active.budget_ms / 1000.0)
+                        } else {
+                            Instant::now()
+                        };
+                        init_rollout_world_into(
+                            &mut self.world_scratch,
+                            &active.base,
+                            version,
+                            active.mode,
+                            cand.action_type,
+                            cand.entity_slot,
+                            cand.card_mask,
+                            cand.target_mask,
+                            0,
+                            Some(&active.world_seeds[world_idx]),
+                            active.max_play_actions,
+                            active.max_steps,
+                            deadline,
+                            &mut self.leaf_scratch,
+                            false,
+                        );
+                        let status = self.world_scratch.status;
+                        let score = if status == CL_STATUS_INVALID {
+                            0.0
+                        } else {
+                            leaf_score(&self.world_scratch, status)
+                        };
+                        apply_outcome(
+                            active,
+                            UnitOutcome {
+                                executed: true,
+                                cand_idx,
+                                status,
+                                guard_overrides: self.world_scratch.guard_overrides as usize,
+                                score,
+                            },
+                        );
+                        executed += 1;
+                        rollouts_this_call += 1;
+                    }
                 }
                 if cancelled {
                     break;
@@ -487,6 +676,35 @@ impl AnytimePimcSession {
     }
 }
 
+#[inline]
+fn validate_run_args(chunk_size: usize, early_stop_margin: f64) -> Result<(), String> {
+    if chunk_size == 0 {
+        return Err("chunk_size must be >= 1".to_string());
+    }
+    if early_stop_margin.is_nan() || early_stop_margin < 0.0 {
+        return Err("early_stop_margin must be non-negative and not NaN".to_string());
+    }
+    Ok(())
+}
+
+#[inline]
+fn apply_outcome(active: &mut ActiveSearch, outcome: UnitOutcome) {
+    active.guard_overrides += outcome.guard_overrides;
+    let acc = &mut active.acc[outcome.cand_idx];
+    acc.attempts += 1;
+    if outcome.status == CL_STATUS_INVALID {
+        acc.invalid += 1;
+    } else {
+        acc.valid += 1;
+        if outcome.status == CL_STATUS_CLEARED {
+            acc.cleared += 1;
+        }
+        acc.sum_score += outcome.score;
+    }
+    active.next_unit += 1;
+    active.rollouts_done += 1;
+}
+
 fn leaf_score(world: &RolloutWorld, status: u8) -> f64 {
     match status {
         CL_STATUS_CLEARED => 1.0,
@@ -503,51 +721,48 @@ fn leaf_score(world: &RolloutWorld, status: u8) -> f64 {
     }
 }
 
-fn parse_request(obs_payload: &Value, legal_mask: Option<&Value>) -> Result<ParsedRequest, String> {
+enum ParseOutcome {
+    CacheHit,
+    NewSearch(Box<ParsedRequest>),
+}
+
+fn parse_request_owned(
+    obs_payload: Value,
+    legal_mask: Option<Value>,
+    active_key: Option<&RequestKey>,
+    seed_max_index: u32,
+) -> Result<ParseOutcome, String> {
     let payload = match obs_payload {
-        Value::String(s) => serde_json::from_str::<Value>(s)
+        Value::String(s) => serde_json::from_str::<Value>(&s)
             .map_err(|err| format!("obs_payload string is not valid JSON: {err}"))?,
-        other => other.clone(),
+        other => other,
     };
-    let payload_obj = payload
-        .as_object()
-        .ok_or_else(|| "obs_payload must be a JSON object (or JSON string)".to_string())?;
-    let view_value = if let Some(v) = payload_obj
-        .get("snapshot")
-        .or_else(|| payload_obj.get("player_view"))
-        .or_else(|| payload_obj.get("view"))
-        .or_else(|| payload_obj.get("snapshot_json"))
-    {
-        match v {
-            Value::String(s) => serde_json::from_str::<Value>(s)
-                .map_err(|err| format!("snapshot JSON string is invalid: {err}"))?,
-            other => other.clone(),
-        }
-    } else if payload_obj.contains_key("format") {
-        payload.clone()
-    } else {
+    let mut payload_obj = match payload {
+        Value::Object(map) => map,
+        _ => return Err("obs_payload must be a JSON object (or JSON string)".to_string()),
+    };
+    let nested_view = payload_obj
+        .remove("snapshot")
+        .or_else(|| payload_obj.remove("player_view"))
+        .or_else(|| payload_obj.remove("view"))
+        .or_else(|| payload_obj.remove("snapshot_json"));
+    let is_direct_view = nested_view.is_none() && payload_obj.contains_key("format");
+    if nested_view.is_none() && !is_direct_view {
         return Err(
             "obs_payload requires a public view under snapshot/player_view/view/snapshot_json (or a direct jackdaw.player_view/1 object)".to_string(),
         );
-    };
-    if view_value.get("format").and_then(Value::as_str).is_none() {
-        return Err("public snapshot is missing string \"format\"".to_string());
     }
-    let view_json = serde_json::to_string(&view_value)
-        .map_err(|err| format!("failed to serialize public snapshot: {err}"))?;
-    let mode_str = match payload_obj.get("mode").and_then(Value::as_str) {
-        None | Some("") | Some("auto") => auto_mode_for_view(&view_value)?,
-        Some(other) => other.to_string(),
-    };
-    let mode = ClosedLoopMode::parse(&mode_str)
-        .ok_or_else(|| format!("unknown closed-loop mode: {mode_str}"))?;
 
+    let mode_opt = payload_obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let cand_value = payload_obj
         .get("candidates")
         .or_else(|| payload_obj.get("suggestions"));
     let (candidates, candidates_from_mask) = if let Some(v) = cand_value {
         (parse_candidates(v)?, false)
-    } else if let Some(v) = legal_mask {
+    } else if let Some(v) = legal_mask.as_ref() {
         if looks_like_action_spec_list(v) {
             (parse_candidates(v)?, true)
         } else {
@@ -564,7 +779,7 @@ fn parse_request(obs_payload: &Value, legal_mask: Option<&Value>) -> Result<Pars
     let legal = if candidates_from_mask {
         vec![true; candidates.len()]
     } else {
-        parse_legal_mask(legal_mask, &candidates)?
+        parse_legal_mask(legal_mask.as_ref(), &candidates)?
     };
     if !legal.iter().any(|&ok| ok) {
         return Err("legal_mask leaves no legal candidates".to_string());
@@ -618,14 +833,15 @@ fn parse_request(obs_payload: &Value, legal_mask: Option<&Value>) -> Result<Pars
             "worlds_per_candidate must be <= {MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE}, got {worlds_per_candidate}"
         ));
     }
-    if !explicit_world_seeds {
-        let offset = payload_obj
+    let world_offset = if !explicit_world_seeds {
+        payload_obj
             .get("world_offset")
             .map(|v| parse_usize(v, "world_offset"))
             .transpose()?
-            .unwrap_or(0);
-        world_seeds = derive_world_seeds(&view_value, worlds_per_candidate, offset);
-    }
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     let max_play_actions = payload_obj
         .get("max_play_actions")
@@ -654,6 +870,11 @@ fn parse_request(obs_payload: &Value, legal_mask: Option<&Value>) -> Result<Pars
         .map(|v| parse_u32(v, "seed_index"))
         .transpose()?
         .unwrap_or(0);
+    if seed_index > seed_max_index {
+        return Err(format!(
+            "seed_index {seed_index} exceeds allowed max {seed_max_index}"
+        ));
+    }
     let decision_index = payload_obj
         .get("decision_index")
         .map(|v| parse_u32(v, "decision_index"))
@@ -668,18 +889,59 @@ fn parse_request(obs_payload: &Value, legal_mask: Option<&Value>) -> Result<Pars
         .transpose()?
         .unwrap_or(0);
 
-    let action_types: Vec<u8> = candidates.iter().map(|c| c.action_type).collect();
-    let entity_slots: Vec<u8> = candidates.iter().map(|c| c.entity_slot).collect();
-    let card_masks: Vec<u32> = candidates.iter().map(|c| c.card_mask).collect();
-    let target_masks: Vec<u32> = candidates.iter().map(|c| c.target_mask).collect();
-    let spec = snapshot_closed_loop_task(
-        &view_json,
+    // Move `view_value` without cloning (handles both nested and direct PlayerView payloads).
+    let view_value = match nested_view {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(&s)
+            .map_err(|err| format!("snapshot JSON string is invalid: {err}"))?,
+        Some(other) => other,
+        None => Value::Object(payload_obj),
+    };
+    if view_value.get("format").and_then(Value::as_str).is_none() {
+        return Err("public snapshot is missing string \"format\"".to_string());
+    }
+    let mode_str = match mode_opt.as_deref() {
+        None | Some("") | Some("auto") => auto_mode_for_view(&view_value)?,
+        Some(other) => other.to_string(),
+    };
+    let mode = ClosedLoopMode::parse(&mode_str)
+        .ok_or_else(|| format!("unknown closed-loop mode: {mode_str}"))?;
+
+    // Single serialization of `view_value`, reused for both seed derivation and exact cache key.
+    let view_bytes = serde_json::to_vec(&view_value)
+        .map_err(|err| format!("failed to serialize public snapshot: {err}"))?;
+    let view_hash = fnv1a_64(&view_bytes);
+    if !explicit_world_seeds {
+        world_seeds = derive_world_seeds_from_hash(view_hash, worlds_per_candidate, world_offset);
+    }
+
+    let key = RequestKey {
+        view_hash,
+        view_bytes,
+        mode,
+        candidates,
+        legal,
+        world_seeds,
+        max_play_actions,
+        max_steps,
+    };
+    if let Some(existing) = active_key
+        && existing == &key
+    {
+        return Ok(ParseOutcome::CacheHit);
+    }
+
+    let action_types: Vec<u8> = key.candidates.iter().map(|c| c.action_type).collect();
+    let entity_slots: Vec<u8> = key.candidates.iter().map(|c| c.entity_slot).collect();
+    let card_masks: Vec<u32> = key.candidates.iter().map(|c| c.card_mask).collect();
+    let target_masks: Vec<u32> = key.candidates.iter().map(|c| c.target_mask).collect();
+    let spec = snapshot_closed_loop_task_from_view(
+        view_value,
         mode,
         &action_types,
         &entity_slots,
         &card_masks,
         &target_masks,
-        candidates.len(),
+        key.candidates.len(),
         worlds_per_candidate,
         max_play_actions,
         max_steps,
@@ -687,29 +949,12 @@ fn parse_request(obs_payload: &Value, legal_mask: Option<&Value>) -> Result<Pars
         seed_index,
         decision_index,
         inflection_idx,
-        &world_seeds,
+        &key.world_seeds,
     )?;
-    let key = serde_json::to_string(&json!({
-        "view": view_value,
-        "mode": format!("{mode:?}"),
-        "candidates": candidates
-            .iter()
-            .map(|c| {
-                [
-                    u64::from(c.action_type),
-                    u64::from(c.entity_slot),
-                    u64::from(c.card_mask),
-                    u64::from(c.target_mask),
-                ]
-            })
-            .collect::<Vec<_>>(),
-        "legal": legal,
-        "world_seeds": world_seeds,
-        "max_play_actions": max_play_actions,
-        "max_steps": max_steps,
-    }))
-    .map_err(|err| format!("failed to build request key: {err}"))?;
-    Ok(ParsedRequest {
+    let candidates = key.candidates.clone();
+    let legal = key.legal.clone();
+    let world_seeds = key.world_seeds.clone();
+    Ok(ParseOutcome::NewSearch(Box::new(ParsedRequest {
         key,
         base: spec.base,
         mode: spec.mode,
@@ -720,8 +965,7 @@ fn parse_request(obs_payload: &Value, legal_mask: Option<&Value>) -> Result<Pars
         max_play_actions,
         max_steps,
         budget_ms,
-        seed_index,
-    })
+    })))
 }
 
 fn auto_mode_for_view(view: &Value) -> Result<String, String> {
@@ -964,18 +1208,16 @@ fn parse_f64(value: &Value, what: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("{what} must be a number"))
 }
 
-fn public_view_hash(view: &Value) -> u64 {
-    let bytes = serde_json::to_vec(view).unwrap_or_default();
+fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in bytes {
+    for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
 }
 
-fn derive_world_seeds(view: &Value, count: usize, offset: usize) -> Vec<String> {
-    let view_hash = public_view_hash(view);
+fn derive_world_seeds_from_hash(view_hash: u64, count: usize, offset: usize) -> Vec<String> {
     (0..count)
         .map(|i| {
             let world = offset.saturating_add(i);
@@ -1352,5 +1594,95 @@ mod tests {
             cancel_latency_ms < 500.0,
             "cancel latency {cancel_latency_ms} ms too slow (total {elapsed} ms)"
         );
+    }
+
+    #[test]
+    fn anytime_prepare_and_run_prepared_reuses_session_without_reparse() {
+        let arena = arena_at_phase(Phase::SelectingHand);
+        let snap = arena
+            .capture_public_snapshot_json(0, None)
+            .expect("snapshot");
+        let cands = combat_candidates(&arena);
+        let payload = payload_for(&snap, &cands, 4);
+        let m = cands.len();
+
+        let mut prepared = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("sess");
+        assert!(
+            prepared
+                .run_prepared_chunks(1, 1, f64::INFINITY, None)
+                .is_err()
+        );
+        let hit0 = prepared.prepare(&payload, None).expect("prepare");
+        assert!(!hit0);
+        assert!(prepared.has_active_search());
+
+        let r1 = prepared
+            .run_prepared_chunks(m, 1, f64::INFINITY, None)
+            .expect("chunk 1");
+        assert_eq!(r1.rollouts_done, m);
+        assert!(!r1.finished);
+
+        // Calling prepare() again with the exact same unfinished request hits the cache.
+        let hit1 = prepared.prepare(&payload, None).expect("prepare cache hit");
+        assert!(hit1);
+
+        let r2 = prepared
+            .run_prepared_chunks(m, 10, f64::INFINITY, None)
+            .expect("finish");
+        assert!(r2.finished);
+        assert_eq!(r2.rollouts_done, m * 4);
+
+        let mut baseline =
+            AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("baseline");
+        let full = baseline
+            .start_or_run_chunks(&payload, None, m, 10, f64::INFINITY, None)
+            .expect("full");
+        assert_eq!(
+            r2.scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            full.scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(r2.best_action, full.best_action);
+        assert_eq!(r2.rollouts_done, full.rollouts_done);
+        assert_eq!(r2.guard_overrides, full.guard_overrides);
+    }
+
+    #[test]
+    fn anytime_rayon_multithread_matches_single_thread_bitwise() {
+        let arena = arena_at_phase(Phase::SelectingHand);
+        let snap = arena
+            .capture_public_snapshot_json(0, None)
+            .expect("snapshot");
+        let cands = combat_candidates(&arena);
+        let payload = payload_for(&snap, &cands, 8);
+        let m = cands.len();
+
+        let mut st = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 1).expect("st");
+        let mut mt = AnytimePimcSession::new(TokenVersion::V9AllDeck, 1999, 4).expect("mt");
+        assert_eq!(st.rayon_threads(), 1);
+        assert_eq!(mt.rayon_threads(), 4);
+
+        let r_st = st
+            .start_or_run_chunks(&payload, None, 2 * m + 1, 20, f64::INFINITY, None)
+            .expect("st run");
+        let r_mt = mt
+            .start_or_run_chunks(&payload, None, 2 * m + 1, 20, f64::INFINITY, None)
+            .expect("mt run");
+
+        assert!(r_st.finished);
+        assert!(r_mt.finished);
+        assert_eq!(r_st.rollouts_done, r_mt.rollouts_done);
+        assert_eq!(r_st.chunks_done, r_mt.chunks_done);
+        assert_eq!(r_st.best_action, r_mt.best_action);
+        assert_eq!(r_st.guard_overrides, r_mt.guard_overrides);
+        assert_eq!(
+            r_st.top1_top2_margin.to_bits(),
+            r_mt.top1_top2_margin.to_bits()
+        );
+        assert_eq!(
+            r_st.scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            r_mt.scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(r_st.rollout_counts, r_mt.rollout_counts);
+        assert_eq!(r_st.valid_rollout_counts, r_mt.valid_rollout_counts);
     }
 }

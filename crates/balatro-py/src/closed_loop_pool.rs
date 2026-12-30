@@ -342,6 +342,7 @@ impl NativeClosedLoopPool {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn create_snapshot_task(
+        py: Python<'_>,
         snapshot_json: &str,
         mode: &str,
         action_types: PyReadonlyArray1<'_, u8>,
@@ -363,24 +364,27 @@ impl NativeClosedLoopPool {
         let es = entity_slots.as_slice().map_err(value_error)?;
         let cm = card_masks.as_slice().map_err(value_error)?;
         let tm = target_masks.as_slice().map_err(value_error)?;
-        let spec = snapshot_closed_loop_task(
-            snapshot_json,
-            mode,
-            at,
-            es,
-            cm,
-            tm,
-            max_candidates,
-            worlds_per_candidate,
-            max_play_actions,
-            max_steps,
-            budget_ms,
-            seed_index,
-            decision_index,
-            inflection_idx,
-            &world_seeds,
-        )
-        .map_err(value_error)?;
+        let spec = py
+            .detach(|| {
+                snapshot_closed_loop_task(
+                    snapshot_json,
+                    mode,
+                    at,
+                    es,
+                    cm,
+                    tm,
+                    max_candidates,
+                    worlds_per_candidate,
+                    max_play_actions,
+                    max_steps,
+                    budget_ms,
+                    seed_index,
+                    decision_index,
+                    inflection_idx,
+                    &world_seeds,
+                )
+            })
+            .map_err(value_error)?;
         Ok(NativeClosedLoopTask { inner: Some(spec) })
     }
 
