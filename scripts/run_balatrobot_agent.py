@@ -3763,6 +3763,11 @@ def _run_agent_locked(
     top_candidates: list[dict[str, Any]] = []
     recent_actions: list[str] = []
     last_inference_ms = 0.0
+    infer_global_pass_count = 0
+    infer_last_pass_step: int | None = None
+    infer_passes_for_step = 0
+    infer_first_pass_ms: float | None = None
+    infer_first_pass_with_pad_ms: float | None = None
     last_probe_ms = 0.0
     last_subset_ms = 0.0
     last_model_ms = 0.0
@@ -4378,13 +4383,15 @@ def _run_agent_locked(
             override = hud_pacing_override
         return resolve_pacing_mode(override, cli_pacing, "normal"), override
 
-    def _overlap_record_fields() -> dict[str, Any]:
+    def _overlap_record_fields(*, infer_with_pad_ms: Any = None) -> dict[str, Any]:
         fields: dict[str, Any] = {
             "pacing_mode": last_pacing_mode,
             "anim_overlap_ms": round(_safe_nonneg_ms(last_anim_overlap_ms), 3),
             "dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
             "overlap_pimc_status": last_overlap_pimc_status,
         }
+        if infer_with_pad_ms is not None:
+            fields["infer_with_pad_ms"] = _rounded_ms_or_none(infer_with_pad_ms)
         for key, value in last_overlap_extra.items():
             if key in fields:
                 continue
@@ -5112,6 +5119,45 @@ def _run_agent_locked(
             )
         return None
 
+    def _observe_committed_infer_latency(
+        *,
+        stage: str,
+        step_value: Any,
+        ante_value: Any,
+        round_value: Any,
+        infer_ms: Any,
+        infer_with_pad_ms: Any,
+        dwell_pad_ms: Any,
+        snapshot_value: Any,
+        summary_value: Any,
+        cold_start: Any = None,
+        passes_for_step: Any = None,
+        first_pass_ms: Any = None,
+    ) -> None:
+        """Emit SLOW_INFER from the same measurement written to the step record.
+
+        Inference passes can repeat/share the same ``step`` (overlap-pending
+        wait passes, step-preserving blind-select holds, refusal retries), so
+        warning at the inference site can disagree with the eventual step
+        record.  Defer to the committed record and pass pure compute
+        ``infer_ms`` + total ``infer_with_pad_ms`` + ``dwell_pad_ms``.
+        """
+        _anomaly_call(
+            "observe_slow_infer",
+            infer_ms,
+            step=step_value,
+            ante=ante_value,
+            round=round_value,
+            infer_with_pad_ms=infer_with_pad_ms,
+            dwell_pad_ms=dwell_pad_ms,
+            snapshot=snapshot_value,
+            summary=summary_value,
+            step_stage=stage,
+            infer_cold_start=cold_start,
+            infer_passes_for_step=passes_for_step,
+            infer_first_pass_ms=first_pass_ms,
+        )
+
     def _resync_unprepared_blind_state() -> tuple[bool, str | None]:
         """Drop cached exporter state and refresh a fresh RPC gamestate."""
         invalidate_fn = getattr(live_state_source, "invalidate_cached_view", None)
@@ -5614,6 +5660,11 @@ def _run_agent_locked(
         pimc_ms: Any,
         pimc_status: Any,
         infer_ms: Any = None,
+        infer_with_pad_ms: Any = None,
+        infer_cold_start: Any = None,
+        infer_passes_for_step: Any = None,
+        infer_first_pass_ms: Any = None,
+        infer_first_pass_with_pad_ms: Any = None,
         gamestate_rpc_ms: Any = None,
         action_rpc_ms: Any = None,
         step_total_ms: Any = None,
@@ -5643,6 +5694,19 @@ def _run_agent_locked(
             "dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
             "overlap_pimc_status": last_overlap_pimc_status,
             "infer_ms": _rounded_ms_or_none(infer_ms),
+            "infer_with_pad_ms": _rounded_ms_or_none(infer_with_pad_ms),
+            "infer_cold_start": (
+                bool(infer_cold_start) if infer_cold_start is not None else None
+            ),
+            "infer_passes_for_step": (
+                int(infer_passes_for_step)
+                if infer_passes_for_step is not None
+                else None
+            ),
+            "infer_first_pass_ms": _rounded_ms_or_none(infer_first_pass_ms),
+            "infer_first_pass_with_pad_ms": _rounded_ms_or_none(
+                infer_first_pass_with_pad_ms
+            ),
             "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
             "action_rpc_ms": _rounded_ms_or_none(action_rpc_ms),
             "step_total_ms": _rounded_ms_or_none(step_total_ms),
@@ -7463,13 +7527,44 @@ def _run_agent_locked(
                     )
                     if guarded_est_score != decision.expected_score:
                         decision.expected_score = guarded_est_score
-                inference_ms = (time.perf_counter() - t_inf0) * 1000.0
+                infer_with_pad_ms = max(
+                    0.0, (time.perf_counter() - t_inf0) * 1000.0
+                )
+                infer_dwell_pad_ms = _safe_nonneg_ms(last_dwell_pad_ms)
+                # Separate deliberate normal-pacing dwell padding from pure
+                # inference/compute latency.  infer_ms/inference_ms stay the
+                # pure compute metric (SLOW_INFER input); total wall time is
+                # preserved explicitly as infer_with_pad_ms.
+                inference_ms = max(0.0, infer_with_pad_ms - infer_dwell_pad_ms)
+                infer_global_pass_count += 1
+                if infer_last_pass_step != step:
+                    infer_last_pass_step = step
+                    infer_passes_for_step = 0
+                    infer_first_pass_ms = None
+                    infer_first_pass_with_pad_ms = None
+                infer_passes_for_step += 1
+                if infer_first_pass_ms is None:
+                    infer_first_pass_ms = inference_ms
+                    infer_first_pass_with_pad_ms = infer_with_pad_ms
+                infer_cold_start = bool(infer_global_pass_count == 1)
+                infer_metric_fields = {
+                    "infer_with_pad_ms": _rounded_ms_or_none(infer_with_pad_ms),
+                    "infer_cold_start": infer_cold_start,
+                    "infer_passes_for_step": int(infer_passes_for_step),
+                    "infer_first_pass_ms": _rounded_ms_or_none(
+                        infer_first_pass_ms
+                    ),
+                    "infer_first_pass_with_pad_ms": _rounded_ms_or_none(
+                        infer_first_pass_with_pad_ms
+                    ),
+                }
+                # Update public state now; SLOW_INFER is emitted only from the
+                # committed step record below (same measurement source/value).
                 _anomaly_call(
                     "observe_step",
                     step=step,
                     ante=last_ante,
                     round=last_round,
-                    infer_ms=inference_ms,
                     snapshot=snapshot,
                     summary=summary,
                     p_win=decision.p_win,
@@ -7499,7 +7594,11 @@ def _run_agent_locked(
                     f"[balatrobot] inference failed: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                 )
-                inference_error_elapsed_ms = _elapsed_ms(t_inf0)
+                inference_error_with_pad_ms = max(0.0, _elapsed_ms(t_inf0))
+                inference_error_dwell_pad_ms = _safe_nonneg_ms(last_dwell_pad_ms)
+                inference_error_elapsed_ms = max(
+                    0.0, inference_error_with_pad_ms - inference_error_dwell_pad_ms
+                )
                 inference_error_record = {
                     "timestamp": _utc_now(),
                     "step": step,
@@ -7510,6 +7609,13 @@ def _run_agent_locked(
                     "model_ms": round(model_ms, 3),
                     "rpc_ms": round(gamestate_rpc_ms, 3),
                     "infer_ms": _rounded_ms_or_none(inference_error_elapsed_ms),
+                    "infer_with_pad_ms": _rounded_ms_or_none(
+                        inference_error_with_pad_ms
+                    ),
+                    "infer_cold_start": None,
+                    "infer_passes_for_step": None,
+                    "infer_first_pass_ms": None,
+                    "infer_first_pass_with_pad_ms": None,
                     "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
                     "action_rpc_ms": None,
                     "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
@@ -7517,8 +7623,23 @@ def _run_agent_locked(
                 if live_pimc_enabled:
                     inference_error_record["pimc_ms"] = round(pimc_ms, 3)
                     inference_error_record["pimc_status"] = pimc_status
-                inference_error_record.update(_overlap_record_fields())
+                inference_error_record.update(
+                    _overlap_record_fields(
+                        infer_with_pad_ms=inference_error_with_pad_ms
+                    )
+                )
                 _append_jsonl(args.log_jsonl, inference_error_record)
+                _observe_committed_infer_latency(
+                    stage="inference_error",
+                    step_value=step,
+                    ante_value=last_ante,
+                    round_value=last_round,
+                    infer_ms=inference_error_elapsed_ms,
+                    infer_with_pad_ms=inference_error_with_pad_ms,
+                    dwell_pad_ms=inference_error_dwell_pad_ms,
+                    snapshot_value=snapshot,
+                    summary_value=summary,
+                )
                 if live_log is not None:
                     live_log.write_error(
                         inference_error_record["error"],
@@ -7532,6 +7653,7 @@ def _run_agent_locked(
                             pimc_ms=pimc_ms,
                             pimc_status=pimc_status,
                             infer_ms=inference_error_elapsed_ms,
+                            infer_with_pad_ms=inference_error_with_pad_ms,
                             gamestate_rpc_ms=gamestate_rpc_ms,
                             action_rpc_ms=None,
                             step_total_ms=_elapsed_ms(t_step0),
@@ -7557,11 +7679,14 @@ def _run_agent_locked(
                         "wait": "overlap_pimc_pending",
                         "phase": phase_now,
                         "infer_ms": _rounded_ms_or_none(inference_ms),
+                        **infer_metric_fields,
                         "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
                         "action_rpc_ms": None,
                         "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                         "dry_run": bool(args.dry_run),
-                        **_overlap_record_fields(),
+                        **_overlap_record_fields(
+                            infer_with_pad_ms=infer_with_pad_ms
+                        ),
                     },
                 )
                 if args.dry_run:
@@ -7680,6 +7805,7 @@ def _run_agent_locked(
                             "model_ms": round(model_ms, 3),
                             "rpc_ms": round(gamestate_rpc_ms, 3),
                             "infer_ms": _rounded_ms_or_none(inference_ms),
+                            **infer_metric_fields,
                             "gamestate_rpc_ms": _rounded_ms_or_none(
                                 gamestate_rpc_ms
                             ),
@@ -7690,7 +7816,9 @@ def _run_agent_locked(
                             "dry_run": bool(args.dry_run),
                             "error": note,
                             "ui_retry": no_action_ui_retry,
-                            **_overlap_record_fields(),
+                            **_overlap_record_fields(
+                                infer_with_pad_ms=infer_with_pad_ms
+                            ),
                             **(
                                 {
                                     "pimc_ms": round(pimc_ms, 3),
@@ -7700,6 +7828,20 @@ def _run_agent_locked(
                                 else {}
                             ),
                         },
+                    )
+                    _observe_committed_infer_latency(
+                        stage="no_safe_action",
+                        step_value=step,
+                        ante_value=last_ante,
+                        round_value=last_round,
+                        infer_ms=inference_ms,
+                        infer_with_pad_ms=infer_with_pad_ms,
+                        dwell_pad_ms=infer_dwell_pad_ms,
+                        snapshot_value=snapshot,
+                        summary_value=summary,
+                        cold_start=infer_cold_start,
+                        passes_for_step=infer_passes_for_step,
+                        first_pass_ms=infer_first_pass_ms,
                     )
                     if live_log is not None:
                         live_log.write_refusal(
@@ -7714,6 +7856,13 @@ def _run_agent_locked(
                                 pimc_ms=pimc_ms,
                                 pimc_status=pimc_status,
                                 infer_ms=inference_ms,
+                                infer_with_pad_ms=infer_with_pad_ms,
+                                infer_cold_start=infer_cold_start,
+                                infer_passes_for_step=infer_passes_for_step,
+                                infer_first_pass_ms=infer_first_pass_ms,
+                                infer_first_pass_with_pad_ms=(
+                                    infer_first_pass_with_pad_ms
+                                ),
                                 gamestate_rpc_ms=gamestate_rpc_ms,
                                 action_rpc_ms=None,
                                 step_total_ms=_elapsed_ms(t_step0),
@@ -8113,6 +8262,7 @@ def _run_agent_locked(
                             ),
                             "action_rpc_ms": 0.0,
                             "infer_ms": _rounded_ms_or_none(inference_ms),
+                            **infer_metric_fields,
                             "step_total_ms": _rounded_ms_or_none(
                                 _elapsed_ms(t_step0)
                             ),
@@ -8122,7 +8272,9 @@ def _run_agent_locked(
                             "last_deck": last_deck,
                             "last_stake": last_stake,
                             "repeat_last_run": repeat_last_run,
-                            **_overlap_record_fields(),
+                            **_overlap_record_fields(
+                                infer_with_pad_ms=infer_with_pad_ms
+                            ),
                             **(
                                 {
                                     "pimc_ms": round(pimc_ms, 3),
@@ -8132,6 +8284,20 @@ def _run_agent_locked(
                                 else {}
                             ),
                         },
+                    )
+                    _observe_committed_infer_latency(
+                        stage="dry_run",
+                        step_value=step,
+                        ante_value=last_ante,
+                        round_value=last_round,
+                        infer_ms=inference_ms,
+                        infer_with_pad_ms=infer_with_pad_ms,
+                        dwell_pad_ms=infer_dwell_pad_ms,
+                        snapshot_value=snapshot,
+                        summary_value=summary,
+                        cold_start=infer_cold_start,
+                        passes_for_step=infer_passes_for_step,
+                        first_pass_ms=infer_first_pass_ms,
                     )
                     if live_log is not None:
                         live_log.write_step(
@@ -8145,6 +8311,13 @@ def _run_agent_locked(
                                 pimc_ms=pimc_ms,
                                 pimc_status=pimc_status,
                                 infer_ms=inference_ms,
+                                infer_with_pad_ms=infer_with_pad_ms,
+                                infer_cold_start=infer_cold_start,
+                                infer_passes_for_step=infer_passes_for_step,
+                                infer_first_pass_ms=infer_first_pass_ms,
+                                infer_first_pass_with_pad_ms=(
+                                    infer_first_pass_with_pad_ms
+                                ),
                                 gamestate_rpc_ms=gamestate_rpc_ms,
                                 action_rpc_ms=0.0,
                                 step_total_ms=_elapsed_ms(t_step0),
@@ -8723,6 +8896,7 @@ def _run_agent_locked(
                         "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
                         "action_rpc_ms": _rounded_ms_or_none(action_rpc_ms),
                         "infer_ms": _rounded_ms_or_none(inference_ms),
+                        **infer_metric_fields,
                         "step_total_ms": _rounded_ms_or_none(
                             _elapsed_ms(t_step0)
                         ),
@@ -8770,7 +8944,9 @@ def _run_agent_locked(
                         "last_deck": last_deck,
                         "last_stake": last_stake,
                         "repeat_last_run": repeat_last_run,
-                        **_overlap_record_fields(),
+                        **_overlap_record_fields(
+                            infer_with_pad_ms=infer_with_pad_ms
+                        ),
                         **(
                             {
                                 "pimc_ms": round(pimc_ms, 3),
@@ -8783,6 +8959,28 @@ def _run_agent_locked(
                 )
                 if ui_retry_telemetry is not None:
                     pending_ui_retry = dict(ui_retry_telemetry)
+                _observe_committed_infer_latency(
+                    stage=(
+                        "step_refusal"
+                        if refusal_error is not None
+                        else (
+                            "step_transport_error"
+                            if transport_error is not None
+                            else "step"
+                        )
+                    ),
+                    step_value=step,
+                    ante_value=last_ante,
+                    round_value=last_round,
+                    infer_ms=inference_ms,
+                    infer_with_pad_ms=infer_with_pad_ms,
+                    dwell_pad_ms=infer_dwell_pad_ms,
+                    snapshot_value=snapshot,
+                    summary_value=summary,
+                    cold_start=infer_cold_start,
+                    passes_for_step=infer_passes_for_step,
+                    first_pass_ms=infer_first_pass_ms,
+                )
                 if live_log is not None:
                     live_fields = _live_log_step_fields(
                         step=step,
@@ -8794,6 +8992,11 @@ def _run_agent_locked(
                         pimc_ms=pimc_ms,
                         pimc_status=pimc_status,
                         infer_ms=inference_ms,
+                        infer_with_pad_ms=infer_with_pad_ms,
+                        infer_cold_start=infer_cold_start,
+                        infer_passes_for_step=infer_passes_for_step,
+                        infer_first_pass_ms=infer_first_pass_ms,
+                        infer_first_pass_with_pad_ms=infer_first_pass_with_pad_ms,
                         gamestate_rpc_ms=gamestate_rpc_ms,
                         action_rpc_ms=action_rpc_ms,
                         step_total_ms=_elapsed_ms(t_step0),
