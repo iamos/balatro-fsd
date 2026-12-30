@@ -5,6 +5,21 @@ use std::sync::Mutex;
 
 use balatro_core::public_reseed::{DEFAULT_VIEW_KEY, PublicSnapshot, RecentAnteRing};
 
+/// Return the consumable `(key, name)` to record in `card_used` for immediate-use actions
+/// (`BuyAndUse` / `PickPackCard`) when the picked/bought offer is a `c_*` consumable.
+/// Jokers (`j_*`) and playing cards are excluded, and `UseConsumable` is handled separately
+/// to avoid double-counting.
+pub(super) fn resolve_direct_use_card(
+    chosen_op_str: &str,
+    pick_offer: Option<&(String, String)>,
+) -> Option<(String, String)> {
+    if matches!(chosen_op_str, "BuyAndUse" | "PickPackCard") {
+        pick_offer.filter(|(key, _)| key.starts_with("c_")).cloned()
+    } else {
+        None
+    }
+}
+
 /// Pure-physics best one-hand score from a public snapshot (read-only, postmortem only).
 fn snapshot_max_hand_score(snapshot: &StateSnapshot) -> Option<f64> {
     let mut work = snapshot.clone();
@@ -788,7 +803,7 @@ impl EvalSlot {
                 .find(|c| c.index == macro_id - 31)
                 .map(|c| (c.key.to_string(), c.name.to_string()))
         } else {
-            None
+            resolve_direct_use_card(chosen_op_str, pick_offer.as_ref())
         };
         self.finish_action_execution(
             action,
@@ -1055,7 +1070,7 @@ impl EvalSlot {
                         .map(|c| (c.key.to_string(), c.name.to_string()))
                 })
             } else {
-                None
+                resolve_direct_use_card(chosen_op_str, pick_offer.as_ref())
             };
             (pick_offer, used_card)
         };
@@ -1432,6 +1447,16 @@ impl EvalSlot {
         }
         if won {
             self.metrics.wins += 1;
+            for ht in jackdaw_core::hand_eval::HandType::ALL {
+                let played = game.gs.hands[ht.index()].played;
+                if played.is_finite() && played > 0.0 {
+                    *self
+                        .metrics
+                        .winning_hand_type_counts
+                        .entry(ht.name().to_string())
+                        .or_insert(0) += played as usize;
+                }
+            }
             self.metrics.won_shop_exit_dollars_sum += self.run_shop_exit_dollars_sum;
             self.metrics.won_shop_exit_count += self.run_shop_exit_count;
             self.metrics.won_shop_exit_at_cap_count += self.run_shop_exit_at_cap_count;

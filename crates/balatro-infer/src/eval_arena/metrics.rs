@@ -113,6 +113,8 @@ pub(super) struct ArenaMetrics {
     pub(super) card_scaling_sum: BTreeMap<String, f64>,
     pub(super) card_scaling_runs: BTreeMap<String, usize>,
     pub(super) card_names: BTreeMap<String, String>,
+    // Observation-only poker hand counts across won runs (matches strategic_diversity.py).
+    pub(super) winning_hand_type_counts: BTreeMap<String, usize>,
     // Pure-physics order optimization telemetry (PlayHand executions only).
     pub(super) order_played_hands: usize,
     pub(super) order_improved_hands: usize,
@@ -328,6 +330,10 @@ impl ArenaMetrics {
         for (k, v) in o.card_names {
             self.card_names.entry(k).or_insert(v);
         }
+        merge_count_maps(
+            &mut self.winning_hand_type_counts,
+            o.winning_hand_type_counts,
+        );
         self.order_played_hands += o.order_played_hands;
         self.order_improved_hands += o.order_improved_hands;
         self.order_joker_rearranged_hands += o.order_joker_rearranged_hands;
