@@ -493,8 +493,22 @@ def _forward_tokens_opt(
     return model(g_s, grp_s, cat_s, pad_s)
 
 
+CRITIC_SOURCE_CHOICES = ("value_head", "critic_base", "p_win_prob")
+
+
 def _public_values(model: Any, out: dict[str, torch.Tensor], critic_source: str) -> np.ndarray:
     """Return public-state-only critic values for the current batch."""
+    if critic_source == "p_win_prob":
+        p_win = out.get("p_win_prob")
+        if p_win is None:
+            raise ValueError(
+                "critic_source='p_win_prob' requires 'p_win_prob' in model output "
+                "(checkpoint must have use_p_win_head=True)"
+            )
+        values = p_win.detach().float().cpu().numpy().reshape(-1)
+        if not np.all(np.isfinite(values)):
+            raise ValueError("non-finite p_win_prob returned by model")
+        return values
     if critic_source == "critic_base":
         critic = getattr(model, "critic_mlp", None)
         base = getattr(critic, "base", None) if critic is not None else None
@@ -1655,7 +1669,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--critic-source",
-        choices=("value_head", "critic_base"),
+        choices=CRITIC_SOURCE_CHOICES,
         default="value_head",
         help="Public-state-only critic value source.",
     )
@@ -1733,6 +1747,14 @@ def main() -> None:
         use_physics_skip=bool(args.use_physics_skip),
         physics_skip_dim=args.physics_skip_dim,
     )
+    if args.critic_source == "p_win_prob" and (
+        not bool(getattr(model, "use_p_win_head", False))
+        or getattr(model, "p_win_calib_head", None) is None
+    ):
+        raise ValueError(
+            "--critic-source p_win_prob requires a checkpoint with "
+            "use_p_win_head=True and p_win_calib_head present"
+        )
     max_logit_diff = check_fixture_logit_parity(model, device, obs_version=args.obs_version)
 
     results: dict[str, Any] = {}
