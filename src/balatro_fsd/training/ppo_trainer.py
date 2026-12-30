@@ -148,7 +148,10 @@ from balatro_fsd.training.checkpoint import (
     clone_model_with_value_support,
     reproject_hl_gauss_value_head,
 )
-from balatro_fsd.training.policy_math import update_adaptive_sub_ent_coef
+from balatro_fsd.training.policy_math import (
+    safe_masked_teacher_kl,
+    update_adaptive_sub_ent_coef,
+)
 
 
 
@@ -570,51 +573,13 @@ def _safe_masked_teacher_kl(
     temperature: float = 1.0,
     is_log_probs: bool = False,
 ) -> torch.Tensor:
-    """fp32 masked ``KL(teacher || student)`` immune to extreme/NaN masked entries.
-
-    Aligns valid support to finite entries inside ``action_mask`` (and excludes
-    teacher ``-1e9`` sentinels when ``is_log_probs=True`` if finite support exists),
-    so masked entries contribute exact ``0.0`` in both forward and backward.
-    """
-    temp = max(float(temperature), 1.0e-6)
-    inv_t = 1.0 / temp
-    device = student_logits.device
-    mask = action_mask.to(device=device, dtype=torch.bool)
-    s_raw = student_logits.to(dtype=torch.float32)
-    t_raw = teacher_logits.to(device=device, dtype=torch.float32)
-    valid = mask & torch.isfinite(s_raw) & torch.isfinite(t_raw)
-    if is_log_probs:
-        t_support = valid & (t_raw > -1.0e8)
-        valid = torch.where(t_support.any(dim=-1, keepdim=True), t_support, valid)
-    has_valid = valid.any(dim=-1)
-    zeros_s = torch.zeros_like(s_raw)
-    zeros_t = torch.zeros_like(t_raw)
-    s_safe = torch.where(valid, s_raw, zeros_s) * inv_t
-    t_safe = torch.where(valid, t_raw, zeros_t) * inv_t
-    neg_inf = -float("inf")
-    s_max = s_safe.masked_fill(~valid, neg_inf).amax(dim=-1, keepdim=True)
-    t_max = t_safe.masked_fill(~valid, neg_inf).amax(dim=-1, keepdim=True)
-    s_max = torch.where(has_valid.unsqueeze(-1), s_max, torch.zeros_like(s_max))
-    t_max = torch.where(has_valid.unsqueeze(-1), t_max, torch.zeros_like(t_max))
-    s_shift = torch.where(valid, s_safe - s_max, zeros_s)
-    t_shift = torch.where(valid, t_safe - t_max, zeros_t)
-    s_lse = torch.log(
-        torch.where(valid, torch.exp(s_shift), zeros_s)
-        .sum(dim=-1, keepdim=True)
-        .clamp_min(1.0e-30)
-    )
-    t_lse = torch.log(
-        torch.where(valid, torch.exp(t_shift), zeros_t)
-        .sum(dim=-1, keepdim=True)
-        .clamp_min(1.0e-30)
-    )
-    log_s = s_shift - s_lse
-    log_t = t_shift - t_lse
-    p_t = torch.where(valid, torch.exp(log_t), zeros_t)
-    kl_terms = torch.where(valid, p_t * (log_t - log_s), zeros_t)
-    kl = kl_terms.sum(dim=-1) * (temp * temp)
-    return torch.where(
-        has_valid & torch.isfinite(kl), kl.clamp_min(0.0), torch.zeros_like(kl)
+    """Delegate to unified ``policy_math.safe_masked_teacher_kl``."""
+    return safe_masked_teacher_kl(
+        student_logits,
+        teacher_logits,
+        action_mask,
+        temperature=temperature,
+        is_log_probs=is_log_probs,
     )
 
 

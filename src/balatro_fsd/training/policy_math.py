@@ -124,6 +124,67 @@ def macro_teacher_to_pointer_log_probs(
     )
 
 
+def safe_masked_teacher_kl(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    action_mask: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    is_log_probs: bool = False,
+) -> torch.Tensor:
+    """Per-sample fp32 ``KL(teacher || student)`` immune to NaN/Inf/sentinels.
+
+    Single source of truth for masked teacher KL across ``policy_math``,
+    ``rollout_buffer``, and ``ppo_trainer``:
+    - Enforces fp32 math internally even when callers pass bf16/fp16 tensors.
+    - Aligns valid support to finite entries inside ``action_mask`` (and
+      excludes teacher ``<= -1e8`` sentinels when ``is_log_probs=True`` if
+      finite support exists).
+    - Uses ``torch.where`` rather than ``masked_fill`` on raw inputs so masked
+      ``NaN``/``Inf`` entries contribute exact ``0.0`` in both forward and
+      backward (preventing ``0 * NaN`` gradients).
+    - Returns exact ``0.0`` with zero gradient on empty batches or rows with no
+      valid finite support.
+    """
+    if student_logits.shape[0] == 0:
+        return student_logits.new_zeros((0,), dtype=torch.float32)
+    temp = max(float(temperature), 1.0e-6)
+    inv_t = 1.0 / temp
+    device = student_logits.device
+    mask = action_mask.to(device=device, dtype=torch.bool)
+    s_raw = student_logits.to(dtype=torch.float32)
+    t_raw = teacher_logits.to(device=device, dtype=torch.float32)
+    valid = mask & torch.isfinite(s_raw) & torch.isfinite(t_raw)
+    if is_log_probs:
+        t_support = valid & (t_raw > -1.0e8)
+        valid = torch.where(t_support.any(dim=-1, keepdim=True), t_support, valid)
+    zeros_s = torch.zeros_like(s_raw)
+    zeros_t = torch.zeros_like(t_raw)
+    s_safe = torch.where(valid, s_raw, zeros_s) * inv_t
+    t_safe = torch.where(valid, t_raw, zeros_t) * inv_t
+    valid = valid & torch.isfinite(s_safe) & torch.isfinite(t_safe)
+    has_valid = valid.any(dim=-1)
+    s_safe = torch.where(valid, s_safe, zeros_s)
+    t_safe = torch.where(valid, t_safe, zeros_t)
+    neg_inf = -float("inf")
+    s_max = s_safe.masked_fill(~valid, neg_inf).amax(dim=-1, keepdim=True)
+    t_max = t_safe.masked_fill(~valid, neg_inf).amax(dim=-1, keepdim=True)
+    s_max = torch.where(has_valid.unsqueeze(-1), s_max, torch.zeros_like(s_max))
+    t_max = torch.where(has_valid.unsqueeze(-1), t_max, torch.zeros_like(t_max))
+    s_shift = torch.where(valid, s_safe - s_max, zeros_s)
+    t_shift = torch.where(valid, t_safe - t_max, zeros_t)
+    s_m = torch.where(valid, s_shift, torch.full_like(s_shift, -1.0e9))
+    t_m = torch.where(valid, t_shift, torch.full_like(t_shift, -1.0e9))
+    log_s = F.log_softmax(s_m, dim=-1)
+    log_t = F.log_softmax(t_m, dim=-1)
+    p_t = torch.where(valid, log_t.exp(), zeros_t)
+    kl_terms = torch.where(valid, p_t * (log_t - log_s), zeros_t)
+    kl = kl_terms.sum(dim=-1) * (temp * temp)
+    return torch.where(
+        has_valid & torch.isfinite(kl), kl.clamp_min(0.0), torch.zeros_like(kl)
+    )
+
+
 def masked_type_teacher_kl(
     student_logits: torch.Tensor,
     teacher_log_probs: torch.Tensor,
@@ -132,19 +193,13 @@ def masked_type_teacher_kl(
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """Per-sample KL(teacher || student) over the 17 pointer action types."""
-    device = student_logits.device
-    mask = type_mask.to(device=device, dtype=torch.bool)
-    has_valid = mask.any(dim=-1)
-    t_raw = teacher_log_probs.to(device=device, dtype=torch.float32)
-    s_raw = student_logits.float()
-    t = torch.where(mask, t_raw, torch.full_like(t_raw, -1e9))
-    s = torch.where(mask, s_raw, torch.full_like(s_raw, -1e9))
-    inv_t = 1.0 / float(temperature)
-    t_scaled = F.log_softmax(t * inv_t, dim=-1)
-    s_scaled = F.log_softmax(s * inv_t, dim=-1)
-    kl = (t_scaled.exp() * (t_scaled - s_scaled)).sum(dim=-1)
-    kl = kl * (float(temperature) ** 2)
-    return torch.where(has_valid, kl, torch.zeros_like(kl))
+    return safe_masked_teacher_kl(
+        student_logits,
+        teacher_log_probs,
+        type_mask,
+        temperature=temperature,
+        is_log_probs=True,
+    )
 
 
 def masked_row_teacher_kl(
@@ -155,25 +210,13 @@ def masked_row_teacher_kl(
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """Safe per-row ``KL(teacher || student)`` with fp32 math and all-False mask guard."""
-    if student_logits.shape[0] == 0:
-        return student_logits.new_zeros((0,), dtype=torch.float32)
-    device = student_logits.device
-    mask = valid_mask.to(device=device, dtype=torch.bool)
-    has_valid = mask.any(dim=-1)
-    row_fallback = torch.zeros_like(mask)
-    row_fallback[:, 0] = True
-    safe_mask = torch.where(has_valid.unsqueeze(-1), mask, row_fallback)
-    t = teacher_log_probs.to(device=device, dtype=torch.float32).masked_fill(
-        ~safe_mask, -1.0e9
+    return safe_masked_teacher_kl(
+        student_logits,
+        teacher_log_probs,
+        valid_mask,
+        temperature=temperature,
+        is_log_probs=True,
     )
-    s = student_logits.to(device=device, dtype=torch.float32).masked_fill(
-        ~safe_mask, -1.0e9
-    )
-    inv_t = 1.0 / float(temperature)
-    log_t = F.log_softmax(t * inv_t, dim=-1)
-    log_s = F.log_softmax(s * inv_t, dim=-1)
-    kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1) * (float(temperature) ** 2)
-    return torch.where(has_valid, kl, torch.zeros_like(kl))
 
 
 def _sample_categorical_from_log_probs(
@@ -922,16 +965,13 @@ def masked_teacher_kl(
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """Per-sample fp32 ``KL(teacher || student)`` with masking and temperature scaling."""
-    has_valid = action_mask.any(dim=-1)
-    s_f = student_logits.float()
-    t_f = teacher_logits.float()
-    s_masked = torch.where(action_mask, s_f, torch.full_like(s_f, -1e9))
-    t_masked = torch.where(action_mask, t_f, torch.full_like(t_f, -1e9))
-    log_s = F.log_softmax(s_masked / float(temperature), dim=-1)
-    log_t = F.log_softmax(t_masked / float(temperature), dim=-1)
-    kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1)
-    kl = kl * (float(temperature) ** 2)
-    return torch.where(has_valid, kl, torch.zeros_like(kl))
+    return safe_masked_teacher_kl(
+        student_logits,
+        teacher_logits,
+        action_mask,
+        temperature=temperature,
+        is_log_probs=False,
+    )
 
 
 def masked_entropy(logits: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
