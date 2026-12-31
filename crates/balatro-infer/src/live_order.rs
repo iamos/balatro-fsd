@@ -570,32 +570,35 @@ fn noop_plan(n: usize, score: f64, hand_type: String, reason: &str) -> JokerReor
     }
 }
 
-/// Compute the same greedy auto joker reorder that `hybrid_env/single.rs` and
-/// `eval_arena/slot.rs` apply for `optimize_order=false`: up to 4 strictly
-/// improving adjacent swaps, each chosen by the pure-physics combat solver on the
-/// public snapshot. Returns the old-index permutation for balatrobot `rearrange`.
-pub fn joker_reorder_from_snapshot(snapshot: &StateSnapshot) -> Result<JokerReorderPlan, String> {
-    let n = snapshot.jokers.len();
-    if snapshot.phase != PhaseKind::SelectingHand {
+/// Compute the same greedy auto joker reorder directly from a full-fidelity public `Game`
+/// (never mutating the caller's `game`).
+pub fn joker_reorder_from_game(game: &Game) -> Result<JokerReorderPlan, String> {
+    let n = game.gs.areas.jokers().len();
+    if game.gs.phase != Phase::SelectingHand {
         return Ok(noop_plan(n, 0.0, String::new(), "noop_phase"));
     }
     if n < 2 {
         return Ok(noop_plan(n, 0.0, String::new(), "noop_few_jokers"));
     }
-    if snapshot.hand.is_empty() {
+    if game.gs.areas.hand().is_empty() {
         return Ok(noop_plan(n, 0.0, String::new(), "noop_no_hand"));
     }
-    let mut game = public_game_from_snapshot(snapshot)?;
+    let mut work = game.clone();
+    balatro_solver::sanitize_hidden_public_cards_in_place(&mut work);
+    joker_reorder_from_owned_game(&mut work, n)
+}
+
+fn joker_reorder_from_owned_game(game: &mut Game, n: usize) -> Result<JokerReorderPlan, String> {
     LIVE_ORDER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let LiveOrderCache {
             scratch, subsets, ..
         } = &mut *cache;
-        let base_sol = solve_combat_with_subsets_opt(&game, false, false, scratch, subsets)
+        let base_sol = solve_combat_with_subsets_opt(game, false, false, scratch, subsets)
             .ok_or_else(|| "solver returned no combat solution".to_string())?;
         let before_score = base_sol.expected_score;
         let initial_hand_type = base_sol.hand_type.clone();
-        let initial = solve_combat_with_subsets_opt(&game, true, false, scratch, subsets)
+        let initial = solve_combat_with_subsets_opt(game, true, false, scratch, subsets)
             .ok_or_else(|| "solver returned no combat solution".to_string())?;
         if initial.joker_swaps.is_empty() {
             return Ok(noop_plan(
@@ -623,14 +626,14 @@ pub fn joker_reorder_from_snapshot(snapshot: &StateSnapshot) -> Result<JokerReor
             }
             target_order.swap(swap_idx, swap_idx + 1);
             swaps.push(swap_idx);
-            let Some(next) = solve_combat_with_subsets_opt(&game, true, false, scratch, subsets)
+            let Some(next) = solve_combat_with_subsets_opt(game, true, false, scratch, subsets)
             else {
                 break;
             };
             cur = next;
         }
         let final_sol =
-            solve_combat_with_subsets_opt(&game, false, false, scratch, subsets).unwrap_or(cur);
+            solve_combat_with_subsets_opt(game, false, false, scratch, subsets).unwrap_or(cur);
         let after_score = final_sol.expected_score;
         let order_changed = target_order != identity_order(n);
         let improved = order_changed && after_score > before_score + 1e-9;
@@ -650,6 +653,25 @@ pub fn joker_reorder_from_snapshot(snapshot: &StateSnapshot) -> Result<JokerReor
             },
         })
     })
+}
+
+/// Compute the same greedy auto joker reorder that `hybrid_env/single.rs` and
+/// `eval_arena/slot.rs` apply for `optimize_order=false`: up to 4 strictly
+/// improving adjacent swaps, each chosen by the pure-physics combat solver on the
+/// public snapshot. Returns the old-index permutation for balatrobot `rearrange`.
+pub fn joker_reorder_from_snapshot(snapshot: &StateSnapshot) -> Result<JokerReorderPlan, String> {
+    let n = snapshot.jokers.len();
+    if snapshot.phase != PhaseKind::SelectingHand {
+        return Ok(noop_plan(n, 0.0, String::new(), "noop_phase"));
+    }
+    if n < 2 {
+        return Ok(noop_plan(n, 0.0, String::new(), "noop_few_jokers"));
+    }
+    if snapshot.hand.is_empty() {
+        return Ok(noop_plan(n, 0.0, String::new(), "noop_no_hand"));
+    }
+    let mut game = public_game_from_snapshot(snapshot)?;
+    joker_reorder_from_owned_game(&mut game, n)
 }
 
 #[cfg(test)]

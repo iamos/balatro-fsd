@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -55,8 +59,12 @@ from balatro_fsd.training.encoder import (
     macro_id_to_action,
 )
 from balatro_fsd.training.obs_versions import (
+    GROUP_MAX_SLOTS,
     TOKEN_GROUPS,
     global_token_dim_for_version,
+    group_dims_for_version,
+    group_flat_offsets_for_version,
+    normalize_obs_version,
 )
 from balatro_fsd.training.policy_math import (
     POINTER_ENTITY_ACTION_TYPES,
@@ -144,6 +152,183 @@ def _resolve_native_encode_live_frame_json() -> Any | None:
     return fn if callable(fn) else None
 
 
+def _resolve_native_encode_live_frame_from_player_view_json() -> Any | None:
+    """Return ``balatro_fsd._native.encode_live_frame_from_player_view_json`` if exported."""
+    try:
+        from balatro_fsd import _native
+    except Exception:
+        return None
+    fn = getattr(_native, "encode_live_frame_from_player_view_json", None)
+    return fn if callable(fn) else None
+
+
+def _is_native_module_loaded() -> bool:
+    """True when the compiled ``balatro_fsd._native`` extension is importable."""
+    try:
+        from balatro_fsd import _native  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+_PLAYER_VIEW_FRAME_REQUIRED_KEYS: tuple[str, ...] = (
+    *_LIVE_FRAME_REQUIRED_KEYS,
+    "action_mask",
+    "play_subsets",
+    "disc_subsets",
+)
+
+
+def _validate_player_view_live_frame_payload(
+    payload: Any,
+    *,
+    obs_version: str,
+    expected_physics_summary_version: int | None = None,
+) -> bool:
+    """Validate decoded ``encode_live_frame_from_player_view_json`` payload."""
+    if not validate_live_frame_json_payload(
+        payload,
+        obs_version=obs_version,
+        expected_physics_summary_version=expected_physics_summary_version,
+    ):
+        return False
+    for key in _PLAYER_VIEW_FRAME_REQUIRED_KEYS:
+        if key not in payload:
+            return False
+    if not isinstance(payload.get("action_mask"), list):
+        return False
+    if not isinstance(payload.get("pointer_mask"), dict):
+        return False
+    for sub_key in ("play_subsets", "disc_subsets"):
+        sub = payload.get(sub_key)
+        if not isinstance(sub, dict):
+            return False
+        if not isinstance(sub.get("masks"), list) or not isinstance(sub.get("feats"), list):
+            return False
+        if isinstance(sub.get("count"), bool) or not isinstance(sub.get("count"), int):
+            return False
+    return True
+
+
+def _unpack_native_live_frame_tokens(
+    payload: Mapping[str, Any], obs_version: str
+) -> dict[str, Any]:
+    """Convert flat Rust ``group_feats`` and ``cat_ids`` to token-model nested layout."""
+    version = normalize_obs_version(obs_version)
+    offsets = group_flat_offsets_for_version(version)
+    dims = group_dims_for_version(version)
+    flat_groups = payload["group_feats"]
+    groups: dict[str, list[list[float]]] = {}
+    for i, name in enumerate(TOKEN_GROUPS):
+        start, end = offsets[i], offsets[i + 1]
+        slots = GROUP_MAX_SLOTS[name]
+        dim = dims[name]
+        block = flat_groups[start:end]
+        groups[name] = [block[s * dim : (s + 1) * dim] for s in range(slots)]
+    flat_cats = payload["cat_ids"]
+    n_slots = sum(GROUP_MAX_SLOTS[name] for name in TOKEN_GROUPS)
+    cat_width = len(flat_cats) // n_slots if n_slots > 0 else 0
+    cat_ids = [
+        flat_cats[s * cat_width : (s + 1) * cat_width] for s in range(n_slots)
+    ]
+    return {
+        "global": payload["global"],
+        "groups": groups,
+        "cat_ids": cat_ids,
+        "pad_mask": [bool(v) for v in payload["pad_mask"]],
+    }
+
+
+def _unpack_native_pointer_masks(
+    pm: Mapping[str, Any],
+) -> tuple[list[bool], list[list[bool]], dict[str, list[int]]]:
+    """Convert Rust ``PointerMask`` JSON object into Python policy mask structures."""
+    raw_at = int(pm.get("action_type_mask", 0))
+    at_mask = [bool((raw_at >> i) & 1) for i in range(POINTER_NUM_ACTION_TYPES)]
+    raw_ent = pm.get("entity_mask") or []
+    ent_mask = [
+        [
+            bool((int(raw_ent[at]) >> slot) & 1) if at < len(raw_ent) else False
+            for slot in range(POINTER_ENTITY_SEQ_LEN)
+        ]
+        for at in range(POINTER_NUM_ACTION_TYPES)
+    ]
+    card_meta = {
+        "card_active": [int(v) for v in (pm.get("card_active") or [0] * 9)],
+        "card_min": [int(v) for v in (pm.get("card_min") or [0] * 9)],
+        "card_max": [int(v) for v in (pm.get("card_max") or [0] * 9)],
+        "card_allowed": [int(v) for v in (pm.get("card_allowed_mask") or [0] * 9)],
+        "card_forced": [int(v) for v in (pm.get("card_forced_mask") or [0] * 9)],
+    }
+    return at_mask, ent_mask, card_meta
+
+
+def encode_live_frame_from_player_view_native(
+    player_view: Mapping[str, Any] | str | None,
+    *,
+    obs_version: str = "v11_zero_drop_p2",
+    include_joker_reorder: bool = False,
+    include_physics_probe: bool = True,
+    enabled: bool = True,
+    expected_physics_summary_version: int | None = None,
+    native_fn: Any | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Call native ``encode_live_frame_from_player_view_json`` once per live step.
+
+    Returns ``(payload, fallback_reason)`` where ``fallback_reason`` is empty on
+    success. Never silently swallows native errors: logs a warning with traceback
+    whenever ``_native`` fails or returns an invalid payload.
+    """
+    if not enabled:
+        return None, "disabled"
+    if player_view is None:
+        return None, "no_player_view"
+    fn = (
+        native_fn
+        if native_fn is not None
+        else _resolve_native_encode_live_frame_from_player_view_json()
+    )
+    if not callable(fn):
+        return None, "native_symbol_missing"
+    try:
+        pv_json = (
+            player_view
+            if isinstance(player_view, str)
+            else json.dumps(player_view)
+        )
+        raw = fn(
+            pv_json,
+            obs_version=obs_version,
+            include_joker_reorder=bool(include_joker_reorder),
+            include_physics_probe=bool(include_physics_probe),
+        )
+        if not isinstance(raw, str):
+            _LOGGER.warning(
+                "Rust _native encode_live_frame_from_player_view_json returned non-str %s; falling back to Python",
+                type(raw).__name__,
+            )
+            return None, f"invalid_return_type:{type(raw).__name__}"
+        payload = json.loads(raw)
+        if not _validate_player_view_live_frame_payload(
+            payload,
+            obs_version=obs_version,
+            expected_physics_summary_version=expected_physics_summary_version,
+        ):
+            _LOGGER.warning(
+                "Rust _native encode_live_frame_from_player_view_json failed schema validation; falling back to Python"
+            )
+            return None, "invalid_payload"
+        return payload, ""
+    except Exception as exc:
+        _LOGGER.warning(
+            "Rust _native encode_live_frame_from_player_view_json raised %s: %s; falling back to Python",
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
+        return None, f"native_error:{type(exc).__name__}:{exc}"
+
+
 def validate_live_frame_json_payload(
     payload: Any,
     *,
@@ -203,7 +388,7 @@ def encode_live_frame_json_native(
     physics_hint: dict[str, Any] | None = None,
     include_joker_reorder: bool = True,
     include_physics_probe: bool = True,
-    enabled: bool = False,
+    enabled: bool = True,
     expected_physics_summary_version: int | None = None,
     native_fn: Any | None = None,
 ) -> dict[str, Any] | None:
@@ -630,7 +815,7 @@ class TokenTransformerPolicy:
         use_l2_readout_skip: bool | None = None,
         use_dual_privileged_critic: bool | None = None,
         disable_bf16_autocast: bool = True,
-        use_native_live_frame_json: bool = False,
+        use_native_live_frame_json: bool = True,
     ) -> None:
         if device is None:
             device = "cpu"
@@ -739,6 +924,8 @@ class TokenTransformerPolicy:
         self.last_timing_info: dict[str, float] = {}
         self.use_native_live_frame_json: bool = bool(use_native_live_frame_json)
         self.last_native_live_frame_used: bool = False
+        self.live_physics_backend: str = "python_fallback"
+        self.live_physics_fallback_reason: str = ""
         self.rerolls_this_shop: int = 0
         self._last_phase: str = ""
         self._last_shop_key: tuple[Any, ...] | None = None
@@ -913,6 +1100,7 @@ class TokenTransformerPolicy:
         boss_impact: dict[str, Any] | None = None,
         physics_hint: dict[str, Any] | None = None,
         probe_detail: dict[str, Any] | None = None,
+        player_view: Mapping[str, Any] | str | None = None,
     ) -> ActionDecision:
         decision, _candidates = self._decide_impl(
             snapshot,
@@ -925,6 +1113,7 @@ class TokenTransformerPolicy:
             boss_impact=boss_impact,
             physics_hint=physics_hint,
             probe_detail=probe_detail,
+            player_view=player_view,
             collect_candidates=False,
             max_candidates=0,
         )
@@ -943,6 +1132,7 @@ class TokenTransformerPolicy:
         boss_impact: dict[str, Any] | None = None,
         physics_hint: dict[str, Any] | None = None,
         probe_detail: dict[str, Any] | None = None,
+        player_view: Mapping[str, Any] | str | None = None,
         max_candidates: int = 24,
     ) -> tuple[ActionDecision, list[PimcCandidate]]:
         """Return the normal decision plus top-M pointer candidates from one forward pass.
@@ -963,6 +1153,7 @@ class TokenTransformerPolicy:
             boss_impact=boss_impact,
             physics_hint=physics_hint,
             probe_detail=probe_detail,
+            player_view=player_view,
             collect_candidates=True,
             max_candidates=m,
         )
@@ -980,6 +1171,7 @@ class TokenTransformerPolicy:
         boss_impact: dict[str, Any] | None = None,
         physics_hint: dict[str, Any] | None = None,
         probe_detail: dict[str, Any] | None = None,
+        player_view: Mapping[str, Any] | str | None = None,
         collect_candidates: bool = False,
         max_candidates: int = 0,
     ) -> tuple[ActionDecision, list[PimcCandidate]]:
@@ -988,6 +1180,8 @@ class TokenTransformerPolicy:
         self.last_reroll_guard_info = {}
         self.last_timing_info = {}
         self.last_native_live_frame_used = False
+        self.live_physics_backend = "python_fallback"
+        self.live_physics_fallback_reason = ""
         probe_ms = 0.0
         subset_ms = 0.0
         model_ms = 0.0
@@ -1011,93 +1205,162 @@ class TokenTransformerPolicy:
         else:
             self.rerolls_this_shop = 0
             self._last_shop_key = None
-        if physics_hint is None or probe_detail is None:
-            t_probe0 = time.perf_counter()
-            computed_hint, computed_detail = compute_physics_probe_py(snapshot, mask)
-            probe_ms = (time.perf_counter() - t_probe0) * 1000.0
-            if physics_hint is None:
-                physics_hint = computed_hint
-            if probe_detail is None:
-                probe_detail = computed_detail
 
-        if is_selecting:
-            t_subset0 = time.perf_counter()
-            if play_subsets is None and (
-                combat is None or self.enable_subset_scorer or self.use_physics_skip
-            ):
-                play_subsets = build_play_subsets_py(snapshot, mask)
-            if combat is None and play_subsets is not None:
-                combat = play_subsets.get("combat")
-            if disc_subsets is None and self.enable_subset_scorer:
-                disc_subsets = build_discard_subsets_py(snapshot, mask)
-            subset_ms = (time.perf_counter() - t_subset0) * 1000.0
-
-        t_boss0 = time.perf_counter()
-        boss_detail: dict[str, float] | None = None
-        native_live_frame = encode_live_frame_json_native(
-            snapshot,
-            obs_version=self.obs_version,
-            combat=combat,
-            boss_impact=boss_impact,
-            physics_hint=physics_hint,
-            include_joker_reorder=False,
-            include_physics_probe=bool(self.use_physics_skip and physics_summary is None),
-            enabled=self.use_native_live_frame_json,
-            expected_physics_summary_version=(
-                self.physics_summary_version if self.use_physics_skip else None
-            ),
-        )
-        if native_live_frame is not None:
-            self.last_native_live_frame_used = True
-            if boss_impact is None:
-                boss_impact = native_live_frame["boss_impact"]
-            if combat is None and native_live_frame.get("combat") is not None:
-                combat = native_live_frame["combat"]
-            if self.use_physics_skip and physics_summary is None:
-                ps_native = native_live_frame.get("physics_summary")
-                if isinstance(ps_native, list) and len(ps_native) >= self.physics_skip_dim:
-                    physics_summary = ps_native
-        if boss_impact is None:
-            boss_impact = _boss_impact_for_snapshot(snapshot)
-        if self.use_physics_skip and physics_summary is None:
-            _, boss_detail = estimate_boss_impact_py(snapshot)
-        boss_impact_ms = (time.perf_counter() - t_boss0) * 1000.0
-
-        t_enc0 = time.perf_counter()
-        obs_vec, amask = encode_hybrid_obs_and_mask(snapshot, mask, combat)
-        payload = encode_entity_tokens(
-            snapshot,
-            global_feats=obs_vec[:GLOBAL_DIM],
-            solver_feats=obs_vec[self.SOLVER_START : self.SOLVER_START + 4],
-            combat=combat,
-            boss_impact=boss_impact,
-            physics=physics_hint,
-            obs_version=self.obs_version,
-        )
-        play_summary = play_subsets.get("summary") if play_subsets is not None else None
-        physics_t = self._physics_summary_tensor(
-            snapshot,
-            combat,
-            play_summary=play_summary,
-            boss_detail=boss_detail,
-            probe_detail=probe_detail,
-            override=physics_summary,
-        )
-        encode_ms = (time.perf_counter() - t_enc0) * 1000.0
         is_pointer = self.policy_head_mode == "pointer_v1"
         at_mask_np: list[bool] = []
         ent_mask_np: list[list[bool]] = []
         card_meta: dict[str, list[int]] | None = None
         card_meta_tensors: dict[str, torch.Tensor] | None = None
-        if is_pointer:
-            t_mask0 = time.perf_counter()
-            at_mask_np, ent_mask_np = _pointer_legal_masks(snapshot, amask, mask)
-            card_meta = build_pointer_card_metadata(snapshot, mask)
-            card_meta_tensors = {
-                key: torch.tensor([values], dtype=torch.long, device=self.device)
-                for key, values in card_meta.items()
-            }
-            mask_ms = (time.perf_counter() - t_mask0) * 1000.0
+
+        # Preferred single-engine path: full-fidelity Rust _native from PlayerView.
+        # Computes tokens, masks, subsets, physics probe, physics summary, and combat in one call.
+        t_pv0 = time.perf_counter()
+        native_pv_frame, pv_fallback_reason = encode_live_frame_from_player_view_native(
+            player_view,
+            obs_version=self.obs_version,
+            include_joker_reorder=False,
+            include_physics_probe=bool(
+                physics_hint is None or (self.use_physics_skip and physics_summary is None)
+            ),
+            enabled=self.use_native_live_frame_json,
+            expected_physics_summary_version=(
+                self.physics_summary_version if self.use_physics_skip else None
+            ),
+        )
+        if native_pv_frame is not None:
+            encode_ms = (time.perf_counter() - t_pv0) * 1000.0
+            self.last_native_live_frame_used = True
+            self.live_physics_backend = "rust_native"
+            self.live_physics_fallback_reason = ""
+            if boss_impact is None:
+                boss_impact = native_pv_frame["boss_impact"]
+            if combat is None and native_pv_frame.get("combat") is not None:
+                combat = native_pv_frame["combat"]
+            if play_subsets is None:
+                play_subsets = native_pv_frame["play_subsets"]
+            if disc_subsets is None:
+                disc_subsets = native_pv_frame["disc_subsets"]
+            if self.use_physics_skip and physics_summary is None:
+                ps_native = native_pv_frame.get("physics_summary")
+                if isinstance(ps_native, list) and len(ps_native) >= self.physics_skip_dim:
+                    physics_summary = ps_native
+            amask = [bool(v) for v in native_pv_frame["action_mask"]]
+            payload = _unpack_native_live_frame_tokens(native_pv_frame, self.obs_version)
+            physics_t = (
+                self._physics_summary_tensor(
+                    snapshot,
+                    combat,
+                    override=physics_summary,
+                )
+                if self.use_physics_skip
+                else None
+            )
+            if is_pointer:
+                t_mask0 = time.perf_counter()
+                at_mask_np, ent_mask_np, card_meta = _unpack_native_pointer_masks(
+                    native_pv_frame["pointer_mask"]
+                )
+                card_meta_tensors = {
+                    key: torch.tensor([values], dtype=torch.long, device=self.device)
+                    for key, values in card_meta.items()
+                }
+                mask_ms = (time.perf_counter() - t_mask0) * 1000.0
+        else:
+            self.live_physics_backend = "python_fallback"
+            self.live_physics_fallback_reason = pv_fallback_reason
+            if (
+                player_view is not None
+                and self.use_native_live_frame_json
+                and _is_native_module_loaded()
+                and not pv_fallback_reason.startswith("native_error:")
+                and pv_fallback_reason != "invalid_payload"
+            ):
+                _LOGGER.warning(
+                    "Falling back to Python live physics despite _native being loaded (reason=%s)",
+                    pv_fallback_reason,
+                )
+            if physics_hint is None or probe_detail is None:
+                t_probe0 = time.perf_counter()
+                computed_hint, computed_detail = compute_physics_probe_py(snapshot, mask)
+                probe_ms = (time.perf_counter() - t_probe0) * 1000.0
+                if physics_hint is None:
+                    physics_hint = computed_hint
+                if probe_detail is None:
+                    probe_detail = computed_detail
+
+            if is_selecting:
+                t_subset0 = time.perf_counter()
+                if play_subsets is None and (
+                    combat is None or self.enable_subset_scorer or self.use_physics_skip
+                ):
+                    play_subsets = build_play_subsets_py(snapshot, mask)
+                if combat is None and play_subsets is not None:
+                    combat = play_subsets.get("combat")
+                if disc_subsets is None and self.enable_subset_scorer:
+                    disc_subsets = build_discard_subsets_py(snapshot, mask)
+                subset_ms = (time.perf_counter() - t_subset0) * 1000.0
+
+            t_boss0 = time.perf_counter()
+            boss_detail: dict[str, float] | None = None
+            native_live_frame = encode_live_frame_json_native(
+                snapshot,
+                obs_version=self.obs_version,
+                combat=combat,
+                boss_impact=boss_impact,
+                physics_hint=physics_hint,
+                include_joker_reorder=False,
+                include_physics_probe=bool(self.use_physics_skip and physics_summary is None),
+                enabled=self.use_native_live_frame_json,
+                expected_physics_summary_version=(
+                    self.physics_summary_version if self.use_physics_skip else None
+                ),
+            )
+            if native_live_frame is not None:
+                self.last_native_live_frame_used = True
+                if boss_impact is None:
+                    boss_impact = native_live_frame["boss_impact"]
+                if combat is None and native_live_frame.get("combat") is not None:
+                    combat = native_live_frame["combat"]
+                if self.use_physics_skip and physics_summary is None:
+                    ps_native = native_live_frame.get("physics_summary")
+                    if isinstance(ps_native, list) and len(ps_native) >= self.physics_skip_dim:
+                        physics_summary = ps_native
+            if boss_impact is None:
+                boss_impact = _boss_impact_for_snapshot(snapshot)
+            if self.use_physics_skip and physics_summary is None:
+                _, boss_detail = estimate_boss_impact_py(snapshot)
+            boss_impact_ms = (time.perf_counter() - t_boss0) * 1000.0
+
+            t_enc0 = time.perf_counter()
+            obs_vec, amask = encode_hybrid_obs_and_mask(snapshot, mask, combat)
+            payload = encode_entity_tokens(
+                snapshot,
+                global_feats=obs_vec[:GLOBAL_DIM],
+                solver_feats=obs_vec[self.SOLVER_START : self.SOLVER_START + 4],
+                combat=combat,
+                boss_impact=boss_impact,
+                physics=physics_hint,
+                obs_version=self.obs_version,
+            )
+            play_summary = play_subsets.get("summary") if play_subsets is not None else None
+            physics_t = self._physics_summary_tensor(
+                snapshot,
+                combat,
+                play_summary=play_summary,
+                boss_detail=boss_detail,
+                probe_detail=probe_detail,
+                override=physics_summary,
+            )
+            encode_ms = (time.perf_counter() - t_enc0) * 1000.0
+            if is_pointer:
+                t_mask0 = time.perf_counter()
+                at_mask_np, ent_mask_np = _pointer_legal_masks(snapshot, amask, mask)
+                card_meta = build_pointer_card_metadata(snapshot, mask)
+                card_meta_tensors = {
+                    key: torch.tensor([values], dtype=torch.long, device=self.device)
+                    for key, values in card_meta.items()
+                }
+                mask_ms = (time.perf_counter() - t_mask0) * 1000.0
 
         play_bundle = play_subsets if play_subsets is not None else _empty_subset_bundle()
         disc_bundle = disc_subsets if disc_subsets is not None else _empty_subset_bundle()

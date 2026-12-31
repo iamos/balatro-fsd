@@ -5,9 +5,13 @@ pub mod closed_loop;
 pub mod closed_loop_pool;
 pub mod eval_arena;
 pub mod hybrid_env;
+pub mod live_frame;
 pub mod live_order;
 pub mod lookahead;
-pub use live_order::{JokerReorderPlan, joker_reorder_from_snapshot, public_game_from_snapshot};
+pub use live_order::{
+    JokerReorderPlan, joker_reorder_from_game, joker_reorder_from_snapshot,
+    public_game_from_snapshot,
+};
 #[cfg(feature = "legacy-heuristic")]
 pub mod server;
 

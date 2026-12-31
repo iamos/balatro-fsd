@@ -21,11 +21,15 @@ no reorder plan, no estimated-score adjustment).
 from __future__ import annotations
 
 import itertools
+import json
+import logging
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 AMBER_ACORN_BOSS_KEY = "bl_final_acorn"
 AMBER_ACORN_BOSS_NAME = "Amber Acorn"
@@ -1189,8 +1193,55 @@ class AmberAcornTracker:
 
     @staticmethod
     def _base_hand_stats_for_indices(
-        snapshot: Mapping[str, Any], indices: Sequence[int]
+        snapshot: Mapping[str, Any],
+        indices: Sequence[int],
+        *,
+        player_view: Mapping[str, Any] | str | None = None,
     ) -> tuple[float, float, str, int] | None:
+        if player_view is not None:
+            try:
+                from balatro_fsd import _native
+            except Exception:
+                _native = None
+            score_fn = (
+                getattr(_native, "score_hand_subset_from_player_view_json", None)
+                if _native is not None
+                else None
+            )
+            if callable(score_fn):
+                try:
+                    pv_json = (
+                        player_view
+                        if isinstance(player_view, str)
+                        else json.dumps(player_view)
+                    )
+                    res = json.loads(
+                        score_fn(
+                            pv_json,
+                            [int(i) for i in indices],
+                            strip_jokers=True,
+                        )
+                    )
+                    score = _to_float(res.get("score"), 0.0)
+                    chips = _to_float(res.get("chips"), 0.0)
+                    mult = _to_float(res.get("mult"), 0.0)
+                    if score > 0.0 and chips > 0.0 and mult > 0.0:
+                        return (
+                            chips,
+                            mult,
+                            _to_str(res.get("hand_type")) or "High Card",
+                            int(res.get("scoring_count") or 0),
+                        )
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "AmberAcornTracker: Rust _native base_hand_stats_for_indices failed (%s: %s); falling back to Python",
+                        type(exc).__name__,
+                        exc,
+                    )
+            elif _native is not None:
+                _LOGGER.warning(
+                    "AmberAcornTracker: Rust _native missing score_hand_subset_from_player_view_json; falling back to Python"
+                )
         try:
             from balatro_fsd.strategy.combat_physics import evaluate_hand_subset
 
@@ -1583,8 +1634,49 @@ class AmberAcornTracker:
 
     @staticmethod
     def _base_hand_stats(
-        snapshot: Mapping[str, Any]
+        snapshot: Mapping[str, Any],
+        *,
+        player_view: Mapping[str, Any] | str | None = None,
     ) -> tuple[float, float, str, int]:
+        if player_view is not None:
+            try:
+                from balatro_fsd import _native
+            except Exception:
+                _native = None
+            fn = (
+                getattr(_native, "build_play_subsets_from_player_view_json", None)
+                if _native is not None
+                else None
+            )
+            if callable(fn):
+                try:
+                    pv_json = (
+                        player_view
+                        if isinstance(player_view, str)
+                        else json.dumps(player_view)
+                    )
+                    out = json.loads(fn(pv_json, strip_jokers=True))
+                    combat = out.get("combat") if isinstance(out, Mapping) else None
+                    if isinstance(combat, Mapping):
+                        chips = _to_float(combat.get("best_chips"), 0.0)
+                        mult = _to_float(combat.get("best_mult"), 0.0)
+                        if chips > 0.0 and mult > 0.0:
+                            return (
+                                chips,
+                                mult,
+                                _to_str(combat.get("hand_type")) or "High Card",
+                                1,
+                            )
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "AmberAcornTracker: Rust _native build_play_subsets_from_player_view_json failed (%s: %s); falling back to Python",
+                        type(exc).__name__,
+                        exc,
+                    )
+            elif _native is not None:
+                _LOGGER.warning(
+                    "AmberAcornTracker: Rust _native missing build_play_subsets_from_player_view_json; falling back to Python"
+                )
         try:
             from balatro_fsd.strategy.combat_physics import build_play_subsets_py
 

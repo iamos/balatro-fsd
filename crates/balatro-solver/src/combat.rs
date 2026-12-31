@@ -1543,3 +1543,94 @@ pub(crate) fn eval_saved_play(
         Some((last.total.max(0.0), last.chips.max(0.0), last.mult.max(0.0)))
     }
 }
+
+/// Score a single `PlayHand` index list against `game` using a caller-owned scratch clone.
+///
+/// Enforces the public-state-only contract by neutralizing face-down cards/jokers before
+/// invoking `jackdaw_core::Game::step_in_place`. Returns an error on invalid phase, empty
+/// subset, out-of-range/duplicate indices, or engine rejection.
+pub fn score_hand_subset_with_scratch(
+    game: &Game,
+    indices: &[usize],
+    buf: &mut SolverScratch,
+) -> Result<HandSubsetScore, String> {
+    if game.gs.phase != Phase::SelectingHand {
+        return Err(format!("invalid phase for scoring: {:?}", game.gs.phase));
+    }
+    let hand_len = game.gs.areas.hand().len();
+    if indices.is_empty() || indices.len() > 5 {
+        return Err(format!(
+            "hand subset length must be in 1..=5, got {}",
+            indices.len()
+        ));
+    }
+    let mut seen_mask = 0u64;
+    for &idx in indices {
+        if idx >= hand_len {
+            return Err(format!("hand index {idx} out of bounds for len {hand_len}"));
+        }
+        if idx < 64 {
+            let bit = 1u64 << idx;
+            if seen_mask & bit != 0 {
+                return Err(format!("duplicate hand index {idx}"));
+            }
+            seen_mask |= bit;
+        }
+    }
+    let sanitized = sanitized_public_game(game);
+    let base = sanitized.as_ref().unwrap_or(game);
+    let has_splash = base.has_joker_center(jackdaw_data::centers::J_SPLASH);
+    let eval_flags = base.eval_flags();
+    let scratch = buf.scratch.get_or_insert_with(|| base.clone());
+    scratch.clone_from(base);
+    buf.play_buf.clear();
+    buf.play_buf.extend_from_slice(indices);
+    let action = Action::PlayHand(std::mem::take(&mut buf.play_buf));
+    let step_res = scratch.step_in_place(&action);
+    if let Action::PlayHand(v) = action {
+        buf.play_buf = v;
+    }
+    step_res.map_err(|err| format!("PlayHand simulation failed: {err:?}"))?;
+    let last = scratch
+        .gs
+        .sim
+        .last_score
+        .ok_or_else(|| "PlayHand produced no last_score".to_string())?;
+    if last.debuffed {
+        return Ok(HandSubsetScore {
+            score: 0.0,
+            hand_type: last.hand_type.name(),
+            chips: 0.0,
+            mult: 0.0,
+            scoring_count: 0,
+            debuffed: true,
+        });
+    }
+    let scoring_count = play_scoring_card_count_with_flags(base, indices, has_splash, eval_flags);
+    Ok(HandSubsetScore {
+        score: if last.total.is_finite() {
+            last.total.max(0.0)
+        } else {
+            0.0
+        },
+        hand_type: last.hand_type.name(),
+        chips: if last.chips.is_finite() {
+            last.chips.max(0.0)
+        } else {
+            0.0
+        },
+        mult: if last.mult.is_finite() {
+            last.mult.max(0.0)
+        } else {
+            0.0
+        },
+        scoring_count,
+        debuffed: false,
+    })
+}
+
+/// Convenience wrapper around [`score_hand_subset_with_scratch`].
+pub fn score_hand_subset(game: &Game, indices: &[usize]) -> Result<HandSubsetScore, String> {
+    let mut buf = SolverScratch::default();
+    score_hand_subset_with_scratch(game, indices, &mut buf)
+}

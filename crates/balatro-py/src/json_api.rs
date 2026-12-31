@@ -488,6 +488,65 @@ pub(super) fn encode_live_frame_json(
 }
 
 #[pyfunction]
+#[pyo3(signature = (
+    player_view_json,
+    obs_version = "v11_zero_drop_p2",
+    include_joker_reorder = true,
+    include_physics_probe = true
+))]
+pub(super) fn encode_live_frame_from_player_view_json(
+    py: Python<'_>,
+    player_view_json: &str,
+    obs_version: &str,
+    include_joker_reorder: bool,
+    include_physics_probe: bool,
+) -> PyResult<String> {
+    py.detach(|| {
+        balatro_infer::live_frame::encode_live_frame_from_player_view_json(
+            player_view_json,
+            obs_version,
+            include_joker_reorder,
+            include_physics_probe,
+        )
+        .map_err(value_error)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (player_view_json, indices, strip_jokers = false))]
+pub(super) fn score_hand_subset_from_player_view_json(
+    py: Python<'_>,
+    player_view_json: &str,
+    indices: Vec<usize>,
+    strip_jokers: bool,
+) -> PyResult<String> {
+    py.detach(|| {
+        balatro_infer::live_frame::score_hand_subset_from_player_view_json_opt(
+            player_view_json,
+            &indices,
+            strip_jokers,
+        )
+        .map_err(value_error)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (player_view_json, strip_jokers = false))]
+pub(super) fn build_play_subsets_from_player_view_json(
+    py: Python<'_>,
+    player_view_json: &str,
+    strip_jokers: bool,
+) -> PyResult<String> {
+    py.detach(|| {
+        balatro_infer::live_frame::build_play_subsets_from_player_view_json(
+            player_view_json,
+            strip_jokers,
+        )
+        .map_err(value_error)
+    })
+}
+
+#[pyfunction]
 pub(super) fn joker_reorder_json(py: Python<'_>, snapshot_json: &str) -> PyResult<String> {
     py.detach(|| {
         let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;

@@ -41,6 +41,17 @@ pub struct PlaySubsetSummary {
     pub best_scoring_count: u8,
 }
 
+/// Exact single-subset scoring result from `jackdaw-core` public-state simulation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandSubsetScore {
+    pub score: f64,
+    pub hand_type: &'static str,
+    pub chips: f64,
+    pub mult: f64,
+    pub scoring_count: usize,
+    pub debuffed: bool,
+}
+
 /// Ordered (by subset priority) PlayHand subsets for the current `SelectingHand` decision.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaySubsets {

@@ -3059,10 +3059,100 @@ def _adjacent_swaps_for_target(target_order: list[int]) -> list[int]:
     return swaps
 
 
+def _has_native_player_view_live_frame(policy: Any) -> bool:
+    """True when ``policy`` will run the single-engine Rust ``PlayerView`` live frame."""
+    if not bool(getattr(policy, "use_native_live_frame_json", False)):
+        return False
+    try:
+        from balatro_fsd import _native
+    except Exception:
+        return False
+    return callable(getattr(_native, "encode_live_frame_from_player_view_json", None))
+
+
+def _native_play_subsets_from_player_view(
+    player_view: Mapping[str, Any] | str | None,
+    *,
+    strip_jokers: bool = False,
+) -> dict[str, Any] | None:
+    """Build play subsets via Rust ``_native`` from ``PlayerView``, logging on fallback."""
+    if player_view is None:
+        return None
+    try:
+        from balatro_fsd import _native
+    except Exception:
+        return None
+    fn = getattr(_native, "build_play_subsets_from_player_view_json", None)
+    if not callable(fn):
+        print(
+            "[balatrobot] warning: Rust _native build_play_subsets_from_player_view_json missing; falling back to Python",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    try:
+        pv_json = (
+            player_view if isinstance(player_view, str) else json.dumps(player_view)
+        )
+        out = json.loads(fn(pv_json, strip_jokers=bool(strip_jokers)))
+        return out if isinstance(out, dict) else None
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[balatrobot] warning: Rust _native build_play_subsets_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
+def _native_score_hand_subset_from_player_view(
+    player_view: Mapping[str, Any] | str | None,
+    indices: list[int],
+) -> dict[str, Any] | None:
+    """Score one PlayHand subset via Rust ``_native`` from ``PlayerView``, logging on fallback."""
+    if player_view is None:
+        return None
+    try:
+        from balatro_fsd import _native
+    except Exception:
+        return None
+    fn = getattr(_native, "score_hand_subset_from_player_view_json", None)
+    if not callable(fn):
+        print(
+            "[balatrobot] warning: Rust _native score_hand_subset_from_player_view_json missing; falling back to Python",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    try:
+        pv_json = (
+            player_view if isinstance(player_view, str) else json.dumps(player_view)
+        )
+        out = json.loads(fn(pv_json, list(indices)))
+        return out if isinstance(out, dict) else None
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[balatrobot] warning: Rust _native score_hand_subset_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
 def _arithmetic_base_hand_stats(
     snapshot: Mapping[str, Any],
+    *,
+    player_view: Mapping[str, Any] | str | None = None,
 ) -> tuple[float, float]:
     """Best playable hand's base (chips, mult) with jokers removed."""
+    native_out = _native_play_subsets_from_player_view(player_view, strip_jokers=True)
+    if isinstance(native_out, Mapping):
+        combat = native_out.get("combat")
+        if isinstance(combat, Mapping):
+            chips = float(combat.get("best_chips") or 0.0)
+            mult = float(combat.get("best_mult") or 0.0)
+            if chips > 0.0 and mult > 0.0:
+                return chips, mult
     try:
         from balatro_fsd.strategy.combat_physics import build_play_subsets_py
 
@@ -3750,6 +3840,7 @@ def _chosen_play_hand_estimate(
     chosen_action: Any,
     *,
     fallback: Any,
+    player_view: Mapping[str, Any] | str | None = None,
 ) -> Any:
     """Return pure-physics predicted score for the chosen PlayHand action.
 
@@ -3772,6 +3863,14 @@ def _chosen_play_hand_estimate(
         return fallback
     if not indices:
         return fallback
+    native_res = _native_score_hand_subset_from_player_view(player_view, indices)
+    if isinstance(native_res, Mapping):
+        try:
+            score = float(native_res.get("score"))
+            if math.isfinite(score) and score >= 0.0:
+                return score
+        except (TypeError, ValueError):
+            pass
     try:
         score = float(evaluate_hand_subset(dict(snapshot), indices)[0])
     except Exception:  # noqa: BLE001 - diagnostics must never break the action
@@ -8029,9 +8128,20 @@ def _run_agent_locked(
                 _emit_hud("THINKING")
                 try:
                     t_inf0 = time.perf_counter()
-                    t_probe0 = time.perf_counter()
-                    physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
-                    probe_ms = _safe_nonneg_ms((time.perf_counter() - t_probe0) * 1000.0)
+                    current_player_view = (
+                        state_sample.player_view if state_sample is not None else None
+                    )
+                    if (
+                        current_player_view is not None
+                        and _has_native_player_view_live_frame(policy)
+                    ):
+                        physics_hint = None
+                        probe_detail = None
+                        probe_ms = 0.0
+                    else:
+                        t_probe0 = time.perf_counter()
+                        physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
+                        probe_ms = _safe_nonneg_ms((time.perf_counter() - t_probe0) * 1000.0)
                     overlap_active_step = (
                         live_overlap_scheduler is not None
                         and isinstance(state_fsd_meta, Mapping)
@@ -8066,6 +8176,7 @@ def _run_agent_locked(
                                         combat=None,
                                         physics_hint=physics_hint,
                                         probe_detail=probe_detail,
+                                        player_view=player_view,
                                         max_candidates=int(args.live_overlap_candidates_m),
                                     )
                                     if (
@@ -8085,6 +8196,7 @@ def _run_agent_locked(
                                     combat=None,
                                     physics_hint=physics_hint,
                                     probe_detail=probe_detail,
+                                    player_view=player_view,
                                 )
                             policy_timing_snapshot = getattr(
                                 policy, "last_timing_info", None
@@ -8413,6 +8525,7 @@ def _run_agent_locked(
                             combat=None,
                             physics_hint=physics_hint,
                             probe_detail=probe_detail,
+                            player_view=current_player_view,
                         )
                     policy_timing = getattr(policy, "last_timing_info", None)
                     if isinstance(policy_timing, Mapping) and not (
@@ -8681,6 +8794,9 @@ def _run_agent_locked(
                     snapshot,
                     preview_action,
                     fallback=decision.expected_score,
+                    player_view=(
+                        state_sample.player_view if state_sample is not None else None
+                    ),
                 )
                 _apply_hud_decision_preview(
                     action=preview_action,
@@ -9106,6 +9222,9 @@ def _run_agent_locked(
                     snapshot,
                     chosen_action,
                     fallback=decision.expected_score,
+                    player_view=(
+                        state_sample.player_view if state_sample is not None else None
+                    ),
                 )
                 step_top_actions, step_selected_action = build_top_actions_and_selected(
                     decision,
