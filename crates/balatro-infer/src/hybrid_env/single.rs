@@ -57,7 +57,7 @@ pub fn advance_env_auto_steps_with_candidates(
     while game.gs.phase != Phase::GameOver {
         if game.gs.phase == Phase::RoundEval {
             // `step` itself validates legality; avoid extracting a full ActionMask just for this.
-            if game.step(&Action::CashOut).is_ok() {
+            if game.step_in_place(&Action::CashOut).is_ok() {
                 *swaps_this_hand = 0;
                 continue;
             }
@@ -69,7 +69,9 @@ pub fn advance_env_auto_steps_with_candidates(
             if check_swaps
                 && let Some(ref sol) = combat
                 && let Some(&swap_idx) = sol.joker_swaps.first()
-                && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+                && game
+                    .step_in_place(&Action::SwapJokersRight(swap_idx))
+                    .is_ok()
             {
                 *swaps_this_hand += 1;
                 continue;
@@ -118,7 +120,7 @@ pub fn advance_env_auto_steps_with_subsets_and_candidates_opt(
     *candidates_out = CombatCandidates::default();
     while game.gs.phase != Phase::GameOver {
         if game.gs.phase == Phase::RoundEval {
-            if game.step(&Action::CashOut).is_ok() {
+            if game.step_in_place(&Action::CashOut).is_ok() {
                 *swaps_this_hand = 0;
                 continue;
             }
@@ -141,7 +143,9 @@ pub fn advance_env_auto_steps_with_subsets_and_candidates_opt(
                 && check_swaps
                 && let Some(ref sol) = combat
                 && let Some(&swap_idx) = sol.joker_swaps.first()
-                && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+                && game
+                    .step_in_place(&Action::SwapJokersRight(swap_idx))
+                    .is_ok()
             {
                 *swaps_this_hand += 1;
                 continue;
@@ -166,7 +170,7 @@ pub fn advance_env_auto_steps_with_subsets_opt(
     subsets_out.clear();
     while game.gs.phase != Phase::GameOver {
         if game.gs.phase == Phase::RoundEval {
-            if game.step(&Action::CashOut).is_ok() {
+            if game.step_in_place(&Action::CashOut).is_ok() {
                 *swaps_this_hand = 0;
                 continue;
             }
@@ -185,7 +189,9 @@ pub fn advance_env_auto_steps_with_subsets_opt(
                 && check_swaps
                 && let Some(ref sol) = combat
                 && let Some(&swap_idx) = sol.joker_swaps.first()
-                && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+                && game
+                    .step_in_place(&Action::SwapJokersRight(swap_idx))
+                    .is_ok()
             {
                 *swaps_this_hand += 1;
                 continue;
@@ -1376,14 +1382,14 @@ impl HybridEnvCore {
                     optimize_hand_order_with_scratch(g, &indices, &mut self.solver_scratch)
                 {
                     for &idx in &opt.joker_swaps {
-                        if g.step(&Action::SwapJokersRight(idx)).is_ok() {
+                        if g.step_in_place(&Action::SwapJokersRight(idx)).is_ok() {
                             self.steps += 1;
                         } else {
                             break;
                         }
                     }
                     for &idx in &opt.hand_swaps {
-                        if g.step(&Action::SwapHandRight(idx)).is_ok() {
+                        if g.step_in_place(&Action::SwapHandRight(idx)).is_ok() {
                             self.steps += 1;
                         } else {
                             break;
@@ -1400,13 +1406,13 @@ impl HybridEnvCore {
         let mut refused = false;
         let mut refused_error: Option<String> = None;
 
-        let mut step_result = g.step(&action);
+        let mut step_result = g.step_in_place(&action);
         if step_result.is_err()
             && let Some(fallback) = fallback_action
         {
             // Illegal selection (e.g. boss constraint): fall back to the legacy solver action.
             card_mask_fallback = true;
-            step_result = g.step(&fallback);
+            step_result = g.step_in_place(&fallback);
         }
 
         let mut next_candidates = CombatCandidates::default();

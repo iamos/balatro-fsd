@@ -515,13 +515,93 @@ pub(crate) fn candidate_subsets(pool: &[usize], forced: &[usize], max_k: usize) 
     out
 }
 
-pub(crate) fn evaluate_subset(
-    game: &Game,
+/// Restore every run field a `PlayHand` simulation can mutate, leaving the immutable run
+/// configuration (`back`/`stake`/`challenge`/`win_ante`, `starting_params`, `modifiers`,
+/// `orbital_choices`) in place. Those fields are only written at run creation, blind select,
+/// stake/challenge setup, or snapshot import (never by a `PlayHand` step), so callers must
+/// full-clone the scratch game once per base game (`Game::clone_from`) before reusing it
+/// across different base games.
+#[inline]
+pub(crate) fn restore_mutable_run_state(dst: &mut Game, src: &Game) {
+    // GameState mutable fields.
+    dst.gs.phase = src.gs.phase;
+    dst.gs.won = src.gs.won;
+    dst.gs.dollars = src.gs.dollars;
+    dst.gs.chips = src.gs.chips;
+    dst.gs.round = src.gs.round;
+    dst.gs.skips = src.gs.skips;
+    dst.gs.hands_played = src.gs.hands_played;
+    dst.gs.unused_discards = src.gs.unused_discards;
+    dst.gs.interest_cap = src.gs.interest_cap;
+    dst.gs.interest_amount = src.gs.interest_amount;
+    dst.gs.discount_percent = src.gs.discount_percent;
+    dst.gs.inflation = src.gs.inflation;
+    dst.gs.rental_rate = src.gs.rental_rate;
+    dst.gs.bankrupt_at = src.gs.bankrupt_at;
+    dst.gs.base_reroll_cost = src.gs.base_reroll_cost;
+    dst.gs.edition_rate = src.gs.edition_rate;
+    dst.gs.joker_rate = src.gs.joker_rate;
+    dst.gs.tarot_rate = src.gs.tarot_rate;
+    dst.gs.planet_rate = src.gs.planet_rate;
+    dst.gs.spectral_rate = src.gs.spectral_rate;
+    dst.gs.playing_card_rate = src.gs.playing_card_rate;
+    dst.gs.probabilities_normal = src.gs.probabilities_normal;
+    dst.gs.hand_size = src.gs.hand_size;
+    dst.gs.hand_sort = src.gs.hand_sort;
+    dst.gs.joker_slots = src.gs.joker_slots;
+    dst.gs.consumable_slots = src.gs.consumable_slots;
+    dst.gs.starting_deck_size = src.gs.starting_deck_size;
+    dst.gs.last_tarot_planet = src.gs.last_tarot_planet;
+    dst.gs.last_hand_played = src.gs.last_hand_played;
+    dst.gs.pack_size = src.gs.pack_size;
+    dst.gs.ecto_minus = src.gs.ecto_minus;
+    dst.gs.perishable_rounds = src.gs.perishable_rounds;
+    dst.gs.blind_on_deck = src.gs.blind_on_deck;
+    dst.gs.shop_joker_max = src.gs.shop_joker_max;
+    dst.gs.first_shop_buffoon = src.gs.first_shop_buffoon;
+    dst.gs.round_resets.clone_from(&src.gs.round_resets);
+    dst.gs.current_round.clone_from(&src.gs.current_round);
+    dst.gs.round_bonus.clone_from(&src.gs.round_bonus);
+    dst.gs.blind.clone_from(&src.gs.blind);
+    dst.gs.hands = src.gs.hands;
+    dst.gs.tags.clone_from(&src.gs.tags);
+    dst.gs.sets.clone_from(&src.gs.sets);
+    dst.gs
+        .consumeable_usage
+        .clone_from(&src.gs.consumeable_usage);
+    dst.gs.areas.clone_from(&src.gs.areas);
+    dst.gs.pack.clone_from(&src.gs.pack);
+    dst.gs.rng.clone_from(&src.gs.rng);
+    dst.gs.sim.clone_from(&src.gs.sim);
+    // Runtime fields.
+    dst.rt.state = src.rt.state;
+    dst.rt.state_complete = src.rt.state_complete;
+    dst.rt.queue.clone_from(&src.rt.queue);
+    dst.rt.highlighted.clone_from(&src.rt.highlighted);
+    dst.rt.dollar_buffer = src.rt.dollar_buffer;
+    dst.rt.joker_buffer = src.rt.joker_buffer;
+    dst.rt.consumeable_buffer = src.rt.consumeable_buffer;
+    dst.rt.facing_blind = src.rt.facing_blind;
+    dst.rt.end_round_called = src.rt.end_round_called;
+    dst.rt.shop_open = src.rt.shop_open;
+    dst.rt.round_blind = src.rt.round_blind;
+    dst.rt.unported.clone_from(&src.rt.unported);
+    dst.rt.areas.clone_from(&src.rt.areas);
+    dst.rt.event_base = src.rt.event_base;
+    // Score trace (empty when recording is off).
+    dst.trace.enabled = src.trace.enabled;
+    dst.trace.play.clone_from(&src.trace.play);
+    dst.trace.discard.clone_from(&src.trace.discard);
+    dst.trace.cash_out.clone_from(&src.trace.cash_out);
+}
+
+/// Evaluate one `PlayHand` subset on `scratch`, which must already equal `game` (restored
+/// mutable fields) before the call. Leaves `scratch` mutated by the simulated step.
+pub(crate) fn evaluate_subset_on_base(
     scratch: &mut Game,
     play_buf: &mut Vec<usize>,
     subset: &[usize],
 ) -> Option<(f64, &'static str, f64, f64)> {
-    scratch.clone_from(game);
     play_buf.clear();
     play_buf.extend_from_slice(subset);
     let action = Action::PlayHand(std::mem::take(play_buf));
@@ -917,11 +997,20 @@ fn evaluate_joker_order_subsets(
             .step_in_place(&Action::SwapJokersRight(idx))
             .ok()?;
     }
-    let scratch = scratch.get_or_insert_with(|| game.clone());
+    let had_scratch = scratch.is_some();
+    let scratch = scratch.get_or_insert_with(|| reordered.clone());
+    if had_scratch {
+        scratch.clone_from(reordered);
+    }
     let mut best: Option<JokerOrderSubsetEval> = None;
+    let mut need_restore = false;
     for &(sub, _, _, _, _, _) in subsets {
+        if need_restore {
+            restore_mutable_run_state(scratch, reordered);
+        }
+        need_restore = true;
         if let Some((score, ht, chips, mult)) =
-            evaluate_subset(reordered, scratch, play_buf, sub.as_slice())
+            evaluate_subset_on_base(scratch, play_buf, sub.as_slice())
         {
             let better = match best.as_ref() {
                 None => true,
@@ -1252,10 +1341,21 @@ fn solve_combat_internal(
     {
         let has_splash = game.has_joker_center(jackdaw_data::centers::J_SPLASH);
         let eval_flags = game.eval_flags();
+        // Restore only mutable run state between subsets (the pristine base game is already
+        // in `scratch` on a fresh allocation); static run config is synced once per solve.
+        let had_scratch = buf.scratch.is_some();
         let scratch = buf.scratch.get_or_insert_with(|| game.clone());
+        if had_scratch {
+            scratch.clone_from(game);
+        }
+        let mut need_restore = false;
         for &sub in &buf.subsets {
+            if need_restore {
+                restore_mutable_run_state(scratch, game);
+            }
+            need_restore = true;
             if let Some((score, hand_type, chips, mult)) =
-                evaluate_subset(game, scratch, &mut buf.play_buf, sub.as_slice())
+                evaluate_subset_on_base(scratch, &mut buf.play_buf, sub.as_slice())
             {
                 let scoring_count = if fast_probe {
                     0

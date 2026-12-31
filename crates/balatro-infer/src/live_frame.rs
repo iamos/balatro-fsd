@@ -70,6 +70,54 @@ thread_local! {
     static LIVE_FRAME_CACHE: RefCell<LiveFrameCache> = RefCell::new(LiveFrameCache::default());
 }
 
+/// Last successfully restored public game for this thread, keyed by the exact `PlayerView`
+/// JSON string. Policy frame encoding and follow-up subset/base-hand queries share the same
+/// view JSON, so this removes the duplicate JSON parse + full Game restore per live step.
+struct CachedPublicGame {
+    source: String,
+    game: Game,
+    snapshot: StateSnapshot,
+}
+
+thread_local! {
+    static LIVE_PUBLIC_CACHE: RefCell<Option<CachedPublicGame>> = const { RefCell::new(None) };
+}
+
+fn restore_public_game_and_snapshot(view: &Value) -> Result<(Game, StateSnapshot), String> {
+    let game = restore_sanitized_public_game(view)?;
+    let snapshot = extract_snapshot(&game);
+    Ok((game, snapshot))
+}
+
+/// Run `f` against a sanitized `Game` + `StateSnapshot` restored from `player_view_json`,
+/// reusing the thread-local restore when the JSON string is byte-identical to the last call.
+fn with_cached_public_game_json<R>(
+    player_view_json: &str,
+    f: impl FnOnce(&Game, &StateSnapshot) -> Result<R, String>,
+) -> Result<R, String> {
+    let hit = LIVE_PUBLIC_CACHE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|cached| cached.source == player_view_json)
+    });
+    if !hit {
+        let view: Value = serde_json::from_str(player_view_json).map_err(|err| err.to_string())?;
+        let (game, snapshot) = restore_public_game_and_snapshot(&view)?;
+        LIVE_PUBLIC_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some(CachedPublicGame {
+                source: player_view_json.to_owned(),
+                game,
+                snapshot,
+            });
+        });
+    }
+    LIVE_PUBLIC_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let cached = cache.as_ref().expect("public game cache populated");
+        f(&cached.game, &cached.snapshot)
+    })
+}
+
 fn combat_hint_from_solution(sol: &CombatSolution) -> CombatHint {
     CombatHint {
         expected_score: sol.expected_score,
@@ -175,9 +223,24 @@ pub fn encode_live_frame_from_player_view_value(
 ) -> Result<Value, String> {
     let version = TokenVersion::parse(obs_version)
         .ok_or_else(|| format!("unknown obs_version: {obs_version}"))?;
-    let game = restore_sanitized_public_game(view)?;
-    let snap = extract_snapshot(&game);
-    let (boss_impact, boss_detail) = estimate_boss_impact_detail(&snap);
+    let (game, snap) = restore_public_game_and_snapshot(view)?;
+    encode_live_frame_from_restored_game(
+        &game,
+        &snap,
+        version,
+        include_joker_reorder,
+        include_physics_probe,
+    )
+}
+
+fn encode_live_frame_from_restored_game(
+    game: &Game,
+    snap: &StateSnapshot,
+    version: TokenVersion,
+    include_joker_reorder: bool,
+    include_physics_probe: bool,
+) -> Result<Value, String> {
+    let (boss_impact, boss_detail) = estimate_boss_impact_detail(snap);
 
     LIVE_FRAME_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -194,39 +257,39 @@ pub fn encode_live_frame_from_player_view_value(
 
         *action_mask = ActionMask::default();
         *pointer_mask = PointerMask::default();
-        extract_action_mask_and_pointer_mask_into(&game, action_mask, pointer_mask);
+        extract_action_mask_and_pointer_mask_into(game, action_mask, pointer_mask);
 
         play_subsets.clear();
         disc_subsets.clear();
         let auto_combat = if snap.phase == PhaseKind::SelectingHand && !snap.hand.is_empty() {
-            let mut sol = solve_combat_with_subsets_opt(&game, false, false, scratch, play_subsets);
+            let mut sol = solve_combat_with_subsets_opt(game, false, false, scratch, play_subsets);
             if let Some(ref mut s) = sol {
-                enrich_combat_features(&snap, action_mask, s);
+                enrich_combat_features(snap, action_mask, s);
             }
-            extract_discard_subsets_with_scratch(&snap, action_mask, disc_scratch, disc_subsets);
+            extract_discard_subsets_with_scratch(snap, action_mask, disc_scratch, disc_subsets);
             sol
         } else {
             None
         };
 
         let (physics_hint, probe_detail) = if include_physics_probe {
-            let (hint, detail) = compute_physics_hint_cached_with_detail(&game, probe_cache);
+            let (hint, detail) = compute_physics_hint_cached_with_detail(game, probe_cache);
             (Some(hint), detail)
         } else {
             (None, ProbePhysicsDetail::default())
         };
 
         let reorder_plan = if include_joker_reorder {
-            Some(joker_reorder_from_game(&game)?)
+            Some(joker_reorder_from_game(game)?)
         } else {
             None
         };
 
         let combat_hint = auto_combat.as_ref().map(combat_hint_from_solution);
         let macro_mask =
-            encode_macro_mask(&snap, action_mask, combat_hint.as_ref(), NUM_MACRO_ACTIONS);
+            encode_macro_mask(snap, action_mask, combat_hint.as_ref(), NUM_MACRO_ACTIONS);
         let summary = build_physics_summary(
-            &snap,
+            snap,
             auto_combat.as_ref(),
             play_subsets,
             &boss_detail,
@@ -237,7 +300,7 @@ pub fn encode_live_frame_from_player_view_value(
         tokens.version = version;
         encode_entity_tokens_into(
             version,
-            &snap,
+            snap,
             combat_hint.as_ref(),
             Some(&boss_impact),
             physics_hint.as_ref(),
@@ -248,7 +311,7 @@ pub fn encode_live_frame_from_player_view_value(
         let combat_json = combat_hint.as_ref().map(combat_json_value);
         let reorder_json = reorder_plan
             .as_ref()
-            .map(|plan| joker_reorder_json_value(plan, &snap));
+            .map(|plan| joker_reorder_json_value(plan, snap));
 
         Ok(json!({
             "obs_version": version.as_str(),
@@ -271,7 +334,7 @@ pub fn encode_live_frame_from_player_view_value(
             "combat": combat_json,
             "joker_reorder": reorder_json,
             "snapshot": snap,
-            "mask": action_mask.clone(),
+            "mask": &*action_mask,
         }))
     })
 }
@@ -283,13 +346,17 @@ pub fn encode_live_frame_from_player_view_json(
     include_joker_reorder: bool,
     include_physics_probe: bool,
 ) -> Result<String, String> {
-    let view: Value = serde_json::from_str(player_view_json).map_err(|err| err.to_string())?;
-    let payload = encode_live_frame_from_player_view_value(
-        &view,
-        obs_version,
-        include_joker_reorder,
-        include_physics_probe,
-    )?;
+    let version = TokenVersion::parse(obs_version)
+        .ok_or_else(|| format!("unknown obs_version: {obs_version}"))?;
+    let payload = with_cached_public_game_json(player_view_json, |game, snap| {
+        encode_live_frame_from_restored_game(
+            game,
+            snap,
+            version,
+            include_joker_reorder,
+            include_physics_probe,
+        )
+    })?;
     serde_json::to_string(&payload).map_err(|err| err.to_string())
 }
 
@@ -302,13 +369,26 @@ pub fn score_hand_subset_from_player_view_value_opt(
     indices: &[usize],
     strip_jokers: bool,
 ) -> Result<HandSubsetScore, String> {
-    let mut game = restore_sanitized_public_game(view)?;
-    if strip_jokers {
-        game.gs.areas.clear(AreaId::Jokers);
-    }
+    let game = restore_sanitized_public_game(view)?;
+    score_hand_subset_from_restored_game(&game, indices, strip_jokers)
+}
+
+fn score_hand_subset_from_restored_game(
+    game: &Game,
+    indices: &[usize],
+    strip_jokers: bool,
+) -> Result<HandSubsetScore, String> {
+    let mut stripped;
+    let game = if strip_jokers {
+        stripped = game.clone();
+        stripped.gs.areas.clear(AreaId::Jokers);
+        &stripped
+    } else {
+        game
+    };
     LIVE_FRAME_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        score_hand_subset_with_scratch(&game, indices, &mut cache.scratch)
+        score_hand_subset_with_scratch(game, indices, &mut cache.scratch)
     })
 }
 
@@ -326,8 +406,9 @@ pub fn score_hand_subset_from_player_view_json_opt(
     indices: &[usize],
     strip_jokers: bool,
 ) -> Result<String, String> {
-    let view: Value = serde_json::from_str(player_view_json).map_err(|err| err.to_string())?;
-    let res = score_hand_subset_from_player_view_value_opt(&view, indices, strip_jokers)?;
+    let res = with_cached_public_game_json(player_view_json, |game, _snap| {
+        score_hand_subset_from_restored_game(game, indices, strip_jokers)
+    })?;
     serde_json::to_string(&json!({
         "score": res.score,
         "chips": res.chips,
@@ -360,6 +441,13 @@ pub fn build_play_subsets_from_player_view_value(
         game.gs.areas.clear(AreaId::Jokers);
     }
     let snap = extract_snapshot(&game);
+    build_play_subsets_from_restored_game(&game, &snap)
+}
+
+fn build_play_subsets_from_restored_game(
+    game: &Game,
+    snap: &StateSnapshot,
+) -> Result<Value, String> {
     LIVE_FRAME_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let LiveFrameCache {
@@ -369,7 +457,7 @@ pub fn build_play_subsets_from_player_view_value(
         } = &mut *cache;
         play_subsets.clear();
         let combat = if snap.phase == PhaseKind::SelectingHand && !snap.hand.is_empty() {
-            solve_combat_with_subsets_opt(&game, false, false, scratch, play_subsets)
+            solve_combat_with_subsets_opt(game, false, false, scratch, play_subsets)
         } else {
             None
         };
@@ -390,8 +478,16 @@ pub fn build_play_subsets_from_player_view_json(
     player_view_json: &str,
     strip_jokers: bool,
 ) -> Result<String, String> {
-    let view: Value = serde_json::from_str(player_view_json).map_err(|err| err.to_string())?;
-    let out = build_play_subsets_from_player_view_value(&view, strip_jokers)?;
+    let out = with_cached_public_game_json(player_view_json, |game, snap| {
+        if strip_jokers {
+            let mut stripped = game.clone();
+            stripped.gs.areas.clear(AreaId::Jokers);
+            // Stripping jokers leaves the cached phase/hand snapshot unchanged.
+            build_play_subsets_from_restored_game(&stripped, snap)
+        } else {
+            build_play_subsets_from_restored_game(game, snap)
+        }
+    })?;
     serde_json::to_string(&out).map_err(|err| err.to_string())
 }
 
@@ -422,6 +518,68 @@ mod tests {
             encode_live_frame_from_player_view_json(&view_json, "unknown_v99", false, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn player_view_json_cache_matches_value_path() {
+        let mut game = Game::new_run(&RunSpec {
+            back: centers::B_RED,
+            stake: 1,
+            seed: "LF_CACHE_PARITY".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+        game.step_in_place(&Action::SelectBlind)
+            .expect("select blind");
+        let view = public_player_view(&game, DEFAULT_VIEW_KEY);
+        let view_json = serde_json::to_string(&view).expect("serialize view");
+
+        let encoded_json =
+            encode_live_frame_from_player_view_json(&view_json, "v11_zero_drop_p2", false, true)
+                .expect("cached encode");
+        let encoded_value = serde_json::to_string(
+            &encode_live_frame_from_player_view_value(&view, "v11_zero_drop_p2", false, true)
+                .expect("value encode"),
+        )
+        .expect("serialize value encode");
+        assert_eq!(encoded_json, encoded_value);
+        assert_eq!(
+            encode_live_frame_from_player_view_json(&view_json, "v11_zero_drop_p2", false, true)
+                .expect("second cached encode"),
+            encoded_json
+        );
+
+        let score_json = score_hand_subset_from_player_view_json_opt(&view_json, &[0, 1], true)
+            .expect("cached score");
+        let score_value = score_hand_subset_from_player_view_value_opt(&view, &[0, 1], true)
+            .expect("value score");
+        let score_value_json = serde_json::to_string(&json!({
+            "score": score_value.score,
+            "chips": score_value.chips,
+            "mult": score_value.mult,
+            "hand_type": score_value.hand_type,
+            "scoring_count": score_value.scoring_count,
+            "debuffed": score_value.debuffed,
+        }))
+        .expect("serialize score");
+        assert_eq!(score_json, score_value_json);
+
+        let subsets_json =
+            build_play_subsets_from_player_view_json(&view_json, false).expect("cached subsets");
+        let subsets_value = serde_json::to_string(
+            &build_play_subsets_from_player_view_value(&view, false).expect("value subsets"),
+        )
+        .expect("serialize subsets");
+        assert_eq!(subsets_json, subsets_value);
+
+        let stripped_json = build_play_subsets_from_player_view_json(&view_json, true)
+            .expect("cached stripped subsets");
+        let stripped_value = serde_json::to_string(
+            &build_play_subsets_from_player_view_value(&view, true)
+                .expect("value stripped subsets"),
+        )
+        .expect("serialize stripped subsets");
+        assert_eq!(stripped_json, stripped_value);
     }
 
     #[test]

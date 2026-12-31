@@ -109,11 +109,12 @@ impl NativeEvalArena {
     #[pyo3(signature = (row_index, key = None))]
     pub(super) fn capture_public_snapshot_json(
         &self,
+        py: Python<'_>,
         row_index: usize,
         key: Option<u64>,
     ) -> PyResult<String> {
-        self.inner
-            .capture_public_snapshot_json(row_index, key)
+        let inner = &self.inner;
+        py.detach(|| inner.capture_public_snapshot_json(row_index, key))
             .map_err(value_error)
     }
 
@@ -271,6 +272,7 @@ impl NativeEvalArena {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn create_closed_loop_task(
         &self,
+        py: Python<'_>,
         row_index: usize,
         mode: &str,
         action_types: PyReadonlyArray1<'_, u8>,
@@ -290,34 +292,37 @@ impl NativeEvalArena {
         if !budget_ms.is_finite() || budget_ms < 0.0 {
             return Err(value_error("budget_ms must be finite and >= 0"));
         }
-        let at = action_types.as_slice().map_err(value_error)?;
-        let es = entity_slots.as_slice().map_err(value_error)?;
-        let cm = card_masks.as_slice().map_err(value_error)?;
-        let tm = target_masks.as_slice().map_err(value_error)?;
-        let spec = self
-            .inner
-            .create_closed_loop_task(
-                row_index,
-                mode,
-                at,
-                es,
-                cm,
-                tm,
-                max_candidates,
-                worlds_per_candidate,
-                max_play_actions,
-                max_steps,
-                budget_ms,
-                seed_index,
-                decision_index,
-                inflection_idx,
-            )
+        let at = action_types.as_slice().map_err(value_error)?.to_vec();
+        let es = entity_slots.as_slice().map_err(value_error)?.to_vec();
+        let cm = card_masks.as_slice().map_err(value_error)?.to_vec();
+        let tm = target_masks.as_slice().map_err(value_error)?.to_vec();
+        let inner = &self.inner;
+        let spec = py
+            .detach(|| {
+                inner.create_closed_loop_task(
+                    row_index,
+                    mode,
+                    &at,
+                    &es,
+                    &cm,
+                    &tm,
+                    max_candidates,
+                    worlds_per_candidate,
+                    max_play_actions,
+                    max_steps,
+                    budget_ms,
+                    seed_index,
+                    decision_index,
+                    inflection_idx,
+                )
+            })
             .map_err(value_error)?;
         Ok(NativeClosedLoopTask { inner: Some(spec) })
     }
 
     pub(super) fn write_batch_into(
         &self,
+        py: Python<'_>,
         mut obs: PyBuffer<f32>,
         mut masks: PyBuffer<u8>,
     ) -> PyResult<usize> {
@@ -335,8 +340,8 @@ impl NativeEvalArena {
         let mask_len = masks.item_count();
         let obs_slice = writable(&mut obs, obs_len, "obs")?;
         let mask_slice = writable(&mut masks, mask_len, "masks")?;
-        self.inner
-            .write_batch_into(obs_slice, mask_slice)
+        let inner = &self.inner;
+        py.detach(|| inner.write_batch_into(obs_slice, mask_slice))
             .map_err(value_error)
     }
 
@@ -474,6 +479,7 @@ impl NativeEvalArena {
 
     pub(super) fn write_solver_card_masks_into(
         &self,
+        py: Python<'_>,
         mut play_masks: PyBuffer<u32>,
         mut discard_masks: PyBuffer<u32>,
     ) -> PyResult<usize> {
@@ -486,8 +492,8 @@ impl NativeEvalArena {
         let discard_len = discard_masks.item_count();
         let play_slice = writable(&mut play_masks, play_len, "play_masks")?;
         let discard_slice = writable(&mut discard_masks, discard_len, "discard_masks")?;
-        self.inner
-            .write_solver_card_masks_into(play_slice, discard_slice)
+        let inner = &self.inner;
+        py.detach(|| inner.write_solver_card_masks_into(play_slice, discard_slice))
             .map_err(value_error)
     }
 
@@ -940,7 +946,8 @@ impl NativeEvalArena {
         .map_err(value_error)
     }
 
-    pub(super) fn summary_json(&mut self) -> String {
-        self.inner.summary_json()
+    pub(super) fn summary_json(&mut self, py: Python<'_>) -> String {
+        let inner = &mut self.inner;
+        py.detach(|| inner.summary_json())
     }
 }

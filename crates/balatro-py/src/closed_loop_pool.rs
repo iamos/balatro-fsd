@@ -301,6 +301,7 @@ impl NativeClosedLoopPool {
     #[new]
     #[pyo3(signature = (capacity, obs_version = "v9_all_deck".to_string(), rayon_threads = 1, seed_max_index = 1999))]
     fn new(
+        py: Python<'_>,
         capacity: usize,
         obs_version: String,
         rayon_threads: usize,
@@ -308,13 +309,16 @@ impl NativeClosedLoopPool {
     ) -> PyResult<Self> {
         let version = TokenVersion::parse(&obs_version)
             .ok_or_else(|| value_error(format!("unknown obs_version: {obs_version}")))?;
-        let inner = ClosedLoopPool::new(PoolConfig {
-            capacity,
-            obs_version: version,
-            rayon_threads,
-            seed_max_index,
-        })
-        .map_err(value_error)?;
+        let inner = py
+            .detach(|| {
+                ClosedLoopPool::new(PoolConfig {
+                    capacity,
+                    obs_version: version,
+                    rayon_threads,
+                    seed_max_index,
+                })
+            })
+            .map_err(value_error)?;
         Ok(Self { inner })
     }
 

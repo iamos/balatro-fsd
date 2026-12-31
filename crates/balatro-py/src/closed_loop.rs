@@ -50,6 +50,7 @@ impl NativeClosedLoopRollout {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_obs(
         &self,
+        py: Python<'_>,
         mut status: PyBuffer<u8>,
         mut global_feats: PyBuffer<f32>,
         mut group_feats: PyBuffer<f32>,
@@ -132,44 +133,52 @@ impl NativeClosedLoopRollout {
         let df_slice = writable(&mut disc_feats, df_len, "disc_feats")?;
         let dc_len = disc_counts.item_count();
         let dc_slice = writable(&mut disc_counts, dc_len, "disc_counts")?;
-        self.inner
-            .write_obs(
-                status_slice,
-                g_slice,
-                grp_slice,
-                cat_slice,
-                pad_slice,
-                ps_slice,
-                atm_slice,
-                em_slice,
-                ca_slice,
-                cmin_slice,
-                cmax_slice,
-                call_slice,
-                cfor_slice,
-                pm_slice,
-                pf_slice,
-                pc_slice,
-                dm_slice,
-                df_slice,
-                dc_slice,
-            )
-            .map_err(value_error)
+        let inner = &self.inner;
+        py.detach(|| {
+            inner
+                .write_obs(
+                    status_slice,
+                    g_slice,
+                    grp_slice,
+                    cat_slice,
+                    pad_slice,
+                    ps_slice,
+                    atm_slice,
+                    em_slice,
+                    ca_slice,
+                    cmin_slice,
+                    cmax_slice,
+                    call_slice,
+                    cfor_slice,
+                    pm_slice,
+                    pf_slice,
+                    pc_slice,
+                    dm_slice,
+                    df_slice,
+                    dc_slice,
+                )
+                .map_err(value_error)
+        })
     }
 
     pub(super) fn step_pointer(
         &mut self,
+        py: Python<'_>,
         action_types: PyBuffer<u8>,
         entity_slots: PyBuffer<u8>,
         card_masks: PyBuffer<u32>,
         target_masks: PyBuffer<u32>,
     ) -> PyResult<usize> {
         let n = self.inner.world_count();
-        let at = readable(&action_types, n, "action_types")?;
-        let es = readable(&entity_slots, n, "entity_slots")?;
-        let cm = readable(&card_masks, n, "card_masks")?;
-        let tm = readable(&target_masks, n, "target_masks")?;
-        self.inner.step_pointer(at, es, cm, tm).map_err(value_error)
+        // Validate spans and copy the small per-world action vectors before detaching so the
+        // long multi-world solver loop never reads caller-owned buffer memory without the GIL.
+        let at = readable(&action_types, n, "action_types")?.to_vec();
+        let es = readable(&entity_slots, n, "entity_slots")?.to_vec();
+        let cm = readable(&card_masks, n, "card_masks")?.to_vec();
+        let tm = readable(&target_masks, n, "target_masks")?.to_vec();
+        let inner = &mut self.inner;
+        py.detach(|| inner.step_pointer(&at, &es, &cm, &tm))
+            .map_err(value_error)
     }
 
     pub(super) fn abort_running(&mut self) {

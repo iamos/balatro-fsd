@@ -17,6 +17,7 @@ mod tests {
     use crate::fallback::*;
     use crate::physics_probe::*;
     use crate::*;
+    use std::time::Instant;
 
     fn new_selecting_hand_game(seed: &str) -> Game {
         let mut game = Game::new_run(&RunSpec {
@@ -1500,6 +1501,32 @@ mod tests {
     }
 
     #[test]
+    fn restore_mutable_run_state_matches_full_clone_after_playhand() {
+        let mut base = new_selecting_hand_game("RESTORE_PARITY_1");
+        let ctx = CostContext::default();
+        for center in [centers::J_JOKER, centers::J_HALF, centers::J_WEE] {
+            let card = Card::new(base.gs.next_sort_id(), center, None, 0.0, &ctx);
+            base.gs.areas.emplace(AreaId::Jokers, card, false, false);
+        }
+        let mut scratch = base.clone();
+        let mut play_buf = Vec::new();
+        let subsets: &[&[usize]] = &[&[0, 1], &[2, 3, 4], &[0, 1, 2, 3, 4]];
+        for subset in subsets {
+            restore_mutable_run_state(&mut scratch, &base);
+            let _ = evaluate_subset_on_base(&mut scratch, &mut play_buf, subset);
+            let mut fresh = base.clone();
+            let _ = evaluate_subset_on_base(&mut fresh, &mut play_buf, subset);
+            assert_eq!(scratch.gs, fresh.gs);
+            assert_eq!(
+                format!("{:?}", scratch.rt),
+                format!("{:?}", fresh.rt),
+                "runtime mismatch"
+            );
+            assert_eq!(scratch.trace, fresh.trace);
+        }
+    }
+
+    #[test]
     fn v34_boss_impact_detail_matches_hint_and_zero_without_boss() {
         use balatro_core::physics_summary::BossImpactDetail;
 
@@ -1527,5 +1554,44 @@ mod tests {
         assert!(detail.joker_mult.is_finite() && detail.joker_mult >= 0.0);
         assert!(detail.joker_x_mult.is_finite() && detail.joker_x_mult >= 0.0);
         assert_eq!(detail.joker_count, snap.jokers.len() as f64);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_restore_vs_clone() {
+        let mut base = Game::new_run(&RunSpec {
+            back: centers::B_RED,
+            stake: 8,
+            seed: "BENCH_RESTORE_VS_CLONE".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+        base.step_in_place(&Action::SelectBlind)
+            .expect("select blind");
+        let ctx = CostContext::default();
+        for center in [
+            centers::J_JOKER,
+            centers::J_HALF,
+            centers::J_WEE,
+            centers::J_ABSTRACT,
+        ] {
+            let card = Card::new(base.gs.next_sort_id(), center, None, 0.0, &ctx);
+            base.gs.areas.emplace(AreaId::Jokers, card, false, false);
+        }
+        let mut g = base.clone();
+        let it = 100_000usize;
+        let t = Instant::now();
+        for _ in 0..it {
+            g.clone_from(&base);
+        }
+        let clone_us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+        let t = Instant::now();
+        for _ in 0..it {
+            restore_mutable_run_state(&mut g, &base);
+        }
+        let restore_us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+        println!(
+            "BENCH restore_vs_clone: clone_from_us={clone_us:.4} restore_mutable_us={restore_us:.4}"
+        );
     }
 }

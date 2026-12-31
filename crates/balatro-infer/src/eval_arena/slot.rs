@@ -351,7 +351,7 @@ impl EvalSlot {
 
             if game.gs.phase == Phase::RoundEval {
                 let mask = extract_action_mask(game);
-                if mask.can_cash_out && game.step(&Action::CashOut).is_ok() {
+                if mask.can_cash_out && game.step_in_place(&Action::CashOut).is_ok() {
                     self.steps += 1;
                     self.swaps_this_hand = 0;
                     sync_held_card_telemetry(
@@ -394,7 +394,9 @@ impl EvalSlot {
                     && check_swaps
                     && let Some(ref s) = sol
                     && let Some(&swap_idx) = s.joker_swaps.first()
-                    && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+                    && game
+                        .step_in_place(&Action::SwapJokersRight(swap_idx))
+                        .is_ok()
                 {
                     // Equivalent-center duplicates can make a non-canonical solver
                     // sequence start by swapping identical jokers; count for audit.
@@ -752,14 +754,14 @@ impl EvalSlot {
                     optimize_hand_order_with_scratch(game, &indices, &mut self.solver_scratch)
                 {
                     for &idx in &opt.joker_swaps {
-                        if game.step(&Action::SwapJokersRight(idx)).is_ok() {
+                        if game.step_in_place(&Action::SwapJokersRight(idx)).is_ok() {
                             self.steps += 1;
                         } else {
                             break;
                         }
                     }
                     for &idx in &opt.hand_swaps {
-                        if game.step(&Action::SwapHandRight(idx)).is_ok() {
+                        if game.step_in_place(&Action::SwapHandRight(idx)).is_ok() {
                             self.steps += 1;
                         } else {
                             break;
@@ -1026,14 +1028,14 @@ impl EvalSlot {
                 } {
                     if let Some(ref mut game) = self.game {
                         for &idx in &opt.joker_swaps {
-                            if game.step(&Action::SwapJokersRight(idx)).is_ok() {
+                            if game.step_in_place(&Action::SwapJokersRight(idx)).is_ok() {
                                 self.steps += 1;
                             } else {
                                 break;
                             }
                         }
                         for &idx in &opt.hand_swaps {
-                            if game.step(&Action::SwapHandRight(idx)).is_ok() {
+                            if game.step_in_place(&Action::SwapHandRight(idx)).is_ok() {
                                 self.steps += 1;
                             } else {
                                 break;
@@ -1194,7 +1196,7 @@ impl EvalSlot {
         let was_selecting = cur_phase == Phase::SelectingHand;
         let mut refused = false;
         let used_direct = card_mask_attempt && !card_mask_fallback;
-        let mut step_result = game.step(&action);
+        let mut step_result = game.step_in_place(&action);
         if step_result.is_err()
             && used_direct
             && let Some(fallback) = legacy_action
@@ -1202,7 +1204,7 @@ impl EvalSlot {
             // Illegal selection (e.g. boss constraint): fall back to the legacy solver action.
             card_mask_fallback = true;
             action = fallback;
-            step_result = game.step(&action);
+            step_result = game.step_in_place(&action);
         }
         if card_mask_fallback {
             self.metrics.card_mask_fallbacks += 1;
@@ -1320,7 +1322,7 @@ impl EvalSlot {
                     &mut rerolls,
                 );
                 self.rerolls_this_shop = rerolls;
-                game.step(&action2).map_err(|e| e.to_string())?;
+                game.step_in_place(&action2).map_err(|e| e.to_string())?;
                 self.steps += 1;
                 sync_held_card_telemetry(
                     game,
