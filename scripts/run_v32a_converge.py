@@ -2388,6 +2388,41 @@ def _dedupe_cli_flags(tokens: list[str]) -> list[str]:
     return out
 
 
+def resolve_v42_sp_lambdas(args: argparse.Namespace) -> dict[str, float]:
+    """Resolve effective V42 asymmetric S&P lambdas, honoring extra-train-flag overrides."""
+    flag_map: dict[str, str] = {
+        "--v42-sp-l0-2-lambda": "l0_2_lambda",
+        "--v42-sp-l3-val-lambda": "l3_val_lambda",
+        "--v42-sp-pol-lambda": "pol_lambda",
+    }
+    resolved: dict[str, float] = {
+        "l0_2_lambda": float(getattr(args, "v42_sp_l0_2_lambda", 1.0)),
+        "l3_val_lambda": float(getattr(args, "v42_sp_l3_val_lambda", 0.75)),
+        "pol_lambda": float(getattr(args, "v42_sp_pol_lambda", 0.95)),
+    }
+    tokens: list[str] = []
+    tokens.extend(str(x) for x in (getattr(args, "_preset_extra_train_flags", None) or []))
+    tokens.extend(str(x) for x in (getattr(args, "extra_train_flag", None) or []))
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        key_found: str | None = None
+        val_raw: str | None = None
+        if "=" in tok:
+            head, tail = tok.split("=", 1)
+            if head in flag_map:
+                key_found = flag_map[head]
+                val_raw = tail
+        elif tok in flag_map and i + 1 < len(tokens):
+            key_found = flag_map[tok]
+            val_raw = tokens[i + 1]
+            i += 1
+        if key_found is not None and val_raw is not None:
+            resolved[key_found] = float(val_raw)
+        i += 1
+    return resolved
+
+
 def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     flags = [
         "--critic-mode",
@@ -2879,13 +2914,14 @@ def run_driver(
             "complete": True,
         }
         if trigger_sp:
+            sp_lambdas = resolve_v42_sp_lambdas(args)
             sp_entry = {
                 "segment": int(seg_num),
                 "mode": sp_mode,
                 "reason": sp_reason,
-                "l0_2_lambda": float(getattr(args, "v42_sp_l0_2_lambda", 1.0)),
-                "l3_val_lambda": float(getattr(args, "v42_sp_l3_val_lambda", 0.75)),
-                "pol_lambda": float(getattr(args, "v42_sp_pol_lambda", 0.95)),
+                "l0_2_lambda": float(sp_lambdas["l0_2_lambda"]),
+                "l3_val_lambda": float(sp_lambdas["l3_val_lambda"]),
+                "pol_lambda": float(sp_lambdas["pol_lambda"]),
                 "seed": int(getattr(args, "v42_sp_seed", 0)),
             }
             progress.setdefault("v42_sp_history", []).append(sp_entry)

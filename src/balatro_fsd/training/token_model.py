@@ -3870,6 +3870,8 @@ PHYSICS_SKIP_PARAM_PREFIXES: tuple[str, ...] = (
     "value_priv_extra_shop.",
     "pointer_type_skip_mlp_combat.",
     "pointer_type_skip_mlp_shop.",
+    "v43_combat_macro_gate.",
+    "v43_combat_macro_gate_scale",
     "value_skip_mlp_combat.",
     "value_skip_mlp_shop.",
     "value_priv_skip_mlp_combat.",

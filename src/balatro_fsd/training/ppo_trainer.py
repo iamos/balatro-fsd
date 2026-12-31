@@ -245,7 +245,6 @@ V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
     "pointer_type_head",
     "pointer_type_embed",
     "pointer_type_skip_",
-    "v43_combat_macro_gate",
     "pointer_entity",
     "pointer_card_",
     "policy_head.",
@@ -2737,6 +2736,235 @@ def _pwin_replay_logits(
             **fwd_kwargs,
         )
     return out["p_win_calib_logit"].float().reshape(-1)
+
+
+def snapshot_ppg_cycle_slice(
+    buffer: TokenRolloutBuffer,
+    returns: np.ndarray | torch.Tensor,
+    *,
+    samples_per_cycle: int,
+    pointer_mode: bool,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Subsample one completed rollout cycle into detached CPU tensors for PPG aux."""
+    n_total = int(buffer.size)
+    if n_total <= 0:
+        raise ValueError("Cannot snapshot PPG slice from empty rollout buffer")
+    k = min(n_total, max(1, int(samples_per_cycle)))
+    if k < n_total:
+        idx_np = np.sort(rng.choice(n_total, size=k, replace=False).astype(np.int64))
+    else:
+        idx_np = np.arange(n_total, dtype=np.int64)
+    batch_cpu = buffer.batch_tensors(
+        idx_np,
+        device=torch.device("cpu"),
+        non_blocking=False,
+        include_subsets=False,
+        include_pointer=bool(pointer_mode),
+        include_privileged=False,
+        include_action_mask=not bool(pointer_mode),
+    )
+    mask_t = (
+        batch_cpu["action_type_mask"]
+        if bool(pointer_mode)
+        else batch_cpu["action_mask"]
+    )
+    if isinstance(returns, torch.Tensor):
+        ret_cpu = returns.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+        ret_slice = ret_cpu.index_select(0, torch.from_numpy(idx_np)).clone()
+    else:
+        ret_np = np.asarray(returns, dtype=np.float32).reshape(-1)[idx_np]
+        ret_slice = torch.from_numpy(np.ascontiguousarray(ret_np))
+    out: dict[str, Any] = {
+        "global": batch_cpu["global"].detach().clone(),
+        "groups": [g.detach().clone() for g in batch_cpu["groups"]],
+        "cat_ids": batch_cpu["cat_ids"].detach().clone(),
+        "pad_mask": batch_cpu["pad_mask"].detach().clone(),
+        "mask": mask_t.detach().to(dtype=torch.bool).clone(),
+        "returns": ret_slice,
+    }
+    if "physics_summary" in batch_cpu and batch_cpu["physics_summary"] is not None:
+        out["physics_summary"] = batch_cpu["physics_summary"].detach().clone()
+    return out
+
+
+def run_ppg_aux_phase(
+    *,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    ppg_buffer: list[dict[str, Any]],
+    device: torch.device,
+    aux_epochs: int = 2,
+    beta_clone: float = 1.0,
+    aux_lr_mult: float = 0.5,
+    minibatch_size: int = 4096,
+    microbatch_size: int | None = None,
+    max_grad_norm: float = 0.5,
+    amp_bf16: bool = False,
+    rng: torch.Generator | None = None,
+) -> dict[str, float]:
+    """Run one opt-in PPG auxiliary value + fp32 policy-cloning phase and clear buffer.
+
+    Optimizes ``L_value_hl_gauss(V_pub, returns) + beta_clone * KL(pi_old || pi_cur)``
+    with ``pi_old`` precomputed in fp32 under ``torch.no_grad()``. Temporarily sets
+    ``model.v43_val_l3_grad_scale = 1.0`` and scales optimizer param-group LRs by
+    ``aux_lr_mult``, restoring both unconditionally in ``finally`` and clearing
+    ``ppg_buffer`` to keep host RAM flat.
+    """
+    t0 = time.monotonic()
+    if not ppg_buffer:
+        return {"ppg_aux_val_loss": 0.0, "ppg_aux_kl": 0.0, "ppg_aux_s": 0.0}
+    has_phys = all("physics_summary" in s for s in ppg_buffer)
+    global_all = torch.cat([s["global"] for s in ppg_buffer], dim=0)
+    num_groups = len(ppg_buffer[0]["groups"])
+    groups_all = [
+        torch.cat([s["groups"][gi] for s in ppg_buffer], dim=0)
+        for gi in range(num_groups)
+    ]
+    cat_ids_all = torch.cat([s["cat_ids"] for s in ppg_buffer], dim=0)
+    pad_mask_all = torch.cat([s["pad_mask"] for s in ppg_buffer], dim=0)
+    mask_all = torch.cat([s["mask"] for s in ppg_buffer], dim=0).to(dtype=torch.bool)
+    returns_all = torch.cat([s["returns"] for s in ppg_buffer], dim=0).float()
+    phys_all = (
+        torch.cat([s["physics_summary"] for s in ppg_buffer], dim=0)
+        if has_phys and bool(getattr(model, "use_physics_skip", False))
+        else None
+    )
+    n = int(global_all.shape[0])
+    mb_size = max(1, min(int(minibatch_size), n))
+    micro_size = max(1, min(int(microbatch_size or mb_size), mb_size))
+    use_hl_gauss = getattr(model, "critic_mode", "scalar") == "hl_gauss"
+    hl_targets_all = (
+        hl_gauss_target_probs(
+            returns_all,
+            num_bins=int(getattr(model, "critic_num_bins", 51)),
+            vmin=float(getattr(model, "critic_vmin", 0.0)),
+            vmax=float(getattr(model, "critic_vmax", 1.0)),
+            sigma_ratio=float(getattr(model, "critic_sigma_ratio", 0.75)),
+        ).cpu()
+        if use_hl_gauss
+        else None
+    )
+    use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
+    was_training = bool(model.training)
+    has_val_l3_attr = hasattr(model, "v43_val_l3_grad_scale")
+    orig_val_l3_scale = getattr(model, "v43_val_l3_grad_scale", None)
+    orig_lrs = [float(pg["lr"]) for pg in optimizer.param_groups]
+    val_losses: list[float] = []
+    kl_losses: list[float] = []
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+
+    def _slice_forward(idx_cpu: torch.Tensor) -> dict[str, torch.Tensor]:
+        g_mb = global_all.index_select(0, idx_cpu).to(device=device)
+        gr_mb = [gr.index_select(0, idx_cpu).to(device=device) for gr in groups_all]
+        c_mb = cat_ids_all.index_select(0, idx_cpu).to(device=device)
+        p_mb = pad_mask_all.index_select(0, idx_cpu).to(device=device)
+        fk: dict[str, Any] = {
+            "compute_pointer_entity": False,
+            "compute_aux_heads": False,
+        }
+        if phys_all is not None:
+            fk["physics_summary"] = phys_all.index_select(0, idx_cpu).to(device=device)
+        return model(g_mb, gr_mb, c_mb, p_mb, privileged=None, **fk)
+
+    try:
+        # Step 1: Precompute pi_old macro logits strictly in fp32 under no_grad.
+        model.eval()
+        pi_old_chunks: list[torch.Tensor] = []
+        with torch.no_grad():
+            for start in range(0, n, micro_size):
+                end = min(n, start + micro_size)
+                idx_cpu = torch.arange(start, end, dtype=torch.long)
+                out_old = _slice_forward(idx_cpu)
+                pi_old_chunks.append(out_old["policy_logits"].detach().float().cpu())
+        pi_old_all = torch.cat(pi_old_chunks, dim=0)
+        del pi_old_chunks
+
+        # Step 2: Unfreeze L3 value gradient path and scale optimizer LRs.
+        if has_val_l3_attr:
+            model.v43_val_l3_grad_scale = 1.0  # type: ignore[assignment]
+        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs):
+            pg["lr"] = float(orig_lr) * float(aux_lr_mult)
+
+        model.train(True)
+        for _ep in range(max(1, int(aux_epochs))):
+            perm_cpu = torch.randperm(n, generator=rng)
+            for start in range(0, n, mb_size):
+                end = min(n, start + mb_size)
+                mb_idx = perm_cpu[start:end]
+                mb_count = int(mb_idx.numel())
+                if mb_count <= 0:
+                    continue
+                optimizer.zero_grad(set_to_none=True)
+                mb_val_acc = 0.0
+                mb_kl_acc = 0.0
+                for micro_start in range(0, mb_count, micro_size):
+                    micro_end = min(mb_count, micro_start + micro_size)
+                    micro_n = micro_end - micro_start
+                    micro_weight = float(micro_n) / float(mb_count)
+                    sub_cpu = mb_idx[micro_start:micro_end]
+                    mask_mb = mask_all.index_select(0, sub_cpu).to(device=device)
+                    pi_old_mb = pi_old_all.index_select(0, sub_cpu).to(device=device)
+                    if use_amp:
+                        with torch.amp.autocast(
+                            device_type=device.type, dtype=torch.bfloat16
+                        ):
+                            out = _slice_forward(sub_cpu)
+                    else:
+                        out = _slice_forward(sub_cpu)
+                    # Keep HL-Gauss value loss and cloning KL strictly in fp32.
+                    if hl_targets_all is not None:
+                        v_logits = (
+                            out["value_logits_pub"]
+                            if "value_logits_pub" in out
+                            else out["value_logits"]
+                        ).float()
+                        tgt_mb = hl_targets_all.index_select(0, sub_cpu).to(device=device)
+                        val_loss = -(
+                            tgt_mb * F.log_softmax(v_logits, dim=-1)
+                        ).sum(dim=-1).mean()
+                    else:
+                        v_pred = (
+                            out["value_pub"] if "value_pub" in out else out["value"]
+                        ).float().reshape(-1)
+                        ret_mb = returns_all.index_select(0, sub_cpu).to(device=device)
+                        val_loss = F.mse_loss(v_pred, ret_mb)
+                    kl_loss = masked_teacher_kl(
+                        out["policy_logits"],
+                        pi_old_mb,
+                        mask_mb,
+                        temperature=1.0,
+                    ).mean()
+                    loss = val_loss + float(beta_clone) * kl_loss
+                    if not torch.isfinite(loss):
+                        raise RuntimeError(
+                            f"Non-finite PPG aux loss: val={val_loss.item()} kl={kl_loss.item()}"
+                        )
+                    (loss * micro_weight).backward()
+                    mb_val_acc += float(val_loss.detach().item()) * micro_weight
+                    mb_kl_acc += float(kl_loss.detach().item()) * micro_weight
+                if trainable_params and float(max_grad_norm) > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        trainable_params, float(max_grad_norm)
+                    )
+                optimizer.step()
+                val_losses.append(mb_val_acc)
+                kl_losses.append(mb_kl_acc)
+        del pi_old_all
+    finally:
+        if has_val_l3_attr:
+            model.v43_val_l3_grad_scale = orig_val_l3_scale  # type: ignore[assignment]
+        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs):
+            pg["lr"] = orig_lr
+        model.train(was_training)
+        ppg_buffer.clear()
+
+    elapsed_s = max(0.0, float(time.monotonic() - t0))
+    return {
+        "ppg_aux_val_loss": round(float(np.mean(val_losses)), 6) if val_losses else 0.0,
+        "ppg_aux_kl": round(float(np.mean(kl_losses)), 6) if kl_losses else 0.0,
+        "ppg_aux_s": round(elapsed_s, 4),
+    }
 
 
 def ppo_update(
@@ -7848,6 +8076,20 @@ def run_ppo(
             flush=True,
         )
 
+    ppg_enabled = bool(getattr(args, "enable_ppg_aux", False))
+    ppg_n_pi = max(1, int(getattr(args, "ppg_n_pi", 8)))
+    ppg_aux_epochs = max(1, int(getattr(args, "ppg_aux_epochs", 2)))
+    ppg_beta_clone = float(getattr(args, "ppg_beta_clone", 1.0))
+    ppg_samples_per_cycle = max(1, int(getattr(args, "ppg_samples_per_cycle", 4096)))
+    ppg_aux_lr_mult = float(getattr(args, "ppg_aux_lr_mult", 0.5))
+    ppg_buffer: list[dict[str, Any]] = []
+    ppg_np_rng: np.random.Generator | None = (
+        np.random.default_rng(int(args.seed) + 43_007) if ppg_enabled else None
+    )
+    ppg_torch_rng: torch.Generator | None = (
+        torch.Generator().manual_seed(int(args.seed) + 43_011) if ppg_enabled else None
+    )
+
     ckpt_saver = AsyncCheckpointSaver()
     try:
         for local_cycle in range(effective_cycles):
@@ -8410,6 +8652,52 @@ def run_ppo(
                 exit_rng=exit_rng,
             )
             ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
+            if ppg_enabled:
+                assert ppg_np_rng is not None
+                ppg_buffer.append(
+                    snapshot_ppg_cycle_slice(
+                        buffer,
+                        returns,
+                        samples_per_cycle=ppg_samples_per_cycle,
+                        pointer_mode=pointer_mode,
+                        rng=ppg_np_rng,
+                    )
+                )
+                if (local_cycle + 1) % ppg_n_pi == 0:
+                    ppg_stats = run_ppg_aux_phase(
+                        model=model,
+                        optimizer=optimizer,
+                        ppg_buffer=ppg_buffer,
+                        device=device,
+                        aux_epochs=ppg_aux_epochs,
+                        beta_clone=ppg_beta_clone,
+                        aux_lr_mult=ppg_aux_lr_mult,
+                        minibatch_size=int(args.minibatch_size),
+                        microbatch_size=int(runtime_cfg["microbatch_size"]),
+                        max_grad_norm=float(args.max_grad_norm),
+                        amp_bf16=bool(runtime_cfg.get("bf16_autocast", False)),
+                        rng=ppg_torch_rng,
+                    )
+                    if ema_state_dict is not None and float(ema_decay) > 0.0:
+                        update_ema_state_dict(
+                            ema_state_dict,
+                            model,
+                            float(ema_decay),
+                            warmup_keys=ema_warmup_keys,
+                            warmup_step=ema_warmup_step,
+                            plan=ema_update_plan,
+                        )
+                        ema_warmup_step += 1
+                    ppo_stats["ppg_aux_val_loss"] = float(ppg_stats["ppg_aux_val_loss"])
+                    ppo_stats["ppg_aux_kl"] = float(ppg_stats["ppg_aux_kl"])
+                    ppo_stats["ppg_aux_s"] = float(ppg_stats["ppg_aux_s"])
+                    print(
+                        f"[ppg-aux] cycle={cycle_global + 1} "
+                        f"val_loss={ppg_stats['ppg_aux_val_loss']:.4f} "
+                        f"kl={ppg_stats['ppg_aux_kl']:.6f} "
+                        f"s={ppg_stats['ppg_aux_s']:.3f}",
+                        flush=True,
+                    )
             if critic_warmup_total > 0:
                 critic_warmup_remaining = int(
                     ppo_stats.get(

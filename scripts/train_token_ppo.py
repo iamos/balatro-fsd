@@ -1409,6 +1409,43 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kl-stable-approx-kl", type=float, default=0.02)
     parser.add_argument("--kl-stable-ev", type=float, default=0.60)
     parser.add_argument("--ppo-total-cycles", type=int, default=6)
+    # Opt-in PPG auxiliary value+cloning phase (Cobbe et al., ICML 2021)
+    parser.add_argument(
+        "--enable-ppg-aux",
+        action="store_true",
+        default=False,
+        help="Opt-in PPG auxiliary value + fp32 policy-cloning phase (default OFF = no-op).",
+    )
+    parser.add_argument(
+        "--ppg-n-pi",
+        type=int,
+        default=8,
+        help="Run PPG auxiliary phase every N PPO cycles when --enable-ppg-aux is set.",
+    )
+    parser.add_argument(
+        "--ppg-aux-epochs",
+        type=int,
+        default=2,
+        help="Number of auxiliary minibatch epochs per PPG aux phase.",
+    )
+    parser.add_argument(
+        "--ppg-beta-clone",
+        type=float,
+        default=1.0,
+        help="Weight on fp32 KL(pi_old || pi_cur) behavior cloning loss in PPG aux phase.",
+    )
+    parser.add_argument(
+        "--ppg-samples-per-cycle",
+        type=int,
+        default=4096,
+        help="Number of transitions randomly subsampled per cycle into CPU PPG buffer.",
+    )
+    parser.add_argument(
+        "--ppg-aux-lr-mult",
+        type=float,
+        default=0.5,
+        help="Temporary LR multiplier applied to optimizer param groups during PPG aux phase.",
+    )
     parser.add_argument(
         "--preset",
         choices=TRAIN_PRESET_NAMES,
@@ -1436,6 +1473,23 @@ def main(argv: list[str] | None = None) -> int:
         validate_v42_gate_lr_arg(args)
         validate_weight_decay_arg(args)
         validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
+        if bool(getattr(args, "enable_ppg_aux", False)):
+            if int(args.ppg_n_pi) < 1:
+                raise ValueError(f"--ppg-n-pi must be >= 1, got {args.ppg_n_pi}")
+            if int(args.ppg_aux_epochs) < 1:
+                raise ValueError(f"--ppg-aux-epochs must be >= 1, got {args.ppg_aux_epochs}")
+            if int(args.ppg_samples_per_cycle) < 1:
+                raise ValueError(
+                    f"--ppg-samples-per-cycle must be >= 1, got {args.ppg_samples_per_cycle}"
+                )
+            if not math.isfinite(float(args.ppg_beta_clone)) or float(args.ppg_beta_clone) < 0.0:
+                raise ValueError(
+                    f"--ppg-beta-clone must be finite and >= 0, got {args.ppg_beta_clone}"
+                )
+            if not math.isfinite(float(args.ppg_aux_lr_mult)) or float(args.ppg_aux_lr_mult) <= 0.0:
+                raise ValueError(
+                    f"--ppg-aux-lr-mult must be finite and > 0, got {args.ppg_aux_lr_mult}"
+                )
     except ValueError as exc:
         print(f"[train] rejected: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc

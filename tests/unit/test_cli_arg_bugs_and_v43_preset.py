@@ -233,8 +233,12 @@ class TestCliArgBugsAndV43Preset(unittest.TestCase):
         self.assertIsNone(args.physics_summary_version)
 
     def test_v43_prefixes_in_differential_lr_groups(self) -> None:
+        from balatro_fsd.training.token_model import PHYSICS_SKIP_PARAM_PREFIXES
+
         self.assertIn("v43_pol_pma_", ppo_trainer.V41_ADAPTER_PARAM_PREFIXES)
-        self.assertIn("v43_combat_macro_gate", ppo_trainer.V42_HEAD_PARAM_PREFIXES)
+        self.assertIn("v43_combat_macro_gate.", PHYSICS_SKIP_PARAM_PREFIXES)
+        self.assertIn("v43_combat_macro_gate_scale", PHYSICS_SKIP_PARAM_PREFIXES)
+        self.assertNotIn("v43_combat_macro_gate", ppo_trainer.V42_HEAD_PARAM_PREFIXES)
 
     def test_progress_json_resume_honors_explicit_cli_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as td:

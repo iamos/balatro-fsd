@@ -733,7 +733,7 @@ def build_train_cmd(
     return cmd
 
 
-V42_SP_MODES: tuple[str, ...] = ("off", "on_start", "adaptive")
+V42_SP_MODES: tuple[str, ...] = ("off", "on_start", "adaptive", "periodic")
 
 
 def _extract_finite_float(mapping: Mapping[str, Any], *keys: str) -> float | None:
@@ -822,6 +822,12 @@ def should_trigger_v42_asymmetric_sp(
         if int(seg_num) == int(start_segment):
             return True, "on_start"
         return False, "not_start_segment"
+
+    if m == "periodic":
+        period = max(1, int(cooldown))
+        if (int(seg_num) - int(start_segment)) % period == 0:
+            return True, "periodic"
+        return False, "periodic_wait"
 
     # adaptive mode
     last_trigger_segs = [
