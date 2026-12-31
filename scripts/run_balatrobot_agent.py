@@ -122,6 +122,11 @@ from balatro_fsd.strategy.combat_physics import (
     compute_physics_probe_py,
     evaluate_hand_subset,
 )
+from balatro_fsd.strategy.hand_reorder import (
+    apply_joker_order_to_player_view,
+    compute_hand_reorder,
+    format_hand_reorder_log,
+)
 from balatro_fsd.strategy.joker_reorder import (
     compute_joker_reorder,
     format_joker_reorder_log,
@@ -1342,6 +1347,17 @@ def build_parser() -> argparse.ArgumentParser:
             "Automatically apply the Rust-solver parity joker reorder "
             "(rearrange RPC) immediately before PlayHand (default: enabled; "
             "use --no-auto-joker-reorder to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--auto-card-reorder",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Automatically optimize played-card order before PlayHand via "
+            "the Rust physics scorer and apply it with rearrange(kind=hand) "
+            "(default: enabled when --auto-joker-reorder is enabled; use "
+            "--no-auto-card-reorder to disable)."
         ),
     )
     parser.add_argument(
@@ -3276,7 +3292,9 @@ def _native_play_subsets_from_player_view(
         )
         out = json.loads(fn(pv_json, strip_jokers=bool(strip_jokers)))
         return out if isinstance(out, dict) else None
-    except Exception as exc:  # noqa: BLE001
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 - fail-safe PyO3 panic
         print(
             f"[balatrobot] warning: Rust _native build_play_subsets_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",
             file=sys.stderr,
@@ -3310,7 +3328,9 @@ def _native_score_hand_subset_from_player_view(
         )
         out = json.loads(fn(pv_json, list(indices)))
         return out if isinstance(out, dict) else None
-    except Exception as exc:  # noqa: BLE001
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 - fail-safe PyO3 panic
         print(
             f"[balatrobot] warning: Rust _native score_hand_subset_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",
             file=sys.stderr,
@@ -4801,10 +4821,19 @@ def _run_agent_locked(
         "joker_reorders_failed": 0,
         "joker_reorders_noop": 0,
     }
+    hand_reorder_stats: dict[str, int] = {
+        "hand_reorders_attempted": 0,
+        "hand_reorders_succeeded": 0,
+        "hand_reorders_failed": 0,
+        "hand_reorders_noop": 0,
+    }
     latency_tier_collector = LatencyTierCollector()
     last_poll_sleep_ms = 0.0
     last_reorder_state_fp: str | None = None
     reordered_this_state = False
+    applied_joker_target_order: list[int] | None = None
+    last_hand_reorder_state_fp: str | None = None
+    hand_reordered_this_state = False
     no_blind_resync_count = 0
     no_blind_refusal_cooldown_until = 0.0
     no_blind_refusal_cooldown_fp: str | None = None
@@ -5223,6 +5252,16 @@ def _run_agent_locked(
                     joker_reorder_stats["joker_reorders_failed"]
                 ),
                 "joker_reorders_noop": int(joker_reorder_stats["joker_reorders_noop"]),
+                "hand_reorders_attempted": int(
+                    hand_reorder_stats["hand_reorders_attempted"]
+                ),
+                "hand_reorders_succeeded": int(
+                    hand_reorder_stats["hand_reorders_succeeded"]
+                ),
+                "hand_reorders_failed": int(
+                    hand_reorder_stats["hand_reorders_failed"]
+                ),
+                "hand_reorders_noop": int(hand_reorder_stats["hand_reorders_noop"]),
                 "lifecycle": effective_lifecycle,
                 "overlay_open": bool(lifecycle_state.get("overlay_open")),
                 "overlay_kind": str(lifecycle_state.get("overlay_kind") or ""),
@@ -6477,6 +6516,8 @@ def _run_agent_locked(
         nonlocal last_state_fp, round_eval_key, round_eval_since
         nonlocal last_board_fingerprint, last_ui_fingerprint, last_frame_id
         nonlocal last_reorder_state_fp, reordered_this_state
+        nonlocal applied_joker_target_order
+        nonlocal last_hand_reorder_state_fp, hand_reordered_this_state
         nonlocal no_blind_refusal_cooldown_until, no_blind_refusal_cooldown_fp
         nonlocal no_blind_refusal_last_log_at
         nonlocal blind_precondition_cooldown_until, blind_precondition_cooldown_fp
@@ -6517,6 +6558,9 @@ def _run_agent_locked(
         last_state_fp = None
         last_reorder_state_fp = None
         reordered_this_state = False
+        applied_joker_target_order = None
+        last_hand_reorder_state_fp = None
+        hand_reordered_this_state = False
         round_eval_key = None
         round_eval_since = None
         cash_out_sent_keys.clear()
@@ -8413,6 +8457,9 @@ def _run_agent_locked(
                 denied_consumable_actions.clear()
                 reordered_this_state = False
                 last_reorder_state_fp = None
+                applied_joker_target_order = None
+                hand_reordered_this_state = False
+                last_hand_reorder_state_fp = None
                 no_blind_refusal_cooldown_until = 0.0
                 no_blind_refusal_cooldown_fp = None
                 blind_precondition_cooldown_until = 0.0
@@ -9598,10 +9645,19 @@ def _run_agent_locked(
                     chosen_action, model_target_info, used_fallback=used_fallback
                 )
                 joker_reorder_plan: dict[str, Any] | None = None
+                hand_reorder_plan: dict[str, Any] | None = None
+                joker_pre_commands: list[Any] = []
+                hand_pre_commands: list[Any] = []
                 display_commands = list(commands)
                 exec_commands = list(commands)
                 is_play_hand = bool(chosen_action) and str(chosen_action[0]) == "PlayHand"
-                if bool(getattr(args, "auto_joker_reorder", True)) and is_play_hand:
+                auto_joker_reorder = bool(
+                    getattr(args, "auto_joker_reorder", True)
+                )
+                auto_card_reorder = bool(
+                    getattr(args, "auto_card_reorder", True)
+                )
+                if auto_joker_reorder and is_play_hand:
                     if not reordered_this_state:
                         native_reorder_plan = compute_joker_reorder(snapshot)
                         arithmetic_reorder_plan = compute_arithmetic_joker_reorder(
@@ -9645,17 +9701,111 @@ def _run_agent_locked(
                             reorder_cmd = RPCCommand(
                                 "rearrange", {"jokers": target_order}
                             )
-                            display_commands = [reorder_cmd, *commands]
+                            joker_pre_commands.append(reorder_cmd)
                             if not args.dry_run:
                                 joker_reorder_stats["joker_reorders_attempted"] += 1
                                 reordered_this_state = True
                                 last_reorder_state_fp = state_fp
-                                exec_commands = display_commands
+                                applied_joker_target_order = list(target_order)
                         else:
                             joker_reorder_stats["joker_reorders_noop"] += 1
                     elif last_reorder_state_fp == state_fp:
                         # At most one rearrange attempt per hand/state.
                         joker_reorder_plan = None
+                if auto_joker_reorder and auto_card_reorder and is_play_hand:
+                    if not hand_reordered_this_state:
+                        hand_view = (
+                            state_sample.player_view
+                            if state_sample is not None
+                            else None
+                        )
+                        joker_target_for_view: list[int] | None = None
+                        if (
+                            isinstance(joker_reorder_plan, Mapping)
+                            and bool(joker_reorder_plan.get("should_rearrange"))
+                            and isinstance(
+                                joker_reorder_plan.get("target_order"), (list, tuple)
+                            )
+                        ):
+                            joker_target_for_view = [
+                                int(i)
+                                for i in joker_reorder_plan["target_order"]
+                            ]
+                        elif (
+                            last_reorder_state_fp == state_fp
+                            and applied_joker_target_order
+                        ):
+                            joker_target_for_view = list(
+                                applied_joker_target_order
+                            )
+                        if joker_target_for_view is not None:
+                            hand_view = apply_joker_order_to_player_view(
+                                hand_view, joker_target_for_view
+                            )
+                        selected_play_indices = (
+                            chosen_action[1]
+                            if chosen_action
+                            and len(chosen_action) > 1
+                            and isinstance(chosen_action[1], (list, tuple))
+                            else []
+                        )
+                        try:
+                            hand_reorder_plan = compute_hand_reorder(
+                                hand_view, selected_play_indices
+                            )
+                        except (KeyboardInterrupt, SystemExit):
+                            raise
+                        except BaseException as exc:  # noqa: BLE001 - fail-safe
+                            hand_reorder_plan = {
+                                "available": False,
+                                "error": f"{type(exc).__name__}: {exc}",
+                                "reason": "solver_error",
+                                "should_rearrange": False,
+                            }
+                        if not bool(hand_reorder_plan.get("available")):
+                            if hand_reorder_plan.get("error"):
+                                hand_reorder_stats["hand_reorders_failed"] += 1
+                                print(
+                                    "[balatrobot] hand reorder solver unavailable "
+                                    f"(non-fatal, continuing PlayHand): "
+                                    f"{hand_reorder_plan.get('error')}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            else:
+                                hand_reorder_stats["hand_reorders_noop"] += 1
+                        elif bool(hand_reorder_plan.get("should_rearrange")):
+                            print(
+                                format_hand_reorder_log(hand_reorder_plan),
+                                flush=True,
+                            )
+                            hand_target_order = [
+                                int(i)
+                                for i in hand_reorder_plan["target_order"]
+                            ]
+                            hand_reorder_cmd = RPCCommand(
+                                "rearrange", {"hand": hand_target_order}
+                            )
+                            hand_pre_commands.append(hand_reorder_cmd)
+                            if not args.dry_run:
+                                hand_reorder_stats[
+                                    "hand_reorders_attempted"
+                                ] += 1
+                                hand_reordered_this_state = True
+                                last_hand_reorder_state_fp = state_fp
+                        else:
+                            hand_reorder_stats["hand_reorders_noop"] += 1
+                    elif last_hand_reorder_state_fp == state_fp:
+                        # At most one rearrange attempt per hand/state.
+                        hand_reorder_plan = None
+                if joker_pre_commands or hand_pre_commands:
+                    display_commands = [
+                        *joker_pre_commands,
+                        *hand_pre_commands,
+                        *commands,
+                    ]
+                    if not args.dry_run:
+                        exec_commands = display_commands
                 desc = describe_action(
                     chosen_action, snapshot, joker_reorder=joker_reorder_plan
                 )
@@ -9790,6 +9940,8 @@ def _run_agent_locked(
                             "reroll_guard": reroll_guard_info,
                             "joker_reorder": joker_reorder_plan,
                             "joker_reorder_counters": dict(joker_reorder_stats),
+                            "hand_reorder": hand_reorder_plan,
+                            "hand_reorder_counters": dict(hand_reorder_stats),
                             "p_win": decision.p_win,
                             "inference_ms": round(inference_ms, 3),
                             "probe_ms": round(probe_ms, 3),
@@ -9907,12 +10059,29 @@ def _run_agent_locked(
                     action_barrier.begin_dispatch(
                         str(chosen_action[0]), snapshot, state_fsd_meta
                     )
+                joker_rearrange_failed_this_dispatch = False
                 for cmd in exec_commands:
                     is_reorder_cmd = (
                         cmd.method == "rearrange"
                         and isinstance(cmd.params, Mapping)
                         and "jokers" in cmd.params
                     )
+                    is_hand_reorder_cmd = (
+                        cmd.method == "rearrange"
+                        and isinstance(cmd.params, Mapping)
+                        and "hand" in cmd.params
+                    )
+                    if is_hand_reorder_cmd and joker_rearrange_failed_this_dispatch:
+                        hand_reorder_stats["hand_reorders_failed"] += 1
+                        if isinstance(hand_reorder_plan, dict):
+                            hand_reorder_plan["skipped_after_joker_failure"] = True
+                        print(
+                            "[balatrobot] skipping hand rearrange after joker "
+                            "rearrange failure (non-fatal, continuing PlayHand)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
                     while True:
                         call_attempt = ui_retry_retries_used + 1
                         t_cmd0 = time.perf_counter()
@@ -10009,8 +10178,18 @@ def _run_agent_locked(
                                 )
                             if is_reorder_cmd:
                                 joker_reorder_stats["joker_reorders_failed"] += 1
+                                joker_rearrange_failed_this_dispatch = True
                                 print(
                                     "[balatrobot] joker rearrange refused "
+                                    f"(non-fatal, continuing PlayHand): {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+                            if is_hand_reorder_cmd:
+                                hand_reorder_stats["hand_reorders_failed"] += 1
+                                print(
+                                    "[balatrobot] hand rearrange refused "
                                     f"(non-fatal, continuing PlayHand): {exc}",
                                     file=sys.stderr,
                                     flush=True,
@@ -10060,8 +10239,18 @@ def _run_agent_locked(
                             transport_class = classify_rpc_error(exc)
                             if is_reorder_cmd:
                                 joker_reorder_stats["joker_reorders_failed"] += 1
+                                joker_rearrange_failed_this_dispatch = True
                                 print(
                                     "[balatrobot] joker rearrange transport/protocol failed "
+                                    f"(non-fatal, continuing PlayHand): {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+                            if is_hand_reorder_cmd:
+                                hand_reorder_stats["hand_reorders_failed"] += 1
+                                print(
+                                    "[balatrobot] hand rearrange transport/protocol failed "
                                     f"(non-fatal, continuing PlayHand): {exc}",
                                     file=sys.stderr,
                                     flush=True,
@@ -10461,6 +10650,8 @@ def _run_agent_locked(
                                             )
                                         ]
                                     )
+                            elif is_hand_reorder_cmd:
+                                hand_reorder_stats["hand_reorders_succeeded"] += 1
                             if ui_retry_retries_used > 0:
                                 success_event = {
                                     "attempt": call_attempt,
@@ -10727,6 +10918,8 @@ def _run_agent_locked(
                         "reroll_guard": reroll_guard_info,
                         "joker_reorder": joker_reorder_plan,
                         "joker_reorder_counters": dict(joker_reorder_stats),
+                        "hand_reorder": hand_reorder_plan,
+                        "hand_reorder_counters": dict(hand_reorder_stats),
                         "p_win": decision.p_win,
                         "inference_ms": round(inference_ms, 3),
                         "probe_ms": round(probe_ms, 3),
@@ -11340,6 +11533,11 @@ def _run_agent_locked(
         print(
             "[JOKER_REORDER_SUMMARY] "
             + json.dumps(joker_reorder_stats, sort_keys=True, separators=(",", ":")),
+            flush=True,
+        )
+        print(
+            "[HAND_REORDER_SUMMARY] "
+            + json.dumps(hand_reorder_stats, sort_keys=True, separators=(",", ":")),
             flush=True,
         )
         print(

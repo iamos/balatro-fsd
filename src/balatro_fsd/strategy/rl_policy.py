@@ -264,6 +264,234 @@ def _unpack_native_pointer_masks(
     return at_mask, ent_mask, card_meta
 
 
+_EXTRA_CONFIG_NIL = object()
+_CENTER_EXTRA_CONFIG_CACHE: dict[str, Any] | None = None
+_CARD_EXTRA_LIST_KEYS: tuple[str, ...] = ("jokers", "consumables", "hand", "play")
+_SHOP_CARD_EXTRA_LIST_KEYS: tuple[str, ...] = ("jokers", "vouchers", "boosters")
+
+
+def _center_extra_config_path() -> Path:
+    """Path to the vendored jackdaw public center config data (read-only)."""
+    return (
+        Path(__file__).resolve().parents[3]
+        / "vendor"
+        / "jackdaw-balatro"
+        / "jackdaw"
+        / "engine"
+        / "data"
+        / "centers.json"
+    )
+
+
+def _load_center_extra_configs() -> dict[str, Any]:
+    """Map center key to its vendored ``config.extra`` shape or nil sentinel."""
+    global _CENTER_EXTRA_CONFIG_CACHE
+    if _CENTER_EXTRA_CONFIG_CACHE is not None:
+        return _CENTER_EXTRA_CONFIG_CACHE
+    configs: dict[str, Any] = {}
+    try:
+        raw = json.loads(_center_extra_config_path().read_text(encoding="utf-8"))
+    except Exception:
+        raw = None
+    if isinstance(raw, Mapping):
+        for key, entry in raw.items():
+            if not isinstance(key, str) or not isinstance(entry, Mapping):
+                continue
+            config = entry.get("config")
+            if isinstance(config, Mapping) and "extra" in config:
+                configs[key] = config["extra"]
+            else:
+                configs[key] = _EXTRA_CONFIG_NIL
+    _CENTER_EXTRA_CONFIG_CACHE = configs
+    return configs
+
+
+def _is_extra_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _normalize_extra_number(
+    raw: Any, default: int | float
+) -> tuple[int | float, bool]:
+    """Match ``snapshot.rs:69-82`` numeric coercion, falling back to config default."""
+    if _is_extra_number(raw):
+        if isinstance(raw, int) or math.isfinite(raw):
+            return raw, False
+        return default, True
+    if isinstance(raw, str):
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            return default, True
+        if math.isfinite(parsed):
+            if isinstance(default, int) and parsed.is_integer():
+                return int(parsed), True
+            return parsed, True
+    return default, True
+
+
+def _normalize_extra_table(
+    raw: Mapping[str, Any], defaults: Mapping[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    changed = set(raw.keys()) != set(defaults.keys())
+    out: dict[str, Any] = {}
+    for key, default in defaults.items():
+        if key not in raw:
+            out[key] = default
+            changed = True
+            continue
+        value = raw[key]
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                out[key] = value
+            else:
+                out[key] = default
+                changed = True
+        elif _is_extra_number(default):
+            normalized, sub_changed = _normalize_extra_number(value, default)
+            out[key] = normalized
+            changed = bool(changed or sub_changed)
+        elif isinstance(default, str):
+            if isinstance(value, str):
+                out[key] = value
+            else:
+                out[key] = default
+                changed = True
+        elif value is None:
+            out[key] = default
+            changed = True
+        else:
+            out[key] = value
+    return out, changed
+
+
+def _normalize_extra_value(raw: Any, expected: Any) -> tuple[Any, bool]:
+    """Mirror ``extra_from`` (vendor snapshot.rs:266-304) accepted-shape checks."""
+    if raw is None:
+        if isinstance(expected, Mapping):
+            return dict(expected), True
+        if isinstance(expected, list) and not expected:
+            return {}, True
+        return None, False
+    if expected is _EXTRA_CONFIG_NIL:
+        return None, True
+    if isinstance(expected, bool):
+        if isinstance(raw, bool):
+            return raw, False
+        return expected, True
+    if _is_extra_number(expected):
+        if _is_extra_number(raw) and (
+            isinstance(raw, int) or math.isfinite(raw)
+        ):
+            return raw, False
+        normalized, _ = _normalize_extra_number(raw, expected)
+        return normalized, True
+    if isinstance(expected, str):
+        if isinstance(raw, str) and raw == expected:
+            return raw, False
+        return expected, True
+    if isinstance(expected, Mapping):
+        if not isinstance(raw, Mapping) or "$f" in raw:
+            return dict(expected), True
+        table, changed = _normalize_extra_table(raw, expected)
+        if not changed:
+            return raw, False
+        return table, True
+    if isinstance(expected, list) and not expected:
+        if not isinstance(raw, Mapping) or "$f" in raw:
+            return {}, True
+        table, changed = _normalize_extra_table(raw, {})
+        if not changed:
+            return raw, False
+        return table, True
+    return raw, False
+
+
+def _normalize_card_extra(
+    card: Any, configs: Mapping[str, Any]
+) -> tuple[Any, bool]:
+    if not isinstance(card, Mapping):
+        return card, False
+    key = card.get("key")
+    ability = card.get("ability")
+    if not isinstance(key, str) or not isinstance(ability, Mapping):
+        return card, False
+    if key not in configs:
+        return card, False
+    raw_extra = ability["extra"] if "extra" in ability else None
+    new_extra, changed = _normalize_extra_value(raw_extra, configs[key])
+    if not changed:
+        return card, False
+    new_ability = dict(ability)
+    new_ability["extra"] = new_extra
+    new_card = dict(card)
+    new_card["ability"] = new_ability
+    return new_card, True
+
+
+def _normalize_card_list_extra(
+    cards: Any, configs: Mapping[str, Any]
+) -> tuple[Any, bool]:
+    if not isinstance(cards, list):
+        return cards, False
+    changed = False
+    out: list[Any] | None = None
+    for idx, card in enumerate(cards):
+        new_card, card_changed = _normalize_card_extra(card, configs)
+        if card_changed:
+            if out is None:
+                out = list(cards)
+            out[idx] = new_card
+            changed = True
+    return (out if changed else cards), changed
+
+
+def _normalize_player_view_ability_extra(player_view: Any) -> Any:
+    """Normalize PlayerView ``ability.extra`` shapes to the vendored center config.
+
+    Mirrors the accepted key/type rules of ``extra_from`` in
+    ``vendor/jackdaw-balatro/crates/jackdaw-core/src/snapshot.rs:266-304``:
+    missing table keys take center config defaults, unregistered keys are
+    dropped, scalar/table/nil mismatches revert to the center config default,
+    and numeric values accept int/float while non-numeric entries revert to the
+    config default. Returns the input object unchanged when no card needs
+    normalization; never mutates the input mapping.
+    """
+    if not isinstance(player_view, Mapping):
+        return player_view
+    configs = _load_center_extra_configs()
+    if not configs:
+        return player_view
+    top_updates: dict[str, Any] = {}
+    for list_key in _CARD_EXTRA_LIST_KEYS:
+        cards, changed = _normalize_card_list_extra(player_view.get(list_key), configs)
+        if changed:
+            top_updates[list_key] = cards
+    shop = player_view.get("shop")
+    if isinstance(shop, Mapping):
+        shop_updates: dict[str, Any] = {}
+        for list_key in _SHOP_CARD_EXTRA_LIST_KEYS:
+            cards, changed = _normalize_card_list_extra(shop.get(list_key), configs)
+            if changed:
+                shop_updates[list_key] = cards
+        if shop_updates:
+            new_shop = dict(shop)
+            new_shop.update(shop_updates)
+            top_updates["shop"] = new_shop
+    pack = player_view.get("pack")
+    if isinstance(pack, Mapping):
+        cards, changed = _normalize_card_list_extra(pack.get("cards"), configs)
+        if changed:
+            new_pack = dict(pack)
+            new_pack["cards"] = cards
+            top_updates["pack"] = new_pack
+    if not top_updates:
+        return player_view
+    out = dict(player_view)
+    out.update(top_updates)
+    return out
+
+
 def encode_live_frame_from_player_view_native(
     player_view: Mapping[str, Any] | str | None,
     *,
@@ -292,11 +520,24 @@ def encode_live_frame_from_player_view_native(
     if not callable(fn):
         return None, "native_symbol_missing"
     try:
-        pv_json = (
-            player_view
-            if isinstance(player_view, str)
-            else json.dumps(player_view)
-        )
+        if isinstance(player_view, str):
+            try:
+                parsed_pv = json.loads(player_view)
+            except Exception:
+                parsed_pv = None
+            if parsed_pv is not None:
+                normalized_pv = _normalize_player_view_ability_extra(parsed_pv)
+                pv_json = (
+                    player_view
+                    if normalized_pv is parsed_pv
+                    else json.dumps(normalized_pv)
+                )
+            else:
+                pv_json = player_view
+        else:
+            pv_json = json.dumps(
+                _normalize_player_view_ability_extra(player_view)
+            )
         raw = fn(
             pv_json,
             obs_version=obs_version,
@@ -320,7 +561,9 @@ def encode_live_frame_from_player_view_native(
             )
             return None, "invalid_payload"
         return payload, ""
-    except Exception as exc:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
         _LOGGER.warning(
             "Rust _native encode_live_frame_from_player_view_json raised %s: %s; falling back to Python",
             type(exc).__name__,

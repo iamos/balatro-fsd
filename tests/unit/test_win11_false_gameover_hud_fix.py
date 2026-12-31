@@ -818,7 +818,7 @@ class LauncherOverlapDefaultsTest(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         cfg = mod.build_hud_config(REPO, auto_restart=False)
-        self.assertTrue(cfg["live_overlap_pimc"])
+        self.assertFalse(cfg["live_overlap_pimc"])
         vbs = mod.build_launch_vbs(
             cfg, r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD"
         )
@@ -826,14 +826,15 @@ class LauncherOverlapDefaultsTest(unittest.TestCase):
             "--state-source exporter",
             "--exporter-port 47830",
             "--no-auto-restart",
-            "--live-overlap-pimc",
         ):
             self.assertIn(needle, vbs)
-        cfg_off = mod.build_hud_config(REPO, live_overlap_pimc=False)
-        vbs_off = mod.build_launch_vbs(
-            cfg_off, r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD"
+        self.assertNotIn("--live-overlap-pimc", vbs)
+        cfg_on = mod.build_hud_config(REPO, live_overlap_pimc=True)
+        self.assertTrue(cfg_on["live_overlap_pimc"])
+        vbs_on = mod.build_launch_vbs(
+            cfg_on, r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD"
         )
-        self.assertNotIn("--live-overlap-pimc", vbs_off)
+        self.assertIn("--live-overlap-pimc", vbs_on)
 
 
 @unittest.skipUnless(HAS_LUPA, "lupa unavailable")
