@@ -575,6 +575,59 @@ def _round_eval_cash_block_reason(
     return None
 
 
+def _is_terminal_round_eval_snapshot(
+    snapshot: Mapping[str, Any] | None,
+    *,
+    verified_win: bool = False,
+) -> bool:
+    """True when a ``round_eval`` snapshot represents a terminal run win.
+
+    Ante-8+ wins arrive as ``ROUND_EVAL`` with public ``won=True`` (or an
+    already-latched verified win at Ante >= 8) before Balatro transitions to
+    ``MENU`` / a new run. Treating those frames as active play clears
+    ``handled_terminal_fp`` / ``run_win_logged`` and triggers a rotated 3-line
+    ghost JSONL file duplicating ``RUN_WIN`` and double-counting ``wins``.
+    """
+    if not isinstance(snapshot, Mapping):
+        return False
+    if str(snapshot.get("phase") or "") != "round_eval":
+        return False
+    if bool(snapshot.get("won")):
+        return True
+    if verified_win:
+        try:
+            ante_now = int(snapshot.get("ante") or 1)
+        except (TypeError, ValueError):
+            ante_now = 1
+        return ante_now >= 8
+    return False
+
+
+def _is_active_nonterminal_raw_state(
+    gamestate: Mapping[str, Any] | None,
+    *,
+    verified_win: bool = False,
+) -> bool:
+    """True when raw ``gamestate`` is an active, non-terminal run phase."""
+    raw = raw_gamestate_state(gamestate)
+    if not is_active_run_raw_state(raw):
+        return False
+    if raw == "ROUND_EVAL" and isinstance(gamestate, Mapping):
+        if bool(gamestate.get("won")):
+            return False
+        if verified_win:
+            raw_ante = gamestate.get("ante_num")
+            if raw_ante is None:
+                raw_ante = gamestate.get("ante")
+            try:
+                ante_num = int(raw_ante) if raw_ante is not None else 0
+            except (TypeError, ValueError):
+                ante_num = 0
+            if ante_num >= 8:
+                return False
+    return True
+
+
 class GameClosedWatchdog:
     """Compatibility wrapper around :class:`BridgeHealthMachine` (game-closed).
 
@@ -2599,6 +2652,7 @@ def _restart_run(
     transition_state: TransitionState | None = None,
     abort_check: Callable[[], str | None] | None = None,
     from_phase: SessionPhase | str | None = None,
+    verified_win: bool = False,
 ) -> bool:
     """Safely restart via ``GAME_OVER -> MENU(settle) -> BLIND_SELECT``.
 
@@ -2707,7 +2761,7 @@ def _restart_run(
                 and observed_phase is not SessionPhase.GAME_OVER
                 and not validate_phase_transition(source_phase, observed_phase)
             ):
-                if is_active_run_raw_state(cur_state):
+                if _is_active_nonterminal_raw_state(gs, verified_win=verified_win):
                     # Preserve existing manual-run cancellation telemetry while
                     # enforcing the SM-1 GAME_OVER -> MENU-only edge.
                     return _cancelled("manual_run_detected")
@@ -2715,7 +2769,7 @@ def _restart_run(
                     "invalid_phase_transition:"
                     f"{source_phase.value}->{observed_phase.value}"
                 )
-            if is_active_run_raw_state(cur_state):
+            if _is_active_nonterminal_raw_state(gs, verified_win=verified_win):
                 return _cancelled("manual_run_detected")
             if menu_transition.active and observed_phase is not None:
                 status = menu_transition.observe(observed_phase, gs, now=now)
@@ -4844,7 +4898,9 @@ def _run_agent_locked(
                     },
                 )
                 return "failed"
-            if is_active_run_raw_state(raw_gamestate_state(gs)):
+            if _is_active_nonterminal_raw_state(
+                gs, verified_win=verified_win_latched
+            ):
                 print(
                     "[balatrobot] manual new run detected during restart wait; "
                     "cancelling scheduled auto-restart.",
@@ -4886,6 +4942,7 @@ def _run_agent_locked(
                 transition_state=transition_state,
                 abort_check=_restart_abort_reason,
                 from_phase=raw_state,
+                verified_win=verified_win_latched,
             )
         except (
             BalatroBotRPCError,
@@ -5082,6 +5139,8 @@ def _run_agent_locked(
             "round_eval",
             "shop",
             "pack_opening",
+        ) or _is_terminal_round_eval_snapshot(
+            snapshot, verified_win=verified_win_latched
         ):
             return
         deck_norm, stake_norm = run_identity_from_snapshot(snapshot)
@@ -5475,7 +5534,13 @@ def _run_agent_locked(
     ) -> None:
         nonlocal live_log_run_open, log_run_deck, log_run_stake
         nonlocal log_seen_progress, log_prev_is_start, log_last_phase
-        if live_log is None or phase_now == "game_over":
+        if (
+            live_log is None
+            or phase_now == "game_over"
+            or _is_terminal_round_eval_snapshot(
+                snapshot, verified_win=verified_win_latched
+            )
+        ):
             return
         if not deck_norm or not stake_norm:
             return
@@ -6700,8 +6765,11 @@ def _run_agent_locked(
             )
             phase_now = str(snapshot.get("phase") or "")
             snapshot_won = bool(snapshot.get("won"))
+            is_terminal_round_eval = _is_terminal_round_eval_snapshot(
+                snapshot, verified_win=verified_win_latched
+            )
             if phase_now != "game_over":
-                if not run_active:
+                if not run_active and not is_terminal_round_eval:
                     run_win_logged = False
                     verified_win_latched = False
                 if snapshot_won or last_ante >= 9:
