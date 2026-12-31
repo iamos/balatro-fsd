@@ -928,3 +928,61 @@ fn a_fill_the_view_rules_out_is_refused() {
     assert!(same_view(&rebuilt.game.player_view(KEY ^ 1), &view));
     assert!(rebuilt.hidden.iter().all(|h| h.fits().len() > 20));
 }
+
+// ---------------------------------------------------------------------------
+// Malformed / overflowing deck counts are errors, never panics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn huge_deck_and_discard_sizes_are_refused() {
+    let game = dealt("SIZES");
+    let view = game.player_view(KEY);
+    for (key, value) in [
+        ("deck_size", json!(1e300)),
+        ("discard_size", json!(1e300)),
+        ("deck_size", json!(1e20)),
+        ("discard_size", json!(1e20)),
+        ("deck_size", json!(-1)),
+        ("discard_size", json!(1.5)),
+    ] {
+        let mut v = view.clone();
+        v[key] = value;
+        let e = from_player_view(&v, None, None).unwrap_err();
+        assert!(e.0.contains(key), "{key}: {e}");
+    }
+}
+
+/// One face-down hand card, no remaining cards in the deck view, `deck_size = 0` and a huge
+/// `discard_size`: the old saturating cast plus wrapping sum made `1 + (usize::MAX) + 0 == 0`
+/// pass the count check and then panicked taking a stand-in from an empty bag.
+#[test]
+fn overflow_face_down_hand_with_huge_discard_size_is_refused() {
+    let game = dealt("OVERFLOW");
+    let mut v = game.player_view(KEY);
+    v["deck"] = json!([]);
+    v["play"] = json!([]);
+    v["jokers"] = json!([]);
+    v["consumables"] = json!([]);
+    let mut card = v["hand"][0].clone();
+    card["face_down"] = json!(true);
+    for k in [
+        "key",
+        "front",
+        "suit",
+        "rank",
+        "edition",
+        "seal",
+        "debuff",
+        "cost",
+        "sell_cost",
+        "stickers",
+        "ability",
+    ] {
+        card[k] = Value::Null;
+    }
+    v["hand"] = json!([card]);
+    v["deck_size"] = json!(0);
+    v["discard_size"] = json!(1e300);
+    let e = from_player_view(&v, None, None).unwrap_err();
+    assert!(e.0.contains("discard_size"), "{e}");
+}

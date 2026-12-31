@@ -252,54 +252,80 @@ fn extra_json(extra: &Extra) -> Value {
     }
 }
 
-/// A snapshot's string in an `ability.extra` table as a `'static` one: the center's own value
-/// (the game never writes another), else a leaked copy.
-fn static_str(own: Option<&ExtraVal>, s: &str) -> &'static &'static str {
-    match own {
-        Some(ExtraVal::Str(st)) if ***st == *s => st,
-        _ => Box::leak(Box::new(&*Box::leak(s.to_owned().into_boxed_str()))),
-    }
-}
-
-/// `ability.extra` from a snapshot, checked against the center's config shape (the game never
-/// adds keys to it, so the keys come from the center).
+/// `ability.extra` from a snapshot, matched to the center's config shape. A missing or null
+/// value takes the center's defaults; a value whose shape does not match the center's keeps
+/// those defaults instead of building an `Extra` that later scoring would panic on; keys the
+/// center does not have (mods may add them) are ignored, and known keys keep their defaults
+/// when a scalar value cannot fit the key's type.
 fn extra_from(v: Option<&Value>, center: CenterId, path: &str) -> Result<Extra> {
     let base = Extra::from_config(center.get().config("extra"));
-    let Some(v) = v else {
-        return Ok(Extra::Nil);
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(base);
     };
-    match v {
-        Value::String(s) => match base {
-            Extra::Str(st) if st == s.as_str() => Ok(Extra::Str(st)),
-            _ => err(format!(
-                "{path}: string extra {s:?} differs from the center's"
-            )),
-        },
-        Value::Object(map) if !map.contains_key("$f") => {
-            let Extra::Table(mut table) = base else {
-                return err(format!("{path}: table extra on a center without one"));
+    match base {
+        Extra::Table(mut table) => {
+            let Value::Object(map) = v else {
+                return Ok(Extra::Table(table));
             };
-            let mut keys: Vec<&str> = table.entries().map(|(k, _)| k).collect();
-            keys.sort_unstable();
-            let mut got: Vec<&str> = map.keys().map(String::as_str).collect();
-            got.sort_unstable();
-            if keys != got {
-                return err(format!(
-                    "{path}: extra keys {got:?} differ from the center's {keys:?}"
-                ));
+            if map.contains_key("$f") {
+                return Ok(Extra::Table(table));
             }
             for (k, val) in map {
-                let p = format!("{path}.{k}");
-                let ev = match val {
-                    Value::String(s) => ExtraVal::Str(static_str(table.get(k), s)),
-                    Value::Bool(b) => ExtraVal::Bool(*b),
-                    other => ExtraVal::Num(as_num(other, &p)?),
+                let Some(current) = table.get(k).copied() else {
+                    continue;
                 };
-                table.set(k, ev);
+                let p = format!("{path}.{k}");
+                let updated = match (current, val) {
+                    (ExtraVal::Num(_), Value::Number(_)) => ExtraVal::Num(as_num(val, &p)?),
+                    (ExtraVal::Num(_), Value::Object(o)) if o.contains_key("$f") => {
+                        ExtraVal::Num(as_num(val, &p)?)
+                    }
+                    (ExtraVal::Num(_), Value::Bool(b)) => ExtraVal::Num(if *b { 1.0 } else { 0.0 }),
+                    (ExtraVal::Num(_), Value::String(s)) => match s.parse::<f64>() {
+                        Ok(x) if x.is_finite() => ExtraVal::Num(x),
+                        _ => current,
+                    },
+                    (ExtraVal::Str(_), Value::String(s))
+                        if current.as_str() == Some(s.as_str()) =>
+                    {
+                        current
+                    }
+                    (ExtraVal::Bool(_), Value::Bool(b)) => ExtraVal::Bool(*b),
+                    (ExtraVal::Bool(_), Value::Number(x)) => {
+                        ExtraVal::Bool(x.as_f64().is_some_and(|v| v != 0.0))
+                    }
+                    (_, Value::Null) => current,
+                    (_, Value::Array(_)) => {
+                        return err(format!("{p}: expected a number, got {val}"));
+                    }
+                    (_, Value::Object(_)) => {
+                        return err(format!("{p}: expected a number, got {val}"));
+                    }
+                    _ => current,
+                };
+                table.set(k, updated);
             }
             Ok(Extra::Table(table))
         }
-        other => Ok(Extra::Num(as_num(other, path)?)),
+        Extra::Num(_) => match v {
+            Value::Number(_) => Ok(Extra::Num(as_num(v, path)?)),
+            Value::Object(o) if o.contains_key("$f") => Ok(Extra::Num(as_num(v, path)?)),
+            Value::Bool(b) => Ok(Extra::Num(if *b { 1.0 } else { 0.0 })),
+            Value::String(s) => match s.parse::<f64>() {
+                Ok(x) if x.is_finite() => Ok(Extra::Num(x)),
+                _ => Ok(base),
+            },
+            _ => Ok(base),
+        },
+        Extra::Str(st) => match v {
+            Value::String(s) if st == s.as_str() => Ok(base),
+            _ => Ok(base),
+        },
+        Extra::Nil => match v {
+            Value::Number(_) => Ok(Extra::Num(as_num(v, path)?)),
+            Value::Object(o) if o.contains_key("$f") => Ok(Extra::Num(as_num(v, path)?)),
+            _ => Ok(Extra::Nil),
+        },
     }
 }
 
@@ -2082,29 +2108,34 @@ pub fn replace_views(gs: &mut GameState, views: &[(&str, &Value)]) -> Result<()>
     Ok(())
 }
 
+/// Whether the round can deal cards face down (blind.lua:370-372): an active boss that flips
+/// cards, or the `flipped_cards` challenge rule.
+fn hides_cards(gs: &GameState) -> bool {
+    use jackdaw_data::blinds::{BL_FISH, BL_HOUSE, BL_MARK, BL_WHEEL};
+    let boss = gs.blind.as_ref().is_some_and(|b| {
+        !b.disabled
+            && b.key
+                .is_some_and(|k| [BL_WHEEL, BL_HOUSE, BL_MARK, BL_FISH].contains(&k))
+    });
+    boss || gs.modifiers.contains_key("flipped_cards")
+}
+
 /// A snapshot doesn't hold `wheel_flipped` ([`Card::wheel_flipped`]), so an import makes it up
 /// for the hand (`hand`) and the discard pile (`discard`) it reads, never showing more in the
-/// deck view than the game would: the hand's face-down cards were dealt face down, and in a
-/// round whose boss deals face down and hasn't been disabled (blind.lua:370-372), or under the
-/// `flipped_cards` challenge rule, so may any card of the discard pile have been.
+/// deck view than the game would: in a round that hides cards any face-down hand card may have
+/// been dealt face down, and any card of the discard pile may have been; outside one, a
+/// face-down hand card is one the player has seen (a Tarot flipped it over and back, clearing
+/// `wheel_flipped`), so its face stays shown.
 fn infer_wheel_flipped(gs: &mut GameState, hand: bool, discard: bool) {
-    use jackdaw_data::blinds::{BL_FISH, BL_HOUSE, BL_MARK, BL_WHEEL};
-    if hand {
+    let hidden = hides_cards(gs);
+    if hand && hidden {
         gs.areas.get_mut(AreaId::Hand).for_each(|c| {
             if c.facing == Facing::Back {
                 c.wheel_flipped = true;
             }
         });
     }
-    if !discard {
-        return;
-    }
-    let boss = gs.blind.as_ref().is_some_and(|b| {
-        !b.disabled
-            && b.key
-                .is_some_and(|k| [BL_WHEEL, BL_HOUSE, BL_MARK, BL_FISH].contains(&k))
-    });
-    if boss || gs.modifiers.contains_key("flipped_cards") {
+    if discard && hidden {
         gs.areas
             .get_mut(AreaId::Discard)
             .for_each(|c| c.wheel_flipped = true);
@@ -2437,5 +2468,232 @@ mod tests {
         replace_views(&mut gs, &[("rng", &rng)]).unwrap();
         assert_eq!(gs.rng.hashed_seed(), 0.5);
         assert_eq!(gs.rng.bound(), Some(crate::rng::RollBound::Low));
+    }
+
+    #[test]
+    fn extra_missing_or_null_uses_center_defaults() {
+        let num_center = center_by_key("j_blue_joker").unwrap();
+        let num_base = Extra::from_config(num_center.get().config("extra"));
+        assert_eq!(extra_from(None, num_center, "$.x").unwrap(), num_base);
+        assert_eq!(
+            extra_from(Some(&Value::Null), num_center, "$.x").unwrap(),
+            num_base
+        );
+        let table_center = center_by_key("j_greedy_joker").unwrap();
+        let table_base = Extra::from_config(table_center.get().config("extra"));
+        assert_eq!(extra_from(None, table_center, "$.x").unwrap(), table_base);
+        assert_eq!(
+            extra_from(Some(&Value::Null), table_center, "$.x").unwrap(),
+            table_base
+        );
+        let str_center = center_by_key("c_talisman").unwrap();
+        let str_base = Extra::from_config(str_center.get().config("extra"));
+        assert_eq!(extra_from(None, str_center, "$.x").unwrap(), str_base);
+        assert_eq!(
+            extra_from(Some(&Value::Null), str_center, "$.x").unwrap(),
+            str_base
+        );
+    }
+
+    #[test]
+    fn extra_shape_mismatches_keep_center_defaults() {
+        let num_center = center_by_key("j_blue_joker").unwrap();
+        let num_base = Extra::from_config(num_center.get().config("extra"));
+        assert_eq!(
+            extra_from(Some(&json!(7)), num_center, "$.x").unwrap(),
+            Extra::Num(7.0)
+        );
+        assert_eq!(
+            extra_from(Some(&json!({"$f": "inf"})), num_center, "$.x").unwrap(),
+            Extra::Num(f64::INFINITY)
+        );
+        for bad in [json!({"a": 1}), json!("seven"), json!([1, 2])] {
+            assert_eq!(
+                extra_from(Some(&bad), num_center, "$.x").unwrap(),
+                num_base,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            extra_from(Some(&json!(true)), num_center, "$.x").unwrap(),
+            Extra::Num(1.0)
+        );
+        let table_center = center_by_key("j_greedy_joker").unwrap();
+        let table_base = Extra::from_config(table_center.get().config("extra"));
+        for bad in [
+            json!(5),
+            json!({"$f": "nan"}),
+            json!("not a table"),
+            json!(true),
+        ] {
+            assert_eq!(
+                extra_from(Some(&bad), table_center, "$.x").unwrap(),
+                table_base,
+                "{bad}"
+            );
+        }
+        let str_center = center_by_key("c_talisman").unwrap();
+        let str_base = Extra::from_config(str_center.get().config("extra"));
+        for bad in [json!(5), json!({"$f": "inf"}), json!("Red"), json!(true)] {
+            assert_eq!(
+                extra_from(Some(&bad), str_center, "$.x").unwrap(),
+                str_base,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_table_ignores_unregistered_keys_and_keeps_types() {
+        let center = center_by_key("j_greedy_joker").unwrap();
+        let base = Extra::from_config(center.get().config("extra"));
+        let e = extra_from(
+            Some(&json!({
+                "s_mult": 9,
+                "suit": "Spades",
+                "mod_extra_key": 1,
+                "another_mod_key": {"nested": [1, 2]}
+            })),
+            center,
+            "$.x",
+        )
+        .unwrap();
+        let Extra::Table(t) = e else {
+            panic!("not a table");
+        };
+        assert_eq!(t.num("s_mult"), Some(9.0));
+        // A string that differs from the center's fixed string keeps the center's static one.
+        assert_eq!(t.get("suit").and_then(ExtraVal::as_str), Some("Diamonds"));
+        assert!(t.get("mod_extra_key").is_none());
+        assert!(t.get("another_mod_key").is_none());
+        // Wrong scalar types keep the key's default rather than changing its type.
+        let e = extra_from(
+            Some(&json!({"s_mult": "not a number", "suit": 4})),
+            center,
+            "$.x",
+        )
+        .unwrap();
+        assert_eq!(e, base);
+        let e = extra_from(
+            Some(&json!({"s_mult": true, "suit": "Diamonds"})),
+            center,
+            "$.x",
+        )
+        .unwrap();
+        let Extra::Table(t) = e else {
+            panic!("not a table");
+        };
+        assert_eq!(t.num("s_mult"), Some(1.0));
+        assert_eq!(t.get("suit").and_then(ExtraVal::as_str), Some("Diamonds"));
+        // Structurally malformed table values are still rejected.
+        assert!(extra_from(Some(&json!({"s_mult": [1, 2]})), center, "$.x").is_err());
+        assert!(extra_from(Some(&json!({"s_mult": {"nope": 1}})), center, "$.x").is_err());
+    }
+
+    #[test]
+    fn imported_cards_with_missing_or_bad_extra_do_not_panic() {
+        use crate::debug::{AddKey, AddSpec};
+        use crate::game::Game;
+        let spec = crate::run::RunSpec {
+            back: crate::card::center_by_key("b_red").unwrap(),
+            stake: 1,
+            seed: "EXTRAS".to_owned(),
+            challenge: None,
+        };
+        let mut game = Game::new_run(&spec).unwrap();
+        for key in ["j_blue_joker", "j_greedy_joker"] {
+            game.debug_add(&AddSpec::new(AddKey::Joker(center_by_key(key).unwrap())))
+                .unwrap();
+        }
+        let variants = [
+            ("missing", None, 2.0, 3.0, "Diamonds"),
+            ("null", Some(Value::Null), 2.0, 3.0, "Diamonds"),
+            ("number", Some(json!(5)), 5.0, 3.0, "Diamonds"),
+            (
+                "extra_keys",
+                Some(json!({"s_mult": 9, "suit": "Spades", "mod_key": 1})),
+                2.0,
+                9.0,
+                "Diamonds",
+            ),
+        ];
+        for (name, extra, blue, mult, suit) in variants {
+            let mut v = export(&game.gs);
+            let jokers = v["areas"]["jokers"].as_array_mut().unwrap();
+            let blue_card = jokers
+                .iter()
+                .position(|c| c["center"] == json!("j_blue_joker"))
+                .unwrap();
+            let greedy_card = jokers
+                .iter()
+                .position(|c| c["center"] == json!("j_greedy_joker"))
+                .unwrap();
+            for i in [blue_card, greedy_card] {
+                let card = &mut jokers[i];
+                match &extra {
+                    None => {
+                        card["ability"].as_object_mut().unwrap().remove("extra");
+                    }
+                    Some(extra) => {
+                        card["ability"]["extra"] = extra.clone();
+                    }
+                }
+            }
+            let gs = import(&v).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let restored = Game::from_state(gs);
+            let blue_id = restored
+                .gs
+                .areas
+                .jokers()
+                .iter()
+                .find(|c| c.center.key() == "j_blue_joker")
+                .unwrap()
+                .sort_id;
+            let greedy_id = restored
+                .gs
+                .areas
+                .jokers()
+                .iter()
+                .find(|c| c.center.key() == "j_greedy_joker")
+                .unwrap()
+                .sort_id;
+            assert_eq!(restored.extra(blue_id), blue, "{name}");
+            // For the number variant the number on a table center keeps the table defaults.
+            assert_eq!(restored.extra_num(greedy_id, "s_mult"), mult, "{name}");
+            assert_eq!(restored.extra_str(greedy_id, "suit"), suit, "{name}");
+        }
+    }
+
+    #[test]
+    fn import_keeps_a_seen_face_down_hand_card_seen() {
+        let mut v = run_snapshot();
+        v["areas"]["hand"][0]["facing"] = json!("back");
+        let gs = import(&v).unwrap();
+        let c = &gs.areas.hand()[0];
+        assert_eq!(c.facing, Facing::Back);
+        assert!(!c.wheel_flipped);
+        assert!(crate::player_view::shows_face(c, AreaId::Hand));
+    }
+
+    #[test]
+    fn import_hides_face_down_hand_cards_in_a_flipping_blind() {
+        use crate::game::Game;
+        let spec = crate::run::RunSpec {
+            back: crate::card::center_by_key("b_red").unwrap(),
+            stake: 1,
+            seed: "HIDDEN".to_owned(),
+            challenge: None,
+        };
+        let mut game = Game::new_run(&spec).unwrap();
+        game.apply_setup_op(&json!({"op": "force_boss", "key": "bl_fish"}))
+            .unwrap();
+        game.step(&crate::action::Action::SelectBlind).unwrap();
+        let mut v = game.snapshot();
+        v["areas"]["hand"][0]["facing"] = json!("back");
+        let gs = import(&v).unwrap();
+        let c = &gs.areas.hand()[0];
+        assert_eq!(c.facing, Facing::Back);
+        assert!(c.wheel_flipped);
+        assert!(!crate::player_view::shows_face(c, AreaId::Hand));
     }
 }

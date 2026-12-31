@@ -48,3 +48,52 @@ directory. This snapshot is immutable at the pinned commit above.
   immutable upstream files) together with physics and bit-exact validation.
 - Governance and integration guidance for this snapshot lives only in this
   `UPSTREAM.md`; it is not part of the imported upstream bytes.
+
+## Local Integration Patch (Track 2 Rust safety and parity)
+
+This is the documented, feature-specific local integration patch for the
+separate commit on `ready/track2-rust-native-batch`. It is required by the
+Read-Only Integration Rule above and must not be folded into a generic upgrade
+of the pinned snapshot. All other upstream files (including
+`third_party/balatrobot/`) remain byte-identical.
+
+Modified files:
+
+- `vendor/jackdaw-balatro/crates/jackdaw-core/src/rebuild.rs`: validate
+  `deck_size`/`discard_size` as bounded finite whole numbers, use checked
+  addition for the remaining-card count check, and make `take_random` return
+  `Option` so a malformed/empty player view returns `RebuildError` instead of
+  panicking (Track 2 #9 live `PlayerView` restore overflow panic).
+- `vendor/jackdaw-balatro/crates/jackdaw-core/src/snapshot.rs`: missing/null
+  `ability.extra` now uses center defaults; number/`$f`/table shape mismatches
+  keep safe center defaults; unregistered mod extra keys are ignored while
+  known keys stay type-checked (no `static_str` leak); later scoring reads do
+  not panic (Track 2 #10). `infer_wheel_flipped` only marks face-down hand and
+  discard cards `wheel_flipped` under an active face-down boss or
+  `flipped_cards` challenge, preserving known-seen hand cards otherwise
+  (Track 2 #3 hidden-card snapshot consistency).
+- `vendor/jackdaw-balatro/crates/jackdaw-core/tests/rebuild.rs`: regression
+  tests for huge/overflowing `deck_size`/`discard_size` restore returning
+  errors without panics.
+
+Validation evidence (CPU-only, repo-relative commands):
+
+- `CARGO_TARGET_DIR=target_track2 CARGO_BUILD_JOBS=4 cargo test
+  --manifest-path vendor/jackdaw-balatro/Cargo.toml -p jackdaw-core`:
+  **97 passed, 0 failed, 1 ignored**.
+- `CARGO_TARGET_DIR=target_track2 CARGO_BUILD_JOBS=4 cargo test -p
+  balatro-core -p balatro-solver -p balatro-infer`:
+  **275 passed, 0 failed, 8 ignored** (3 packages).
+- `CARGO_TARGET_DIR=target_track2 CARGO_BUILD_JOBS=4 cargo test -p
+  balatro-core -p balatro-solver -p balatro-infer -p balatro-py`:
+  **277 passed, 0 failed, 8 ignored** (4 packages).
+- `PYTHONPATH=src "$TORCH_PY" scripts/verify_solver_signoff.py`:
+  `STATIC_GATE=PASS`, `max_abs_diff=0.0`.
+- `PYTHONPATH=src "$TORCH_PY" scripts/verify_luajit_oracles.py --mode fast`:
+  PASS.
+- 120-snapshot live physics parity: `max_diff=0.0`.
+
+These changes will be committed as a separate feature-specific commit on
+`ready/track2-rust-native-batch` and MUST retain physics and bit-exact
+validation (`scripts/verify_bit_exact_256x128.py`, solver sign-off, and
+snapshot parity) before `_native.abi3.so` replacement or main merge.

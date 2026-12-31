@@ -149,6 +149,18 @@ fn num(v: &Value, key: &str, path: &str) -> Result<f64> {
         .map_err(|e| RebuildError(e.0))
 }
 
+/// A non-negative whole number no larger than `max`, refused before any cast or sum can
+/// saturate or wrap.
+fn whole_num(v: &Value, key: &str, path: &str, max: usize) -> Result<usize> {
+    let x = num(v, key, path)?;
+    if !x.is_finite() || x < 0.0 || x.fract() != 0.0 || x > max as f64 {
+        return err(format!(
+            "{path}.{key}: {x}, not a whole number from 0 to {max}"
+        ));
+    }
+    Ok(x as usize)
+}
+
 fn opt_num(v: &Value, key: &str, path: &str) -> Result<Option<f64>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -531,10 +543,9 @@ impl Bag {
         }
     }
 
-    /// Take one of the cards, each as likely as the others.
-    fn take_random(&mut self, rng: &mut Rng) -> Identity {
+    /// Take one of the cards, each as likely as the others, if any.
+    fn take_random(&mut self, rng: &mut Rng) -> Option<Identity> {
         self.take_random_where(rng, |_| true)
-            .expect("a card in the bag")
     }
 
     /// Take one of the cards for which `ok` holds, each as likely as the others.
@@ -1317,7 +1328,8 @@ impl Builder<'_> {
         let ss = self.stone_suits;
         let mut remaining = Bag::default();
         let mut seen = Bag::default();
-        for (i, e) in array(v, "deck", "$")?.iter().enumerate() {
+        let deck_entries = array(v, "deck", "$")?;
+        for (i, e) in deck_entries.iter().enumerate() {
             let p = format!("$.deck[{i}]");
             let id = Identity::of_entry(e, &p, ss)?;
             if boolean(e, "remaining", &p)? {
@@ -1326,8 +1338,9 @@ impl Builder<'_> {
                 seen.add(id);
             }
         }
-        let deck_size = num(v, "deck_size", "$")? as usize;
-        let discard_size = num(v, "discard_size", "$")? as usize;
+        let total_cards = deck_entries.len();
+        let deck_size = whole_num(v, "deck_size", "$", total_cards)?;
+        let discard_size = whole_num(v, "discard_size", "$", total_cards)?;
         let lists = [
             view_cards(v.get("hand"), "$.hand")?,
             view_cards(v.get("play"), "$.play")?,
@@ -1428,7 +1441,11 @@ impl Builder<'_> {
                     .map(move |(i, _)| (k, i))
             })
             .collect();
-        if remaining.len != down.len() + flipped + deck_size {
+        let declared = down
+            .len()
+            .checked_add(flipped)
+            .and_then(|n| n.checked_add(deck_size));
+        if declared != Some(remaining.len) {
             return err(format!(
                 "$.deck: {} remaining cards for {} face down, {flipped} discarded face down and \
                  a draw pile of {deck_size}",
@@ -1604,11 +1621,13 @@ impl Builder<'_> {
                 .collect();
             for slot in &mut ids {
                 if slot.is_none() {
-                    *slot = Some(
-                        remaining
-                            .take_random_where(&mut self.gs.rng, |id| fits(id, place))
-                            .unwrap_or_else(|| remaining.take_random(&mut self.gs.rng)),
-                    );
+                    let Some(id) = remaining
+                        .take_random_where(&mut self.gs.rng, |id| fits(id, place))
+                        .or_else(|| remaining.take_random(&mut self.gs.rng))
+                    else {
+                        return err("$.deck: no remaining card for a face-down card in the hand");
+                    };
+                    *slot = Some(id);
                 }
             }
             let mut ids: Vec<Identity> = ids.into_iter().flatten().collect();
@@ -1665,7 +1684,11 @@ impl Builder<'_> {
             down_discards.push(c);
         }
         while down_discards.len() < flipped {
-            let id = remaining.take_random(&mut self.gs.rng);
+            let Some(id) = remaining.take_random(&mut self.gs.rng) else {
+                return err(
+                    "$.discard_size: more face-down cards than the deck view has remaining",
+                );
+            };
             let c = match self
                 .pool
                 .take_identity(&id, &[AreaId::Deck, AreaId::Discard, AreaId::Hand])
