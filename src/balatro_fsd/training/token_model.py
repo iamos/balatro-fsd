@@ -13,6 +13,8 @@ from balatro_fsd.training.encoder import GLOBAL_DIM, NUM_MACRO_ACTIONS
 from balatro_fsd.training.obs_versions import (
     CONTEXT_GROUPS,
     DEFAULT_OBS_VERSION,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V10,
     GROUP_DIMS_V8,
     GROUP_MAX_SLOTS,
@@ -1363,9 +1365,10 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.use_v43_phase_routed_pma = bool(use_v43_phase_routed_pma)
         self.use_v43_combat_macro_gate = bool(use_v43_combat_macro_gate)
         self.use_deck_stake_film = bool(use_deck_stake_film)
-        if self.use_deck_stake_film and self.global_token_dim < 211:
+        if self.use_deck_stake_film and self.global_token_dim < GLOBAL_TOKEN_DIM_V10:
             raise ValueError(
-                "use_deck_stake_film=True requires global_token_dim >= 211 "
+                "use_deck_stake_film=True requires global_token_dim >= "
+                f"{GLOBAL_TOKEN_DIM_V10} "
                 f"(v9_all_deck/v10_zero_drop/v11_zero_drop_p2), got {self.global_token_dim}"
             )
         if self.use_v43_phase_routed_pma and not self.use_v42_layer_fused_pma:
@@ -2471,8 +2474,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             ds_cond = torch.cat(
                 [
                     global_feats[:, 8:9],
-                    global_feats[:, 181:186],
-                    global_feats[:, 190:211],
+                    global_feats[:, GLOBAL_TOKEN_DIM - 5 : GLOBAL_TOKEN_DIM],
+                    global_feats[:, GLOBAL_TOKEN_DIM_V8:GLOBAL_TOKEN_DIM_V10],
                 ],
                 dim=-1,
             ).to(dtype=cls_out.dtype)
