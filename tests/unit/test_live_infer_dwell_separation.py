@@ -24,9 +24,9 @@ from unittest import mock
 
 from balatro_fsd.live.anomaly_logger import (
     CODE_SLOW_INFER,
+    SLOW_INFER_THRESHOLD_MS,
     AsyncRunLogger,
     LiveAnomalyDetector,
-    SLOW_INFER_THRESHOLD_MS,
     resolve_pure_infer_ms,
 )
 
@@ -351,8 +351,8 @@ class LiveAgentDwellIntegrationTest(unittest.TestCase):
 
     def setUp(self) -> None:
         from tests.unit.test_win11_pacing_overlap_integration import (
-            _FakePimcSession,
             _FakeOverlapPolicy,
+            _FakePimcSession,
         )
 
         self.harness = self._harness_cls(methodName="runTest")
@@ -369,15 +369,13 @@ class LiveAgentDwellIntegrationTest(unittest.TestCase):
             pass
 
     def test_normal_dwell_padding_not_counted_as_slow_infer(self) -> None:
+        import balatro_fsd.bridge.live_log_rotator as rotator_mod
         from tests.unit.test_win11_pacing_overlap_integration import (
             _exporter_sample,
-            _load_shop_view,
-        )
-        from tests.unit.test_win11_pacing_overlap_integration import (
             _FakeCancelHandle,
             _FakePimcSession,
+            _load_shop_view,
         )
-        import balatro_fsd.bridge.live_log_rotator as rotator_mod
 
         done = threading.Event()
         _FakePimcSession.results = [1]
@@ -451,12 +449,12 @@ class LiveAgentDwellIntegrationTest(unittest.TestCase):
         self.assertIn("infer_cold_start", rec)
 
     def test_pure_inference_over_500ms_fires_slow_infer_consistent(self) -> None:
+        import balatro_fsd.bridge.live_log_rotator as rotator_mod
         from tests.unit.test_win11_pacing_overlap_integration import (
             _exporter_sample,
-            _load_shop_view,
             _FakeOverlapPolicy,
+            _load_shop_view,
         )
-        import balatro_fsd.bridge.live_log_rotator as rotator_mod
 
         class _SlowPolicy(_FakeOverlapPolicy):
             calls = 0

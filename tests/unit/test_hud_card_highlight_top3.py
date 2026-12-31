@@ -551,7 +551,8 @@ G = {
 }
 """
         )
-        # Dual-highlight pack card 0 + hand cards 0 and 2 (index 2 has nil VT/T -> safely skipped) + OOB 99
+        # Dual-highlight pack card 0 + hand cards 0 and 2
+        # (index 2 has nil VT/T -> safely skipped) + OOB 99
         payload = {
             "status": "RUNNING",
             "phase": "pack_opening",
@@ -639,7 +640,13 @@ G = {
                 "action_type": "Reroll",
                 "prob": 0.64,
                 "source": "pimc",
-                "targets": {"shop_jokers": [0], "shop_booster": [0], "shop_vouchers": [0], "consumables": [0], "button": "reroll"},
+                "targets": {
+                    "shop_jokers": [0],
+                    "shop_booster": [0],
+                    "shop_vouchers": [0],
+                    "consumables": [0],
+                    "button": "reroll",
+                },
             },
             "updated_at": WALL_NOW,
         }

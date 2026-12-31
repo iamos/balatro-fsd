@@ -811,6 +811,7 @@ class TestSegmentRunnerBoundary(unittest.TestCase):
                     "games": 10,
                     "refused_actions": 0,
                     "softlocks": 0,
+                    "sla": {"passed": True},
                     "nan_count": 0,
                     "inf_count": 0,
                 }

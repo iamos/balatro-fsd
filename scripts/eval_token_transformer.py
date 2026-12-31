@@ -47,6 +47,7 @@ from balatro_fsd.review.postmortem import (
     write_postmortem_record,
 )
 from balatro_fsd.review.seed_registry import validate_eval_seed_window
+from balatro_fsd.util.public_paths import public_path_label
 from balatro_fsd.training.encoder import (
     ENTITY_DIM,
     GLOBAL_DIM,
@@ -2777,9 +2778,9 @@ def main() -> None:
             teacher=teacher, device=torch.device(args.teacher_device), args=args
         )
     summary = {
-        "checkpoint": str(args.checkpoint),
-        "teacher": str(args.teacher),
-        "infer_bin": str(args.infer_bin),
+        "checkpoint": public_path_label(args.checkpoint),
+        "teacher": public_path_label(args.teacher),
+        "infer_bin": public_path_label(args.infer_bin),
         "max_logit_diff": max_logit_diff,
         "policy_head_mode": effective_head_mode,
         "deck": str(getattr(args, "deck", "b_red") or "b_red"),

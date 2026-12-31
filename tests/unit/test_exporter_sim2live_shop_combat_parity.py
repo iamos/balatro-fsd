@@ -27,7 +27,6 @@ from balatro_fsd.bridge.player_view_adapter import (
     PlayerViewAdapter,
     normalize_snapshot_dict,
 )
-from balatro_fsd.bridge.protocol import PLAYER_VIEW_FORMAT
 from balatro_fsd.strategy.combat_physics import (
     build_physics_summary_py,
     build_play_subsets_py,
@@ -37,11 +36,9 @@ from balatro_fsd.strategy.combat_physics import (
 from balatro_fsd.strategy.physics_formulas import POKER_HAND_NAMES
 from balatro_fsd.training.encoder import encode_hybrid_obs_and_mask
 from balatro_fsd.training.token_encoder import encode_entity_tokens
-
 from tests.unit.test_lua_companion_exporter import (
     FRONT_RANK,
     FRONT_SUIT,
-    HAND_NAMES,
     _load_exporter,
     _lua_table,
     _make_g,
@@ -66,7 +63,15 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 def _strip_card_sort_ids(snapshot: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(snapshot)
-    for key in ("hand", "jokers", "consumables", "shop_items", "shop_vouchers", "shop_boosters", "pack_cards"):
+    for key in (
+        "hand",
+        "jokers",
+        "consumables",
+        "shop_items",
+        "shop_vouchers",
+        "shop_boosters",
+        "pack_cards",
+    ):
         for card in out.get(key) or []:
             if isinstance(card, dict):
                 card.pop("sort_id", None)
@@ -144,7 +149,9 @@ class ShopStake4ExporterParityTest(unittest.TestCase):
         ps_b = _physics_summary_v2(norm_expected, expected_mask)
         self.assertEqual(len(ps_a), 64)
         self.assertEqual(ps_a, ps_b)
-        self.assertEqual(max(abs(a - b) for a, b in zip(ps_a, ps_b)), 0.0)
+        self.assertEqual(
+            max(abs(a - b) for a, b in zip(ps_a, ps_b, strict=True)), 0.0
+        )
 
         # Pointer masks expose the shop entities for the live representable layout.
         obs, amask = encode_hybrid_obs_and_mask(norm_snap, mask)
@@ -222,7 +229,9 @@ class ShopStake4ExporterParityTest(unittest.TestCase):
         snapshot, _mask = PlayerViewAdapter(strict=True).translate(view)
         played = {
             name
-            for name, flag in zip(POKER_HAND_NAMES, snapshot["round_played_hands"])
+            for name, flag in zip(
+                POKER_HAND_NAMES, snapshot["round_played_hands"], strict=True
+            )
             if flag
         }
         self.assertEqual(played, {"Pair", "Straight"})
@@ -286,7 +295,10 @@ class LuaExporterShopCombatParityTest(unittest.TestCase):
         self.assertEqual(view["run"]["stake"], 4)
         self.assertEqual(view["game"]["dollars"], 10)
         self.assertEqual([c["key"] for c in view["shop"]["jokers"]], ["j_joker", "c_fool"])
-        self.assertEqual([c["key"] for c in view["shop"]["boosters"]], ["p_buffoon_normal_1", "p_standard_jumbo_1"])
+        self.assertEqual(
+            [c["key"] for c in view["shop"]["boosters"]],
+            ["p_buffoon_normal_1", "p_standard_jumbo_1"],
+        )
         snapshot, mask = PlayerViewAdapter(strict=True).translate(view)
         self.assertEqual(mask["buyable_shop_indices"], [0, 1])
         self.assertEqual(mask["redeemable_voucher_indices"], [0])
@@ -570,7 +582,9 @@ class LuaExporterShopCombatParityTest(unittest.TestCase):
         ps_sim = _physics_summary_v2(norm_expected, expected_mask)
         self.assertEqual(len(ps_live), 64)
         self.assertEqual(ps_live, ps_sim)
-        self.assertEqual(max(abs(a - b) for a, b in zip(ps_live, ps_sim)), 0.0)
+        self.assertEqual(
+            max(abs(a - b) for a, b in zip(ps_live, ps_sim, strict=True)), 0.0
+        )
         # physics_summary v2 H3 columns are populated (hand_size=11 -> 11/12).
         self.assertAlmostEqual(ps_live[62], 11.0 / 12.0, places=6)
         self.assertGreater(ps_live[4], 0.0)
@@ -637,7 +651,9 @@ class LuaExporterShopCombatParityTest(unittest.TestCase):
         self.assertEqual(snapshot["blind"]["eye_hands"], ["Pair", "Straight"])
         played = {
             name
-            for name, flag in zip(POKER_HAND_NAMES, snapshot["round_played_hands"])
+            for name, flag in zip(
+                POKER_HAND_NAMES, snapshot["round_played_hands"], strict=True
+            )
             if flag
         }
         self.assertEqual(played, {"Pair", "Straight"})

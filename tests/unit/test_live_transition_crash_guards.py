@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import re
 import sys
 import tempfile
 import threading
@@ -220,7 +219,7 @@ class SingleInstanceLockAtomicityTest(unittest.TestCase):
         return [r for r in results if r is not None]
 
     def test_atomic_exclusive_create_concurrent_only_one_wins(self) -> None:
-        cli = _load_cli_module()
+        _load_cli_module()
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = Path(tmp) / "fsd_agent.lock"
             winners = self._concurrent_acquire(lock_path, n=10)
@@ -370,7 +369,7 @@ class AgentTransitionAndCooldownTest(unittest.TestCase):
 
     def test_unknown_and_menu_do_not_loop_false_auto_restart(self) -> None:
         cli = _load_cli_module()
-        from tests.unit.test_balatrobot_adapter import _base_gamestate, _blinds
+        from tests.unit.test_balatrobot_adapter import _base_gamestate
 
         events: list[str] = []
         state_seq = [
@@ -677,7 +676,10 @@ class WindowsLauncherAndLuaGuardTest(unittest.TestCase):
             assert(#queue == 2, "outer event should enqueue nested event")
             G.screenwipe = nil
             local done_nested = queue[2].func()
-            assert(done_nested == true, "nested wipe_off event must return true when screenwipe is nil")
+            assert(
+                done_nested == true,
+                "nested wipe_off event must return true when screenwipe is nil"
+            )
 
             -- 4. wipe_on still runs when screenwipe == nil, guards screenwipe nil error in event.
             queue = {}

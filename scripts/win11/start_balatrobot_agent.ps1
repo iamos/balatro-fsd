@@ -10,12 +10,12 @@
 
 .EXAMPLE
     .\scripts\win11\start_balatrobot_agent.ps1 `
-        -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+        -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
         -Url http://127.0.0.1:12346 -Mode step
 
 .EXAMPLE
     .\scripts\win11\start_balatrobot_agent.ps1 `
-        -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+        -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
         -Url http://<WIN11_HOST>:12346 -Mode auto -AutoRestart -Deck RED -Stake WHITE
 #>
 [CmdletBinding()]

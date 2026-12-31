@@ -1030,8 +1030,10 @@ class AutoRestartMenusAndWatchdogTest(unittest.TestCase):
             records = _read_jsonl(jsonl_path)
         self.assertEqual(code, 0, combined)
         self.assertEqual(start_calls["n"], 2, combined)
-        # Every bounded retry must return to MENU before calling start() again.
-        self.assertEqual(menu_calls["n"], 2, combined)
+        # Every bounded retry must be preceded by a stable MENU observation.
+        # The second retry reuses the already-observed MENU and intentionally
+        # skips a redundant menu() RPC.
+        self.assertEqual(menu_calls["n"], 1, combined)
         for idx, entry in enumerate(timeline):
             if entry[0] != "start":
                 continue

@@ -1489,7 +1489,7 @@ function Sync-ReleaseCheckpoint {
 
 function Get-LatestReleasePlan {
     if ($script:DryRun) {
-        Write-LiveLog "DRYRUN" "would resolve owner/repo from git remote origin and query GitHub Release REST API over HTTPS: https://api.github.com/repos/<owner>/<repo>/releases/latest (or /releases/tags/<tag> when -ReleaseTag is set); optional GH_TOKEN/GITHUB_TOKEN/gh auth token Authorization header"
+        Write-LiveLog "DRYRUN" "would resolve owner/repo from git remote origin and query GitHub Release REST API over HTTPS: https://api.github.com/repos/iamos/balatro-fsd/releases/latest (or /releases/tags/<tag> when -ReleaseTag is set); optional GH_TOKEN/GITHUB_TOKEN/gh auth token Authorization header"
         Write-LiveLog "DRYRUN" "would select .pt model asset (size/digest/.sha256 companion) plus _native.pyd + SHA256SUMS.txt and download assets via HTTPS into artifacts\.tmp then atomic rename; gh CLI not required"
         return $null
     }

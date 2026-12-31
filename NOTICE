@@ -1,0 +1,57 @@
+NOTICE
+======
+
+balatro-fsd
+Copyright (c) 2026 iamos
+Licensed under the MIT License (see LICENSE).
+
+Balatro — Non-Affiliation and Asset Notice
+------------------------------------------
+Balatro is a game created by LocalThunk and published by Playstack.
+balatro-fsd is an unofficial, community-made AI/research project and is not
+affiliated with, endorsed by, or sponsored by LocalThunk, Playstack, or any
+Balatro rights holder. "Balatro" is used only for descriptive/compatibility
+purposes. Live mode requires the user to own a legal copy of Balatro.
+
+This repository does NOT contain or redistribute Balatro game binaries,
+decompiled Lua source, card art, audio, fonts, or other proprietary game
+assets. The vendored jackdaw-balatro simulator includes MIT-licensed Rust and
+data-generation code plus generated game-rule/data tables; see
+vendor/jackdaw-balatro/UPSTREAM.md and vendor/jackdaw-balatro/LICENSE.
+
+Vendored Third-Party Components
+-------------------------------
+1. jackdaw-balatro
+   - Path: vendor/jackdaw-balatro/
+   - License: MIT, Copyright (c) 2026 Tyler Flar
+     (vendor/jackdaw-balatro/LICENSE)
+   - Pinned upstream commit: 8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975
+     (see vendor/jackdaw-balatro/UPSTREAM.md)
+
+2. coder/balatrobot v1.5.2
+   - Path: vendor/jackdaw-balatro/third_party/balatrobot/v1.5.2/
+   - License: MIT, Copyright (c) 2025 Coder
+     (vendor/jackdaw-balatro/third_party/balatrobot/v1.5.2/LICENSE)
+   - Pinned upstream commit: 9052d76f14723293f6c6b2cecaa791a5c4ae68f3
+
+Externally Downloaded Tools (Not Redistributed)
+-----------------------------------------------
+The Windows installer can download or clone the following tools at the user's
+request. They are not bundled in this repository and remain subject to their
+own upstream licenses and trademarks:
+
+- Lovely Injector v0.10.0 (ethangreen-dev/lovely-injector)
+- Steamodded 26.1223.0 (Steamodded/smods, commit 980e5264ca22200bc219856d082e51656c1230be)
+- coder/balatrobot v1.5.2 (https://github.com/coder/balatrobot)
+- PyPI package balatrobot==1.5.2
+
+Runtime Dependencies
+--------------------
+Python dependencies are installed separately by the user and are not vendored:
+PyTorch, NumPy, and Gymnasium (see requirements-ci.txt for pinned CI versions).
+Rust crates are resolved from Cargo.lock; their licenses remain with their
+respective authors.
+
+All third-party names and trademarks remain the property of their owners.
+This notice is provided for attribution and compatibility information and is
+not legal advice.

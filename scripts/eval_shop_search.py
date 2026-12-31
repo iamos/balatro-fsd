@@ -1648,7 +1648,11 @@ def main() -> None:
         default=None,
         help="Optional back center alias overriding --deck (default None -> use --deck).",
     )
-    parser.add_argument("--device", default="mps")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="Torch device: auto (cpu fallback), cpu, cuda, or mps (default: auto).",
+    )
     parser.add_argument(
         "--obs-version",
         choices=OBS_VERSION_CHOICES,
@@ -1739,7 +1743,10 @@ def main() -> None:
 
     if int(args.torch_threads) > 0:
         torch.set_num_threads(int(args.torch_threads))
-    device = torch.device(args.device)
+    device_name = str(args.device).strip().lower() or "auto"
+    if device_name == "auto":
+        device_name = "cpu"
+    device = torch.device(device_name)
     model, cfg = _load_model(
         args.checkpoint,
         device,
