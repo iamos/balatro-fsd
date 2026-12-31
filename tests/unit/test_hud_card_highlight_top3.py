@@ -592,11 +592,15 @@ G = {
         self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 2)
         lua.execute("BalatroFSD_HUD.ui.compact = false")
 
-        # PAUSED clears highlights
+        # PAUSED preserves last highlight while G.STATE matches hud_state.phase
         lua.execute("BalatroFSD_HUD.control.paused = true")
         _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 2)
+        # Non-input / animation state clears highlights even while PAUSED
+        lua.execute("G.STATE = G.STATES.HAND_PLAYED")
+        _draw_reset(lua)
         self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
-        lua.execute("BalatroFSD_HUD.control.paused = false")
+        lua.execute("G.STATE = G.STATES.TAROT_PACK; BalatroFSD_HUD.control.paused = false")
 
         # Phase mismatch clears highlights
         lua.execute("G.STATE = G.STATES.SHOP")

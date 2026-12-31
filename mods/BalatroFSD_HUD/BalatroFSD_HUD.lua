@@ -203,6 +203,7 @@ HUD._display_p_win = HUD._display_p_win or nil
 HUD._sticky = HUD._sticky or {
     action_label = nil,
     action_kind = "other",
+    phase = nil,
     top_candidates = {},
     top_actions = {},
     selected_action = nil,
@@ -311,6 +312,7 @@ local function reset_sticky_and_anim()
     if type(s) == "table" then
         s.action_label = nil
         s.action_kind = "other"
+        s.phase = nil
         s.top_candidates = {}
         s.top_actions = {}
         s.selected_action = nil
@@ -322,6 +324,7 @@ local function reset_sticky_and_anim()
         HUD._sticky = {
             action_label = nil,
             action_kind = "other",
+            phase = nil,
             top_candidates = {},
             top_actions = {},
             selected_action = nil,
@@ -1086,6 +1089,11 @@ local function read_live_game_snapshot()
                 { "SELECTING_HAND", "selecting_hand" },
                 { "ROUND_EVAL", "round_eval" },
                 { "SHOP", "shop" },
+                { "TAROT_PACK", "pack_opening" },
+                { "PLANET_PACK", "pack_opening" },
+                { "SPECTRAL_PACK", "pack_opening" },
+                { "STANDARD_PACK", "pack_opening" },
+                { "BUFFOON_PACK", "pack_opening" },
                 { "SMODS_BOOSTER_OPENED", "pack_opening" },
                 { "BOOSTER_OPENED", "pack_opening" },
                 { "GAME_OVER", "game_over" },
@@ -1240,7 +1248,8 @@ local function resolve_status_badge(state, control, ctx)
         key = "DWELL"
     elseif raw == "PLAYING" then
         key = active_badge_key(st, pacing, busy)
-    elseif raw == "RUNNING" or raw == "ACTIVE" or raw == "INFER" then
+    elseif raw == "RUNNING" or raw == "ACTIVE" or raw == "INFER"
+        or raw == "AWAIT_MANUAL" or raw == "AWAIT_CONFIRM" then
         key = active_badge_key(st, pacing, busy)
     else
         key = "WAITING"
@@ -3544,6 +3553,9 @@ local function maybe_record_sticky_from_state()
     end
     HUD._sticky.action_label = clean_lbl
     HUD._sticky.action_kind = tostring(st.action_kind or "other")
+    if phase ~= "" and phase ~= "-" then
+        HUD._sticky.phase = phase
+    end
     HUD._sticky.top_candidates = copy_sanitized_candidates(st.top_candidates)
     HUD._sticky.top_actions = _ov.copy_top_actions(st.top_actions)
     HUD._sticky.selected_action = _ov.copy_selected_action(st.selected_action)
@@ -3848,6 +3860,7 @@ local function poll_state_file()
 
         local action_sig = table.concat({
             tostring(HUD.state.step),
+            tostring(HUD.state.phase),
             tostring(HUD.state.last_action),
             tostring(HUD.state.action_label),
             tostring(HUD.state.target_area),
@@ -4281,6 +4294,11 @@ end
 local function highlight_matches_target(target_indices)
     local matches = true
     pcall(function()
+        local phase = trim_str((HUD.state and HUD.state.phase) or ""):lower()
+        if phase ~= "" and phase ~= "selecting_hand" then
+            matches = true
+            return
+        end
         if type(G) ~= "table" or type(G.hand) ~= "table" then
             return
         end
@@ -4366,8 +4384,13 @@ local function step_hud_fsm(ctx)
     local overlay_menu = (c.overlay_menu ~= nil) and (c.overlay_menu == true) or is_overlay_menu_open()
     local phase = trim_str(st.phase or ""):lower()
     local paused = (HUD.control.paused == true) or (st.paused == true)
+    local is_input_phase = (phase == "selecting_hand"
+        or phase == "shop"
+        or phase == "pack_opening"
+        or phase == "blind_select"
+        or phase == "round_eval")
     local transition_state = paused
-        or (phase ~= "selecting_hand")
+        or (not is_input_phase)
         or (TRANSITION_STATUSES[raw_status] == true)
     local live_frame_id = tonumber(c.live_frame_id)
     local state_frame_id = tonumber(st.frame_id) or 0
@@ -4395,6 +4418,8 @@ local function step_hud_fsm(ctx)
         hl_match = (c.highlight_match == true)
     end
     local has_top1 = (type(st.target_indices) == "table" and #st.target_indices > 0)
+        or (type(st.selected_action) == "table" and type(st.selected_action.targets) == "table")
+        or (type(st.top_actions) == "table" and type(st.top_actions[1]) == "table")
     local mode = normalize_mode(HUD.control.mode) or normalize_mode(st.mode) or "fsd"
     local mode_ok = (mode == "fsd" or mode == "autopilot" or mode == "advisor")
 
@@ -5274,18 +5299,180 @@ function _ov.resolve_action(state, use_sticky)
     }
 end
 
+_ov.NON_INPUT_STATE_KEYS = {
+    "HAND_PLAYED",
+    "DRAW_TO_HAND",
+    "NEW_ROUND",
+    "PLAY_TAROT",
+    "GAME_OVER",
+    "SPLASH",
+    "MENU",
+    "TUTORIAL",
+    "SANDBOX",
+    "DEMO_CTA",
+    "GAME_WON",
+}
+
+_ov.INPUT_PHASE_STATE_MAP = {
+    { key = "SELECTING_HAND", bucket = "selecting_hand" },
+    { key = "SHOP", bucket = "shop" },
+    { key = "TAROT_PACK", bucket = "pack_opening" },
+    { key = "PLANET_PACK", bucket = "pack_opening" },
+    { key = "SPECTRAL_PACK", bucket = "pack_opening" },
+    { key = "STANDARD_PACK", bucket = "pack_opening" },
+    { key = "BUFFOON_PACK", bucket = "pack_opening" },
+    { key = "SMODS_BOOSTER_OPENED", bucket = "pack_opening" },
+    { key = "BOOSTER_OPENED", bucket = "pack_opening" },
+    { key = "BLIND_SELECT", bucket = "blind_select" },
+    { key = "ROUND_EVAL", bucket = "round_eval" },
+}
+
+_ov.PHASE_ALLOWED_ACTIONS = {
+    selecting_hand = {
+        playhand = true,
+        play = true,
+        discard = true,
+        sellcard = true,
+        sell = true,
+        useconsumable = true,
+        use = true,
+        swapjokersright = true,
+        swapjokersleft = true,
+    },
+    shop = {
+        buycard = true,
+        buyanduse = true,
+        buy = true,
+        openbooster = true,
+        redeemvoucher = true,
+        reroll = true,
+        nextround = true,
+        sellcard = true,
+        sell = true,
+        useconsumable = true,
+        use = true,
+        shop = true,
+    },
+    pack_opening = {
+        pickpackcard = true,
+        skippack = true,
+        pack = true,
+    },
+    blind_select = {
+        selectblind = true,
+        skipblind = true,
+        select = true,
+        skip = true,
+    },
+    round_eval = {
+        cashout = true,
+        cash_out = true,
+    },
+}
+
+function _ov.state_code_matches(g_state, expected)
+    if g_state == nil or expected == nil then
+        return false
+    end
+    local gn = tonumber(g_state)
+    local en = tonumber(expected)
+    if gn ~= nil and en ~= nil then
+        return gn == en
+    end
+    return g_state == expected
+end
+
+-- Pure nil-safe mapping from G.STATE to an active input phase bucket.
+-- Returns nil for non-input, animation, transition, menu, or unknown states.
+function _ov.phase_bucket_for_g_state(g_state, g_states)
+    if g_state == nil or type(g_states) ~= "table" then
+        return nil
+    end
+    for i = 1, #_ov.NON_INPUT_STATE_KEYS do
+        local key = _ov.NON_INPUT_STATE_KEYS[i]
+        if _ov.state_code_matches(g_state, g_states[key]) then
+            return nil
+        end
+    end
+    for i = 1, #_ov.INPUT_PHASE_STATE_MAP do
+        local entry = _ov.INPUT_PHASE_STATE_MAP[i]
+        if _ov.state_code_matches(g_state, g_states[entry.key]) then
+            return entry.bucket
+        end
+    end
+    return nil
+end
+
+function _ov.action_token_from_hud_state(hud_state)
+    if type(hud_state) ~= "table" then
+        return ""
+    end
+    local sel = hud_state.selected_action
+    if type(sel) == "table" and type(sel.action_type) == "string" then
+        local t = trim_str(sel.action_type):lower()
+        if t ~= "" and t ~= "unknown" then
+            return t
+        end
+    end
+    if type(hud_state.top_actions) == "table" and type(hud_state.top_actions[1]) == "table" then
+        local t1 = hud_state.top_actions[1]
+        if type(t1.action_type) == "string" then
+            local t = trim_str(t1.action_type):lower()
+            if t ~= "" and t ~= "unknown" then
+                return t
+            end
+        end
+    end
+    if type(hud_state.action_kind) == "string" then
+        return trim_str(hud_state.action_kind):lower()
+    end
+    return ""
+end
+
+-- Pure nil-safe G.STATE phase gate for in-game overlay highlights.
+-- Enforces:
+--   1. Non-input / animation / transition states -> false (even when PAUSED=true)
+--   2. nil g_state or nil/non-table g_states -> false
+--   3. 1:1 input phase <-> hud_state.phase / action_type match
+--   4. Non-empty G.hand.cards for PlayHand/Discard when G.hand table exists
+function _ov.should_render_overlay_highlight(hud_state, g_state, g_states)
+    local bucket = _ov.phase_bucket_for_g_state(g_state, g_states)
+    if bucket == nil then
+        return false
+    end
+    if type(hud_state) ~= "table" then
+        return false
+    end
+    local hud_phase = trim_str(hud_state.phase or ""):lower()
+    if hud_phase == "" or hud_phase == "-" or hud_phase ~= bucket then
+        return false
+    end
+    local at = _ov.action_token_from_hud_state(hud_state)
+    local allowed = _ov.PHASE_ALLOWED_ACTIONS[bucket]
+    if at ~= "" and at ~= "other" and at ~= "unknown" and at ~= "-" then
+        if type(allowed) ~= "table" or allowed[at] ~= true then
+            return false
+        end
+    end
+    if bucket == "selecting_hand" and (at == "playhand" or at == "play" or at == "discard") then
+        local g_tbl = (type(G) == "table") and G or nil
+        if g_tbl ~= nil and type(g_tbl.hand) == "table" then
+            if type(g_tbl.hand.cards) ~= "table" or #g_tbl.hand.cards == 0 then
+                return false
+            end
+        end
+    end
+    return true
+end
+
 function _ov.suppressed_reason(state, control, live, eval_res)
     local st = type(state) == "table" and state or {}
-    local ctl = type(control) == "table" and control or {}
     local raw = normalize_status_raw(st.status)
     if raw == "DISCONNECTED" or raw == "LAUNCHING..." or raw == "LAUNCHING"
         or raw == "WAITING" or raw == "WAIT" or raw == "MENU"
         or raw == "MANUAL_WAIT" or raw == "AUTO:OFF" or raw == "AUTO_OFF"
     then
         return "inactive_status"
-    end
-    if ctl.paused == true or st.paused == true or raw == "PAUSED" then
-        return "paused"
     end
     local lifecycle = tostring(st.lifecycle or ""):lower()
     if lifecycle == "menu" or lifecycle == "game_over" or lifecycle == "victory"
@@ -5294,7 +5481,7 @@ function _ov.suppressed_reason(state, control, live, eval_res)
         return "lifecycle_" .. lifecycle
     end
     if type(eval_res) == "table" then
-        if eval_res.reset_run == true or eval_res.reason == "paused"
+        if eval_res.reset_run == true
             or eval_res.reason == "waiting" or eval_res.reason == "launching"
             or eval_res.reason == "disconnected" or eval_res.reason == "victory"
         then
@@ -5318,6 +5505,32 @@ function _ov.suppressed_reason(state, control, live, eval_res)
     local upd = tonumber(st.updated_at) or 0
     if upd > 0 and now_wall > 0 and (now_wall - upd) > HUD.STALE_TIMEOUT_S then
         return "stale"
+    end
+    -- Hard G.STATE phase gate (applies even when PAUSED=true!).
+    -- PAUSED preserves the last highlight ONLY while G.STATE is a valid input
+    -- phase matching hud_state.phase.
+    local g_tbl = (type(G) == "table") and G or nil
+    if g_tbl == nil or g_tbl.STATE == nil or type(g_tbl.STATES) ~= "table" then
+        return "g_state_nil"
+    end
+    local gate_state = st
+    local is_paused = (type(control) == "table" and control.paused == true)
+        or (st.paused == true)
+        or (raw == "PAUSED")
+    if is_paused and type(st.selected_action) ~= "table"
+        and not (type(st.top_actions) == "table" and type(st.top_actions[1]) == "table")
+        and type(HUD._sticky) == "table"
+        and type(HUD._sticky.selected_action) == "table"
+    then
+        gate_state = {
+            phase = HUD._sticky.phase or st.phase,
+            selected_action = HUD._sticky.selected_action,
+            top_actions = HUD._sticky.top_actions,
+            action_kind = HUD._sticky.action_kind or st.action_kind,
+        }
+    end
+    if not _ov.should_render_overlay_highlight(gate_state, g_tbl.STATE, g_tbl.STATES) then
+        return "g_state_blocked"
     end
     return nil
 end
@@ -5364,7 +5577,10 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
         HUD._last_highlight_phase = cur_phase
     end
 
-    local act = _ov.resolve_action(st, use_sticky)
+    local is_paused = (type(HUD.control) == "table" and HUD.control.paused == true)
+        or (st.paused == true)
+        or (normalize_status_raw(st.status) == "PAUSED")
+    local act = _ov.resolve_action(st, use_sticky == true or is_paused)
     if not act then
         _ov.clear_highlights()
         return {}, "no_action"
@@ -5374,7 +5590,7 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
     local targets = act.targets
     local at_low = tostring(act.action_type or ""):lower()
     local is_pack_pick = (at_low == "pickpackcard" or at_low == "pack")
-    local is_use_cons = (at_low == "useconsumable" or at_low == "use")
+    local is_use_cons = (at_low == "useconsumable" or at_low == "use" or at_low == "buyanduse")
 
     local function push_area_items(area_name, area_obj, indices, role)
         if type(indices) ~= "table" or #indices == 0 then
@@ -5638,6 +5854,10 @@ local function draw_hud()
         if has_valid_fresh_decision then
             HUD._sticky.action_label = clean_act_label
             HUD._sticky.action_kind = raw_act_kind
+            local cur_sticky_phase = trim_str(HUD.state.phase or ""):lower()
+            if cur_sticky_phase ~= "" and cur_sticky_phase ~= "-" then
+                HUD._sticky.phase = cur_sticky_phase
+            end
             HUD._sticky.top_candidates = copy_sanitized_candidates(HUD.state.top_candidates)
             HUD._sticky.top_actions = _ov.copy_top_actions(HUD.state.top_actions)
             HUD._sticky.selected_action = _ov.copy_selected_action(HUD.state.selected_action)

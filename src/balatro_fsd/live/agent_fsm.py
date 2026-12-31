@@ -36,6 +36,11 @@ HUD_MODE_FSD = "fsd"
 HUD_MODE_AUTOPILOT = "autopilot"
 HUD_MODE_HINT = "hint"
 HUD_MODES: tuple[str, ...] = (HUD_MODE_FSD, HUD_MODE_AUTOPILOT, HUD_MODE_HINT)
+_HUD_MODE_ALIASES: dict[str, str] = {
+    "advisor": HUD_MODE_HINT,
+    "auto-pilot": HUD_MODE_AUTOPILOT,
+    "auto_pilot": HUD_MODE_AUTOPILOT,
+}
 
 NON_RUN_RAW_STATES: frozenset[str] = frozenset({"MENU", "GAME_OVER", "SPLASH", "GAME_WON"})
 
@@ -59,9 +64,14 @@ class AgentFSMState(StrEnum):
 
 
 def normalize_hud_mode(value: Any, default: str = HUD_MODE_FSD) -> str:
-    """Normalize HUD 3-mode string to ``fsd | autopilot | hint``."""
+    """Normalize HUD 3-mode string to ``fsd | autopilot | hint``.
+
+    Accepts canonical strings plus Lua/UI aliases (``advisor`` -> ``hint``,
+    ``auto-pilot`` / ``auto_pilot`` -> ``autopilot``).
+    """
     if isinstance(value, str):
         token = value.strip().lower()
+        token = _HUD_MODE_ALIASES.get(token, token)
         if token in HUD_MODES:
             return token
     return default if default in HUD_MODES else HUD_MODE_FSD

@@ -1205,6 +1205,8 @@ class TokenTransformerPolicy:
                 reverse=True,
             )
             assert card_meta is not None
+            seen_proposal_keys: set[str] = set()
+            seen_at_slots: set[tuple[int, int]] = set()
             for at in ranked_types:
                 if len(proposals) >= 3:
                     break
@@ -1280,6 +1282,7 @@ class TokenTransformerPolicy:
                     act = guarded_action
                     if guard_overridden:
                         label = "Next Round (Reroll guard)"
+                prop_key = json.dumps(act, ensure_ascii=False, separators=(",", ":"))
                 if chosen_action is None:
                     chosen_action = act
                     baseline_action = list(act)
@@ -1321,14 +1324,71 @@ class TokenTransformerPolicy:
                             "original_action": ["Reroll"],
                             "phase": phase,
                         }
-                proposals.append(
-                    ActionProposal(
-                        action=act,
-                        score=ante_pred,
-                        prob=float(type_probs[at]),
-                        label=label,
+                seen_at_slots.add((int(at), int(slot)))
+                if prop_key not in seen_proposal_keys:
+                    seen_proposal_keys.add(prop_key)
+                    proposals.append(
+                        ActionProposal(
+                            action=act,
+                            score=ante_pred,
+                            prob=float(type_probs[at]),
+                            label=label,
+                        )
                     )
-                )
+            if len(proposals) < 3:
+                # Backfill secondary legal entity slots (e.g., shop with <3 distinct
+                # action types but >=3 legal items/boosters/vouchers) sorted by joint
+                # probability descending without altering rank-1 chosen_action.
+                secondary: list[tuple[float, int, int]] = []
+                for at in ranked_types:
+                    if at not in POINTER_ENTITY_ACTION_TYPES:
+                        continue
+                    legal_slots = [s for s, ok in enumerate(ent_mask_np[at]) if ok]
+                    if len(legal_slots) <= 1:
+                        continue
+                    if ent_logits_f is not None:
+                        slot_t = torch.tensor(
+                            [float(ent_logits_f[at][s]) for s in legal_slots],
+                            dtype=torch.float32,
+                        )
+                        slot_probs = torch.softmax(slot_t, dim=-1).tolist()
+                    else:
+                        uniform = 1.0 / float(len(legal_slots))
+                        slot_probs = [uniform] * len(legal_slots)
+                    for s, sp in zip(legal_slots, slot_probs):
+                        if (int(at), int(s)) in seen_at_slots:
+                            continue
+                        secondary.append((float(type_probs[at]) * float(sp), int(at), int(s)))
+                secondary.sort(key=lambda item: item[0], reverse=True)
+                for joint_prob, at, slot in secondary:
+                    if len(proposals) >= 3:
+                        break
+                    resolved = _resolve_pointer_action(
+                        snapshot,
+                        mask,
+                        at,
+                        slot,
+                        play_indices=chosen_play_indices,
+                        disc_indices=chosen_disc_indices,
+                        target_indices=None,
+                    )
+                    if resolved is None:
+                        continue
+                    act, label = resolved
+                    prop_key = json.dumps(act, ensure_ascii=False, separators=(",", ":"))
+                    if prop_key in seen_proposal_keys:
+                        continue
+                    seen_proposal_keys.add(prop_key)
+                    proposals.append(
+                        ActionProposal(
+                            action=act,
+                            score=ante_pred,
+                            prob=float(joint_prob),
+                            label=label,
+                        )
+                    )
+                if len(proposals) > 2:
+                    proposals = [proposals[0], *sorted(proposals[1:], key=lambda p: p.prob, reverse=True)]
         else:
             legal_ids = [i for i, ok in enumerate(amask) if ok]
             if legal_ids:
