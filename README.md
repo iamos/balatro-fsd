@@ -86,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -Repo iamos
 **Option 2 — Public one-liner** (run in any folder, defaults to `iamos/balatro-fsd`):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm [https://raw.githubusercontent.com/iamos/balatro-fsd/main/scripts/win11/install.ps1](https://raw.githubusercontent.com/iamos/balatro-fsd/main/scripts/win11/install.ps1) | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/iamos/balatro-fsd/main/scripts/win11/install.ps1 | iex"
 ```
 
 | Profile | Installed by `install.ps1` |
@@ -201,7 +201,7 @@ PYTHONPATH=src "$TORCH_PY" scripts/eval_token_transformer.py \
   --checkpoint artifacts/entity_token_v43_p3_psp_seg1.pt \
   --obs-version v11_zero_drop_p2 \
   --policy-head-mode pointer_v1 \
-  --subset-select-mode --optimize-order --stop-on-win \
+  --optimize-order --stop-on-win \
   --games 500 --seed-prefix GOLD_BENCH_ --seed-start 0 --stake 8 \
   --device cpu --out artifacts/eval_v43_gold500.json
 
@@ -210,7 +210,7 @@ PYTHONPATH=src "$TORCH_PY" scripts/eval_token_transformer.py \
   --checkpoint artifacts/entity_token_v43_p3_psp_seg1.pt \
   --obs-version v11_zero_drop_p2 \
   --policy-head-mode pointer_v1 \
-  --subset-select-mode --optimize-order --stop-on-win \
+  --optimize-order --stop-on-win \
   --games 100 --seed-prefix DIAG_PROBE_W_ --seed-start 0 --stake 1 \
   --device cpu --out artifacts/eval_v43_white100.json
 ```

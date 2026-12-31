@@ -61,6 +61,7 @@ fsd_agent.lock
 fsd_update_status.json
 fsd_hud_launch.log
 fsd_exporter_diag.log
+fsd_player_view.json
 
 # Rust / Cargo
 /target/

@@ -590,6 +590,9 @@ class WindowsLauncherAndLuaGuardTest(unittest.TestCase):
             return
         lua = LuaRuntime(unpack_returned_tuples=True)
         lua.globals().EXPORTER_SOURCE = source
+        tmp = tempfile.TemporaryDirectory(prefix="fsd_screenwipe_")
+        self.addCleanup(tmp.cleanup)
+        lua.globals().TEST_FALLBACK_PATH = str(Path(tmp.name) / "fsd_player_view.json")
         result = lua.execute(
             """
             _G._BALATRO_FSD_EXPORTER_LOADED = nil
@@ -640,6 +643,7 @@ class WindowsLauncherAndLuaGuardTest(unittest.TestCase):
             local chunk, err = load(EXPORTER_SOURCE, "BalatroFSD_Exporter.lua")
             assert(chunk, err)
             local E = chunk()
+            E.configure({ fallback_path = TEST_FALLBACK_PATH })
             assert(E.install_hooks())
             -- Running love.update installs screenwipe guards before prev_update.
             love.update(0.016)
