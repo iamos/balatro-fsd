@@ -424,6 +424,89 @@ def validate_weight_decay_arg(args: Any) -> float:
     return _validate_base_weight_decay(getattr(args, "weight_decay", 0.0))
 
 
+def _validate_l2_init_coef(value: Any) -> float:
+    """Validate opt-in decoupled L2-Init coefficient (default 0.0 = OFF)."""
+    if isinstance(value, bool):
+        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {value!r}")
+    try:
+        coef = float(0.0 if value is None else value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"--l2-init-coef must be finite and >= 0, got {value!r}"
+        ) from exc
+    if not math.isfinite(coef) or coef < 0.0:
+        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {value!r}")
+    return coef
+
+
+def validate_l2_init_coef_arg(args: Any) -> float:
+    """Validate CLI ``--l2-init-coef`` (default 0.0 = exact 0-ULP no-op)."""
+    return _validate_l2_init_coef(getattr(args, "l2_init_coef", 0.0))
+
+
+def snapshot_l2_init_params(model: torch.nn.Module) -> dict[int, torch.Tensor]:
+    """Snapshot trainable non-excluded weights for decoupled L2-Init.
+
+    Kept strictly outside ``nn.Module`` buffers so ``state_dict`` keys are
+    100% unchanged and existing checkpoints remain fully compatible.
+    Excludes LayerNorm, Embedding, bias, <2D, gate, and ``p_win_calib_head``.
+    """
+    no_wd_ids = _no_weight_decay_param_ids(model)
+    snap: dict[int, torch.Tensor] = {}
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if "p_win_calib_head" in name:
+            continue
+        if _is_weight_decay_excluded(name, param, no_wd_ids):
+            continue
+        snap[id(param)] = param.detach().clone()
+    return snap
+
+
+def compute_l2_init_effective_shrink(
+    base_lr: float, l2_init_coef: float, steps_per_seg: int
+) -> float:
+    """Return cumulative 1-segment contraction toward ``theta_init``."""
+    coef = float(l2_init_coef)
+    lr = float(base_lr)
+    steps = max(0, int(steps_per_seg))
+    if coef <= 0.0 or lr <= 0.0 or steps <= 0:
+        return 0.0
+    alpha = min(0.5, lr * coef)
+    return float(1.0 - (1.0 - alpha) ** steps)
+
+
+def apply_decoupled_l2_init_step(
+    optimizer: torch.optim.Optimizer,
+    l2_init_params: Mapping[int, torch.Tensor] | None,
+    l2_init_coef: float,
+    base_lr: float,
+) -> int:
+    """Apply ``p <- p + alpha * (theta_init - p)`` to tracked trainable weights.
+
+    Returns the number of parameters updated. Exact 0-ULP no-op when
+    ``l2_init_coef <= 0.0`` or ``l2_init_params`` is empty.
+    """
+    coef = float(l2_init_coef)
+    lr = float(base_lr)
+    if coef <= 0.0 or lr <= 0.0 or not l2_init_params:
+        return 0
+    alpha = min(0.5, lr * coef)
+    updated = 0
+    with torch.no_grad():
+        for group in optimizer.param_groups:
+            for p in group["params"]:
+                if not p.requires_grad:
+                    continue
+                theta0 = l2_init_params.get(id(p))
+                if theta0 is None:
+                    continue
+                p.add_(theta0 - p, alpha=alpha)
+                updated += 1
+    return updated
+
+
 def _no_weight_decay_param_ids(model: torch.nn.Module) -> set[int]:
     """Return ids of parameters owned directly by LayerNorm or Embedding modules."""
     ids: set[int] = set()
@@ -3000,6 +3083,9 @@ def ppo_update(
     exit_dataset: ExitDistillationDataset | None = None,
     exit_beta: float = 0.0,
     exit_rng: np.random.Generator | None = None,
+    l2_init_params: Mapping[int, torch.Tensor] | None = None,
+    l2_init_coef: float = 0.0,
+    l2_init_base_lr: float | None = None,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -4193,6 +4279,15 @@ def ppo_update(
                             )
                             _binfo["grad_sq_sum"] = _binfo["grad_sq_sum"] + _mb_grad_sq
             optimizer.step()
+            if l2_init_coef > 0.0 and l2_init_params:
+                _l2_step_lr = (
+                    float(l2_init_base_lr)
+                    if l2_init_base_lr is not None
+                    else float(optimizer.param_groups[0]["lr"])
+                )
+                apply_decoupled_l2_init_step(
+                    optimizer, l2_init_params, l2_init_coef, _l2_step_lr
+                )
             ran_any_minibatch = True
             if warmup_active:
                 critic_warmup_remaining -= 1
@@ -6453,6 +6548,7 @@ def run_ppo(
 ) -> None:
     requested_version = normalize_obs_version(getattr(args, "obs_version", DEFAULT_OBS_VERSION))
     base_weight_decay = validate_weight_decay_arg(args)
+    l2_init_coef = validate_l2_init_coef_arg(args)
     requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
     if requested_head_mode not in ("phase_multi", "pointer_v1"):
         raise ValueError(
@@ -7060,6 +7156,22 @@ def run_ppo(
         )
         print(
             f"[optimizer] split param_groups={len(optimizer.param_groups)} {grp_desc}",
+            flush=True,
+        )
+    l2_init_params: dict[int, torch.Tensor] | None = None
+    if l2_init_coef > 0.0:
+        l2_init_params = snapshot_l2_init_params(model)
+        _mb_per_epoch = max(
+            1, math.ceil(int(args.rollout_steps) / max(1, int(args.minibatch_size)))
+        )
+        _steps_per_seg = int(args.cycles) * int(args.n_epochs) * _mb_per_epoch
+        _eff_shrink = compute_l2_init_effective_shrink(
+            float(args.lr), l2_init_coef, _steps_per_seg
+        )
+        print(
+            f"[l2-init] coef={l2_init_coef:g} params={len(l2_init_params)} "
+            f"base_lr={float(args.lr):.3e} steps_per_seg={_steps_per_seg} "
+            f"effective_shrink_per_seg={_eff_shrink:.6f} ({_eff_shrink * 100.0:.3f}%)",
             flush=True,
         )
     resume_cycle_base = 0
@@ -8650,6 +8762,9 @@ def run_ppo(
                 exit_dataset=exit_dataset,
                 exit_beta=exit_beta_now,
                 exit_rng=exit_rng,
+                l2_init_params=l2_init_params,
+                l2_init_coef=l2_init_coef,
+                l2_init_base_lr=lr_now,
             )
             ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
             if ppg_enabled:

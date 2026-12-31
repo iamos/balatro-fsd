@@ -58,6 +58,7 @@ from balatro_fsd.training.ppo_trainer import (
     _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
     validate_async_prefetch_args,
+    validate_l2_init_coef_arg,
     validate_public_baseline_source_args,
     validate_v42_gate_lr_arg,
     validate_weight_decay_arg,
@@ -911,6 +912,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--l2-init-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Opt-in decoupled L2-Init anchor coefficient applied after optimizer.step() "
+            "as p += lr * coef * (theta_init - p) (default 0.0 = OFF; 0 new state_dict keys)."
+        ),
+    )
+    parser.add_argument(
         "--use-dual-privileged-critic",
         action="store_true",
         help=(
@@ -1472,6 +1482,7 @@ def main(argv: list[str] | None = None) -> int:
         validate_public_baseline_source_args(args)
         validate_v42_gate_lr_arg(args)
         validate_weight_decay_arg(args)
+        validate_l2_init_coef_arg(args)
         validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
         if bool(getattr(args, "enable_ppg_aux", False)):
             if int(args.ppg_n_pi) < 1:

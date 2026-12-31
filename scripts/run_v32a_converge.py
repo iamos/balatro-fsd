@@ -2331,6 +2331,19 @@ def validate_weight_decay_arg(args: argparse.Namespace) -> float | None:
     return wd
 
 
+def validate_l2_init_coef_arg(args: argparse.Namespace) -> float | None:
+    """Fail fast on invalid opt-in ``--l2-init-coef`` values."""
+    raw = getattr(args, "l2_init_coef", None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {raw!r}")
+    coef = float(raw)
+    if not math.isfinite(coef) or coef < 0.0:
+        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {raw!r}")
+    return coef
+
+
 def parse_converge_args(
     argv: list[str] | None = None,
     *,
@@ -2345,6 +2358,7 @@ def parse_converge_args(
     if getattr(args, "dignity_guard_mode", None) is None:
         finalize_dignity_guard_args(actual_parser, args)
     validate_weight_decay_arg(args)
+    validate_l2_init_coef_arg(args)
     resolved = resolve_converge_preset_args(
         actual_parser,
         args,
@@ -2353,6 +2367,7 @@ def parse_converge_args(
         physical_cores=physical_cores,
     )
     validate_weight_decay_arg(resolved)
+    validate_l2_init_coef_arg(resolved)
     return resolved
 
 
@@ -2454,6 +2469,9 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     weight_decay = validate_weight_decay_arg(args)
     if weight_decay is not None:
         flags.extend(["--weight-decay", repr(float(weight_decay))])
+    l2_init_coef = validate_l2_init_coef_arg(args)
+    if l2_init_coef is not None and l2_init_coef > 0.0:
+        flags.extend(["--l2-init-coef", repr(float(l2_init_coef))])
     flags.extend(str(x) for x in (args.extra_train_flag or []))
     return _dedupe_cli_flags(flags)
 
@@ -3051,6 +3069,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in AdamW weight decay forwarded to train_token_ppo "
             "(default unset = legacy 0.0)."
+        ),
+    )
+    p.add_argument(
+        "--l2-init-coef",
+        type=float,
+        default=None,
+        help=(
+            "Opt-in decoupled L2-Init anchor coefficient forwarded to train_token_ppo "
+            "(default unset = 0.0 OFF)."
         ),
     )
     p.add_argument("--lr-min-frac", type=float, default=DEFAULT_LR_MIN_FRAC)
