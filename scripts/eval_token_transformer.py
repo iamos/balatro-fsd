@@ -1015,11 +1015,16 @@ class CounterfactualDyeCollector:
     ) -> None:
         """Record eligible rows from one eval batch using stratified phase/support quotas."""
         valid_mask = action_type_mask_t.any(dim=1)
-        if not bool(valid_mask.any().item()):
-            return
         nf_nz, h3_nz = self._compute_nonzero_flags(g_t, grp_t, ps_t)
-        any_nz_cpu = (nf_nz | h3_nz).detach().cpu().numpy()
-        valid_rows = torch.nonzero(valid_mask, as_tuple=False).reshape(-1).detach().cpu().tolist()
+        # One consolidated D2H per batch instead of 3 separate syncs.
+        flags_cpu = (
+            torch.stack([valid_mask, nf_nz | h3_nz], dim=0).detach().cpu().numpy()
+        )
+        valid_mask_cpu = flags_cpu[0]
+        if not bool(valid_mask_cpu.any()):
+            return
+        any_nz_cpu = flags_cpu[1]
+        valid_rows = valid_mask_cpu.nonzero()[0].tolist()
         for row_idx in valid_rows:
             phase = int(phases_np[row_idx]) if phases_np is not None else 0
             is_nz = bool(any_nz_cpu[row_idx])
@@ -2326,11 +2331,6 @@ def main() -> None:
         help="Optional back center alias overriding --deck (default None -> use --deck).",
     )
     parser.add_argument("--teacher", type=Path, default=Path("artifacts/mlp_v2_pbt_champion.zip"))
-    parser.add_argument(
-        "--infer-bin",
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / "target" / "release" / "balatro-infer",
-    )
     parser.add_argument("--games", type=int, default=100)
     parser.add_argument("--seed-prefix", default="FSD_BENCH_")
     parser.add_argument("--seed-start", type=int, default=0)
@@ -2780,7 +2780,6 @@ def main() -> None:
     summary = {
         "checkpoint": public_path_label(args.checkpoint),
         "teacher": public_path_label(args.teacher),
-        "infer_bin": public_path_label(args.infer_bin),
         "max_logit_diff": max_logit_diff,
         "policy_head_mode": effective_head_mode,
         "deck": str(getattr(args, "deck", "b_red") or "b_red"),

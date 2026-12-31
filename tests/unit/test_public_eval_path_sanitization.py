@@ -65,8 +65,8 @@ class PublicEvalPathSanitizationTest(unittest.TestCase):
         )
         self.assertIn('"checkpoint": public_path_label(args.checkpoint)', source)
         self.assertIn('"teacher": public_path_label(args.teacher)', source)
-        self.assertIn('"infer_bin": public_path_label(args.infer_bin)', source)
-        self.assertNotIn('"infer_bin": str(args.infer_bin)', source)
+        self.assertNotIn("--infer-bin", source)
+        self.assertNotIn("args.infer_bin", source)
 
 
 if __name__ == "__main__":

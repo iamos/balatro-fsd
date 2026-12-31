@@ -33,6 +33,8 @@ import audit_gold_losses as agl  # noqa: E402
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
 
 from balatro_fsd.diagnostics.repr_health import MissedOneshotTracker  # noqa: E402
+from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
+from balatro_fsd.review.seed_registry import validate_eval_seed_window  # noqa: E402
 from balatro_fsd.review.postgame_review import (  # noqa: E402
     CandidateStat,
     EXIT_TRAIN_MAX_INDEX,
@@ -465,15 +467,16 @@ def _evaluate_rollout(
                 compute_pointer_entity=True,
                 subset_kwargs=subset_kwargs,
             )
-            for tensor in (
-                out["policy_logits"].float(),
-                out["pointer_entity_logits"].float(),
-                out["value"].float().reshape(len(idx), -1),
-                out["play_subset_logits"].float(),
-                out["disc_subset_logits"].float(),
-            ):
-                if not bool(torch.isfinite(tensor).all().item()):
-                    nan_counter[0] += 1
+            finite_flags = torch.stack(
+                [
+                    torch.isfinite(out["policy_logits"].float()).all(),
+                    torch.isfinite(out["pointer_entity_logits"].float()).all(),
+                    torch.isfinite(out["value"].float().reshape(len(idx), -1)).all(),
+                    torch.isfinite(out["play_subset_logits"].float()).all(),
+                    torch.isfinite(out["disc_subset_logits"].float()).all(),
+                ]
+            )
+            nan_counter[0] += int((~finite_flags).sum().item())
             if physics_skip:
                 ps_np = b["physics"][idx, :physics_skip_dim]
                 if not bool(np.isfinite(ps_np).all()):
@@ -1246,9 +1249,11 @@ def _run_eval(
                     subset_kwargs=subset_kwargs,
                 )
                 logits_t = out["policy_logits"].float()
-                if not bool(torch.isfinite(logits_t).all().item()) or not bool(
-                    torch.isfinite(out["value"]).all().item()
-                ):
+                finite_batch = (
+                    torch.isfinite(logits_t).all()
+                    & torch.isfinite(out["value"]).all()
+                )
+                if not bool(finite_batch.item()):
                     nan_counter[0] += 1
                 ptr_sample = sample_pointer_policy(
                     model,
@@ -1991,6 +1996,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    validate_eval_seed_window(
+        str(args.seed_prefix), int(args.seed_start), int(args.games)
+    )
+    try:
+        validate_postmortem_seed(str(args.seed_prefix))
+    except ValueError as exc:
+        raise ValueError(f"--seed-prefix refused: {exc}") from exc
+
     if int(args.torch_threads) > 0:
         torch.set_num_threads(int(args.torch_threads))
     device = torch.device(str(args.device))
@@ -2101,7 +2114,6 @@ def main() -> None:
             "privileged_actor_critic_inputs": False,
             "future_deck_cheat_prohibited": True,
             "zero_strategy_heuristics_in_crates": True,
-            "sealed_holdouts_untouched": True,
         },
         "config": {
             "policy_head_mode": getattr(model, "policy_head_mode", "pointer_v1"),

@@ -402,17 +402,32 @@ class TestLiveCardReorderNative(unittest.TestCase):
             raise AssertionError(mode)
         return view
 
-    def test_malformed_joker_extra_panic_is_contained_with_real_native(self) -> None:
+    def test_malformed_joker_extra_is_sanitized_with_real_native(self) -> None:
+        baseline_view = self._malformed_castle_view("none")
+        baseline_view["jokers"][0]["ability"]["extra"] = {
+            "chip_mod": 3.0,
+            "chips": 0.0,
+        }
+        expected = compute_hand_reorder(baseline_view, [0, 1])
+        self.assertTrue(expected["available"], expected)
+        self.assertTrue(expected["should_rearrange"], expected)
+        self.assertEqual(expected["target_order"], [1, 0, 2])
+        self.assertEqual(expected["before_score"], 256.0)
+        self.assertEqual(expected["after_score"], 384.0)
         for mode in ("none", "missing", "malformed", "numeric", "inf"):
             view = self._malformed_castle_view(mode)
             plan = compute_hand_reorder(view, [0, 1])
-            self.assertFalse(plan["available"], mode)
-            self.assertEqual(plan["reason"], "score_error", mode)
-            self.assertFalse(plan["should_rearrange"], mode)
-            self.assertEqual(plan["target_order"], [0, 1, 2], mode)
-            self.assertIn("ability.extra", str(plan.get("error")), mode)
+            self.assertTrue(plan["available"], f"{mode}: {plan}")
+            self.assertIsNone(plan["error"], mode)
+            self.assertEqual(plan["reason"], "reordered", mode)
+            self.assertTrue(plan["should_rearrange"], mode)
+            self.assertEqual(plan["target_order"], [1, 0, 2], mode)
+            self.assertEqual(plan["before_score"], 256.0, mode)
+            self.assertEqual(plan["after_score"], 384.0, mode)
+            self.assertEqual(plan["score_gain"], 128.0, mode)
+            self.assertEqual(plan, expected, mode)
 
-    def test_agent_native_panic_falls_back_to_original_play(self) -> None:
+    def test_agent_sanitizes_malformed_joker_extra_and_rearranges(self) -> None:
         base_view = _make_player_view(_mult_glass_pair(), jokers=("j_castle",))
         base_view["jokers"][0]["ability"]["extra"] = {
             "chip_mod": 3.0,
@@ -420,27 +435,32 @@ class TestLiveCardReorderNative(unittest.TestCase):
         }
         for mode in ("none", "missing", "malformed", "numeric", "inf"):
             malformed_view = self._malformed_castle_view(mode)
-            code, methods, rearranges, plays, _out, err, lines = self._run_agent(
+            code, methods, rearranges, plays, out, err, lines = self._run_agent(
                 base_view,
                 ["PlayHand", [0, 1]],
                 player_view_override=malformed_view,
             )
             self.assertEqual(code, 0, f"{mode}: {err}")
-            self.assertEqual(methods, ["health", "play"], mode)
-            self.assertEqual(rearranges, [], mode)
+            self.assertEqual(methods, ["health", "rearrange", "play"], mode)
+            self.assertEqual(rearranges, [{"hand": [1, 0, 2]}], mode)
             self.assertEqual(plays, [{"cards": [0, 1]}], mode)
-            self.assertIn("hand reorder solver unavailable", err, mode)
-            self.assertTrue(
-                "PanicException" in err or "ValueError" in err, f"{mode}: {err}"
-            )
+            self.assertNotIn("hand reorder solver unavailable", err, mode)
+            self.assertNotIn("PanicException", err, mode)
+            self.assertIn("[HAND_REORDER] cards=[0, 1] -> [1, 0]", out, mode)
             step_rows = [row for row in lines if row.get("action")]
             self.assertEqual(len(step_rows), 1, mode)
             row = step_rows[0]
             self.assertIsNone(row["error"], mode)
-            self.assertFalse(row["hand_reorder"]["available"], mode)
-            self.assertFalse(row["hand_reorder"]["should_rearrange"], mode)
+            self.assertTrue(row["hand_reorder"]["available"], mode)
+            self.assertTrue(row["hand_reorder"]["should_rearrange"], mode)
             self.assertEqual(
-                row["hand_reorder_counters"]["hand_reorders_failed"], 1, mode
+                row["hand_reorder"]["target_order"], [1, 0, 2], mode
+            )
+            self.assertEqual(
+                row["hand_reorder_counters"]["hand_reorders_failed"], 0, mode
+            )
+            self.assertEqual(
+                row["hand_reorder_counters"]["hand_reorders_succeeded"], 1, mode
             )
 
     def test_agent_joker_rearrange_failure_skips_hand_rearrange(self) -> None:

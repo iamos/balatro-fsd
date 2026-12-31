@@ -199,19 +199,37 @@ class NativeExtraGuardIntegrationTest(unittest.TestCase):
             {"chip_mod": "3", "chips": None, "mod_extra_key": 99},
         )
         view = _with_shop_joker(view, "j_seance", {"poker_hand": 7})
+        canonical = _with_shop_joker(
+            _load_fixture(), "j_castle", {"chip_mod": 3, "chips": 0}
+        )
+        canonical = _with_shop_joker(
+            canonical, "j_seance", {"poker_hand": "Straight Flush"}
+        )
         original = copy.deepcopy(view)
-        with self.assertRaises(ValueError):
-            self.native.encode_live_frame_from_player_view_json(
-                json.dumps(original),
-                obs_version="v11_zero_drop_p2",
-                include_joker_reorder=False,
-                include_physics_probe=True,
-            )
+        # Native sanitizes mismatched values to center defaults and ignores the
+        # unregistered mod key instead of raising or leaking it into scoring.
+        raw = self.native.encode_live_frame_from_player_view_json(
+            json.dumps(original),
+            obs_version="v11_zero_drop_p2",
+            include_joker_reorder=False,
+            include_physics_probe=True,
+        )
+        raw_canonical = self.native.encode_live_frame_from_player_view_json(
+            json.dumps(canonical),
+            obs_version="v11_zero_drop_p2",
+            include_joker_reorder=False,
+            include_physics_probe=True,
+        )
+        payload_raw = json.loads(raw)
+        payload_canonical = json.loads(raw_canonical)
+        self.assertEqual(_max_abs_diff(payload_raw, payload_canonical), 0.0)
+        self.assertEqual(payload_raw, payload_canonical)
         payload, reason = self.rl_policy.encode_live_frame_from_player_view_native(
             view, obs_version="v11_zero_drop_p2"
         )
         self.assertEqual(reason, "")
         self.assertIsNotNone(payload)
+        self.assertEqual(_max_abs_diff(payload, payload_canonical), 0.0)
         self.assertEqual(view, original)
 
     def test_native_accepts_absent_or_null_table_extra(self) -> None:

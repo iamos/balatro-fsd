@@ -569,8 +569,6 @@ def build_train_cmd(
         str(python),
         "-u",
         "scripts/train_token_ppo.py",
-        "--stage",
-        "ppo",
         "--obs-version",
         str(spec.obs_version),
         "--deck",

@@ -68,7 +68,12 @@ from balatro_fsd.training.ppo_trainer import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=["ppo"], default="ppo")
+    parser.add_argument(
+        "--stage",
+        choices=["ppo"],
+        default="ppo",
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument(
         "--obs-version",
         choices=OBS_VERSION_CHOICES,
@@ -93,11 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--policy-head-mode",
         choices=["phase_multi", "pointer_v1"],
-        default="phase_multi",
+        default=str(STANDARD_DEFAULTS["policy_head_mode"]),
         help=(
-            "Policy head architecture: phase_multi (legacy 36-macro heads, default) or "
-            "pointer_v1 (17-way action type + entity pointer + hand-card target pointer; "
-            "implies --enable-subset-scorer for Play/Discard)."
+            "Policy head architecture: phase_multi (legacy 36-macro heads) or "
+            f"pointer_v1 (17-way action type + entity pointer + hand-card target pointer; "
+            f"implies --enable-subset-scorer for Play/Discard; default "
+            f"{STANDARD_DEFAULTS['policy_head_mode']})."
         ),
     )
     parser.add_argument(
@@ -1012,12 +1018,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--amp-bf16",
         action=argparse.BooleanOptionalAction,
-        default=None,
+        default=bool(STANDARD_DEFAULTS["amp_bf16"]),
         help=(
             "Apply torch.amp.autocast(bfloat16) only to PPO minibatch forward/loss on "
             "MPS/CUDA. Rollout collection, GAE, advantage normalization, value targets, "
-            "KL metrics, and optimizer step stay fp32 (default off = fp32 unless "
-            "--auto-hw enables bf16 and the flag is not explicitly overridden)."
+            "KL metrics, and optimizer step stay fp32 (standard default "
+            f"{bool(STANDARD_DEFAULTS['amp_bf16'])}; opt out with --no-amp-bf16; "
+            "CPU runs stay fp32 regardless)."
         ),
     )
     parser.add_argument(
@@ -1079,10 +1086,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fdr-mix-ratio",
         type=float,
-        default=0.0,
+        default=float(STANDARD_DEFAULTS["fdr_mix_ratio"]),
         help=(
             "Rust-internal Failure-Driven Restart: probability of restoring a buffered "
-            "Ante-window snapshot on reset (0.0 = OFF, default; v33b recommended 0.20-0.30)."
+            "Ante-window snapshot on reset (0.0 = OFF; standard default "
+            f"{float(STANDARD_DEFAULTS['fdr_mix_ratio'])})."
         ),
     )
     parser.add_argument(
@@ -1130,10 +1138,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ent-coef", type=float, default=0.012)
     parser.add_argument(
         "--enable-subset-scorer",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["enable_subset_scorer"]),
         help=(
             "Factored PPO: macro policy (36 actions) + pure-physics subset scorer for "
-            "macro 3 (PlayHand) / 4 (Discard) action selection."
+            "macro 3 (PlayHand) / 4 (Discard) action selection (standard default "
+            f"{bool(STANDARD_DEFAULTS['enable_subset_scorer'])}; opt out with "
+            "--no-enable-subset-scorer)."
         ),
     )
     parser.add_argument(
@@ -1338,14 +1349,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gae-lambda-combat",
         type=float,
-        default=None,
-        help="Optional two-timescale GAE lambda for selecting-hand steps (default None = --gae-lambda).",
+        default=float(STANDARD_DEFAULTS["gae_lambda_combat"]),
+        help=(
+            "Two-timescale GAE lambda for selecting-hand steps (standard default "
+            f"{float(STANDARD_DEFAULTS['gae_lambda_combat'])})."
+        ),
     )
     parser.add_argument(
         "--gae-lambda-macro",
         type=float,
-        default=None,
-        help="Optional two-timescale GAE lambda for Shop/Pack/Blind-select steps (default None = --gae-lambda).",
+        default=float(STANDARD_DEFAULTS["gae_lambda_macro"]),
+        help=(
+            "Two-timescale GAE lambda for Shop/Pack/Blind-select steps (standard "
+            f"default {float(STANDARD_DEFAULTS['gae_lambda_macro'])})."
+        ),
     )
     parser.add_argument(
         "--use-post-readout-queries",

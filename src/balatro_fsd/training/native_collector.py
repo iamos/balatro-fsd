@@ -814,6 +814,26 @@ def _evaluate_truncated_token_values(
     return truncated_values
 
 
+def _fuse_int_float_d2h(
+    int_tensors: list[torch.Tensor],
+    flt_tensors: list[torch.Tensor],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fused one-sync D2H for bounded int rows + float32 rows.
+
+    Int rows (entity slots, card masks, subset indices) are all <= 2**24 so
+    they are represented exactly in float32; stacking all rows as float32 gives
+    one D2H sync and preserves float32 rows value-exactly without device dtype
+    views. Int rows are cast back to int64 on CPU.
+    """
+    int_rows = len(int_tensors)
+    parts = [t.float().reshape(-1) for t in int_tensors]
+    parts.extend(t.float().reshape(-1) for t in flt_tensors)
+    fused_np = torch.stack(parts, dim=0).detach().cpu().numpy()
+    int_np = fused_np[:int_rows].astype(np.int64)
+    flt_np = fused_np[int_rows:].astype(np.float32, copy=False)
+    return int_np, flt_np
+
+
 def _extract_public_value_for_capture(
     out: dict[str, Any], *, privileged_passed: bool
 ) -> torch.Tensor | None:
@@ -1240,41 +1260,53 @@ def collect_rollout_native(
         batch_ms = (time.perf_counter() - t_dec) * 1000.0
         latencies_ms.append(batch_ms / max(1, n_envs))
         actions_np = actions_cpu.numpy().astype(np.int64, copy=False)
+        value_pub_np: np.ndarray | None = None
         if pointer_sample is not None and device.type != "cpu":
-            # Fused D2H: 1 int64 transfer + 1 float32 transfer instead of 6 separate syncs.
+            # Single fused D2H: pack ints and float32 bit patterns into one int64
+            # transfer (plus optional captured public value row) to avoid 2-3 syncs.
             base_lp_dev = (
                 pointer_sample["type_logp"]
                 + pointer_sample["entity_logp"]
                 + pointer_sample["card_logp"]
             ).float()
+            cached_ent_cpu = pointer_sample.get("entity_slots_cpu")
+            int_parts: list[torch.Tensor] = []
+            slot_row: int | None = None
+            if cached_ent_cpu is None:
+                slot_row = len(int_parts)
+                int_parts.append(pointer_sample["entity_slots"].long())
+            card_row = len(int_parts)
+            int_parts.append(pointer_sample["card_targets"].long())
+            subset_row: int | None = None
             if use_subset and isinstance(subset_idx_dev, torch.Tensor) and isinstance(subset_logp_dev, torch.Tensor):
-                int_pack = torch.stack(
-                    [
-                        pointer_sample["entity_slots"].long(),
-                        pointer_sample["card_targets"].long(),
-                        subset_idx_dev.long(),
-                    ],
-                    dim=0,
-                ).detach().cpu().numpy()
-                entity_slots_np = int_pack[0]
-                card_targets_np = int_pack[1]
-                subset_idx_np = int_pack[2]
+                subset_row = len(int_parts)
+                int_parts.append(subset_idx_dev.long())
                 total_lp_dev = base_lp_dev + subset_logp_dev.float()
             else:
-                int_pack = torch.stack(
-                    [
-                        pointer_sample["entity_slots"].long(),
-                        pointer_sample["card_targets"].long(),
-                    ],
-                    dim=0,
-                ).detach().cpu().numpy()
-                entity_slots_np = int_pack[0]
-                card_targets_np = int_pack[1]
                 subset_idx_np = np.zeros(n_envs, dtype=np.int64)
                 total_lp_dev = base_lp_dev
-            flt_pack = torch.stack([total_lp_dev, values_t], dim=0).detach().cpu().numpy()
-            logp_np = flt_pack[0].astype(np.float32, copy=True)
-            values_np = flt_pack[1].astype(np.float32, copy=False)
+            flt_parts: list[torch.Tensor] = [total_lp_dev, values_t]
+            value_pub_fused = False
+            if capture_value_pub and value_pub_t is not None:
+                vp_flat = value_pub_t.detach().reshape(-1).float()
+                if int(vp_flat.shape[0]) == n_envs:
+                    flt_parts.append(vp_flat)
+                    value_pub_fused = True
+            int_np, flt_np = _fuse_int_float_d2h(int_parts, flt_parts)
+            if slot_row is not None:
+                entity_slots_np = int_np[slot_row]
+            else:
+                assert cached_ent_cpu is not None
+                entity_slots_np = (
+                    cached_ent_cpu.numpy().astype(np.int64, copy=False).reshape(-1)
+                )
+            card_targets_np = int_np[card_row]
+            if subset_row is not None:
+                subset_idx_np = int_np[subset_row]
+            logp_np = flt_np[0].astype(np.float32, copy=True)
+            values_np = flt_np[1].astype(np.float32, copy=False)
+            if value_pub_fused:
+                value_pub_np = flt_np[2].astype(np.float32, copy=False)
         else:
             if pointer_sample is not None:
                 entity_slots_np = (
@@ -1408,14 +1440,15 @@ def collect_rollout_native(
         buffer.log_probs[idx] = logp_np
         buffer.values[idx] = values_np
         if capture_value_pub and value_pub_t is not None:
-            value_pub_np = (
-                value_pub_t.detach()
-                .reshape(-1)
-                .float()
-                .cpu()
-                .numpy()
-                .astype(np.float32, copy=False)
-            )
+            if value_pub_np is None:
+                value_pub_np = (
+                    value_pub_t.detach()
+                    .reshape(-1)
+                    .float()
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32, copy=False)
+                )
             if value_pub_np.shape[0] == n_envs:
                 value_pub_valid_np = np.isfinite(value_pub_np)
                 buffer.value_pub[idx] = value_pub_np

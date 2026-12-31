@@ -1308,6 +1308,28 @@ def _module_grad_sq_stats(
     return g_sq
 
 
+def _snapshot_trainable_params(
+    trainable_named: list[tuple[str, torch.Tensor]],
+) -> dict[str, torch.Tensor]:
+    """Snapshot trainable params with one flat copy per dtype (few allocations)."""
+    by_dtype: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
+    for name, p in trainable_named:
+        by_dtype.setdefault(p.dtype, []).append((name, p))
+    snapshot: dict[str, torch.Tensor] = {}
+    for entries in by_dtype.values():
+        if len(entries) == 1:
+            name, p = entries[0]
+            snapshot[name] = p.detach().clone()
+            continue
+        flat = torch.cat([p.detach().reshape(-1) for _, p in entries], dim=0)
+        offset = 0
+        for name, p in entries:
+            numel = int(p.numel())
+            snapshot[name] = flat[offset : offset + numel].view(p.shape)
+            offset += numel
+    return snapshot
+
+
 def _module_update_sq_stats(
     trainable_named: list[tuple[str, torch.Tensor]],
     w_before: dict[str, torch.Tensor],
@@ -2026,6 +2048,59 @@ def _precompute_pointer_active_masks(
     return ent_mask, card_mask
 
 
+_MPS_GRAD_NORM_CHUNK_NUMEL = 4_194_304
+
+
+def _chunked_grad_norm(
+    grads: list[torch.Tensor],
+    *,
+    chunk_numel: int = _MPS_GRAD_NORM_CHUNK_NUMEL,
+) -> torch.Tensor:
+    """L2 norm over gradients using bounded flat chunks (no full-gradient cat).
+
+    Mathematically ``||concat(g_i)||_2``; chunks avoid allocating a single
+    parameter-sized fp32 copy on MPS while keeping the vectorized reduction.
+    """
+    chunk_limit = max(1, int(chunk_numel))
+    pending: list[torch.Tensor] = []
+    pending_numel = 0
+    sq_sum: torch.Tensor | None = None
+
+    def _accumulate(gf: torch.Tensor) -> None:
+        nonlocal sq_sum
+        norm = torch.linalg.vector_norm(gf, ord=2.0)
+        sq = norm * norm
+        sq_sum = sq if sq_sum is None else sq_sum + sq
+
+    def _flush() -> None:
+        nonlocal pending, pending_numel
+        if not pending:
+            return
+        chunk = pending[0] if len(pending) == 1 else torch.cat(pending, dim=0)
+        _accumulate(chunk)
+        pending = []
+        pending_numel = 0
+
+    for g in grads:
+        gf = g.detach().float().reshape(-1)
+        n = int(gf.numel())
+        if n <= 0:
+            continue
+        if n >= chunk_limit:
+            _flush()
+            _accumulate(gf)
+            continue
+        if pending and pending_numel + n > chunk_limit:
+            _flush()
+        pending.append(gf)
+        pending_numel += n
+    _flush()
+    if sq_sum is None:
+        fallback_device = grads[0].device if grads else torch.device("cpu")
+        return torch.zeros((), dtype=torch.float32, device=fallback_device)
+    return torch.sqrt(sq_sum)
+
+
 def _fast_clip_grad_norm_(
     parameters: Any,
     max_norm: float,
@@ -2037,8 +2112,7 @@ def _fast_clip_grad_norm_(
         grads = [p.grad for p in parameters if p.grad is not None]
         if not grads:
             return torch.zeros((), dtype=torch.float32, device=device)
-        flat = torch.cat([g.detach().float().reshape(-1) for g in grads], dim=0)
-        total_norm = torch.linalg.vector_norm(flat, ord=2.0)
+        total_norm = _chunked_grad_norm(grads)
         clip_coef = (float(max_norm) / (total_norm + 1e-6)).clamp(max=1.0)
         coef_by_dtype: dict[torch.dtype, torch.Tensor] = {}
         for g in grads:
@@ -3271,9 +3345,9 @@ def ppo_update(
     zero_s = torch.zeros((), dtype=torch.float32, device=device)
     trainable_named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     with torch.no_grad():
-        w_before: dict[str, torch.Tensor] = {
-            name: p.detach().clone() for name, p in trainable_named
-        }
+        w_before: dict[str, torch.Tensor] = _snapshot_trainable_params(
+            trainable_named
+        )
     last_mod_grad_sq: dict[str, float] = {}
 
     aux_surv_coef = float(getattr(args, "aux_survival_coef", 0.0) or 0.0)
@@ -3549,14 +3623,19 @@ def ppo_update(
                     _slices.append((_key, _param, _start, _end))
                 else:
                     _slices.append((_key, _param, None, None))
+            _numel = 0
+            for _role_key, _p, _s, _e in _slices:
+                if _s is not None and _e is not None:
+                    _numel += int(_p.shape[0]) * (int(_e) - int(_s))
+                else:
+                    _numel += int(_p.numel())
             _v41_util_acc[_bname] = {
                 "slices": _slices,
                 "has_grad": False,
                 "grad_mb_count": 0,
                 "wg_sum": torch.zeros((), dtype=torch.float32, device=device),
-                "wg_max": torch.zeros((), dtype=torch.float32, device=device),
                 "grad_sq_sum": torch.zeros((), dtype=torch.float32, device=device),
-                "numel": 0,
+                "numel": int(_numel),
             }
 
     for _epoch in range(args.n_epochs):
@@ -4280,14 +4359,11 @@ def ppo_update(
                 with torch.no_grad():
                     for _binfo in _v41_util_acc.values():
                         _slices = _binfo["slices"]
-                        if not _slices:
+                        _mb_numel = int(_binfo["numel"])
+                        if not _slices or _mb_numel <= 0:
                             continue
                         _mb_has_grad = False
-                        _mb_numel = 0
                         _mb_abs_sum = torch.zeros(
-                            (), dtype=torch.float32, device=device
-                        )
-                        _mb_abs_max = torch.zeros(
                             (), dtype=torch.float32, device=device
                         )
                         _mb_grad_sq = torch.zeros(
@@ -4308,25 +4384,17 @@ def ppo_update(
                                     if _param.grad is not None
                                     else None
                                 )
-                            _mb_numel += int(_w.numel())
                             if _g is not None:
                                 _mb_has_grad = True
                                 _mb_grad_sq = _mb_grad_sq + torch.sum(_g * _g)
-                                _prod = (_w * _g).abs()
-                                _mb_abs_sum = _mb_abs_sum + torch.sum(_prod)
-                                if _prod.numel() > 0:
-                                    _mb_abs_max = torch.maximum(
-                                        _mb_abs_max, _prod.max()
-                                    )
-                        _binfo["numel"] = int(_mb_numel)
-                        if _mb_has_grad and _mb_numel > 0:
+                                _mb_abs_sum = _mb_abs_sum + torch.sum(
+                                    (_w * _g).abs()
+                                )
+                        if _mb_has_grad:
                             _binfo["has_grad"] = True
                             _binfo["grad_mb_count"] += 1
                             _binfo["wg_sum"] = _binfo["wg_sum"] + (
                                 _mb_abs_sum / float(_mb_numel)
-                            )
-                            _binfo["wg_max"] = torch.maximum(
-                                _binfo["wg_max"], _mb_abs_max
                             )
                             _binfo["grad_sq_sum"] = _binfo["grad_sq_sum"] + _mb_grad_sq
             optimizer.step()

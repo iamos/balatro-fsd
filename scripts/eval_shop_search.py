@@ -48,6 +48,8 @@ from eval_token_transformer import (  # noqa: E402
 )
 
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
+from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
+from balatro_fsd.review.seed_registry import validate_eval_seed_window  # noqa: E402
 from balatro_fsd.training.obs_versions import (  # noqa: E402
     DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
@@ -1663,7 +1665,15 @@ def main() -> None:
     parser.add_argument("--n-slots", type=int, default=64)
     parser.add_argument("--n-threads", type=int, default=16)
     parser.add_argument("--torch-threads", type=int, default=8)
-    parser.add_argument("--stop-on-win", action="store_true", default=True)
+    parser.add_argument(
+        "--stop-on-win",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "End an episode at the Ante-8 win transition (default True; opt out "
+            "with --no-stop-on-win for Endless evaluation)."
+        ),
+    )
     parser.add_argument("--subset-select-mode", action="store_true")
     parser.add_argument("--optimize-order", action="store_true")
     parser.add_argument(
@@ -1738,6 +1748,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    validate_eval_seed_window(
+        str(args.seed_prefix), int(args.seed_start), int(args.games)
+    )
+    try:
+        validate_postmortem_seed(str(args.seed_prefix))
+    except ValueError as exc:
+        raise ValueError(f"--seed-prefix refused: {exc}") from exc
+
     if args.stoch_prior_weight is not None:
         args.shop_tau = float(args.stoch_prior_weight)
 
@@ -1788,7 +1806,6 @@ def main() -> None:
             "public_state_only": True,
             "rng_cheat_prohibited": True,
             "zero_heuristics": True,
-            "sealed_holdouts_untouched": True,
             "crates_unmodified": True,
         },
         "algorithm": {

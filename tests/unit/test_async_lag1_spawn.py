@@ -111,6 +111,7 @@ class TestAsyncLag1RealSpawn(unittest.TestCase):
                     "v7",
                     "--policy-head-mode",
                     "phase_multi",
+                    "--no-enable-subset-scorer",
                     "--reward-mode",
                     "pure_win",
                     "--kl-beta0",

@@ -440,6 +440,7 @@ def sample_pointer_policy(
     card_active_idx_np: np.ndarray | None = None
     card_meta_np: tuple[np.ndarray, ...] | None = None
     card_max_steps_hint: int | None = None
+    entity_slots_cpu_cached: torch.Tensor | None = None
     if card_gate_active is not False and card_active is not None:
         if act_np_cached is None and device.type != "cpu" and isinstance(card_active, np.ndarray):
             actions_cpu_cached = action_types.detach().cpu()
@@ -457,7 +458,8 @@ def sample_pointer_policy(
                 if not (card_type_cand & ca_row).any():
                     card_gate_active = False
                 else:
-                    slot_np = entity_slots.detach().cpu().numpy().reshape(-1)
+                    entity_slots_cpu_cached = entity_slots.detach().cpu()
+                    slot_np = entity_slots_cpu_cached.numpy().reshape(-1)
                     meta = np.full(slot_np.shape[0], -1, dtype=np.int64)
                     c_m = (slot_np >= 27) & (slot_np <= 30)
                     p_m = (slot_np >= 39) & (slot_np <= 43)
@@ -636,6 +638,8 @@ def sample_pointer_policy(
     }
     if actions_cpu_cached is not None:
         res["action_types_cpu"] = actions_cpu_cached
+    if entity_slots_cpu_cached is not None:
+        res["entity_slots_cpu"] = entity_slots_cpu_cached
     return res
 
 

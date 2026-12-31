@@ -854,6 +854,7 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
                 "v7",
                 "--policy-head-mode",
                 "phase_multi",
+                "--no-enable-subset-scorer",
                 "--kl-beta0",
                 "0.0",
                 "--no-amp-bf16",
