@@ -5186,7 +5186,6 @@ def run_critic(
     allow_ps_upgrade = bool(
         getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
     )
-    warm_info: dict[str, int] = {"modified_weights": 0, "protected_weights": 0, "skipped_weights": 0}
     model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
         args.checkpoint,
         device=device,
