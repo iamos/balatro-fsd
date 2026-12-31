@@ -733,7 +733,7 @@ class AgentCashOutGuardTest(_AgentHarness):
             ):
                 self.assertIn(key, waits[0])
 
-    def test_play_timeout_recovery_returns_to_state_loop_wait(self) -> None:
+    def test_play_timeout_without_meta_fails_closed_no_reconcile_promotion(self) -> None:
         hand_gs = _base_gamestate(
             state="SELECTING_HAND",
             hand=_hand_cards_from_fixture(),
@@ -781,14 +781,17 @@ class AgentCashOutGuardTest(_AgentHarness):
                 extra_args=["--log-jsonl", str(log_path)],
                 patch_cli=patch_call,
             )
-            self.assertEqual(code, 0, combined)
-            self.assertIn("auto-recovered", combined)
+            self.assertEqual(code, 1, combined)
+            self.assertNotIn("auto-recovered", combined)
+            self.assertIn("action transport failed", combined)
+            self.assertIn("action transport recovery failed", combined)
             self.assertEqual(calls["play_attempts"], 1)
-            # Immediate CashOut after recovery is blocked by the 0.8s settle guard.
+            # Metadata-less RPC phase change cannot prove settled completion;
+            # never overlap a next mutating CashOut/PlayHand RPC.
             self.assertEqual(calls["cash_out"], 0)
             records = _read_jsonl(log_path)
-            self.assertTrue(
-                any(r.get("wait") == "round_eval_settle_wait" for r in records),
+            self.assertFalse(
+                any(r.get("action_transition_reconciled") for r in records),
                 records,
             )
 

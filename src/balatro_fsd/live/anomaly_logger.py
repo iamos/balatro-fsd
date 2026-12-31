@@ -60,6 +60,7 @@ SCORE_DRIFT_RATIO = 3.0
 REPEATED_REFUSED_THRESHOLD = 2
 CONSECUTIVE_TIMEOUT_THRESHOLD = 2
 FP_MISMATCH_BURST_THRESHOLD = 3
+ACTION_DEADLOCK_COOLDOWN_S = 5.0
 
 # CRITICAL anomaly codes.
 CODE_UNHANDLED_EXCEPTION = "UNHANDLED_EXCEPTION"
@@ -647,7 +648,9 @@ class AsyncRunLogger:
 
     def write_outcome(self, result: Any, **fields: Any) -> bool:
         try:
-            return self._submit_async("outcome", (result, dict(fields)))
+            # Terminal outcome records are synchronous + fsync so taskkill /F
+            # cannot leave a 0-byte or missing game_over record.
+            return self._submit_sync("outcome", (result, dict(fields)))
         except Exception as exc:
             self._warn(f"write_outcome failed: {type(exc).__name__}: {exc}")
             return False
@@ -700,15 +703,17 @@ class AsyncRunLogger:
             if not isinstance(record, Mapping):
                 return False
             payload = dict(record)
-            if sync or str(payload.get("event") or "") in ("critical", "error", "session_end"):
-                if "event" in payload and str(payload.get("event")) in (
-                    "critical",
-                    "error",
-                    "session_end",
-                ):
-                    return self._submit_sync("raw", payload)
-                if sync:
-                    return self._submit_sync("raw", payload)
+            event_name = str(payload.get("event") or "").strip().lower()
+            severity = str(payload.get("severity") or "").strip().lower()
+            durable_event = event_name in (
+                "session_start",
+                "game_over",
+                "critical",
+                "error",
+                "session_end",
+            ) or severity == "critical"
+            if sync or durable_event:
+                return self._submit_sync("raw", payload)
             return self._submit_async("raw", payload)
         except Exception as exc:
             self._warn(f"write_event failed: {type(exc).__name__}: {exc}")
@@ -716,8 +721,18 @@ class AsyncRunLogger:
 
     def write_session_start(self, **fields: Any) -> bool:
         try:
+            self._drain_bounded(self._drain_timeout_s)
             with self._io_lock:
-                return bool(self._rotator.write_session_start(**fields))
+                ok = bool(self._rotator.write_session_start(**fields))
+                if ok:
+                    try:
+                        self._rotator.sync()
+                    except Exception as exc:
+                        self._warn(
+                            f"failed to fsync live log session_start: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                return ok
         except Exception as exc:
             self._warn(f"write_session_start failed: {type(exc).__name__}: {exc}")
             return False
@@ -1298,6 +1313,9 @@ class LiveAnomalyDetector:
         self._consecutive_timeouts = 0
         self._consecutive_fp_mismatch = 0
         self._pending_play_hand: dict[str, Any] | None = None
+        self._last_deadlock_step: Any = None
+        self._last_deadlock_at: float | None = None
+        self._deadlock_suppressed_count = 0
         self._unclean_exit_recorded = False
         self._unhandled_exception_recorded = False
         setter = getattr(logger, "set_detector", None)
@@ -1335,6 +1353,9 @@ class LiveAnomalyDetector:
         self._consecutive_timeouts = 0
         self._consecutive_fp_mismatch = 0
         self._pending_play_hand = None
+        self._last_deadlock_step = None
+        self._last_deadlock_at = None
+        self._deadlock_suppressed_count = 0
         self._unclean_exit_recorded = False
         self._unhandled_exception_recorded = False
 
@@ -2198,16 +2219,52 @@ class LiveAnomalyDetector:
         model_action: Any = None,
         snapshot: Mapping[str, Any] | None = None,
         summary: Mapping[str, Any] | None = None,
+        legal_action_count: Any = None,
+        had_legal_candidates: Any = None,
         **extra: Any,
     ) -> bool:
         if snapshot is not None or summary is not None:
             self.observe_public_state(snapshot, summary, step=step, ante=ante, round=round)
+        actual_candidates: bool | None = None
+        if had_legal_candidates is not None:
+            actual_candidates = bool(had_legal_candidates)
+        elif legal_action_count is not None:
+            count = _safe_int(legal_action_count)
+            actual_candidates = bool(count is not None and count > 0)
+        if actual_candidates is False:
+            # Transitional/empty-mask frames have no real candidates to refuse;
+            # never promote them to ACTION_DEADLOCK.
+            self.suppressed_count += 1
+            self._suppressed_by_code[CODE_ACTION_DEADLOCK] = (
+                self._suppressed_by_code.get(CODE_ACTION_DEADLOCK, 0) + 1
+            )
+            self._deadlock_suppressed_count += 1
+            return False
+        now = time.monotonic()
+        same_step = (
+            step is not None
+            and self._last_deadlock_step is not None
+            and step == self._last_deadlock_step
+        )
+        cooldown = (
+            self._last_deadlock_at is not None
+            and now - float(self._last_deadlock_at) < ACTION_DEADLOCK_COOLDOWN_S
+        )
+        if same_step or cooldown:
+            self.suppressed_count += 1
+            self._suppressed_by_code[CODE_ACTION_DEADLOCK] = (
+                self._suppressed_by_code.get(CODE_ACTION_DEADLOCK, 0) + 1
+            )
+            self._deadlock_suppressed_count += 1
+            return False
         context = {
             "reason": str(reason) if reason is not None else None,
             "model_action": _json_safe(model_action),
+            "legal_action_count": _json_safe(legal_action_count),
+            "had_legal_candidates": actual_candidates,
             **{k: v for k, v in extra.items() if v is not None},
         }
-        return self._emit_critical(
+        emitted = self._emit_critical(
             CODE_ACTION_DEADLOCK,
             "all candidate actions refused on the same step",
             context,
@@ -2215,6 +2272,10 @@ class LiveAnomalyDetector:
             ante=ante,
             round=round,
         )
+        if emitted:
+            self._last_deadlock_step = step
+            self._last_deadlock_at = now
+        return emitted
 
     # ------------------------------------------------------------------
     # Transport / connectivity

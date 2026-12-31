@@ -570,6 +570,9 @@ def _is_structurally_ready(
 
 
 def _settle_satisfied(anchor: BarrierAnchor | None, info: dict[str, Any]) -> bool:
+    # Transient overlay/settings pause holds can never settle an action.
+    if _overlay_block_reason(info) is not None:
+        return False
     if info["controller_locked"] is True:
         return False
     if info["state_complete"] is False:
@@ -670,6 +673,13 @@ class ActionBarrierFSM:
         self._last_commit_ms: float | None = None
         self._last_pre_dispatch_hold_ms: float = 0.0
         self._last_debounce_sleep_ms: float = 0.0
+        # Pause/overlay hold clock: effective time freezes while held so
+        # commit/settle timeouts do not advance and resume continues cleanly.
+        self._hold_clock_active: bool = False
+        self._hold_started_at: float | None = None
+        self._hold_offset_s: float = 0.0
+        self._external_pause_active: bool = False
+        self._external_pause_started_at: float | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -682,6 +692,79 @@ class ActionBarrierFSM:
     @property
     def same_epoch_refusals(self) -> int:
         return self._same_epoch_refusals
+
+    @property
+    def hold_clock_active(self) -> bool:
+        """True while an overlay/settings pause hold freezes barrier clocks."""
+        return self._hold_clock_active
+
+    @property
+    def hold_offset_s(self) -> float:
+        """Total held duration excluded from barrier timer progression."""
+        return self._hold_offset_s
+
+    def _apply_hold(
+        self,
+        info: dict[str, Any],
+        raw_now: float,
+        *,
+        has_meta: bool,
+    ) -> tuple[float, bool]:
+        """Freeze/advance the barrier clock around overlay/settings holds."""
+        held_now = _overlay_block_reason(info) is not None
+        if held_now:
+            if not self._hold_clock_active:
+                self._hold_clock_active = True
+                self._hold_started_at = raw_now
+            started = self._hold_started_at
+            if started is None:
+                started = raw_now
+                self._hold_started_at = raw_now
+            return max(0.0, float(started) - self._hold_offset_s), True
+        if self._hold_clock_active:
+            started = self._hold_started_at if self._hold_started_at is not None else raw_now
+            if not has_meta:
+                # Metadata-less fallback during a hold stays conservatively
+                # frozen until an explicit fresh exporter state clears it.
+                return max(0.0, float(started) - self._hold_offset_s), True
+            self._hold_offset_s += max(0.0, raw_now - float(started))
+            self._hold_clock_active = False
+            self._hold_started_at = None
+            return max(0.0, raw_now - self._hold_offset_s), False
+        return max(0.0, raw_now - self._hold_offset_s), False
+
+    @staticmethod
+    def _has_hold_metadata(info: dict[str, Any]) -> bool:
+        return (
+            info.get("overlay_open") is not None
+            or info.get("settings_paused") is not None
+        )
+
+    def set_external_pause_hold(self, active: bool, *, now: float | None = None) -> None:
+        """Pause/resume barrier clocks for agent-level F8 HUD pause.
+
+        Kept separate from exporter overlay/settings hold state so a no-op
+        resume call cannot release a metadata-driven hold.
+        """
+        raw_now = float(self._clock() if now is None else now)
+        if active:
+            if not self._external_pause_active:
+                self._external_pause_active = True
+                self._external_pause_started_at = raw_now
+            return
+        if not self._external_pause_active:
+            return
+        started = (
+            self._external_pause_started_at
+            if self._external_pause_started_at is not None
+            else raw_now
+        )
+        self._external_pause_active = False
+        self._external_pause_started_at = None
+        if not self._hold_clock_active:
+            self._hold_offset_s += max(0.0, raw_now - float(started))
+        # If a metadata hold is currently active, its own release will include
+        # the overlapping external pause duration without double counting.
 
     def pre_dispatch_block_reason(
         self,
@@ -734,11 +817,16 @@ class ActionBarrierFSM:
             return 0.0
         if str(action_kind or "") not in BLIND_BOUNDARY_ACTION_KINDS:
             return 0.0
-        t_now = float(self._clock() if now is None else now)
+        raw_now = float(self._clock() if now is None else now)
         info = _extract_observation(obs, fsd_meta, source=source)
+        t_now, _held = self._apply_hold(
+            info, raw_now, has_meta=self._has_hold_metadata(info)
+        )
         if _structural_block_reason(info, action_kind=action_kind) is not None:
             return 0.0
         if source == "balatrobot" or not info["has_exporter_meta"]:
+            if _held:
+                return self.debounce_transition_s
             return 0.0
         ready_key = (
             info["state_epoch"],
@@ -819,8 +907,11 @@ class ActionBarrierFSM:
             raise RuntimeError(
                 f"cannot dispatch {action_kind!r} while barrier is {self.state.value}"
             )
-        t_now = float(self._clock() if now is None else now)
+        raw_now = float(self._clock() if now is None else now)
         info = _extract_observation(obs, fsd_meta)
+        t_now, _held = self._apply_hold(
+            info, raw_now, has_meta=self._has_hold_metadata(info)
+        )
         pre_hold_ms = self._last_pre_dispatch_hold_ms
         debounce_ms = self._last_debounce_sleep_ms
         self._last_pre_dispatch_hold_ms = 0.0
@@ -869,7 +960,8 @@ class ActionBarrierFSM:
             raise RuntimeError(
                 f"mark_dispatched called from invalid state {self.state.value}"
             )
-        t_now = float(self._clock() if now is None else now)
+        raw_now = float(self._clock() if now is None else now)
+        t_now = max(0.0, raw_now - self._hold_offset_s)
         if self.anchor is not None:
             self.anchor = replace(self.anchor, started_at=t_now)
         self.reset_readiness()
@@ -942,15 +1034,18 @@ class ActionBarrierFSM:
         """
         if self.state is not BarrierState.IDLE_READY:
             return False
-        t_now = float(self._clock() if now is None else now)
+        raw_now = float(self._clock() if now is None else now)
         info = _extract_observation(obs, fsd_meta, source=source)
+        t_now, held = self._apply_hold(
+            info, raw_now, has_meta=self._has_hold_metadata(info)
+        )
 
         if _structural_block_reason(info, action_kind=action_kind) is not None:
             self.reset_readiness()
             return False
 
         if source == "balatrobot" or not info["has_exporter_meta"]:
-            if _overlay_block_reason(info) is not None:
+            if held or _overlay_block_reason(info) is not None:
                 return False
             if str(action_kind or "") in BLIND_BOUNDARY_ACTION_KINDS:
                 self._pending_transition_kind = None
@@ -968,7 +1063,7 @@ class ActionBarrierFSM:
 
         # Overlay/settings hold: keep readiness anchor as-is (no reset), block
         # dispatch until the transient UI closes; resume resumes immediately.
-        if _overlay_block_reason(info) is not None:
+        if held or _overlay_block_reason(info) is not None:
             return False
 
         required_s = self._required_debounce_s(action_kind)
@@ -1080,11 +1175,19 @@ class ActionBarrierFSM:
         source: str = "exporter",
         now: float | None = None,
     ) -> BarrierState:
+        raw_now = float(self._clock() if now is None else now)
         if self.state is BarrierState.DISPATCHING:
-            return self.state
-        t_now = float(self._clock() if now is None else now)
-        if self.state is BarrierState.IDLE_READY:
             info = _extract_observation(obs, fsd_meta, source=source)
+            if _overlay_block_reason(info) is not None or self._hold_clock_active:
+                self._apply_hold(
+                    info, raw_now, has_meta=self._has_hold_metadata(info)
+                )
+            return self.state
+        info = _extract_observation(obs, fsd_meta, source=source)
+        t_now, held = self._apply_hold(
+            info, raw_now, has_meta=self._has_hold_metadata(info)
+        )
+        if self.state is BarrierState.IDLE_READY:
             if source != "balatrobot" and info["has_exporter_meta"]:
                 if _structural_block_reason(info) is not None:
                     self.reset_readiness()
@@ -1103,7 +1206,11 @@ class ActionBarrierFSM:
         if anchor is None:
             self.state = BarrierState.IDLE_READY
             return self.state
-        info = _extract_observation(obs, fsd_meta, source=source)
+
+        if held:
+            # Freeze every timeout/promotion path while overlay/settings hold
+            # is active; state and anchor remain untouched for clean resume.
+            return self.state
 
         if self.state is BarrierState.RECOVERING:
             if _settle_satisfied(anchor, info):

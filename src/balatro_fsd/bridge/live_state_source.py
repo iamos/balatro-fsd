@@ -121,6 +121,11 @@ class LiveStateSample:
     player_view: dict[str, Any] | None = None
     fsd_meta: dict[str, Any] | None = None
     cached_replay: bool = False
+    # True when the exporter was previously/currently paused/overlaid and the
+    # state source fell back to a metadata-less RPC sample.  The agent must
+    # fail closed for mutating dispatch until a fresh exporter frame confirms
+    # resume.
+    hold_untrusted: bool = False
 
 
 def default_exporter_fallback_path(
@@ -707,6 +712,9 @@ class LiveStateSource:
         self._latest_view_source: str | None = None
         self._latest_view_accepted_at: float | None = None
         self._last_non_terminal_phase: str | None = None
+        self._exporter_hold_active = False
+        self._hold_seen = False
+        self._hold_fallback_untrusted = False
         self.suppressed_nonterminal_game_over_count = 0
         self.fallback_count = 0
         self.exporter_count = 0
@@ -768,6 +776,43 @@ class LiveStateSource:
     @property
     def in_flight_active(self) -> bool:
         return self._in_flight.active
+
+    @property
+    def hold_active(self) -> bool:
+        """True while the latest exporter state reports overlay/settings hold."""
+        return self._exporter_hold_active
+
+    @property
+    def hold_untrusted(self) -> bool:
+        """True when a post-hold RPC fallback is not safe for actions."""
+        return self._hold_fallback_untrusted
+
+    @property
+    def hold_guard_active(self) -> bool:
+        """Agent guard: block mutating dispatch until fresh exporter resume."""
+        return self._exporter_hold_active or self._hold_fallback_untrusted
+
+    def _note_exporter_hold_state(self, view: Mapping[str, Any] | None) -> bool:
+        meta = view.get("fsd_meta") if isinstance(view, Mapping) else None
+        if not isinstance(meta, Mapping):
+            # Metadata-less exporter payloads cannot confirm resume; keep any
+            # active hold/untrusted guard conservative.
+            return self._exporter_hold_active
+        hold = (
+            meta.get("overlay_open") is True
+            or meta.get("settings_paused") is True
+        )
+        if hold != self._exporter_hold_active:
+            # Never replay a pre-pause/pre-resume cached frame across a hold
+            # transition.
+            self.invalidate_cached_view()
+        self._exporter_hold_active = hold
+        if hold:
+            self._hold_seen = True
+        else:
+            # Fresh exporter state explicitly confirms resume.
+            self._hold_fallback_untrusted = False
+        return hold
 
     def mark_in_flight(
         self,
@@ -877,6 +922,14 @@ class LiveStateSource:
         if exporter_inactive_phase(cached_view) is not None:
             return False
         if exporter_view_transition_inconsistency(cached_view) is not None:
+            return False
+        if self._hold_fallback_untrusted:
+            return False
+        cached_meta = cached_view.get("fsd_meta")
+        if isinstance(cached_meta, Mapping) and (
+            cached_meta.get("overlay_open") is True
+            or cached_meta.get("settings_paused") is True
+        ):
             return False
         if self._latest_view_accepted_at is not None:
             # Receiver heartbeat timestamps stay fresh on duplicate payloads;
@@ -1097,6 +1150,7 @@ class LiveStateSource:
             repaired_view["phase"] = fallback_phase
             self.suppressed_nonterminal_game_over_count += 1
             view = repaired_view
+        self._note_exporter_hold_state(view if isinstance(view, Mapping) else None)
         t_tr0 = time.perf_counter()
         try:
             snapshot, mask = self._adapter.translate(view)
@@ -1174,6 +1228,16 @@ class LiveStateSource:
         self._last_rpc_gamestate = state_dict
         if not from_cache:
             self._last_rpc_at = time.monotonic()
+        hold_untrusted = False
+        if self.state_source == STATE_SOURCE_EXPORTER and (
+            self._exporter_hold_active or self._hold_fallback_untrusted
+        ):
+            # Fail closed after a pause/overlay hold when the exporter falls
+            # back to metadata-less RPC state: the agent must not dispatch
+            # mutating actions until fresh exporter state confirms resume.
+            self._hold_fallback_untrusted = True
+            hold_untrusted = True
+            self.invalidate_cached_view()
         return LiveStateSample(
             gamestate=state_dict,
             snapshot=None,
@@ -1181,6 +1245,7 @@ class LiveStateSource:
             source=STATE_SOURCE_BALATROBOT,
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
+            hold_untrusted=hold_untrusted,
         )
 
     def _validate_exporter_sample(

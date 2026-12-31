@@ -215,6 +215,8 @@ FSD_META_KEYS = (
     "hand_cards_n",
     "joker_cards_n",
     "round_eval_ready",
+    "raw_state",
+    "actionable",
     "terminal_state",
     "inactive_phase",
     "run_generation",
@@ -235,8 +237,40 @@ _OVERLAY_KINDS = frozenset(
     {"none", "overlay", "options", "run_info", "deck_view", "pause", "other"}
 )
 _BOOL_FSD_META_KEYS = frozenset(
-    {"overlay_open", "settings_paused", "endless", "win_screen"}
+    {"overlay_open", "settings_paused", "endless", "win_screen", "actionable"}
 )
+_EXPORTER_TRANSITIONAL_RAW_STATES = frozenset(
+    {
+        "HAND_PLAYED",
+        "DRAW_TO_HAND",
+        "NEW_ROUND",
+        "PLAY_TAROT",
+        "MENU",
+        "SPLASH",
+        "TUTORIAL",
+        "SANDBOX",
+        "DEMO_CTA",
+    }
+)
+_EXPORTER_RAW_STATES_BY_PHASE: dict[str, frozenset[str]] = {
+    "selecting_hand": frozenset({"SELECTING_HAND"}),
+    "blind_select": frozenset({"BLIND_SELECT"}),
+    "round_eval": frozenset({"ROUND_EVAL"}),
+    "shop": frozenset({"SHOP"}),
+    "pack_opening": frozenset(
+        {
+            "SMODS_BOOSTER_OPENED",
+            "BOOSTER_OPENED",
+            "PACK_OPENING",
+            "TAROT_PACK",
+            "PLANET_PACK",
+            "SPECTRAL_PACK",
+            "STANDARD_PACK",
+            "BUFFOON_PACK",
+        }
+    ),
+    "game_over": frozenset({"GAME_OVER", "GAME_WON"}),
+}
 _QUEUE_SUMMARY_KEYS = ("base", "main", "other", "pending_blocking")
 
 
@@ -315,6 +349,62 @@ def extract_fsd_meta(view: Any) -> dict[str, Any] | None:
             if math.isfinite(numeric):
                 out[key] = value
     return out
+
+
+def _is_non_actionable_view(
+    view: Mapping[str, Any],
+    phase: str,
+    meta: Mapping[str, Any],
+) -> bool:
+    """Return True for transitional/paused/non-actionable exporter frames."""
+    actionable = meta.get("actionable")
+    if isinstance(actionable, bool) and not actionable:
+        return True
+    if meta.get("overlay_open") is True or meta.get("settings_paused") is True:
+        return True
+    if phase == "round_eval" and meta.get("round_eval_ready") is False:
+        return True
+    raw_state = meta.get("raw_state")
+    if not isinstance(raw_state, str) or not raw_state.strip():
+        raw_state = view.get("raw_state")
+    if not isinstance(raw_state, str) or not raw_state.strip():
+        raw_state = view.get("state")
+    if isinstance(raw_state, str) and raw_state.strip():
+        raw_upper = raw_state.strip().upper()
+        if raw_upper in _EXPORTER_TRANSITIONAL_RAW_STATES:
+            return True
+        expected = _EXPORTER_RAW_STATES_BY_PHASE.get(phase)
+        if expected is not None and raw_upper not in expected:
+            return True
+    return False
+
+
+def _empty_action_mask(phase: str, *, hand_size: int) -> dict[str, Any]:
+    return {
+        "phase": phase,
+        "can_select_blind": False,
+        "can_skip_blind": False,
+        "can_reroll_boss": False,
+        "can_play_hand": False,
+        "can_discard": False,
+        "hand_size": int(hand_size),
+        "forced_hand_indices": [],
+        "can_cash_out": False,
+        "can_reroll": False,
+        "can_next_round": False,
+        "buyable_shop_indices": [],
+        "redeemable_voucher_indices": [],
+        "openable_booster_indices": [],
+        "sellable_joker_indices": [],
+        "sellable_consumable_indices": [],
+        "usable_consumable_indices": [],
+        "usable_consumable_choices": [],
+        "buy_and_use_choices": [],
+        "pickable_pack_indices": [],
+        "pickable_pack_choices": [],
+        "can_skip_pack": False,
+        "legal_action_count": 0,
+    }
 
 
 def sanitize_public_player_view(view: Any) -> dict[str, Any]:
@@ -1462,6 +1552,10 @@ class PlayerViewAdapter:
     ) -> dict[str, Any]:
         phase = _to_str(snapshot.get("phase"), "game_over")
         hand = list(snapshot.get("hand") or [])
+        meta_view = view.get("fsd_meta")
+        meta_map = meta_view if isinstance(meta_view, Mapping) else {}
+        if _is_non_actionable_view(view, phase, meta_map):
+            return _empty_action_mask(phase, hand_size=len(hand))
         jokers = list(snapshot.get("jokers") or [])
         consumables = list(snapshot.get("consumables") or [])
         shop_items = list(snapshot.get("shop_items") or [])
@@ -1504,7 +1598,11 @@ class PlayerViewAdapter:
             round_eval_ready=(
                 _to_bool(view.get("round_eval_ready"), False)
                 if "round_eval_ready" in view
-                else None
+                else (
+                    _to_bool(meta_map.get("round_eval_ready"), False)
+                    if "round_eval_ready" in meta_map
+                    else None
+                )
             ),
             free_reroll_always_ok=True,
             reroll_boss_rpc_supported=REROLL_BOSS_RPC_SUPPORTED,

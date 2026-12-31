@@ -177,7 +177,13 @@ ACTION_TRANSITION_IMMEDIATE_ERROR_FRACTION = 0.25
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
 TRANSIENT_UI_RETRY_WAIT_MS = 200.0
 ROUND_EVAL_CASH_OUT_SETTLE_S = 0.8
+# Retained for backwards-compatible imports; explicit round_eval_ready=false
+# from the exporter now blocks indefinitely (no forced-proceed timeout).
 ROUND_EVAL_READY_MAX_WAIT_S = 4.0
+WAIT_TRANSITION_LABEL = "WAIT_TRANSITION"
+WAIT_TRANSITION_BACKOFF_BASE_S = 0.1
+WAIT_TRANSITION_BACKOFF_MAX_S = 0.5
+WAIT_TRANSITION_LOG_INTERVAL_S = 0.5
 JSONL_TIMING_FIELDS = (
     "infer_ms",
     "gamestate_rpc_ms",
@@ -665,10 +671,9 @@ def _round_eval_cash_block_reason(
         now_round_eval - round_eval_since if round_eval_since is not None else 0.0
     )
     if exporter_round_eval_ready is not None:
-        if (
-            not exporter_round_eval_ready
-            and settle_elapsed < ROUND_EVAL_READY_MAX_WAIT_S
-        ):
+        if not exporter_round_eval_ready:
+            # Explicit exporter readiness=false must keep waiting/transition-
+            # waiting until ready, phase leaves round_eval, or terminal.
             return "round_eval_not_ready"
         return None
     if settle_elapsed < ROUND_EVAL_CASH_OUT_SETTLE_S:
@@ -727,6 +732,126 @@ def _is_active_nonterminal_raw_state(
             if ante_num >= 8:
                 return False
     return True
+
+
+_TRANSITIONAL_RAW_STATES = frozenset(
+    {
+        "HAND_PLAYED",
+        "DRAW_TO_HAND",
+        "NEW_ROUND",
+        "PLAY_TAROT",
+        "MENU",
+        "SPLASH",
+        "TUTORIAL",
+        "SANDBOX",
+        "DEMO_CTA",
+    }
+)
+_PACK_RAW_STATES = frozenset(
+    {
+        "SMODS_BOOSTER_OPENED",
+        "BOOSTER_OPENED",
+        "PACK_OPENING",
+        "TAROT_PACK",
+        "PLANET_PACK",
+        "SPECTRAL_PACK",
+        "STANDARD_PACK",
+        "BUFFOON_PACK",
+    }
+)
+_STABLE_RAW_STATES_BY_PHASE: dict[str, frozenset[str]] = {
+    "selecting_hand": frozenset({"SELECTING_HAND"}),
+    "blind_select": frozenset({"BLIND_SELECT"}),
+    "round_eval": frozenset({"ROUND_EVAL"}),
+    "shop": frozenset({"SHOP"}),
+    "pack_opening": _PACK_RAW_STATES,
+    "game_over": frozenset({"GAME_OVER", "GAME_WON"}),
+}
+
+
+def _raw_state_matches_phase(raw_state: str, phase: str) -> bool:
+    raw = str(raw_state or "").strip().upper()
+    if not raw:
+        return True
+    if raw in _TRANSITIONAL_RAW_STATES:
+        return False
+    expected = _STABLE_RAW_STATES_BY_PHASE.get(str(phase or ""))
+    if expected is None:
+        return True
+    return raw in expected
+
+
+def _transition_wait_reason(
+    raw_state: Any,
+    phase: Any,
+    fsd_meta: Mapping[str, Any] | None,
+    mask: Mapping[str, Any] | None,
+    *,
+    sample: Any = None,
+    terminal_outcome: str | None = None,
+) -> str | None:
+    """Return a wait reason when a frame is transitional/non-actionable.
+
+    Fail-closed guard used before inference/dispatch: exporter ``actionable``
+    or ``phase_ready`` false, transitional raw states (HAND_PLAYED / NEW_ROUND
+    / DRAW_TO_HAND / PLAY_TAROT ...), or a legal_action_count==0 mask on such a
+    transitional frame never invoke policy inference, action dispatch, or
+    ACTION_DEADLOCK.
+    """
+    if terminal_outcome is not None:
+        return None
+    if bool(getattr(sample, "hold_untrusted", False)):
+        return "exporter_hold_untrusted"
+    meta = fsd_meta if isinstance(fsd_meta, Mapping) else {}
+    phase_text = str(phase or "")
+    raw = str(raw_state or "").strip().upper()
+    if not raw:
+        raw = str(meta.get("raw_state") or "").strip().upper()
+    actionable = meta.get("actionable")
+    actionable_bool = actionable if isinstance(actionable, bool) else None
+    phase_ready = meta.get("phase_ready")
+    phase_ready_bool = phase_ready if isinstance(phase_ready, bool) else None
+    round_eval_ready = meta.get("round_eval_ready")
+    round_eval_ready_bool = (
+        round_eval_ready if isinstance(round_eval_ready, bool) else None
+    )
+    if actionable_bool is False:
+        if phase_text == "round_eval" and round_eval_ready_bool is False:
+            return "round_eval_not_ready"
+        return "actionable_false"
+    if phase_ready_bool is False:
+        return "phase_not_ready"
+    if raw in _TRANSITIONAL_RAW_STATES:
+        return f"transient_raw_state_{raw.lower()}"
+    expected = _STABLE_RAW_STATES_BY_PHASE.get(phase_text)
+    if raw and expected is not None and raw not in expected:
+        return "raw_state_mismatch"
+    if phase_text == "round_eval" and round_eval_ready_bool is False:
+        return "round_eval_not_ready"
+    legal_count: int | None = None
+    if isinstance(mask, Mapping):
+        raw_count = mask.get("legal_action_count")
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+            legal_count = raw_count
+    transition_cue = bool(
+        raw in _TRANSITIONAL_RAW_STATES
+        or (
+            raw
+            and expected is not None
+            and raw not in expected
+        )
+        or actionable_bool is False
+        or phase_ready_bool is False
+        or (
+            phase_text == "round_eval"
+            and round_eval_ready_bool is False
+        )
+        or meta.get("overlay_open") is True
+        or meta.get("settings_paused") is True
+    )
+    if transition_cue and legal_count == 0:
+        return "no_legal_actions_transition"
+    return None
 
 
 class GameClosedWatchdog:
@@ -1630,6 +1755,22 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+_JSONL_DURABLE_EVENTS = frozenset(
+    {"session_start", "game_over", "critical", "session_end"}
+)
+
+
+def _jsonl_record_requires_fsync(record: Mapping[str, Any]) -> bool:
+    event = str(record.get("event") or "").strip().lower()
+    if event in _JSONL_DURABLE_EVENTS:
+        return True
+    if record.get("terminal") is True:
+        return True
+    if str(record.get("severity") or "").strip().lower() == "critical":
+        return True
+    return str(record.get("outcome") or "").strip().lower() in ("win", "loss")
+
+
 def _append_jsonl(path: str | None, record: dict[str, Any]) -> None:
     if not path:
         return
@@ -1638,8 +1779,12 @@ def _append_jsonl(path: str | None, record: dict[str, Any]) -> None:
     out = Path(path)
     if out.parent and not out.parent.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("a", encoding="utf-8") as fh:
+    durable = _jsonl_record_requires_fsync(record)
+    with out.open("a", encoding="utf-8", buffering=1) as fh:
         fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        fh.flush()
+        if durable:
+            os.fsync(fh.fileno())
 
 
 def _repo_git_sha() -> str:
@@ -4056,33 +4201,17 @@ def _action_transition_ack_timeout_s(
     *,
     default_timeout_s: float | None = None,
 ) -> float | None:
-    """Bounded RPC ack timeout for animation-blocking action endpoints.
+    """Deprecated: never shorten play/discard/cash_out RPC timeouts.
 
-    BalatroBot's ``play``/``discard``/``cash_out`` endpoints return only after
-    the resulting animation/UI state is fully settled (``play.lua`` waits for
-    ROUND_EVAL UI or ``on_game_over``; ``cash_out.lua`` waits for SHOP).
-    Keeping the full 30s HTTP timeout turns a slow blind-clear scoring
-    animation (or a missed UI-ready condition) into an exact 30s transport
-    timeout.  Use a short bounded ack wait and reconcile the public transition
-    in the caller instead.  Return ``None`` when the configured timeout is
-    already within the ack bound so existing call contracts stay unchanged.
+    BalatroBot's ``play``/``discard``/``cash_out`` HTTP response is withheld
+    until the Lua coroutine finishes its scoring/shop animation.  Earlier
+    versions shortened the client socket timeout to 2.0s and relied on a
+    reconcile path, which dropped the response mid-coroutine and allowed an
+    overlapping next mutating RPC (e.g. cash_out).  Always return ``None`` so
+    callers use the full configured client timeout.
     """
-    if method not in ACTION_TRANSITION_ACK_METHODS:
-        return None
-    existing = getattr(client, "timeout", default_timeout_s)
-    if existing is None:
-        existing = default_timeout_s
-    if isinstance(existing, bool) or not isinstance(existing, (int, float)):
-        return None
-    try:
-        baseline = float(existing)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(baseline) or baseline <= 0.0:
-        return None
-    if baseline <= float(ACTION_RPC_ACK_TIMEOUT_S):
-        return None
-    return float(ACTION_RPC_ACK_TIMEOUT_S)
+    _ = (client, method, default_timeout_s)
+    return None
 
 
 def _is_action_ack_timeout_error(exc: BaseException) -> bool:
@@ -4131,28 +4260,38 @@ def _action_transition_observed(
     if normalized is None:
         return False
     new_phase = normalized.value
-    if new_phase != old_phase and new_phase in {
+    meta = fsd_meta if isinstance(fsd_meta, Mapping) else _sample_fsd_meta(sample)
+    if not isinstance(meta, Mapping):
+        # Missing readiness metadata can never prove settled completion; fail
+        # conservatively (keep waiting / no early reconcile promotion).
+        return False
+    if meta.get("overlay_open") is True or meta.get("settings_paused") is True:
+        return False
+    if meta.get("actionable") is False:
+        return False
+    if meta.get("phase_ready") is not True:
+        return False
+    if meta.get("anim_idle") is not True:
+        return False
+    phase_changed = new_phase != old_phase and new_phase in {
         "blind_select",
         "selecting_hand",
         "round_eval",
         "shop",
         "pack_opening",
         "game_over",
-    }:
+    }
+    if phase_changed:
+        if new_phase == "round_eval" and meta.get("round_eval_ready") is not True:
+            return False
         return True
     if method == "cash_out":
         return False
     new_state_fp = _gamestate_fingerprint(snapshot)
     if new_state_fp == old_state_fp:
         return False
-    meta = fsd_meta if isinstance(fsd_meta, Mapping) else _sample_fsd_meta(sample)
-    if isinstance(meta, Mapping) and (
-        "phase_ready" in meta or "anim_idle" in meta
-    ):
-        if not bool(meta.get("phase_ready", True)):
-            return False
-        if not bool(meta.get("anim_idle", True)):
-            return False
+    if new_phase == "round_eval" and meta.get("round_eval_ready") is not True:
+        return False
     return True
 
 
@@ -6679,16 +6818,53 @@ def _run_agent_locked(
     overlap_pending_key: str | None = None
     overlap_pending_since = 0.0
     overlap_pending_polls = 0
+    timed_out_mutation: dict[str, Any] | None = None
+    transition_wait_key: tuple[Any, ...] | None = None
+    transition_wait_backoff_s = 0.0
+    transition_wait_last_log_at = 0.0
+    transition_wait_last_logged_backoff: float | None = None
+
+    def _next_transition_backoff(
+        key: tuple[Any, ...], *, now_mono: float
+    ) -> tuple[float, bool]:
+        nonlocal transition_wait_key, transition_wait_backoff_s
+        nonlocal transition_wait_last_log_at, transition_wait_last_logged_backoff
+        if key != transition_wait_key:
+            transition_wait_key = key
+            transition_wait_backoff_s = 0.0
+            transition_wait_last_log_at = 0.0
+            transition_wait_last_logged_backoff = None
+        if transition_wait_backoff_s <= 0.0:
+            transition_wait_backoff_s = WAIT_TRANSITION_BACKOFF_BASE_S
+        else:
+            transition_wait_backoff_s = min(
+                WAIT_TRANSITION_BACKOFF_MAX_S,
+                transition_wait_backoff_s * 2.0,
+            )
+        backoff = transition_wait_backoff_s
+        should_log = (
+            transition_wait_last_log_at <= 0.0
+            or (now_mono - transition_wait_last_log_at)
+            >= WAIT_TRANSITION_LOG_INTERVAL_S
+            or transition_wait_last_logged_backoff != backoff
+        )
+        if should_log:
+            transition_wait_last_log_at = now_mono
+            transition_wait_last_logged_backoff = backoff
+        return backoff, should_log
+
     try:
         while args.max_steps == 0 or loop_budget_step < args.max_steps:
             _sync_hud_control()
             _watchdog_tick()
             while paused:
+                action_barrier.set_external_pause_hold(True)
                 now_loop = time.monotonic()
                 _heartbeat_tick(now_loop)
                 _emit_hud("PAUSED")
                 time.sleep(0.2)
                 _sync_hud_control()
+            action_barrier.set_external_pause_hold(False)
             now_loop = time.monotonic()
             _refresh_lock(now_loop)
 
@@ -7493,6 +7669,13 @@ def _run_agent_locked(
                     exporter_round_eval_ready = bool(
                         sample_view.get("round_eval_ready")
                     )
+                elif (
+                    isinstance(state_fsd_meta, Mapping)
+                    and "round_eval_ready" in state_fsd_meta
+                ):
+                    exporter_round_eval_ready = bool(
+                        state_fsd_meta.get("round_eval_ready")
+                    )
             effective_pacing, _pacing_override = _effective_pacing_for(state_fsd_meta)
             last_pacing_mode = effective_pacing
             sample_src = str(
@@ -7500,6 +7683,57 @@ def _run_agent_locked(
                 if state_sample is not None
                 else STATE_SOURCE_BALATROBOT
             )
+            if timed_out_mutation is not None:
+                if terminal_outcome is not None:
+                    # Terminal state proves the timed-out action finished; no
+                    # further mutating dispatch occurs before run handling.
+                    timed_out_mutation = None
+                    action_barrier.force_reset()
+                else:
+                    lease_hold = _overlay_hold_reason(
+                        state_fsd_meta, phase_now, terminal_outcome
+                    )
+                    lease_settled = (
+                        lease_hold is None
+                        and not paused
+                        and _action_transition_observed(
+                            str(timed_out_mutation.get("old_phase") or ""),
+                            str(timed_out_mutation.get("old_fp") or ""),
+                            state_sample,
+                            method=str(timed_out_mutation.get("method") or ""),
+                            snapshot=snapshot,
+                            fsd_meta=state_fsd_meta,
+                        )
+                    )
+                    if lease_settled:
+                        print(
+                            "[balatrobot] timed-out mutating action lease "
+                            "released on settled public transition: "
+                            f"method={timed_out_mutation.get('method')!r} "
+                            f"phase={phase_now}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        timed_out_mutation = None
+                        if action_barrier.state is BarrierState.DISPATCHING:
+                            action_barrier.mark_dispatched()
+                        action_barrier.force_reset()
+                        inv_fn = getattr(
+                            live_state_source, "invalidate_cached_view", None
+                        )
+                        if callable(inv_fn):
+                            with contextlib.suppress(Exception):
+                                inv_fn()
+                        # Re-poll fresh settled state before any new dispatch.
+                        loop_budget_step = max(0, loop_budget_step - 1)
+                        time.sleep(0.02)
+                        continue
+                    # Still no settled proof (or paused/overlay/settings hold,
+                    # or metadata-less RPC fallback): keep the barrier lease
+                    # blocking all mutating dispatch.
+                    loop_budget_step = max(0, loop_budget_step - 1)
+                    time.sleep(0.05)
+                    continue
             if terminal_outcome is not None:
                 action_barrier.force_reset()
             elif action_barrier.is_blocking:
@@ -7635,33 +7869,67 @@ def _run_agent_locked(
                     round_eval_since=round_eval_since,
                 )
                 if cash_block_reason is not None:
-                    _append_jsonl(
-                        args.log_jsonl,
-                        {
-                            "timestamp": _utc_now(),
-                            "step": step,
-                            "poll_step": poll_step,
-                            "state": summary,
-                            "action": None,
-                            "wait": cash_block_reason,
-                            "phase": "round_eval",
-                            "ante": last_ante,
-                            "round": last_round,
-                            "exporter_round_eval_ready": exporter_round_eval_ready,
-                            "infer_ms": None,
-                            "gamestate_rpc_ms": _rounded_ms_or_none(
-                                gamestate_rpc_ms
+                    cash_backoff_s: float | None = None
+                    cash_should_log = True
+                    if (
+                        cash_block_reason == "round_eval_not_ready"
+                        and exporter_round_eval_ready is False
+                    ):
+                        cash_backoff_s, cash_should_log = _next_transition_backoff(
+                            (
+                                "round_eval_not_ready",
+                                last_ante,
+                                last_round,
+                                raw_state,
+                                exporter_round_eval_ready,
+                                state_fsd_meta.get("actionable")
+                                if isinstance(state_fsd_meta, Mapping)
+                                else None,
                             ),
-                            "action_rpc_ms": None,
-                            "step_total_ms": _rounded_ms_or_none(
-                                _elapsed_ms(t_step0)
-                            ),
-                            **_overlap_record_fields(),
-                        },
-                    )
+                            now_mono=time.monotonic(),
+                        )
+                    if cash_should_log:
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "poll_step": poll_step,
+                                "state": summary,
+                                "action": None,
+                                "wait": cash_block_reason,
+                                "transition_wait": WAIT_TRANSITION_LABEL,
+                                "backoff_s": (
+                                    round(cash_backoff_s, 3)
+                                    if cash_backoff_s is not None
+                                    else None
+                                ),
+                                "phase": "round_eval",
+                                "ante": last_ante,
+                                "round": last_round,
+                                "raw_state": raw_state,
+                                "actionable": (
+                                    state_fsd_meta.get("actionable")
+                                    if isinstance(state_fsd_meta, Mapping)
+                                    else None
+                                ),
+                                "exporter_round_eval_ready": exporter_round_eval_ready,
+                                "infer_ms": None,
+                                "gamestate_rpc_ms": _rounded_ms_or_none(
+                                    gamestate_rpc_ms
+                                ),
+                                "action_rpc_ms": None,
+                                "step_total_ms": _rounded_ms_or_none(
+                                    _elapsed_ms(t_step0)
+                                ),
+                                **_overlap_record_fields(),
+                            },
+                        )
                     if args.dry_run:
                         break
-                    if args.mode == "auto":
+                    if cash_backoff_s is not None:
+                        _sleep_with_heartbeat(cash_backoff_s)
+                    elif args.mode == "auto":
                         _sleep_auto_poll(args.delay_ms / 1000.0)
                     elif args.delay_ms > 0 and not _is_turbo_pacing():
                         time.sleep(args.delay_ms / 1000.0)
@@ -8143,6 +8411,73 @@ def _run_agent_locked(
                 blind_precondition_cooldown_until = 0.0
                 blind_precondition_cooldown_fp = None
                 action_barrier.clear_pre_dispatch_hold()
+
+            transition_reason = _transition_wait_reason(
+                raw_state,
+                phase_now,
+                state_fsd_meta,
+                mask,
+                sample=state_sample,
+                terminal_outcome=terminal_outcome,
+            )
+            if transition_reason is not None:
+                transition_meta = (
+                    state_fsd_meta if isinstance(state_fsd_meta, Mapping) else {}
+                )
+                transition_backoff_s, transition_should_log = (
+                    _next_transition_backoff(
+                        (
+                            str(raw_state or ""),
+                            phase_now,
+                            str(transition_meta.get("actionable")),
+                            bool(getattr(state_sample, "hold_untrusted", False)),
+                            transition_reason,
+                            summary.get("ante"),
+                            summary.get("round"),
+                        ),
+                        now_mono=time.monotonic(),
+                    )
+                )
+                if transition_should_log:
+                    legal_count_dbg = (
+                        mask.get("legal_action_count")
+                        if isinstance(mask, Mapping)
+                        else None
+                    )
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "poll_step": poll_step,
+                            "state": summary,
+                            "action": None,
+                            "wait": WAIT_TRANSITION_LABEL,
+                            "transition_reason": transition_reason,
+                            "backoff_s": round(transition_backoff_s, 3),
+                            "phase": phase_now,
+                            "raw_state": raw_state,
+                            "actionable": transition_meta.get("actionable"),
+                            "phase_ready": transition_meta.get("phase_ready"),
+                            "round_eval_ready": transition_meta.get(
+                                "round_eval_ready"
+                            ),
+                            "hold_untrusted": bool(
+                                getattr(state_sample, "hold_untrusted", False)
+                            ),
+                            "legal_action_count": legal_count_dbg,
+                            "dry_run": bool(args.dry_run),
+                        },
+                    )
+                if args.dry_run:
+                    break
+                _emit_hud("IDLE")
+                _sleep_with_heartbeat(transition_backoff_s)
+                continue
+            transition_wait_key = None
+            transition_wait_backoff_s = 0.0
+            transition_wait_last_logged_backoff = None
+            transition_wait_last_log_at = 0.0
 
             probe_ms = 0.0
             subset_ms = 0.0
@@ -8848,6 +9183,14 @@ def _run_agent_locked(
             )
             pending_ui_retry: dict[str, Any] | None = None
             _sync_hud_control()
+            if paused:
+                _emit_hud("PAUSED")
+                if args.dry_run:
+                    break
+                _sleep_with_heartbeat(
+                    agent_fsm.poll_interval_s(IDLE_BACKOFF_MIN_S)
+                )
+                continue
             if agent_fsm.needs_inference(last_board_fingerprint):
                 agent_fsm.record_inference(
                     last_board_fingerprint,
@@ -8913,16 +9256,26 @@ def _run_agent_locked(
                         f"[balatrobot] no safe non-rejected action available (step={step}): {note}",
                         file=sys.stderr,
                     )
-                    _anomaly_call(
-                        "observe_action_deadlock",
-                        note,
-                        step=step,
-                        ante=last_ante,
-                        round=last_round,
-                        model_action=decision.action,
-                        snapshot=snapshot,
-                        summary=summary,
-                    )
+                    legal_candidates = 0
+                    if isinstance(mask, Mapping):
+                        raw_legal = mask.get("legal_action_count")
+                        if isinstance(raw_legal, int) and not isinstance(
+                            raw_legal, bool
+                        ):
+                            legal_candidates = max(0, raw_legal)
+                    if legal_candidates > 0:
+                        _anomaly_call(
+                            "observe_action_deadlock",
+                            note,
+                            step=step,
+                            ante=last_ante,
+                            round=last_round,
+                            model_action=decision.action,
+                            snapshot=snapshot,
+                            summary=summary,
+                            legal_action_count=legal_candidates,
+                            had_legal_candidates=True,
+                        )
                     no_action_ui_retry: dict[str, Any] | None = None
                     if pending_ui_retry is not None:
                         no_action_ui_retry = {
@@ -9783,12 +10136,21 @@ def _run_agent_locked(
                                 cmd.method in ACTION_TRANSITION_ACK_METHODS
                                 and _is_action_ack_timeout_error(exc)
                             ):
+                                timed_out_mutation = {
+                                    "method": cmd.method,
+                                    "old_phase": str(old_action_phase),
+                                    "old_fp": str(old_action_state_fp),
+                                }
                                 effective_ack_timeout = float(
                                     action_call_timeout
                                     if action_call_timeout is not None
                                     else args.timeout_s
                                 )
-                                reconcile_deadline = t_cmd0 + min(
+                                # Full-timeout RPC already consumed its socket
+                                # timeout; grant a bounded post-timeout
+                                # reconcile window for settled proof rather
+                                # than an already-expired absolute deadline.
+                                reconcile_deadline = time.perf_counter() + min(
                                     float(args.timeout_s),
                                     float(ACTION_TRANSITION_RECONCILE_MAX_S),
                                 )
@@ -9806,6 +10168,16 @@ def _run_agent_locked(
                                         action_transition_reconcile_polls += 1
                                         _sync_hud_control()
                                         _heartbeat_tick()
+                                        if paused:
+                                            # F8 HUD pause during reconcile:
+                                            # never promote/dispatch; pause the
+                                            # deadline while waiting for resume.
+                                            hold_wait_s = float(
+                                                ACTION_TRANSITION_RECONCILE_POLL_S
+                                            )
+                                            threading.Event().wait(hold_wait_s)
+                                            reconcile_deadline += hold_wait_s
+                                            continue
                                         probe_sample: Any = None
                                         probe_reason: str | None = None
                                         _probe_src: str | None = None
@@ -9854,6 +10226,53 @@ def _run_agent_locked(
                                             )
                                             probe_sample = None
                                         if probe_sample is not None:
+                                            probe_meta_for_hold = _sample_fsd_meta(
+                                                probe_sample
+                                            )
+                                            probe_snapshot_raw = getattr(
+                                                probe_sample, "snapshot", None
+                                            )
+                                            probe_gamestate_raw = getattr(
+                                                probe_sample, "gamestate", None
+                                            )
+                                            probe_phase_for_hold = str(
+                                                (
+                                                    probe_snapshot_raw.get("phase")
+                                                    if isinstance(
+                                                        probe_snapshot_raw, Mapping
+                                                    )
+                                                    else None
+                                                )
+                                                or (
+                                                    probe_gamestate_raw.get("state")
+                                                    if isinstance(
+                                                        probe_gamestate_raw, Mapping
+                                                    )
+                                                    else ""
+                                                )
+                                                or ""
+                                            ).lower()
+                                            if (
+                                                _overlay_hold_reason(
+                                                    probe_meta_for_hold,
+                                                    probe_phase_for_hold,
+                                                    None,
+                                                )
+                                                is not None
+                                                or bool(
+                                                    getattr(
+                                                        probe_sample,
+                                                        "hold_untrusted",
+                                                        False,
+                                                    )
+                                                )
+                                            ):
+                                                hold_wait_s = float(
+                                                    ACTION_TRANSITION_RECONCILE_POLL_S
+                                                )
+                                                threading.Event().wait(hold_wait_s)
+                                                reconcile_deadline += hold_wait_s
+                                                continue
                                             probe_snapshot = getattr(
                                                 probe_sample, "snapshot", None
                                             )
@@ -9917,6 +10336,72 @@ def _run_agent_locked(
                                         if sleep_s > 0.0:
                                             threading.Event().wait(sleep_s)
                                 if reconciled:
+                                    # Promote the barrier only after the
+                                    # settled proof and barrier release agree.
+                                    if reconciled_sample is not None:
+                                        rec_obs_local = (
+                                            reconciled_snapshot
+                                            if isinstance(
+                                                reconciled_snapshot, Mapping
+                                            )
+                                            else getattr(
+                                                reconciled_sample,
+                                                "snapshot",
+                                                None,
+                                            )
+                                        )
+                                        if not isinstance(rec_obs_local, Mapping):
+                                            rec_obs_local = getattr(
+                                                reconciled_sample,
+                                                "gamestate",
+                                                None,
+                                            )
+                                        rec_meta_local = _sample_fsd_meta(
+                                            reconciled_sample
+                                        )
+                                        if (
+                                            action_barrier.state
+                                            is BarrierState.DISPATCHING
+                                        ):
+                                            action_barrier.mark_dispatched()
+                                        action_barrier.observe(
+                                            rec_obs_local,
+                                            rec_meta_local,
+                                            source=reconciled_source,
+                                        )
+                                        if (
+                                            action_barrier.state
+                                            is BarrierState.IDLE_READY
+                                            and getattr(
+                                                reconciled_sample,
+                                                "source",
+                                                None,
+                                            )
+                                            == STATE_SOURCE_EXPORTER
+                                            and getattr(
+                                                reconciled_sample,
+                                                "player_view",
+                                                None,
+                                            )
+                                            is not None
+                                        ):
+                                            commit_fn_local = getattr(
+                                                live_state_source,
+                                                "_commit_exporter_sample",
+                                                None,
+                                            )
+                                            if callable(commit_fn_local):
+                                                commit_fn_local(
+                                                    reconciled_sample,
+                                                    reconciled_source,
+                                                )
+                                                skip_invalidate_after_reconcile = (
+                                                    True
+                                                )
+                                    if action_barrier.state is not BarrierState.IDLE_READY:
+                                        reconciled = False
+                                if reconciled:
+                                    timed_out_mutation = None
                                     _note_rpc_success()
                                     _anomaly_call("observe_rpc_success")
                                     action_transition_reconciled = True
@@ -10454,7 +10939,10 @@ def _run_agent_locked(
                         time.sleep(backoff_s)
                     continue
                 if transport_error is not None:
-                    if action_barrier.state is BarrierState.DISPATCHING:
+                    if (
+                        action_barrier.state is BarrierState.DISPATCHING
+                        and timed_out_mutation is None
+                    ):
                         action_barrier.abort_dispatch(reason=transport_error)
                     transport_failed = True
                     break
@@ -10639,7 +11127,23 @@ def _run_agent_locked(
                             old_phase == "pack_opening"
                             and recovery_phase != "pack_opening"
                         )
-                        if state_advanced or phase_changed or pack_left:
+                        if timed_out_mutation is not None:
+                            settled_recovery = _action_transition_observed(
+                                str(timed_out_mutation.get("old_phase") or ""),
+                                str(timed_out_mutation.get("old_fp") or ""),
+                                None,
+                                method=str(
+                                    timed_out_mutation.get("method") or ""
+                                ),
+                                snapshot=recovery_snapshot,
+                                fsd_meta=None,
+                            )
+                            recovery_advanced = settled_recovery
+                        else:
+                            recovery_advanced = (
+                                state_advanced or phase_changed or pack_left
+                            )
+                        if recovery_advanced:
                             recovered = True
                             print(
                                 f"[balatrobot] action transport timeout "
@@ -10665,6 +11169,9 @@ def _run_agent_locked(
                         )
                     if recovered:
                         consecutive_action_recovery_failures = 0
+                        if timed_out_mutation is not None:
+                            timed_out_mutation = None
+                            action_barrier.force_reset()
                         _observe_health(
                             rpc_ok=True, exporter_ok=health_machine.exporter_ok
                         )

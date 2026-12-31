@@ -396,30 +396,28 @@ class Win11ProcessCleanupAndWatchdogTest(unittest.TestCase):
         self.assertFalse(settled(None))
         self.assertFalse(settled(lua.table("not-a-table")))
 
-    def test_round_eval_not_ready_times_out_to_cash_out(self) -> None:
+    def test_round_eval_not_ready_persists_until_ready_or_phase_exit(self) -> None:
         cli = _load_cli_module()
-        self.assertGreater(cli.ROUND_EVAL_READY_MAX_WAIT_S, 0.0)
-        # Before timeout, round_eval_not_ready waits.
-        self.assertEqual(
-            cli._round_eval_cash_block_reason(
-                cash_key=(1, 1),
-                cash_out_sent_keys=set(),
-                exporter_round_eval_ready=False,
-                now_round_eval=10.0 + cli.ROUND_EVAL_READY_MAX_WAIT_S - 0.1,
-                round_eval_since=10.0,
-            ),
-            "round_eval_not_ready",
-        )
-        # At/after timeout, fall through to attempt CashOut.
-        self.assertIsNone(
-            cli._round_eval_cash_block_reason(
-                cash_key=(1, 1),
-                cash_out_sent_keys=set(),
-                exporter_round_eval_ready=False,
-                now_round_eval=10.0 + cli.ROUND_EVAL_READY_MAX_WAIT_S,
-                round_eval_since=10.0,
-            )
-        )
+        # Explicit exporter round_eval_ready=false blocks before and long
+        # after the retired 4.0s wait window (no forced-proceed timeout).
+        for elapsed in (
+            0.0,
+            cli.ROUND_EVAL_READY_MAX_WAIT_S - 0.1,
+            cli.ROUND_EVAL_READY_MAX_WAIT_S,
+            cli.ROUND_EVAL_READY_MAX_WAIT_S + 5.0,
+            cli.ROUND_EVAL_READY_MAX_WAIT_S + 60.0,
+        ):
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(
+                    cli._round_eval_cash_block_reason(
+                        cash_key=(1, 1),
+                        cash_out_sent_keys=set(),
+                        exporter_round_eval_ready=False,
+                        now_round_eval=10.0 + elapsed,
+                        round_eval_since=10.0,
+                    ),
+                    "round_eval_not_ready",
+                )
         # Already-sent guard still blocks duplicate CashOut after timeout.
         self.assertEqual(
             cli._round_eval_cash_block_reason(

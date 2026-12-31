@@ -53,6 +53,9 @@ LIVE_LOG_SUFFIX = ".jsonl"
 DEFAULT_MAX_FILES = 20
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 
+DURABLE_LOG_EVENTS = frozenset(
+    {"session_start", "game_over", "critical", "session_end"}
+)
 RECORD_FIELDS = (
     "timestamp",
     "step",
@@ -144,6 +147,16 @@ def normalize_result(result: Any) -> str:
     if text in ("loss", "lose", "lost", "game_over", "game_lost", "defeat", "run_loss"):
         return "LOSS"
     return str(result).strip().upper() or "UNKNOWN"
+
+
+def _record_requires_fsync(record: Mapping[str, Any]) -> bool:
+    event = str(record.get("event") or "").strip().lower()
+    if event in DURABLE_LOG_EVENTS:
+        return True
+    if record.get("terminal") is True:
+        return True
+    severity = str(record.get("severity") or "").strip().lower()
+    return severity == "critical"
 
 
 def _sanitize_filename_label(value: Any) -> str:
@@ -296,6 +309,13 @@ class LiveLogRotator:
                 self._handle.write(line)
                 self._handle.truncate(len(data))
                 self._handle.flush()
+                try:
+                    os.fsync(self._handle.fileno())
+                except (OSError, ValueError, AttributeError) as exc:
+                    self._warn(
+                        f"failed to fsync live log session header: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
                 self._size = len(data)
                 self._header_bytes = len(data)
                 return True
@@ -317,7 +337,9 @@ class LiveLogRotator:
             suffix = "" if suffix_index == 1 else f"-{suffix_index}"
             candidate = self.log_dir / f"{base}{suffix}{LIVE_LOG_SUFFIX}"
             try:
-                handle = candidate.open("x", encoding="utf-8", newline="\n")
+                handle = candidate.open(
+                    "x", encoding="utf-8", newline="\n", buffering=1
+                )
             except FileExistsError:
                 suffix_index += 1
                 continue
@@ -510,7 +532,9 @@ class LiveLogRotator:
                 / f"{LIVE_LOG_PREFIX}{stamp}_{self.pid}{suffix}{LIVE_LOG_SUFFIX}"
             )
             try:
-                handle = candidate.open("x", encoding="utf-8", newline="\n")
+                handle = candidate.open(
+                    "x", encoding="utf-8", newline="\n", buffering=1
+                )
             except FileExistsError:
                 suffix_index += 1
                 if suffix_index > 1000:
@@ -654,6 +678,14 @@ class LiveLogRotator:
                     return False
                 self._handle.write(line)
                 self._handle.flush()
+                if _record_requires_fsync(record):
+                    try:
+                        os.fsync(self._handle.fileno())
+                    except (OSError, ValueError, AttributeError) as exc:
+                        self._warn(
+                            f"failed to fsync durable live log record: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
                 self._size += len(data)
                 return True
             except OSError as exc:

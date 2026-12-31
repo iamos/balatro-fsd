@@ -19,7 +19,6 @@ import json
 import sys
 import tempfile
 import threading
-import time
 import types
 import unittest
 from pathlib import Path
@@ -152,7 +151,12 @@ class _ExporterTransitionSource:
 
 
 def _exporter_sample(
-    gs: dict[str, Any], *, fp: str, phase_ready: bool = True, anim_idle: bool = True
+    gs: dict[str, Any],
+    *,
+    fp: str,
+    phase_ready: bool = True,
+    anim_idle: bool = True,
+    round_eval_ready: bool | None = None,
 ) -> LiveStateSample:
     snapshot, mask = StateTranslator().translate(copy.deepcopy(gs))
     meta = {
@@ -161,6 +165,10 @@ def _exporter_sample(
         "state_fingerprint": fp,
         "board_fingerprint": fp,
     }
+    if round_eval_ready is not None:
+        meta["round_eval_ready"] = round_eval_ready
+    elif snapshot.get("phase") == "round_eval":
+        meta["round_eval_ready"] = True
     view = {"phase": snapshot["phase"], "fsd_meta": meta}
     return LiveStateSample(
         gamestate=copy.deepcopy(gs),
@@ -232,14 +240,14 @@ class _AgentRunMixin(unittest.TestCase):
 
 
 class BlindClearAckReconcileTest(_AgentRunMixin):
-    def test_selecting_hand_animation_to_round_eval_reconciles_without_timeout(self) -> None:
+    def test_selecting_hand_delayed_play_uses_full_timeout_no_early_drop(self) -> None:
         hand_gs = _selecting_hand_state()
         eval_gs = _round_eval_state()
         calls = {
             "gamestate": 0,
             "play": 0,
             "cash_out": 0,
-            "play_slept": threading.Event(),
+            "play_done": False,
         }
 
         def handler(method: str, _params: dict[str, Any]) -> Any:
@@ -247,14 +255,13 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
                 return {"status": "ok"}
             if method == "gamestate":
                 calls["gamestate"] += 1
-                # 1: pre-action hand; 2-3: scoring animation still in
-                # selecting_hand; 4+: blind cleared -> round_eval.
-                return copy.deepcopy(hand_gs if calls["gamestate"] <= 3 else eval_gs)
+                return copy.deepcopy(eval_gs if calls["play_done"] else hand_gs)
             if method == "play":
                 calls["play"] += 1
-                # Server withholds the ack through scoring/animation.
+                # Server withholds the ack through scoring/animation (> old 2s
+                # ACK timeout window; full timeout must remain intact).
                 threading.Event().wait(0.30)
-                calls["play_slept"].set()
+                calls["play_done"] = True
                 return {"ok": True}
             if method == "cash_out":
                 calls["cash_out"] += 1
@@ -262,6 +269,8 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
             return {"ok": True}
 
         def patch_cli(stack: contextlib.ExitStack, cli: Any) -> None:
+            # Even if the legacy ACK constant is patched tiny, the full RPC
+            # timeout contract must not be shortened.
             stack.enter_context(
                 mock.patch.object(cli, "ACTION_RPC_ACK_TIMEOUT_S", 0.05)
             )
@@ -283,32 +292,31 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
             self.assertEqual(code, 0, combined)
             self.assertEqual(calls["play"], 1)
             self.assertEqual(calls["cash_out"], 1)
-            self.assertIn("auto-recovered on public transition", combined)
             self.assertNotIn("action transport failed", combined)
+            self.assertNotIn("auto-recovered on public transition", combined)
             records = _read_jsonl(log_path)
             decisions = [
                 r for r in records if r.get("action") is not None and r.get("wait") is None
             ]
             self.assertEqual([r["step"] for r in decisions], [1, 2], records)
-            self.assertTrue(decisions[0].get("action_transition_reconciled"))
-            self.assertLess(float(decisions[0]["action_rpc_ms"]), 1000.0)
+            self.assertFalse(decisions[0].get("action_transition_reconciled"))
+            self.assertGreaterEqual(float(decisions[0]["action_rpc_ms"]), 250.0)
 
-    def test_selecting_hand_to_game_over_reconciles_promptly(self) -> None:
+    def test_selecting_hand_to_game_over_delayed_play_no_early_reconcile(self) -> None:
         hand_gs = _selecting_hand_state()
         game_over_gs = _game_over_state()
-        calls = {"gamestate": 0, "play": 0}
+        calls = {"gamestate": 0, "play": 0, "play_done": False}
 
         def handler(method: str, _params: dict[str, Any]) -> Any:
             if method == "health":
                 return {"status": "ok"}
             if method == "gamestate":
                 calls["gamestate"] += 1
-                return copy.deepcopy(
-                    hand_gs if calls["gamestate"] <= 2 else game_over_gs
-                )
+                return copy.deepcopy(game_over_gs if calls["play_done"] else hand_gs)
             if method == "play":
                 calls["play"] += 1
                 threading.Event().wait(0.30)
+                calls["play_done"] = True
                 return {"ok": True}
             return {"ok": True}
 
@@ -330,9 +338,9 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
             )
             self.assertEqual(code, 0, combined)
             self.assertEqual(calls["play"], 1)
-            self.assertIn("auto-recovered on public transition", combined)
-            self.assertIn("game_over", combined)
             self.assertNotIn("action transport failed", combined)
+            self.assertNotIn("auto-recovered on public transition", combined)
+            self.assertIn("game_over", combined)
             records = _read_jsonl(log_path)
             decision = next(
                 r
@@ -340,8 +348,7 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
                 if r.get("action") == ["PlayHand", [0, 1]]
             )
             self.assertEqual(decision["step"], 1)
-            self.assertTrue(decision.get("action_transition_reconciled"))
-            self.assertLess(float(decision["action_rpc_ms"]), 1000.0)
+            self.assertFalse(decision.get("action_transition_reconciled"))
             outcomes = [r for r in records if r.get("terminal")]
             self.assertEqual(len(outcomes), 1, records)
             self.assertEqual(outcomes[0]["step"], 1)
@@ -459,10 +466,18 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
             _exporter_sample(eval_gs, fp="fp-eval"),
         ]
         probe_samples = [
+            # Unready/animating frame must NOT promote reconcile.
             _exporter_sample(
                 hand_gs, fp="fp-anim", phase_ready=False, anim_idle=False
             ),
-            _exporter_sample(eval_gs, fp="fp-eval", phase_ready=True, anim_idle=True),
+            # round_eval with round_eval_ready=True + settled readiness promotes.
+            _exporter_sample(
+                eval_gs,
+                fp="fp-eval",
+                phase_ready=True,
+                anim_idle=True,
+                round_eval_ready=True,
+            ),
         ]
         source = _ExporterTransitionSource(main_samples, probe_samples)
         calls = {"play": 0, "cash_out": 0}
@@ -472,7 +487,8 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
                 return {"status": "ok"}
             if method == "play":
                 calls["play"] += 1
-                threading.Event().wait(0.30)
+                # Real full RPC timeout (timeout_s=0.3) while game animates.
+                threading.Event().wait(0.55)
                 return {"ok": True}
             if method == "cash_out":
                 calls["cash_out"] += 1
@@ -486,13 +502,13 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
                 mock.patch.object(cli, "LiveStateSource", lambda **_kw: source)
             )
             stack.enter_context(
-                mock.patch.object(cli, "ACTION_RPC_ACK_TIMEOUT_S", 0.05)
-            )
-            stack.enter_context(
                 mock.patch.object(cli, "ACTION_TRANSITION_RECONCILE_POLL_S", 0.01)
             )
             stack.enter_context(
                 mock.patch.object(cli, "ROUND_EVAL_CASH_OUT_SETTLE_S", 0.0)
+            )
+            stack.enter_context(
+                mock.patch.object(cli, "ACTION_TRANSITION_IMMEDIATE_ERROR_FRACTION", 0.0)
             )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -500,6 +516,7 @@ class BlindClearAckReconcileTest(_AgentRunMixin):
             code, combined, _requests = self._run_agent(
                 handler,
                 max_steps=2,
+                timeout_s="0.3",
                 extra_args=[
                     "--state-source",
                     "exporter",
@@ -568,18 +585,26 @@ class TransitionObservationHelperTest(unittest.TestCase):
         fp: str,
         phase_ready: bool = True,
         anim_idle: bool = True,
+        round_eval_ready: bool = True,
+        actionable: bool | None = None,
+        **extra_meta: Any,
     ) -> LiveStateSample:
         snapshot = {"phase": phase, "chips": fp}
+        meta: dict[str, Any] = {
+            "phase_ready": phase_ready,
+            "anim_idle": anim_idle,
+            "state_fingerprint": fp,
+            "round_eval_ready": round_eval_ready,
+            **extra_meta,
+        }
+        if actionable is not None:
+            meta["actionable"] = actionable
         return LiveStateSample(
             gamestate={"state": phase.upper()},
             snapshot=snapshot,
             mask={},
             source="exporter",
-            fsd_meta={
-                "phase_ready": phase_ready,
-                "anim_idle": anim_idle,
-                "state_fingerprint": fp,
-            },
+            fsd_meta=meta,
         )
 
     def test_exporter_animation_not_observed_until_ready_or_phase_change(self) -> None:
@@ -625,6 +650,86 @@ class TransitionObservationHelperTest(unittest.TestCase):
         self.assertFalse(
             cli._action_transition_observed(
                 "round_eval", old_fp, round_eval_same_phase, method="cash_out"
+            )
+        )
+
+    def test_phase_change_requires_settled_metadata_and_not_paused_overlay(self) -> None:
+        cli = _load_cli_module()
+        old_fp = cli._gamestate_fingerprint({"phase": "selecting_hand", "chips": 304.0})
+        # round_eval ready=false must NOT promote despite phase change.
+        self.assertFalse(
+            cli._action_transition_observed(
+                "selecting_hand",
+                old_fp,
+                self._sample(
+                    "round_eval",
+                    fp="eval-unready",
+                    phase_ready=False,
+                    anim_idle=False,
+                    round_eval_ready=False,
+                    actionable=False,
+                ),
+                method="play",
+            )
+        )
+        # phase_ready true + anim_idle true but round_eval_ready false -> false.
+        self.assertFalse(
+            cli._action_transition_observed(
+                "selecting_hand",
+                old_fp,
+                self._sample(
+                    "round_eval", fp="eval-not-ready", round_eval_ready=False
+                ),
+                method="play",
+            )
+        )
+        # paused/overlay holds block promotion even with ready metadata.
+        self.assertFalse(
+            cli._action_transition_observed(
+                "selecting_hand",
+                old_fp,
+                self._sample("round_eval", fp="eval-paused", settings_paused=True),
+                method="play",
+            )
+        )
+        self.assertFalse(
+            cli._action_transition_observed(
+                "selecting_hand",
+                old_fp,
+                self._sample("round_eval", fp="eval-overlay", overlay_open=True),
+                method="play",
+            )
+        )
+        # Missing metadata (metadata-less RPC phase change) fails conservatively.
+        no_meta = LiveStateSample(
+            gamestate={"state": "ROUND_EVAL"},
+            snapshot={"phase": "round_eval", "chips": 1.0},
+            mask={},
+            source="balatrobot",
+            fsd_meta=None,
+        )
+        self.assertFalse(
+            cli._action_transition_observed(
+                "selecting_hand", old_fp, no_meta, method="play"
+            )
+        )
+        # Same-phase fingerprint transition also requires readiness and no hold.
+        self.assertFalse(
+            cli._action_transition_observed(
+                "selecting_hand",
+                old_fp,
+                self._sample(
+                    "selecting_hand", fp="new-fp", phase_ready=False, anim_idle=False
+                ),
+                method="play",
+            )
+        )
+        self.assertFalse(
+            cli._action_transition_observed(
+                "selecting_hand",
+                old_fp,
+                self._sample("selecting_hand", fp="new-fp", overlay_open=True),
+                method="play",
             )
         )
 

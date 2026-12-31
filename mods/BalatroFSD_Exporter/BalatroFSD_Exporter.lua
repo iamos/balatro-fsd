@@ -1655,6 +1655,32 @@ local INACTIVE_PHASE_BY_STATE = {
     SPLASH = "splash",
 }
 
+-- Raw G.STATE names that represent in-between animation/flow frames.  The
+-- schema-safe phase field falls back to the last active phase, but these
+-- frames must never advertise actionable/ready state.
+local TRANSITIONAL_RAW_STATES = {
+    HAND_PLAYED = true,
+    DRAW_TO_HAND = true,
+    NEW_ROUND = true,
+    PLAY_TAROT = true,
+    MENU = true,
+    SPLASH = true,
+    TUTORIAL = true,
+    SANDBOX = true,
+    DEMO_CTA = true,
+}
+
+local PACK_RAW_STATES = {
+    SMODS_BOOSTER_OPENED = true,
+    BOOSTER_OPENED = true,
+    PACK_OPENING = true,
+    TAROT_PACK = true,
+    PLANET_PACK = true,
+    SPECTRAL_PACK = true,
+    STANDARD_PACK = true,
+    BUFFOON_PACK = true,
+}
+
 local function resolve_state_name(g)
     local state_name = nil
     if is_table(g) and is_table(g.STATES) then
@@ -1988,12 +2014,19 @@ local function inspect_readiness(g, phase)
         hand_cards_n = 0,
         joker_cards_n = 0,
         round_eval_ready = false,
+        raw_state = "UNKNOWN",
+        actionable = false,
     }
     if not is_table(g) then
         return result
     end
     local ok, computed = pcall(function()
         local cur_phase = phase or current_phase(g)
+        local raw_state_name = resolve_state_name(g)
+        if type(raw_state_name) ~= "string" or raw_state_name == "" then
+            raw_state_name = g.STATE ~= nil and tostring(g.STATE) or "UNKNOWN"
+        end
+        local raw_state = raw_state_name:upper()
         local em = g.E_MANAGER
         local queues = is_table(em) and em.queues or nil
         local game = is_table(g.GAME) and g.GAME or {}
@@ -2029,6 +2062,8 @@ local function inspect_readiness(g, phase)
             hand_cards_n = #area_cards(g.hand),
             joker_cards_n = #area_cards(g.jokers),
             round_eval_ready = round_eval_ready(g, cur_phase),
+            raw_state = raw_state,
+            actionable = false,
         }
         local base_settled = true
         local all_settled = true
@@ -2126,6 +2161,33 @@ local function inspect_readiness(g, phase)
                 end
             end
         end
+        -- Raw-state gating: transitional/unrecognized frames (HAND_PLAYED,
+        -- DRAW_TO_HAND, NEW_ROUND, PLAY_TAROT, MENU, ...) must never report
+        -- ready/actionable even when the schema-safe phase falls back to the
+        -- last active phase and leftover hand cards/hands_left remain.
+        local raw_matches_phase = false
+        if cur_phase == "selecting_hand" then
+            raw_matches_phase = raw_state == "SELECTING_HAND"
+        elseif cur_phase == "blind_select" then
+            raw_matches_phase = raw_state == "BLIND_SELECT"
+        elseif cur_phase == "round_eval" then
+            raw_matches_phase = raw_state == "ROUND_EVAL"
+        elseif cur_phase == "shop" then
+            raw_matches_phase = raw_state == "SHOP"
+        elseif cur_phase == "pack_opening" then
+            raw_matches_phase = PACK_RAW_STATES[raw_state] == true
+        elseif cur_phase == "game_over" then
+            raw_matches_phase = raw_state == "GAME_OVER" or raw_state == "GAME_WON"
+        end
+        if TRANSITIONAL_RAW_STATES[raw_state] == true then
+            raw_matches_phase = false
+        end
+        if not raw_matches_phase then
+            phase_ready = false
+        end
+        if cur_phase == "round_eval" and out.round_eval_ready ~= true then
+            phase_ready = false
+        end
         out.phase_ready = phase_ready == true
         -- Animation idle: logical ready plus every E_MANAGER queue settled
         -- (no pending card move/flip/scoring events) and input unlocked.
@@ -2133,6 +2195,10 @@ local function inspect_readiness(g, phase)
             and all_settled
             and out.controller_locked ~= true
             and g.STATE_COMPLETE ~= false
+        out.actionable = raw_matches_phase
+            and out.phase_ready == true
+            and out.anim_idle == true
+            and (cur_phase ~= "round_eval" or out.round_eval_ready == true)
         return out
     end)
     if ok and is_table(computed) then
@@ -2145,6 +2211,7 @@ local function inspect_readiness(g, phase)
         result.anim_idle = false
         result.blind_select_ready = false
         result.round_eval_ready = false
+        result.actionable = false
     end
     return result
 end
@@ -3563,6 +3630,7 @@ local function build_fsd_meta(g, phase, now, frame_id_override)
     meta.hand_cards_n = finite_or(readiness.hand_cards_n, 0)
     meta.joker_cards_n = finite_or(readiness.joker_cards_n, 0)
     meta.round_eval_ready = readiness.round_eval_ready == true
+    meta.raw_state = type(readiness.raw_state) == "string" and readiness.raw_state or "UNKNOWN"
     meta.terminal_state = phase == "game_over"
     local life = run_lifecycle_snapshot(g, phase)
     local inactive = life.inactive_phase
@@ -3575,6 +3643,16 @@ local function build_fsd_meta(g, phase, now, frame_id_override)
     meta.overlay_open = life.overlay_open == true
     meta.overlay_kind = life.overlay_kind
     meta.settings_paused = life.settings_paused == true
+    meta.actionable = (
+        readiness.actionable == true
+        and meta.phase_ready == true
+        and meta.anim_idle == true
+        and meta.overlay_open ~= true
+        and meta.settings_paused ~= true
+        and meta.terminal_state ~= true
+        and inactive == nil
+        and (phase ~= "round_eval" or meta.round_eval_ready == true)
+    )
     meta.endless = life.endless == true
     meta.win_screen = life.win_screen == true
     if E.config.emit_timing_meta == true then
