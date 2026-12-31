@@ -320,13 +320,15 @@ class TestAsyncPublicBootstrap(unittest.TestCase):
         self.assertTrue(
             np.array_equal(ret_async.view(np.uint32), exp_ret.reshape(-1).view(np.uint32))
         )
+        # Forcing the public truncated-value mask invalid falls back to the
+        # private tail bootstrap, which must differ from the public path.
         mixed_adv, _mixed_ret, _ = finalize_rollout_gae_arrays(
             rewards_raw=np.asarray(buffer.rewards[:n], dtype=np.float32),
             values_baseline=public_rows,
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=np.asarray(buffer.truncated[:n], dtype=bool),
             truncated_values=np.asarray(buffer.truncated_values[:n], dtype=np.float32),
-            truncated_values_valid=np.asarray(buffer.truncated_values_valid[:n], dtype=bool),
+            truncated_values_valid=np.zeros(n, dtype=bool),
             phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
             actions=np.asarray(buffer.actions[:n], dtype=np.int64),
             n_envs=n_envs,
