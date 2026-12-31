@@ -51,6 +51,24 @@ SESSION_LOCK_ACQUIRE_TIMEOUT_S = 0.5
 CLOSE_JOIN_TOTAL_TIMEOUT_S = 0.5
 MAX_RETIRED_JOBS = 8
 
+# Defense-in-depth value/confidence guard for replacing baseline policy top-1
+# with an overlap PIMC result.  Thresholds are deliberately explicit, finite,
+# and value-based (never action-type allowlists):
+# * Search must be credible: >=1 chunk, >=8 total rollouts, >=8 valid worlds
+#   (sum of native ``valid_rollout_counts``; falls back to rollouts for legacy
+#   mocks without per-candidate validity arrays).
+# * Normal override requires search value gain (best candidate q/score minus
+#   baseline-candidate q/score) >= 0.05.
+# * When the baseline policy proposal probability is >= 0.80, the gain must
+#   be >= 0.20 unless public-state immediate lethal evidence confirms a
+#   PlayHand clears the current blind.
+OVERRIDE_GUARD_MIN_CHUNKS = 1
+OVERRIDE_GUARD_MIN_ROLLOUTS = 8
+OVERRIDE_GUARD_MIN_VALID_WORLDS = 8
+OVERRIDE_GUARD_MIN_DELTA_V = 0.05
+OVERRIDE_GUARD_HIGH_CONFIDENCE_PROB = 0.80
+OVERRIDE_GUARD_HIGH_CONFIDENCE_DELTA_V = 0.20
+
 # Normal-mode dwell windows in seconds.  ``min`` is the minimum visible phase
 # dwell used for early-completion padding; ``max`` is the hidden background
 # compute budget.  Pack opening gets a slightly wider natural window.
@@ -891,6 +909,14 @@ class SchedulerDecision:
     phase: str = ""
     fingerprint: str = ""
     rollouts_done: int = 0
+    valid_worlds: int = 0
+    search_best_score: float | None = None
+    search_baseline_score: float | None = None
+    search_delta: float | None = None
+    search_top1_top2_margin: float | None = None
+    search_finished: bool | None = None
+    search_early_stop_reason: str | None = None
+    search_lethal: bool = False
     join_wait_ms: float = 0.0
     compute_elapsed_ms: float = 0.0
     call_elapsed_ms: float = 0.0
@@ -922,6 +948,14 @@ class SchedulerDecision:
             "phase": self.phase,
             "fingerprint": self.fingerprint,
             "rollouts_done": int(self.rollouts_done),
+            "valid_worlds": int(self.valid_worlds),
+            "search_best_score": self.search_best_score,
+            "search_baseline_score": self.search_baseline_score,
+            "search_delta": self.search_delta,
+            "search_top1_top2_margin": self.search_top1_top2_margin,
+            "search_finished": self.search_finished,
+            "search_early_stop_reason": self.search_early_stop_reason,
+            "search_lethal": bool(self.search_lethal),
             "join_wait_ms": float(self.join_wait_ms),
             "compute_elapsed_ms": float(self.compute_elapsed_ms),
             "call_elapsed_ms": float(self.call_elapsed_ms),
@@ -987,6 +1021,463 @@ def _result_get(result: Any, name: str, *aliases: str, default: Any = None) -> A
         if value is not _MISSING and value is not None:
             return value
     return default
+
+
+def _finite_score_vector(value: Any) -> list[float | None] | None:
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [_as_float(item) for item in value]
+
+
+def _extract_search_evidence(
+    result: Any,
+    best_action: Any,
+    *,
+    rollouts: int,
+) -> dict[str, Any]:
+    """Extract credibility/margin evidence from a Worker-1/mock search result."""
+    scores = _result_get(result, "scores", default=None)
+    q_values = _result_get(result, "q_values", default=None)
+    vector_raw = (
+        q_values
+        if isinstance(q_values, (list, tuple)) and len(q_values) > 0
+        else scores
+    )
+    vector = _finite_score_vector(vector_raw)
+    best_idx: int | None = None
+    if isinstance(best_action, int) and not isinstance(best_action, bool):
+        best_idx = int(best_action)
+    else:
+        best_idx = _as_int(_result_get(result, "best_index", default=None))
+    baseline_score: float | None = None
+    best_score: float | None = None
+    if vector:
+        baseline_score = vector[0] if vector[0] is not None else None
+        if best_idx is not None and 0 <= best_idx < len(vector):
+            best_score = vector[best_idx]
+        if best_score is None:
+            finite = [(idx, val) for idx, val in enumerate(vector) if val is not None]
+            if finite:
+                best_idx, best_score = max(finite, key=lambda item: item[1])
+    search_delta: float | None = None
+    if best_score is not None and baseline_score is not None:
+        delta = best_score - baseline_score
+        if math.isfinite(delta):
+            search_delta = float(delta)
+    raw_valid = _result_get(result, "valid_rollout_counts", default=None)
+    if isinstance(raw_valid, (list, tuple)):
+        valid_worlds = 0
+        for item in raw_valid:
+            count = _as_int(item)
+            if count is not None and count > 0:
+                valid_worlds += count
+    else:
+        valid_worlds = max(0, int(rollouts))
+    raw_finished = _result_get(result, "finished", "done", default=None)
+    finished = bool(raw_finished) if raw_finished is not None else None
+    raw_reason = _result_get(result, "early_stop_reason", default=None)
+    early_stop_reason = (
+        str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
+    )
+    raw_lethal = _result_get(
+        result,
+        "clears_blind",
+        "lethal",
+        "best_clears_blind",
+        default=None,
+    )
+    lethal = _as_bool(raw_lethal) if raw_lethal is not None else False
+    return {
+        "valid_worlds": int(valid_worlds),
+        "search_best_score": best_score,
+        "search_baseline_score": baseline_score,
+        "search_delta": search_delta,
+        "search_top1_top2_margin": _as_float(
+            _result_get(result, "top1_top2_margin", default=None)
+        ),
+        "search_finished": finished,
+        "search_early_stop_reason": early_stop_reason,
+        "search_lethal": bool(lethal),
+    }
+
+
+@dataclass(slots=True)
+class OverrideGuardResult:
+    """Structured decision of the overlap-PIMC override value/confidence guard."""
+
+    accepted: bool
+    reason: str
+    policy_prob: float | None
+    policy_action: Any
+    search_action: Any
+    search_delta: float | None
+    required_margin: float | None
+    lethal: bool
+    valid_worlds: int
+    rollouts_done: int
+    chunks_done: int
+    cancelled: bool
+    early_stopped: bool
+    finished: bool | None
+
+    def telemetry_fields(self) -> dict[str, Any]:
+        policy_type = _action_type(self.policy_action)
+        search_type = _action_type(self.search_action)
+        return {
+            "override_accepted": bool(self.accepted),
+            "override_rejected_reason": None if self.accepted else self.reason,
+            "override_guard_reason": self.reason,
+            "policy_prob": self.policy_prob,
+            "policy_action": _json_safe_action(self.policy_action),
+            "policy_action_type": policy_type,
+            "search_action": _json_safe_action(self.search_action),
+            "search_action_type": search_type,
+            "search_delta": self.search_delta,
+            "search_required_margin": self.required_margin,
+            "valid_worlds": int(self.valid_worlds),
+            "rollouts": int(self.rollouts_done),
+            "chunks": int(self.chunks_done),
+            "search_lethal": bool(self.lethal),
+            "search_cancelled": bool(self.cancelled),
+            "search_early_stopped": bool(self.early_stopped),
+            "search_finished": self.finished,
+        }
+
+
+def _action_type(action: Any) -> str | None:
+    if isinstance(action, (list, tuple)) and action:
+        token = action[0]
+        return token if isinstance(token, str) else str(token)
+    return None
+
+
+def _json_safe_action(action: Any) -> Any:
+    if action is None or isinstance(action, (bool, int, float, str)):
+        return action
+    if isinstance(action, (list, tuple)):
+        return [_json_safe_action(item) for item in action]
+    if isinstance(action, Mapping):
+        return {str(k): _json_safe_action(v) for k, v in action.items()}
+    return str(action)
+
+
+def _action_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _action_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _candidate_action(candidate: Any) -> Any:
+    if isinstance(candidate, Mapping):
+        return candidate.get("action")
+    return getattr(candidate, "action", None)
+
+
+def policy_top_probability(
+    baseline_action: Any,
+    proposals: Any,
+) -> float | None:
+    """Best matching baseline proposal prob, else max proposal prob."""
+    top: float | None = None
+    matched: float | None = None
+    if not isinstance(proposals, (list, tuple)):
+        return None
+    for proposal in proposals:
+        if isinstance(proposal, Mapping):
+            prob = _as_float(proposal.get("prob"))
+            action = proposal.get("action")
+        else:
+            prob = _as_float(getattr(proposal, "prob", None))
+            action = getattr(proposal, "action", None)
+        if prob is None:
+            continue
+        if top is None or prob > top:
+            top = prob
+        if baseline_action is not None and _action_equal(action, baseline_action):
+            if matched is None or prob > matched:
+                matched = prob
+    return matched if matched is not None else top
+
+
+def _scheduler_metric(decision: Any, key: str, default: Any = None) -> Any:
+    if isinstance(decision, Mapping):
+        value = decision.get(key, _MISSING)
+    else:
+        value = getattr(decision, key, _MISSING)
+    if value is not _MISSING and value is not None:
+        return value
+    extra = (
+        decision.get("extra")
+        if isinstance(decision, Mapping)
+        else getattr(decision, "extra", None)
+    )
+    if isinstance(extra, Mapping) and extra.get(key) is not None:
+        return extra.get(key)
+    return default
+
+
+def _candidate_expected_score(
+    mapped_action: Any,
+    candidates: Sequence[Any] | None,
+    decision: Any,
+) -> float | None:
+    if candidates:
+        for candidate in candidates:
+            if not _action_equal(_candidate_action(candidate), mapped_action):
+                continue
+            if isinstance(candidate, Mapping):
+                value = _as_float(
+                    candidate.get("expected_score", candidate.get("est_score"))
+                )
+            else:
+                value = _as_float(
+                    getattr(
+                        candidate,
+                        "expected_score",
+                        getattr(candidate, "est_score", None),
+                    )
+                )
+            if value is not None:
+                return value
+    for key in ("search_best_expected_score", "best_expected_score"):
+        value = _as_float(_scheduler_metric(decision, key))
+        if value is not None:
+            return value
+    return None
+
+
+def _scheduler_lethal_flag(decision: Any) -> bool:
+    if _as_bool(_scheduler_metric(decision, "search_lethal", False)):
+        return True
+    for key in ("clears_blind", "lethal", "best_clears_blind"):
+        if _as_bool(_scheduler_metric(decision, key, False)):
+            return True
+    best = _scheduler_metric(decision, "best_action")
+    if isinstance(best, Mapping):
+        for key in ("clears_blind", "lethal"):
+            if _as_bool(best.get(key, False)):
+                return True
+    return False
+
+
+def _confirmed_lethal_override(
+    mapped_action: Any,
+    snapshot: Mapping[str, Any] | None,
+    *,
+    candidate_expected_score: float | None,
+    scheduler_lethal: bool,
+) -> tuple[bool, bool]:
+    """Return ``(confirmed_lethal, public_condition_met)`` for this action.
+
+    Only a PlayHand can physically clear the current blind.  The scheduler's
+    explicit lethal/clears_blind flag is honoured only for PlayHand, and the
+    public snapshot condition is ``snapshot.chips + expected_score >=
+    blind_chips`` using candidate-specific or public-snapshot expected score.
+    The baseline policy's ``expected_score`` is never used here because for a
+    discarded baseline it describes a different/best subset, not the mapped
+    PlayHand candidate.
+    """
+    if _action_type(mapped_action) != "PlayHand":
+        return False, False
+    if not isinstance(mapped_action, (list, tuple)) or len(mapped_action) < 2:
+        return False, False
+    snap = snapshot if isinstance(snapshot, Mapping) else {}
+    chips = _as_float(
+        _lookup_nested(
+            snap,
+            None,
+            None,
+            "chips",
+            "current_chips",
+            default=None,
+            nested_keys=("game", "current_round"),
+        )
+    )
+    blind_chips = _as_float(
+        _lookup_nested(
+            snap,
+            None,
+            None,
+            "blind_chips",
+            "blind_required",
+            "required_score",
+            "required_chips",
+            default=None,
+            nested_keys=("blind",),
+        )
+    )
+    if blind_chips is None:
+        blind = snap.get("blind")
+        if isinstance(blind, Mapping):
+            for key in ("chips_required", "chips", "target"):
+                blind_chips = _as_float(blind.get(key))
+                if blind_chips is not None:
+                    break
+    expected = candidate_expected_score
+    if expected is None:
+        expected = _as_float(
+            _lookup_nested(
+                snap,
+                None,
+                None,
+                "est_score",
+                "estimated_score",
+                "estimated_hand_score",
+                "projected_score",
+                "best_hand_score",
+                "expected_score",
+                default=None,
+            )
+        )
+    public_met = False
+    if (
+        chips is not None
+        and blind_chips is not None
+        and expected is not None
+        and math.isfinite(chips + expected)
+    ):
+        public_met = (chips + expected) >= blind_chips
+    return bool(scheduler_lethal or public_met), bool(public_met)
+
+
+def evaluate_overlap_override_guard(
+    decision: Any,
+    *,
+    baseline_action: Any,
+    mapped_action: Any,
+    candidates: Sequence[Any] | None = None,
+    snapshot: Mapping[str, Any] | None = None,
+    baseline_expected_score: float | None = None,
+    policy_prob: float | None = None,
+    min_chunks: int = OVERRIDE_GUARD_MIN_CHUNKS,
+    min_rollouts: int = OVERRIDE_GUARD_MIN_ROLLOUTS,
+    min_valid_worlds: int = OVERRIDE_GUARD_MIN_VALID_WORLDS,
+    min_delta: float = OVERRIDE_GUARD_MIN_DELTA_V,
+    high_confidence_prob: float = OVERRIDE_GUARD_HIGH_CONFIDENCE_PROB,
+    high_confidence_delta: float = OVERRIDE_GUARD_HIGH_CONFIDENCE_DELTA_V,
+) -> OverrideGuardResult:
+    """Value/confidence guard for overlap-PIMC overriding baseline policy top-1."""
+    chunks = int(_as_int(_scheduler_metric(decision, "pimc_chunks", 0)) or 0)
+    rollouts = int(_as_int(_scheduler_metric(decision, "rollouts_done", 0)) or 0)
+    valid_worlds_raw = _scheduler_metric(decision, "valid_worlds", None)
+    valid_worlds = (
+        int(_as_int(valid_worlds_raw) or 0)
+        if valid_worlds_raw is not None
+        else 0
+    )
+    # Legacy/mock scheduler decisions without explicit valid_worlds fall back
+    # to rollouts_done, but never below zero.
+    if valid_worlds_raw is None:
+        valid_worlds = max(0, rollouts)
+    cancelled = bool(_scheduler_metric(decision, "pimc_cancelled", False))
+    early_stopped = bool(_scheduler_metric(decision, "pimc_early_stopped", False))
+    finished_raw = _scheduler_metric(decision, "search_finished", None)
+    finished = bool(finished_raw) if finished_raw is not None else None
+    error = _scheduler_metric(decision, "error", None)
+    fingerprint_mismatch = bool(
+        _scheduler_metric(decision, "fingerprint_mismatch", False)
+    )
+    # Recompute margin from raw candidate scores when possible so candidate
+    # ordering/baseline index is exact; fall back to scheduler-extracted delta.
+    search_delta = _as_float(_scheduler_metric(decision, "search_delta", None))
+    scores = _scheduler_metric(decision, "q_values", None)
+    if not isinstance(scores, (list, tuple)) or len(scores) == 0:
+        scores = _scheduler_metric(decision, "scores", None)
+    vector = _finite_score_vector(scores)
+    if vector:
+        baseline_idx = 0
+        if candidates:
+            for idx, candidate in enumerate(candidates):
+                if _action_equal(_candidate_action(candidate), baseline_action):
+                    baseline_idx = idx
+                    break
+        best_idx: int | None = None
+        best_raw = _scheduler_metric(decision, "best_action", None)
+        if isinstance(best_raw, int) and not isinstance(best_raw, bool):
+            best_idx = int(best_raw)
+        elif candidates:
+            for idx, candidate in enumerate(candidates):
+                if _action_equal(_candidate_action(candidate), mapped_action):
+                    best_idx = idx
+                    break
+        if (
+            best_idx is not None
+            and 0 <= best_idx < len(vector)
+            and 0 <= baseline_idx < len(vector)
+            and vector[best_idx] is not None
+            and vector[baseline_idx] is not None
+        ):
+            delta = float(vector[best_idx]) - float(vector[baseline_idx])
+            if math.isfinite(delta):
+                search_delta = delta
+    if search_delta is not None and not math.isfinite(search_delta):
+        search_delta = None
+
+    candidate_expected = _candidate_expected_score(
+        mapped_action, candidates, decision
+    )
+    # ``baseline_expected_score`` is intentionally not used for lethal
+    # confirmation: baseline Discard's expected_score may refer to a different
+    # (best-play) subset, not the mapped PlayHand candidate.
+    _ = baseline_expected_score
+    lethal, _public_met = _confirmed_lethal_override(
+        mapped_action,
+        snapshot,
+        candidate_expected_score=candidate_expected,
+        scheduler_lethal=_scheduler_lethal_flag(decision),
+    )
+
+    high_confidence = (
+        policy_prob is not None and policy_prob >= float(high_confidence_prob)
+    )
+    required_margin = float(high_confidence_delta if high_confidence else min_delta)
+    accepted = False
+    reason = "rejected"
+    if error is not None or fingerprint_mismatch:
+        reason = "stale_or_error"
+    elif chunks < int(min_chunks):
+        reason = "cancelled_insufficient" if cancelled else "insufficient_chunks"
+    elif rollouts < int(min_rollouts):
+        reason = "cancelled_insufficient" if cancelled else "insufficient_rollouts"
+    elif valid_worlds < int(min_valid_worlds):
+        reason = (
+            "cancelled_insufficient" if cancelled else "insufficient_valid_worlds"
+        )
+    elif lethal:
+        accepted = True
+        reason = "accepted_lethal"
+    elif search_delta is None:
+        reason = "missing_search_delta"
+    elif search_delta >= required_margin:
+        accepted = True
+        reason = (
+            "accepted_high_confidence_margin"
+            if high_confidence
+            else "accepted_margin"
+        )
+    elif high_confidence:
+        reason = "margin_below_high_confidence_threshold"
+    else:
+        reason = "margin_below_threshold"
+
+    return OverrideGuardResult(
+        accepted=accepted,
+        reason=reason,
+        policy_prob=policy_prob,
+        policy_action=baseline_action,
+        search_action=mapped_action,
+        search_delta=search_delta,
+        required_margin=required_margin,
+        lethal=lethal,
+        valid_worlds=valid_worlds,
+        rollouts_done=rollouts,
+        chunks_done=chunks,
+        cancelled=cancelled,
+        early_stopped=early_stopped,
+        finished=finished,
+    )
 
 
 def _default_anytime_module() -> Any | None:
@@ -1608,6 +2099,9 @@ class OverlapPimcScheduler:
                 rollouts=rollouts,
                 early_stopped=early,
             )
+        search_evidence = _extract_search_evidence(
+            result, best_action, rollouts=rollouts
+        )
         return SchedulerDecision(
             status="ready",
             best_action=best_action,
@@ -1623,6 +2117,14 @@ class OverlapPimcScheduler:
             phase=phase,
             fingerprint=fingerprint,
             rollouts_done=rollouts,
+            valid_worlds=search_evidence["valid_worlds"],
+            search_best_score=search_evidence["search_best_score"],
+            search_baseline_score=search_evidence["search_baseline_score"],
+            search_delta=search_evidence["search_delta"],
+            search_top1_top2_margin=search_evidence["search_top1_top2_margin"],
+            search_finished=search_evidence["search_finished"],
+            search_early_stop_reason=search_evidence["search_early_stop_reason"],
+            search_lethal=search_evidence["search_lethal"],
             join_wait_ms=max(0.0, join_wait_ms),
             compute_elapsed_ms=compute_elapsed_ms,
             call_elapsed_ms=call_elapsed_ms,
@@ -2113,6 +2615,9 @@ class OverlapPimcScheduler:
                 max(0.0, raw_call_ms) if raw_call_ms is not None else fb_call_ms
             )
             if best_action is not None:
+                search_evidence = _extract_search_evidence(
+                    fallback_result, best_action, rollouts=rollouts
+                )
                 return SchedulerDecision(
                     status="fallback",
                     best_action=best_action,
@@ -2131,6 +2636,18 @@ class OverlapPimcScheduler:
                     phase=phase,
                     fingerprint=fingerprint,
                     rollouts_done=rollouts,
+                    valid_worlds=search_evidence["valid_worlds"],
+                    search_best_score=search_evidence["search_best_score"],
+                    search_baseline_score=search_evidence["search_baseline_score"],
+                    search_delta=search_evidence["search_delta"],
+                    search_top1_top2_margin=search_evidence[
+                        "search_top1_top2_margin"
+                    ],
+                    search_finished=search_evidence["search_finished"],
+                    search_early_stop_reason=search_evidence[
+                        "search_early_stop_reason"
+                    ],
+                    search_lethal=search_evidence["search_lethal"],
                     join_wait_ms=total_join_ms,
                     compute_elapsed_ms=compute_elapsed_ms,
                     call_elapsed_ms=call_elapsed_ms,
@@ -2260,14 +2777,23 @@ __all__ = [
     "DEFAULT_DWELL_WINDOWS_S",
     "MAX_RETIRED_JOBS",
     "NORMAL_DWELL_WINDOWS_S",
+    "OVERRIDE_GUARD_HIGH_CONFIDENCE_DELTA_V",
+    "OVERRIDE_GUARD_HIGH_CONFIDENCE_PROB",
+    "OVERRIDE_GUARD_MIN_CHUNKS",
+    "OVERRIDE_GUARD_MIN_DELTA_V",
+    "OVERRIDE_GUARD_MIN_ROLLOUTS",
+    "OVERRIDE_GUARD_MIN_VALID_WORLDS",
     "PACING_MODES",
     "SESSION_LOCK_ACQUIRE_TIMEOUT_S",
     "TURBO_CRISIS_GRACE_CAP_MS",
     "ComputeEligibility",
     "LocalPimcCancelHandle",
+    "OverrideGuardResult",
     "OverlapPimcScheduler",
     "OverlapSchedulerConfig",
     "SchedulerDecision",
+    "evaluate_overlap_override_guard",
+    "policy_top_probability",
     "decide_compute_eligibility",
     "dwell_window_for_phase",
     "is_turbo_grace_eligible",

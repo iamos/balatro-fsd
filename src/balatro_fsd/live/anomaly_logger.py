@@ -183,6 +183,37 @@ def _safe_int(value: Any) -> int | None:
         return None
 
 
+def resolve_pure_infer_ms(
+    infer_ms: Any = None,
+    *,
+    infer_with_pad_ms: Any = None,
+    dwell_pad_ms: Any = None,
+) -> float | None:
+    """Return pure inference/compute latency excluding intentional pacing dwell.
+
+    ``infer_with_pad_ms`` is the total inference-wrapper wall time (including
+    the overlap scheduler's deliberate ``dwell_pad_ms`` pacing sleep), while
+    ``dwell_pad_ms`` is only that pacing sleep.  When both are supplied, the
+    pure compute latency is ``max(0, total - dwell)``; this is robust even for
+    legacy callers that passed the combined total as ``infer_ms``.  When only
+    ``infer_ms`` + ``dwell_pad_ms`` are supplied (legacy combined input), the
+    pacing dwell is subtracted as well.  When only ``infer_ms`` is supplied
+    (legacy API / already-pure value), it is returned non-negative unchanged.
+    """
+    total = _safe_float(infer_with_pad_ms)
+    pad = _safe_float(dwell_pad_ms)
+    direct = _safe_float(infer_ms)
+    if total is not None and pad is not None:
+        return max(0.0, total - max(0.0, pad))
+    if direct is not None:
+        if pad is not None:
+            return max(0.0, direct - max(0.0, pad))
+        return max(0.0, direct)
+    if total is not None:
+        return max(0.0, total)
+    return None
+
+
 def _summarize_public_jokers(jokers: Any) -> list[dict[str, Any]]:
     summary: list[dict[str, Any]] = []
     if not isinstance(jokers, (list, tuple)):
@@ -1543,6 +1574,8 @@ class LiveAnomalyDetector:
         round: Any = None,
         snapshot: Mapping[str, Any] | None = None,
         summary: Mapping[str, Any] | None = None,
+        dwell_pad_ms: Any = None,
+        infer_with_pad_ms: Any = None,
         **extra: Any,
     ) -> bool:
         if snapshot is not None or summary is not None:
@@ -1552,15 +1585,27 @@ class LiveAnomalyDetector:
             step_val is None and step == SLOW_INFER_WARMUP_STEP
         ):
             return False
-        ms = _safe_float(infer_ms)
+        # Only pure inference/compute latency may trigger SLOW_INFER;
+        # intentional normal-pacing dwell padding is excluded.
+        ms = resolve_pure_infer_ms(
+            infer_ms,
+            infer_with_pad_ms=infer_with_pad_ms,
+            dwell_pad_ms=dwell_pad_ms,
+        )
         if ms is None or ms <= SLOW_INFER_THRESHOLD_MS:
             return False
         context = {
             "infer_ms": ms,
             "threshold_ms": SLOW_INFER_THRESHOLD_MS,
             "step": step_val if step_val is not None else step,
-            **{k: v for k, v in extra.items() if v is not None},
         }
+        dwell_val = _safe_float(dwell_pad_ms)
+        total_val = _safe_float(infer_with_pad_ms)
+        if dwell_val is not None:
+            context["dwell_pad_ms"] = max(0.0, dwell_val)
+        if total_val is not None:
+            context["infer_with_pad_ms"] = max(0.0, total_val)
+        context.update({k: v for k, v in extra.items() if v is not None})
         return self._emit_warning(
             CODE_SLOW_INFER,
             f"inference latency {ms:.1f}ms exceeded {SLOW_INFER_THRESHOLD_MS:.0f}ms",
@@ -1577,6 +1622,8 @@ class LiveAnomalyDetector:
         ante: Any = None,
         round: Any = None,
         infer_ms: Any = None,
+        infer_with_pad_ms: Any = None,
+        dwell_pad_ms: Any = None,
         action_rpc_ms: Any = None,
         snapshot: Mapping[str, Any] | None = None,
         summary: Mapping[str, Any] | None = None,
@@ -1612,12 +1659,18 @@ class LiveAnomalyDetector:
                 round=round,
                 **extra,
             )
-        if infer_ms is not None:
+        if (
+            infer_ms is not None
+            or infer_with_pad_ms is not None
+            or dwell_pad_ms is not None
+        ):
             self.observe_slow_infer(
                 infer_ms,
                 step=step,
                 ante=ante,
                 round=round,
+                dwell_pad_ms=dwell_pad_ms,
+                infer_with_pad_ms=infer_with_pad_ms,
                 **extra,
             )
         if fingerprint_mismatch is not None:
@@ -2495,4 +2548,5 @@ __all__ = [
     "FAULTHANDLER_MAX_BYTES",
     "LiveAnomalyDetector",
     "prepare_faulthandler_file",
+    "resolve_pure_infer_ms",
 ]

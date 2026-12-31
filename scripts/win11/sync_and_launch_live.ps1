@@ -178,7 +178,6 @@ function Write-UpdateStatusNotice {
         $restartRequired = $false
         if ($null -ne $prev) {
             if ($prev.PSObject.Properties.Name -contains "native_ready") { try { $nativeReady = [bool]$prev.native_ready } catch { $nativeReady = $false } }
-            if ($prev.PSObject.Properties.Name -contains "native_updated") { try { $nativeUpdated = [bool]$prev.native_updated } catch { $nativeUpdated = $false } }
             if ($prev.PSObject.Properties.Name -contains "native_sha256") { $nativeSha = [string]$prev.native_sha256 }
             if ($prev.PSObject.Properties.Name -contains "release_tag") { $releaseTag = [string]$prev.release_tag }
             if ($prev.PSObject.Properties.Name -contains "mods_changed_count") { try { $modsChanged = [int]$prev.mods_changed_count } catch { $modsChanged = 0 } }

@@ -384,6 +384,64 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         self.assertTrue(local["valid"], local)
         self.assertEqual(local["sha256"], digest)
 
+    def test_release_same_binary_with_stale_state_repairs_sidecars_without_restart_notice(self) -> None:
+        repo = self.tmp / "repo-stale-state"
+        pe = _pe_bytes(extra=b"ALREADY-INSTALLED")
+        native_path = _write_native(repo, pe)
+        artifacts = repo / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        (artifacts / "native_update_state.json").write_text(
+            json.dumps(
+                {
+                    "schema": nu.NATIVE_STATE_SCHEMA,
+                    "sha256": "0" * 64,
+                    "version_marker": nu.NATIVE_VERSION_MARKER,
+                    "source": "release",
+                    "tag": "v-stale",
+                    "updated_at": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        release, sums, digest = _release(pe)
+        fetch, download, calls = _callbacks(pe, sums)
+        result = _run_native(repo, release, fetch, download)
+        self.assertEqual(result["phase"], "idle")
+        self.assertEqual(result["outcome"], "up_to_date")
+        self.assertEqual(result["message"], "Up to date")
+        self.assertTrue(result["native_ready"])
+        self.assertFalse(result["native_updated"])
+        self.assertFalse(result["restart_required"])
+        self.assertEqual(result["notice"], "")
+        self.assertEqual(calls["download"], [])
+        self.assertEqual(native_path.read_bytes(), pe)
+        local = nu.check_local_native(repo)
+        self.assertTrue(local["valid"], local)
+        self.assertEqual(local["sha256"], digest)
+
+    def test_sequential_launches_show_native_notice_only_on_update_launch(self) -> None:
+        repo = self.tmp / "repo-seq"
+        old_pe = _pe_bytes(extra=b"OLD-V1")
+        _write_native(repo, old_pe)
+        new_pe = _pe_bytes(extra=b"NEW-V2")
+        release, sums, _digest = _release(new_pe)
+        fetch, download, calls = _callbacks(new_pe, sums)
+
+        first = _run_native(repo, release, fetch, download)
+        self.assertTrue(first["native_updated"])
+        self.assertTrue(first["restart_required"])
+        self.assertEqual(first["notice"], nu.NATIVE_RESTART_NOTICE)
+        self.assertEqual(len(calls["download"]), 1)
+
+        second = _run_native(repo, release, fetch, download)
+        self.assertEqual(second["phase"], "idle")
+        self.assertEqual(second["outcome"], "up_to_date")
+        self.assertEqual(second["message"], "Up to date")
+        self.assertFalse(second["native_updated"])
+        self.assertFalse(second["restart_required"])
+        self.assertEqual(second["notice"], "")
+        self.assertEqual(len(calls["download"]), 1)
+
     def test_release_missing_required_symbols_rejected_before_replace(self) -> None:
         repo = self.tmp / "repo"
         old_pe = _pe_bytes(extra=b"OLD")
@@ -668,6 +726,35 @@ class DevCargoFallbackTest(unittest.TestCase):
         self.assertEqual(state["source"], "local-cargo")
         self.assertEqual(state["sha256"], hashlib.sha256(built_pe).hexdigest())
         self.assertFalse(list(native_path.parent.glob("*.bak")))
+
+    def test_dev_cargo_fallback_identical_binary_does_not_emit_restart_notice(self) -> None:
+        repo = self.tmp / "repo-cargo-same"
+        existing_pe = _pe_bytes(extra=b"SAME-CARGO-BUILD")
+        native_path = _write_native(repo, existing_pe)
+        release, _sums, _digest = _release(include_native=False, include_sums=False)
+        cargo_runner, cargo_calls = self._cargo_runner(existing_pe)
+        result = _run_native(
+            repo,
+            release,
+            lambda _name: "",
+            lambda _asset, _dest: None,
+            allow_dev_build=True,
+            which=lambda name: "/fake/cargo" if name == "cargo" else None,
+            git_runner=self._git_runner("2"),
+            cargo_runner=cargo_runner,
+        )
+        self.assertEqual(len(cargo_calls), 1)
+        self.assertEqual(result["phase"], "idle")
+        self.assertEqual(result["outcome"], "up_to_date")
+        self.assertEqual(result["message"], "Up to date")
+        self.assertTrue(result["native_ready"])
+        self.assertFalse(result["native_updated"])
+        self.assertFalse(result["restart_required"])
+        self.assertEqual(result["notice"], "")
+        self.assertEqual(native_path.read_bytes(), existing_pe)
+        local = nu.check_local_native(repo)
+        self.assertTrue(local["valid"], local)
+        self.assertEqual(local["sha256"], hashlib.sha256(existing_pe).hexdigest())
 
     def test_dev_cargo_fallback_gate_blocks_when_source_not_newer_or_cargo_missing(self) -> None:
         old_pe = _pe_bytes(extra=b"OLD")

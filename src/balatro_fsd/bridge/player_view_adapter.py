@@ -1538,7 +1538,11 @@ class PlayerViewAdapter:
                 shop_vouchers=shop_vouchers,
                 shop_boosters=shop_boosters,
                 spendable=spendable,
-                shop_only=False,
+                # PlayerView keeps the shop visible during a pack opened from
+                # the shop (matching jackdaw player_view.rs `shop_open`), but
+                # voucher/booster purchase endpoints are SHOP-only. Match the
+                # BalatroBot adapter so pack_opening cannot expose shop actions.
+                shop_only=True,
                 free_booster_always_ok=True,
             )
         )
