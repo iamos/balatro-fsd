@@ -142,7 +142,11 @@ class ExporterLifecycleSignalsTest(unittest.TestCase):
         raw = exporter.export_json()
         view = json.loads(raw)
         meta = view["fsd_meta"]
-        self.assertNotIn("SECRET_SEED", raw)
+        # Raw seed is exposed ONLY via diagnostic fsd_meta.seed; never in the
+        # public PlayerView body or pseudorandom fields.
+        public_only = {k: v for k, v in view.items() if k != "fsd_meta"}
+        self.assertNotIn("SECRET_SEED", json.dumps(public_only))
+        self.assertEqual(meta["seed"], "SECRET_SEED")
         self.assertNotIn("pseudorandom", raw)
         self.assertRegex(meta["run_digest"], r"^[0-9a-f]{24}$")
         self.assertRegex(meta["run_public_id"], r"^[0-9a-f]{24}$")

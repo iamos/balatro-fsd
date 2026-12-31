@@ -383,10 +383,12 @@ class LuaCompanionExporterTest(unittest.TestCase):
         self.assertIn("write_atomic", source)
         self.assertIn("os.rename", source)
         self.assertIn("socket.tcp", source)
-        # Seed/RNG may be read only inside the single run_digest digest
-        # helper; raw seed/pseudorandom values/keys are never emitted.
+        # Seed/RNG may be read only inside the single E.extract_run_seed_from_game
+        # helper; raw seed is exposed ONLY via the fsd_meta.seed diagnostic
+        # side-channel (never on the public PlayerView body or StateSnapshot).
         self.assertIn("run_digest", source)
         self.assertIn('stable_hash_hex("fsd_run|"', source)
+        self.assertIn("function E.extract_run_seed_from_game(game)", source)
         pseudorandom_lines = [
             line for line in source.splitlines() if "pseudorandom" in line
         ]
@@ -395,7 +397,7 @@ class LuaCompanionExporterTest(unittest.TestCase):
         self.assertNotIn('"pseudorandom"', source)
         self.assertNotIn('"seed"', source)
         self.assertNotIn("out.seed", source)
-        self.assertNotIn("meta.seed", source)
+        self.assertIn("meta.seed = life.run_seed", source)
         self.assertNotIn("sort_id", source)
         self.assertNotIn("vendor/", source)
         self.assertIn("NDJSON", source)
@@ -744,13 +746,19 @@ class LuaCompanionExporterTest(unittest.TestCase):
         issues = validate_player_view(view)
         self.assertEqual(issues, [])
         self.assertNotIn("SEED_SHOULD_NOT_LEAK", raw)
-        self.assertNotIn("RNG_SHOULD_NOT_LEAK", raw)
-        self.assertNotIn('"seed"', raw)
+        # Raw G.GAME.pseudorandom.seed is restricted solely to fsd_meta.seed for
+        # offline JSONL diagnostic logging and MUST NOT appear in the public
+        # PlayerView body or sanitized PlayerView.
+        self.assertEqual(view["fsd_meta"].get("seed"), "RNG_SHOULD_NOT_LEAK")
+        public_only = {k: v for k, v in view.items() if k != "fsd_meta"}
+        public_raw = json.dumps(public_only)
+        self.assertNotIn("RNG_SHOULD_NOT_LEAK", public_raw)
+        self.assertNotIn('"seed"', public_raw)
         self.assertNotIn('"pseudorandom"', raw)
         self.assertNotIn('"sort_id"', raw)
         self.assertNotIn("424242", raw)
         forbidden_key_parts = ("seed", "pseudorandom", "rng")
-        stack: list[Any] = [view]
+        stack: list[Any] = [public_only]
         while stack:
             node = stack.pop()
             if isinstance(node, dict):

@@ -3084,15 +3084,26 @@ stable_hash_hex = function(text)
     return hex32(h1) .. hex32(h2) .. hex32(h3)
 end
 
--- Lifecycle digest: irreversible hash of the run seed. Raw seed/RNG is NEVER
--- emitted; only this digest is exposed via the fsd_meta side-channel.
-local function run_digest_for_game(game)
+-- Offline diagnostic replay seed (strictly nil-safe non-empty string).
+-- Exposed ONLY via the fsd_meta side-channel for JSONL session logging;
+-- NEVER placed on the public PlayerView body, StateSnapshot, model inputs,
+-- or Rust solver RNG.
+function E.extract_run_seed_from_game(game)
     if not is_table(game) then
         return nil
     end
     local pr = game.pseudorandom
     local seed = is_table(pr) and pr.seed or nil
-    if type(seed) ~= "string" or seed == "" then
+    if type(seed) ~= "string" or #seed == 0 then
+        return nil
+    end
+    return seed
+end
+
+-- Lifecycle digest: irreversible hash of the run seed.
+local function run_digest_for_game(game)
+    local seed = E.extract_run_seed_from_game(game)
+    if seed == nil then
         return nil
     end
     return stable_hash_hex("fsd_run|" .. seed)
@@ -3199,6 +3210,7 @@ run_lifecycle_snapshot = function(g, phase)
     out.run_generation = generation
     out.run_start_kind = start_kind
     out.run_digest = digest
+    out.run_seed = (inactive == nil) and E.extract_run_seed_from_game(game) or nil
     out.run_public_id = stable_hash_hex(
         "fsd_rid|"
             .. selected_back_key(root)
@@ -3558,6 +3570,7 @@ local function build_fsd_meta(g, phase, now, frame_id_override)
     meta.run_generation = life.run_generation
     meta.run_start_kind = life.run_start_kind
     meta.run_digest = life.run_digest ~= nil and life.run_digest or JSON_NULL
+    meta.seed = life.run_seed ~= nil and life.run_seed or JSON_NULL
     meta.run_public_id = life.run_public_id
     meta.overlay_open = life.overlay_open == true
     meta.overlay_kind = life.overlay_kind

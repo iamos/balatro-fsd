@@ -221,6 +221,9 @@ FSD_META_KEYS = (
     "run_start_kind",
     "run_digest",
     "run_public_id",
+    # Offline replay/JSONL diagnostic telemetry only; NEVER copied into
+    # StateSnapshot, model observations, policy inputs, or Rust solver RNG.
+    "seed",
     "overlay_open",
     "overlay_kind",
     "settings_paused",
@@ -284,6 +287,12 @@ def extract_fsd_meta(view: Any) -> dict[str, Any] | None:
             continue
         if key == "overlay_kind":
             out[key] = value if isinstance(value, str) and value in _OVERLAY_KINDS else "other"
+            continue
+        if key == "seed":
+            if isinstance(value, str) and len(value) > 0:
+                out[key] = value
+            elif value is None:
+                out[key] = None
             continue
         if key in ("run_digest", "run_public_id"):
             if isinstance(value, str) and value and all(

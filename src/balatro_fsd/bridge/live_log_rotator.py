@@ -85,6 +85,7 @@ SESSION_START_FIELDS = (
     "deck",
     "stake",
     "auto_restart",
+    "seed",
 )
 
 
@@ -348,8 +349,12 @@ class LiveLogRotator:
             self._session_started = False
             self._header_bytes = 0
             self._enabled = True
-            if session_fields:
+            if session_fields and "seed" in session_fields:
                 self.set_session_metadata(**dict(session_fields))
+            else:
+                self._session_metadata.pop("seed", None)
+                if session_fields:
+                    self.set_session_metadata(**dict(session_fields))
             if not self._ensure_dir():
                 return None
             self._cleanup_before_new_file()
@@ -408,6 +413,7 @@ class LiveLogRotator:
             if self._closed:
                 return
             self._close_current_handle()
+            self._session_metadata.pop("seed", None)
             self.path = None
 
     # -- rotation / filesystem helpers -------------------------------------
@@ -690,6 +696,9 @@ class LiveLogRotator:
         record["event"] = "game_over"
         record["terminal"] = True
         record["result"] = payload["result"]
+        record.setdefault("seed", None)
+        record.setdefault("blind_name", None)
+        record.setdefault("blind_key", None)
         record["preceding_state"] = self._preceding_state(record)
         return self._write_record(record)
 

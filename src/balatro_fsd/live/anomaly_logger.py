@@ -714,8 +714,20 @@ class AsyncRunLogger:
             self._warn(f"write_event failed: {type(exc).__name__}: {exc}")
             return False
 
+    def write_session_start(self, **fields: Any) -> bool:
+        try:
+            with self._io_lock:
+                return bool(self._rotator.write_session_start(**fields))
+        except Exception as exc:
+            self._warn(f"write_session_start failed: {type(exc).__name__}: {exc}")
+            return False
+
     def write_session_end(
-        self, summary: Mapping[str, Any] | None = None, *, clean_exit: bool = True
+        self,
+        summary: Mapping[str, Any] | None = None,
+        *,
+        clean_exit: bool = True,
+        seed: str | None = None,
     ) -> bool:
         """Write the durable ``session_end`` summary record."""
         try:
@@ -744,6 +756,14 @@ class AsyncRunLogger:
                     "suppressed_count": 0,
                 }
             summary_data["clean_exit"] = clean
+            clean_seed = seed if isinstance(seed, str) and len(seed) > 0 else None
+            if clean_seed is not None:
+                summary_data["seed"] = clean_seed
+            else:
+                raw_seed = summary_data.get("seed")
+                summary_data["seed"] = (
+                    raw_seed if isinstance(raw_seed, str) and len(raw_seed) > 0 else None
+                )
             summary_safe = _json_safe(summary_data)
             record: dict[str, Any] = {
                 "timestamp": _utc_timestamp(),
@@ -751,6 +771,7 @@ class AsyncRunLogger:
                 "severity": "info",
                 "code": "SESSION_END",
                 "message": "live run session ended",
+                "seed": summary_data["seed"],
                 "context": summary_safe,
             }
             if isinstance(summary_safe, Mapping):

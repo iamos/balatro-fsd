@@ -235,6 +235,35 @@ _TRANSITIONING_HUD_STATUSES = frozenset(
 )
 
 
+def _extract_valid_seed(meta: Mapping[str, Any] | None) -> str | None:
+    """Return non-empty run seed from diagnostic ``fsd_meta``, else ``None``.
+
+    Offline JSONL telemetry only; never passed to model observations or solver RNG.
+    """
+    if not isinstance(meta, Mapping):
+        return None
+    raw = meta.get("seed")
+    if isinstance(raw, str) and len(raw) > 0:
+        return raw
+    return None
+
+
+def _extract_blind_info(
+    snapshot: Mapping[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """Return ``(blind_name, blind_key)`` from ``snapshot['blind']`` if valid."""
+    if not isinstance(snapshot, Mapping):
+        return None, None
+    blind = snapshot.get("blind")
+    if not isinstance(blind, Mapping):
+        return None, None
+    raw_name = blind.get("name")
+    raw_key = blind.get("key")
+    name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
+    key = raw_key if isinstance(raw_key, str) and raw_key.strip() else None
+    return name, key
+
+
 def _sanitize_hud_action_label(label: Any) -> str:
     """Return a clean HUD action label, never leaking internal wait/mismatch strings."""
     if label is None:
@@ -4587,6 +4616,9 @@ def _run_agent_locked(
     live_log_run_open = False
     log_run_deck: str | None = None
     log_run_stake: str | None = None
+    log_run_seed: str | None = None
+    log_last_blind_name: str | None = None
+    log_last_blind_key: str | None = None
     log_seen_progress = False
     log_prev_is_start: bool | None = None
     log_last_phase: str | None = None
@@ -6105,11 +6137,14 @@ def _run_agent_locked(
         *, clean_exit: bool = True, write_session_end: bool = True
     ) -> None:
         nonlocal live_log_run_open, log_run_deck, log_run_stake
+        nonlocal log_run_seed, log_last_blind_name, log_last_blind_key
         nonlocal log_seen_progress, log_prev_is_start, log_last_phase
         if live_log is not None and live_log_run_open:
             if write_session_end:
                 try:
-                    live_log.write_session_end(clean_exit=clean_exit)
+                    live_log.write_session_end(
+                        clean_exit=clean_exit, seed=log_run_seed
+                    )
                 except Exception as exc:
                     print(
                         f"[balatrobot] live log session_end failed (non-fatal): "
@@ -6129,6 +6164,9 @@ def _run_agent_locked(
         live_log_run_open = False
         log_run_deck = None
         log_run_stake = None
+        log_run_seed = None
+        log_last_blind_name = None
+        log_last_blind_key = None
         log_seen_progress = False
         log_prev_is_start = None
         log_last_phase = None
@@ -6139,9 +6177,12 @@ def _run_agent_locked(
         phase_now: str,
         deck_norm: str | None,
         stake_norm: str | None,
+        seed: str | None = None,
     ) -> None:
         nonlocal live_log_run_open, log_run_deck, log_run_stake
+        nonlocal log_run_seed, log_last_blind_name, log_last_blind_key
         nonlocal log_seen_progress, log_prev_is_start, log_last_phase
+        incoming_seed = seed if isinstance(seed, str) and len(seed) > 0 else None
         if (
             live_log is None
             or phase_now == "game_over"
@@ -6164,10 +6205,15 @@ def _run_agent_locked(
 
         def _open_new() -> None:
             nonlocal live_log_run_open, log_run_deck, log_run_stake
+            nonlocal log_run_seed, log_last_blind_name, log_last_blind_key
             nonlocal log_seen_progress, log_prev_is_start, log_last_phase
             path = None
             try:
-                path = live_log.start_run(deck_norm, stake_norm)
+                path = live_log.start_run(
+                    deck_norm,
+                    stake_norm,
+                    session_fields={"seed": incoming_seed},
+                )
             except Exception as exc:
                 print(
                     f"[balatrobot] live log start_run failed (non-fatal): "
@@ -6181,6 +6227,9 @@ def _run_agent_locked(
             live_log_run_open = True
             log_run_deck = deck_norm
             log_run_stake = stake_norm
+            log_run_seed = incoming_seed
+            log_last_blind_name = None
+            log_last_blind_key = None
             log_seen_progress = (
                 not is_run_start
                 or phase_now not in ("", "blind_select")
@@ -6211,6 +6260,8 @@ def _run_agent_locked(
             _end_live_log_run(clean_exit=True)
             _open_new()
             return
+        if log_run_seed is None and incoming_seed is not None:
+            log_run_seed = incoming_seed
         if not is_run_start or phase_now not in ("", "blind_select"):
             log_seen_progress = True
         log_prev_is_start = is_run_start
@@ -7174,12 +7225,21 @@ def _run_agent_locked(
             )
             _observe_run_identity_and_cancel(snapshot, step=step, raw_state=raw_state)
             log_deck_norm, log_stake_norm = run_identity_from_snapshot(snapshot)
+            incoming_run_seed = _extract_valid_seed(state_fsd_meta)
             _ensure_live_log_run(
                 snapshot,
                 phase_now=str(snapshot.get("phase") or ""),
                 deck_norm=log_deck_norm,
                 stake_norm=log_stake_norm,
+                seed=incoming_run_seed,
             )
+            if log_run_seed is None and incoming_run_seed is not None:
+                log_run_seed = incoming_run_seed
+            _cur_blind_name, _cur_blind_key = _extract_blind_info(snapshot)
+            if _cur_blind_name is not None:
+                log_last_blind_name = _cur_blind_name
+            if _cur_blind_key is not None:
+                log_last_blind_key = _cur_blind_key
 
             if snapshot.get("phase") == "pack_opening" and not snapshot_has_pack_cards(snapshot):
                 pack_wait_s = float(args.pack_wait_s)
@@ -7749,10 +7809,14 @@ def _run_agent_locked(
                             },
                         )
                         if live_log is not None:
+                            _out_bname, _out_bkey = _extract_blind_info(snapshot)
                             live_log.write_outcome(
                                 run_outcome,
                                 wins=wins,
                                 losses=losses,
+                                seed=log_run_seed,
+                                blind_name=_out_bname or log_last_blind_name,
+                                blind_key=_out_bkey or log_last_blind_key,
                                 preceding_state=last_live_state,
                                 **_live_log_step_fields(
                                     step=step,
@@ -7994,10 +8058,14 @@ def _run_agent_locked(
                     },
                 )
                 if live_log is not None:
+                    _win_bname, _win_bkey = _extract_blind_info(snapshot)
                     live_log.write_outcome(
                         "win",
                         wins=wins,
                         losses=losses,
+                        seed=log_run_seed,
+                        blind_name=_win_bname or log_last_blind_name,
+                        blind_key=_win_bkey or log_last_blind_key,
                         preceding_state=last_live_state,
                         **_live_log_step_fields(
                             step=step,
@@ -10664,7 +10732,9 @@ def _run_agent_locked(
                         except Exception:
                             pass
                     try:
-                        live_log.write_session_end(clean_exit=clean_now)
+                        live_log.write_session_end(
+                            clean_exit=clean_now, seed=log_run_seed
+                        )
                     except Exception:
                         pass
                     try:
@@ -10672,6 +10742,9 @@ def _run_agent_locked(
                     except Exception:
                         pass
                     live_log_run_open = False
+                    log_run_seed = None
+                    log_last_blind_name = None
+                    log_last_blind_key = None
                 elif (
                     exit_code != 0
                     and live_anomaly is not None
