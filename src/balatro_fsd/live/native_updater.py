@@ -1472,12 +1472,12 @@ def sync_release_native(
     local = check_local_native(repo, binary_path=native_path, expected_sha256=expected)
     local_sha = local.get("sha256")
     if (
-        local.get("valid")
+        local.get("exists")
         and isinstance(local_sha, str)
         and local_sha == expected
         and local.get("required_symbols_ok")
     ):
-        persist_native_state(
+        state_ok = persist_native_state(
             repo,
             sha256=expected,
             source="release",
@@ -1485,16 +1485,27 @@ def sync_release_native(
             now_fn=now_fn,
             sleep_fn=sleep_fn,
         )
-        persist_native_sums(repo, expected, sleep_fn=sleep_fn)
-        result.update(
-            ok=True,
-            up_to_date=True,
-            reason="up-to-date",
-            sha256=expected,
+        sums_ok = persist_native_sums(repo, expected, sleep_fn=sleep_fn)
+        rechecked = (
+            local
+            if local.get("valid")
+            else check_local_native(
+                repo, binary_path=native_path, expected_sha256=expected
+            )
         )
-        if log is not None:
-            log(f"[native] verified local release binary up to date ({expected[:12]}...)")
-        return result
+        if state_ok and sums_ok and rechecked.get("valid"):
+            result.update(
+                ok=True,
+                up_to_date=True,
+                reason="up-to-date",
+                sha256=expected,
+            )
+            if log is not None:
+                log(
+                    f"[native] verified local release binary up to date "
+                    f"({expected[:12]}...)"
+                )
+            return result
 
     native_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = native_path.with_name(f"{native_path.name}.download.{os.getpid()}.tmp")
@@ -1599,11 +1610,20 @@ def sync_dev_cargo_native(
     result: dict[str, Any] = {
         "ok": False,
         "updated": False,
+        "up_to_date": False,
         "reason": "",
         "sha256": "",
         "error": "",
     }
     native_path = repo / "src" / "balatro_fsd" / NATIVE_FILENAME
+    previous_sha = ""
+    if native_path.is_file():
+        try:
+            previous_local = check_local_native(repo, binary_path=native_path)
+            if previous_local.get("required_symbols_ok"):
+                previous_sha = str(previous_local.get("sha256") or "")
+        except Exception:  # noqa: BLE001 - best-effort change detection
+            previous_sha = ""
     if on_phase is not None:
         on_phase("building", "Building native from source")
     build_env = _cargo_build_env(repo, python_exe)
@@ -1646,6 +1666,37 @@ def sync_dev_cargo_native(
             forbid_markers=FORBIDDEN_NATIVE_MARKERS,
         )
         actual = sha256_bytes(data)
+        if previous_sha and actual == previous_sha:
+            state_ok = persist_native_state(
+                repo,
+                sha256=actual,
+                source="local-cargo",
+                tag="",
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+            )
+            sums_ok = persist_native_sums(repo, actual, sleep_fn=sleep_fn)
+            post = check_local_native(repo, binary_path=native_path)
+            if (
+                state_ok
+                and sums_ok
+                and post.get("valid")
+                and post.get("sha256") == actual
+                and post.get("required_symbols_ok")
+            ):
+                result.update(
+                    ok=True,
+                    updated=False,
+                    up_to_date=True,
+                    reason="up-to-date",
+                    sha256=actual,
+                )
+                if log is not None:
+                    log(
+                        f"[native] local cargo build matches installed binary "
+                        f"({actual[:12]}...); no restart required"
+                    )
+                return result
         if on_phase is not None:
             on_phase("copying", "Installing built native binary")
         _atomic_install_bytes(data, native_path, sleep_fn=sleep_fn)
@@ -1974,7 +2025,8 @@ def run_update(
                         log=log,
                     )
                     if dev_result.get("ok"):
-                        native_updated = True
+                        native_updated = bool(dev_result.get("updated"))
+                        native_up_to_date = bool(dev_result.get("up_to_date")) or not native_updated
                         source = "local-cargo"
                         native_error = ""
                         native_reason = ""
@@ -2008,6 +2060,15 @@ def run_update(
             if native_updated and not local_after.get("valid"):
                 native_updated = False
                 native_error = native_error or "post-install local native validation failed"
+            elif (
+                native_updated
+                and local_initial.get("required_symbols_ok")
+                and local_initial.get("sha256")
+                and local_after.get("sha256") == local_initial.get("sha256")
+            ):
+                # Same symbol-valid binary bytes before and after: no restart needed.
+                native_updated = False
+                native_up_to_date = True
             elif native_up_to_date and not local_after.get("valid"):
                 native_up_to_date = False
                 native_error = native_error or "local native validation failed"

@@ -482,8 +482,9 @@ class LauncherRestReleaseStaticTest(unittest.TestCase):
         self.assertIn("notice = $cleanNotice", status_fn)
         self.assertIn("restart_required = $restartRequired", status_fn)
         self.assertIn("$restartRequired = $false", status_fn)
-        # Fresh fallback/error notice must not inherit stale restart_required.
+        # Fresh fallback/error notice must not inherit stale restart_required or native_updated.
         self.assertNotIn('prev.restart_required', status_fn)
+        self.assertNotIn('prev.native_updated', status_fn)
         self.assertIn("ConvertTo-Json -Compress", status_fn)
         self.assertIn("Move-Item -LiteralPath $tmpPath -Destination $statusPath -Force", status_fn)
         self.assertIn("403", classifier_fn)
