@@ -18,7 +18,7 @@ class PublicEvalPathSanitizationTest(unittest.TestCase):
     def test_public_path_label_reduces_absolute_posix_and_windows_paths(self) -> None:
         self.assertEqual(
             public_path_label(
-                "/Users/iamos/workspace/balatro-fsd/target/release/balatro-infer"
+                "/Users/alice/workspace/balatro-fsd/target/release/balatro-infer"
             ),
             "balatro-infer",
         )
@@ -45,7 +45,7 @@ class PublicEvalPathSanitizationTest(unittest.TestCase):
     def test_eval_summary_has_no_personal_absolute_paths(self) -> None:
         payload = {
             "checkpoint": public_path_label(
-                "/Users/iamos/workspace/balatro-fsd/artifacts/model.pt"
+                "/Users/alice/workspace/balatro-fsd/artifacts/model.pt"
             ),
             "teacher": public_path_label("/home/alice/models/teacher.zip"),
             "infer_bin": public_path_label(
