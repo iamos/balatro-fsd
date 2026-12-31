@@ -56,12 +56,19 @@ HUD.state = HUD.state or {
     mode = "fsd",
     step = 0,
     p_win = nil,
+    est_score = nil,
+    chips = nil,
+    blind_chips = nil,
+    is_lethal = false,
     last_action = "-",
     action_kind = "other",
     action_label = "-",
     target_area = "none",
     target_indices = {},
+    hand_targets = {},
     top_candidates = {},
+    top_actions = {},
+    selected_action = nil,
     recent_actions = {},
     phase = "-",
     ante = 1,
@@ -197,9 +204,15 @@ HUD._sticky = HUD._sticky or {
     action_label = nil,
     action_kind = "other",
     top_candidates = {},
+    top_actions = {},
+    selected_action = nil,
     p_win = nil,
+    est_score = nil,
+    is_lethal = false,
     run_key = nil,
 }
+HUD._active_overlay_highlights = HUD._active_overlay_highlights or {}
+HUD._last_highlight_phase = HUD._last_highlight_phase or nil
 HUD._last_run_marker = HUD._last_run_marker or nil
 
 local K_PWIN = 8.0
@@ -299,17 +312,27 @@ local function reset_sticky_and_anim()
         s.action_label = nil
         s.action_kind = "other"
         s.top_candidates = {}
+        s.top_actions = {}
+        s.selected_action = nil
         s.p_win = nil
+        s.est_score = nil
+        s.is_lethal = false
         s.run_key = nil
     else
         HUD._sticky = {
             action_label = nil,
             action_kind = "other",
             top_candidates = {},
+            top_actions = {},
+            selected_action = nil,
             p_win = nil,
+            est_score = nil,
+            is_lethal = false,
             run_key = nil,
         }
     end
+    HUD._active_overlay_highlights = {}
+    HUD._last_highlight_phase = nil
     local a = HUD._anim
     if type(a) == "table" then
         a.pwin_disp = nil
@@ -1661,6 +1684,172 @@ local function parse_candidates_array(text)
     return out
 end
 
+-- Nested JSON helpers grouped in a single table to stay well under Lua's 200-local limit.
+local _json_ext = {}
+
+function _json_ext.find_matching_delim(text, start_pos, open_byte, close_byte)
+    local n = #text
+    if start_pos < 1 or start_pos > n or string.byte(text, start_pos) ~= open_byte then
+        return nil
+    end
+    local depth = 0
+    local in_str = false
+    local escaped = false
+    for i = start_pos, n do
+        local b = string.byte(text, i)
+        if in_str then
+            if escaped then
+                escaped = false
+            elseif b == 92 then
+                escaped = true
+            elseif b == 34 then
+                in_str = false
+            end
+        else
+            if b == 34 then
+                in_str = true
+            elseif b == open_byte then
+                depth = depth + 1
+            elseif b == close_byte then
+                depth = depth - 1
+                if depth == 0 then
+                    return i
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function _json_ext.extract_object(text, key)
+    local _, ke = text:find('"' .. key .. '"%s*:%s*{')
+    if not ke then
+        return nil
+    end
+    local close_i = _json_ext.find_matching_delim(text, ke, 123, 125)
+    if not close_i then
+        return nil
+    end
+    return text:sub(ke, close_i)
+end
+
+function _json_ext.extract_array(text, key)
+    local _, ke = text:find('"' .. key .. '"%s*:%s*%[')
+    if not ke then
+        return nil
+    end
+    local close_i = _json_ext.find_matching_delim(text, ke, 91, 93)
+    if not close_i then
+        return nil
+    end
+    return text:sub(ke + 1, close_i - 1)
+end
+
+function _json_ext.parse_targets(obj_text)
+    local targets = {
+        hand = {},
+        shop_jokers = {},
+        shop_booster = {},
+        shop_vouchers = {},
+        pack_cards = {},
+        jokers = {},
+        consumables = {},
+        button = nil,
+    }
+    if type(obj_text) ~= "string" or #obj_text == 0 then
+        return targets
+    end
+    local list_keys = {
+        "hand",
+        "shop_jokers",
+        "shop_booster",
+        "shop_vouchers",
+        "pack_cards",
+        "jokers",
+        "consumables",
+    }
+    for i = 1, #list_keys do
+        local k = list_keys[i]
+        targets[k] = parse_int_array(obj_text, k)
+    end
+    local _, be = obj_text:find('"button"%s*:%s*"')
+    if be then
+        local bval = scan_json_string(obj_text, be + 1)
+        if type(bval) == "string" and #bval > 0 then
+            targets.button = bval
+        end
+    end
+    return targets
+end
+
+function _json_ext.parse_action_entry(obj_text)
+    if type(obj_text) ~= "string" or #obj_text == 0 then
+        return nil
+    end
+    local entry = {
+        rank = tonumber(obj_text:match('"rank"%s*:%s*([%-0-9%.eE]+)')) or 1,
+        label = "-",
+        action_type = "Unknown",
+        prob = tonumber(obj_text:match('"prob"%s*:%s*([%-0-9%.eE]+)')) or 0,
+        source = "policy",
+        targets = _json_ext.parse_targets(nil),
+    }
+    local _, le = obj_text:find('"label"%s*:%s*"')
+    if le then
+        entry.label = scan_json_string(obj_text, le + 1)
+    end
+    local _, ae = obj_text:find('"action_type"%s*:%s*"')
+    if ae then
+        entry.action_type = scan_json_string(obj_text, ae + 1)
+    end
+    local _, se = obj_text:find('"source"%s*:%s*"')
+    if se then
+        local sval = scan_json_string(obj_text, se + 1)
+        if type(sval) == "string" and sval:lower() == "pimc" then
+            entry.source = "pimc"
+        end
+    end
+    local targets_slice = _json_ext.extract_object(obj_text, "targets")
+    if targets_slice then
+        entry.targets = _json_ext.parse_targets(targets_slice)
+    end
+    return entry
+end
+
+function _json_ext.parse_top_actions(text)
+    local body = _json_ext.extract_array(text, "top_actions")
+    if not body or #body == 0 then
+        return {}
+    end
+    local out = {}
+    local i = 1
+    local n = #body
+    while i <= n and #out < 6 do
+        local open_i = body:find("{", i, true)
+        if not open_i then
+            break
+        end
+        local close_i = _json_ext.find_matching_delim(body, open_i, 123, 125)
+        if not close_i then
+            break
+        end
+        local entry = _json_ext.parse_action_entry(body:sub(open_i, close_i))
+        if entry then
+            out[#out + 1] = entry
+        end
+        i = close_i + 1
+    end
+    return out
+end
+
+function _json_ext.parse_selected_action(text)
+    local slice = _json_ext.extract_object(text, "selected_action")
+    if not slice then
+        return nil
+    end
+    return _json_ext.parse_action_entry(slice)
+end
+
 local function is_ws_byte(b)
     return b == 32 or b == 9 or b == 13 or b == 10
 end
@@ -1802,14 +1991,19 @@ local function parse_json_flat(text)
     end
     if next(out) == nil and not text:find('"target_indices"%s*:%s*%[')
         and not text:find('"top_candidates"%s*:%s*%[')
+        and not text:find('"top_actions"%s*:%s*%[')
+        and not text:find('"selected_action"%s*:%s*{')
         and not text:find('"recent_actions"%s*:%s*%[')
         and not text:find('"hand_cards"%s*:%s*%[')
         and not text:find('"hand_signature"%s*:%s*%[') then
         return nil
     end
     out.target_indices = parse_int_array(text, "target_indices")
+    out.hand_targets = parse_int_array(text, "hand_targets")
     out.recent_actions = parse_string_array(text, "recent_actions")
     out.top_candidates = parse_candidates_array(text)
+    out.top_actions = _json_ext.parse_top_actions(text)
+    out.selected_action = _json_ext.parse_selected_action(text)
     if text:find('"hand_cards"%s*:%s*%[') then
         out.hand_cards = parse_string_array(text, "hand_cards")
     end
@@ -3193,6 +3387,122 @@ local function trigger_diegetic_feedback(kind, area_name, indices)
     end)
 end
 
+-- Overlay normalization helpers grouped on HUD._ov to stay below Lua's 200-local cap.
+local _ov = {}
+HUD._ov = _ov
+
+function _ov.normalize_targets(raw)
+    local out = {
+        hand = {},
+        shop_jokers = {},
+        shop_booster = {},
+        shop_vouchers = {},
+        pack_cards = {},
+        jokers = {},
+        consumables = {},
+        button = nil,
+    }
+    if type(raw) ~= "table" then
+        return out
+    end
+    local keys = {
+        "hand",
+        "shop_jokers",
+        "shop_booster",
+        "shop_vouchers",
+        "pack_cards",
+        "jokers",
+        "consumables",
+    }
+    for i = 1, #keys do
+        local k = keys[i]
+        local arr = raw[k]
+        if type(arr) == "table" then
+            local clean = {}
+            for j = 1, #arr do
+                local n = tonumber(arr[j])
+                if n ~= nil and n == n and n ~= math.huge and n ~= -math.huge and n >= 0 then
+                    clean[#clean + 1] = math.floor(n)
+                end
+            end
+            out[k] = clean
+        end
+    end
+    if type(raw.button) == "string" and #raw.button > 0 then
+        out.button = raw.button
+    end
+    return out
+end
+
+function _ov.copy_top_actions(actions)
+    local out = {}
+    if type(actions) ~= "table" then
+        return out
+    end
+    for i = 1, math.min(3, #actions) do
+        local a = actions[i]
+        if type(a) == "table" then
+            local lbl = sanitize_display_text(tostring(a.label or ""), "")
+            if lbl ~= "" and lbl ~= "-" then
+                local prob = finite_number(a.prob, 0, 0, 1)
+                local src = tostring(a.source or "policy"):lower()
+                out[#out + 1] = {
+                    rank = math.floor(finite_number(a.rank, i, 1, 9)),
+                    label = lbl,
+                    action_type = tostring(a.action_type or "Unknown"),
+                    prob = prob,
+                    source = (src == "pimc") and "pimc" or "policy",
+                    targets = _ov.normalize_targets(a.targets),
+                }
+            end
+        end
+    end
+    return out
+end
+
+function _ov.copy_selected_action(raw)
+    if type(raw) ~= "table" then
+        return nil
+    end
+    local lbl = sanitize_display_text(tostring(raw.label or ""), "")
+    if lbl == "" then
+        lbl = "-"
+    end
+    local src = tostring(raw.source or "policy"):lower()
+    return {
+        rank = 1,
+        label = lbl,
+        action_type = tostring(raw.action_type or "Unknown"),
+        prob = finite_number(raw.prob, 0, 0, 1),
+        source = (src == "pimc") and "pimc" or "policy",
+        targets = _ov.normalize_targets(raw.targets),
+    }
+end
+
+function _ov.format_est_score(val)
+    local n = tonumber(val)
+    if n == nil or n ~= n or n == math.huge or n == -math.huge then
+        return nil
+    end
+    if n < 0 then n = 0 end
+    if n >= 1e9 then
+        return string.format("%.2fB", n / 1e9)
+    elseif n >= 1e6 then
+        return string.format("%.2fM", n / 1e6)
+    elseif n >= 1e4 then
+        return string.format("%.1fK", n / 1e3)
+    elseif n >= 100 then
+        return string.format("%.0f", n)
+    end
+    if math.abs(n - math.floor(n + 0.5)) < 1e-3 then
+        return string.format("%.0f", n)
+    end
+    return string.format("%.1f", n)
+end
+
+HUD._normalize_targets_table = _ov.normalize_targets
+HUD._format_est_score = _ov.format_est_score
+
 local function maybe_record_sticky_from_state()
     local st = HUD.state
     if type(st) ~= "table" then
@@ -3235,9 +3545,15 @@ local function maybe_record_sticky_from_state()
     HUD._sticky.action_label = clean_lbl
     HUD._sticky.action_kind = tostring(st.action_kind or "other")
     HUD._sticky.top_candidates = copy_sanitized_candidates(st.top_candidates)
+    HUD._sticky.top_actions = _ov.copy_top_actions(st.top_actions)
+    HUD._sticky.selected_action = _ov.copy_selected_action(st.selected_action)
     if type(st.p_win) == "number" then
         HUD._sticky.p_win = st.p_win
     end
+    if type(st.est_score) == "number" then
+        HUD._sticky.est_score = st.est_score
+    end
+    HUD._sticky.is_lethal = st.is_lethal == true
     HUD._sticky.run_key = tostring(st.ante or 1) .. ":" .. tostring(st.round or 0)
 end
 
@@ -3343,6 +3659,10 @@ local function poll_state_file()
                     or previous.step ~= parsed.step
                     or previous.status ~= parsed.status
                     or previous.p_win ~= parsed.p_win
+                    or previous.est_score ~= parsed.est_score
+                    or previous.chips ~= parsed.chips
+                    or previous.blind_chips ~= parsed.blind_chips
+                    or previous.is_lethal ~= parsed.is_lethal
                     or previous.action_label ~= parsed.action_label
                     or previous.action_kind ~= parsed.action_kind
                     or previous.target_area ~= parsed.target_area
@@ -3415,12 +3735,19 @@ local function poll_state_file()
         HUD.state.step = new_step
         HUD.state.p_win = finite_number(parsed.p_win, nil, 0, 1)
         HUD.state.p_win_delta = finite_number(parsed.p_win_delta, nil, -1, 1)
+        HUD.state.est_score = finite_number(parsed.est_score, nil, 0, 1e30)
+        HUD.state.chips = finite_number(parsed.chips, nil, 0, 1e30)
+        HUD.state.blind_chips = finite_number(parsed.blind_chips, nil, 0, 1e30)
+        HUD.state.is_lethal = normalize_bool_value(parsed.is_lethal) == true
         HUD.state.last_action = tostring(parsed.last_action or "-")
         HUD.state.action_kind = tostring(parsed.action_kind or "other")
         HUD.state.action_label = tostring(parsed.action_label or parsed.last_action or "-")
         HUD.state.target_area = tostring(parsed.target_area or "none")
         HUD.state.target_indices = type(parsed.target_indices) == "table" and parsed.target_indices or {}
+        HUD.state.hand_targets = type(parsed.hand_targets) == "table" and parsed.hand_targets or {}
         HUD.state.top_candidates = type(parsed.top_candidates) == "table" and parsed.top_candidates or {}
+        HUD.state.top_actions = type(parsed.top_actions) == "table" and _ov.copy_top_actions(parsed.top_actions) or {}
+        HUD.state.selected_action = type(parsed.selected_action) == "table" and _ov.copy_selected_action(parsed.selected_action) or nil
         HUD.state.recent_actions = type(parsed.recent_actions) == "table" and parsed.recent_actions or {}
         HUD.state.phase = tostring(parsed.phase or "-")
         HUD.state.ante = finite_number(parsed.ante, HUD.state.ante, 1, 1000)
@@ -3737,6 +4064,10 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     HUD.state.step = new_step
     HUD.state.p_win = finite_number(parsed.p_win, nil, 0, 1)
     HUD.state.p_win_delta = finite_number(parsed.p_win_delta, nil, -1, 1)
+    HUD.state.est_score = finite_number(parsed.est_score, nil, 0, 1e30)
+    HUD.state.chips = finite_number(parsed.chips, nil, 0, 1e30)
+    HUD.state.blind_chips = finite_number(parsed.blind_chips, nil, 0, 1e30)
+    HUD.state.is_lethal = normalize_bool_value(parsed.is_lethal) == true
     HUD.state.last_action = tostring(parsed.last_action or HUD.state.last_action or "-")
     HUD.state.action_kind = tostring(parsed.action_kind or HUD.state.action_kind or "other")
     HUD.state.action_label = tostring(parsed.action_label or parsed.last_action or HUD.state.action_label or "-")
@@ -3744,8 +4075,19 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     if type(parsed.target_indices) == "table" then
         HUD.state.target_indices = parsed.target_indices
     end
+    if type(parsed.hand_targets) == "table" then
+        HUD.state.hand_targets = parsed.hand_targets
+    end
     if type(parsed.top_candidates) == "table" then
         HUD.state.top_candidates = parsed.top_candidates
+    end
+    if type(parsed.top_actions) == "table" then
+        HUD.state.top_actions = _ov.copy_top_actions(parsed.top_actions)
+    end
+    if type(parsed.selected_action) == "table" then
+        HUD.state.selected_action = _ov.copy_selected_action(parsed.selected_action)
+    else
+        HUD.state.selected_action = nil
     end
     if type(parsed.recent_actions) == "table" then
         HUD.state.recent_actions = parsed.recent_actions
@@ -4693,6 +5035,523 @@ local function build_display_lines()
 end
 HUD._build_display_lines = build_display_lines
 
+-- ---------------------------------------------------------------------------
+-- Pure read-only in-game card / shop / pack / button highlight overlay
+-- ---------------------------------------------------------------------------
+
+_ov.COLORS = {
+    play = { 0.22, 0.90, 0.45 },       -- Green (PlayHand)
+    discard = { 1.00, 0.58, 0.16 },    -- Orange (Discard)
+    buy = { 0.24, 0.88, 0.96 },        -- Cyan (BuyCard / BuyAndUse / RedeemVoucher)
+    booster = { 0.98, 0.80, 0.22 },    -- Gold (OpenBooster / PickPackCard)
+    sell = { 1.00, 0.28, 0.30 },       -- Red (SellCard)
+    use = { 0.62, 0.50, 1.00 },        -- Purple/Blue (UseConsumable / Pack target hand)
+    button = { 0.98, 0.80, 0.22 },     -- Gold/Cyan (Reroll / NextRound / SelectBlind / etc.)
+}
+
+_ov.BUTTON_LABELS = {
+    reroll = "REROLL",
+    next_round = "NEXT ROUND",
+    select_blind = "SELECT BLIND",
+    skip_blind = "SKIP BLIND",
+    cash_out = "CASH OUT",
+}
+
+function _ov.is_finite_num(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+function _ov.highlight_color(action_type, kind, role)
+    if role == "pack_target" or role == "consumable_target" then
+        return _ov.COLORS.use
+    end
+    if role == "button" then
+        return _ov.COLORS.button
+    end
+    local at = tostring(action_type or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if at == "playhand" or at == "play" then
+        return _ov.COLORS.play
+    elseif at == "discard" then
+        return _ov.COLORS.discard
+    elseif at == "openbooster" or at == "pickpackcard" then
+        return _ov.COLORS.booster
+    elseif at == "buycard" or at == "buyanduse" or at == "redeemvoucher" then
+        return _ov.COLORS.buy
+    elseif at == "sellcard" or at == "sell" then
+        return _ov.COLORS.sell
+    elseif at == "useconsumable" or at == "use" then
+        return _ov.COLORS.use
+    elseif at == "reroll" or at == "nextround" or at == "selectblind"
+        or at == "skipblind" or at == "cashout" then
+        return _ov.COLORS.button
+    end
+    local k = tostring(kind or "other"):lower()
+    if k == "play" or k == "play_hand" then
+        return _ov.COLORS.play
+    elseif k == "discard" then
+        return _ov.COLORS.discard
+    elseif k == "sell" then
+        return _ov.COLORS.sell
+    elseif k == "pack" then
+        return _ov.COLORS.booster
+    elseif k == "buy" or k == "shop" then
+        return _ov.COLORS.buy
+    elseif k == "use" then
+        return _ov.COLORS.use
+    end
+    return _ov.COLORS.button
+end
+
+function _ov.clear_highlights()
+    HUD._active_overlay_highlights = {}
+end
+
+function _ov.extract_node_rect(node)
+    if type(node) ~= "table" then
+        return nil
+    end
+    local candidates = { node.VT, node.T }
+    for i = 1, #candidates do
+        local tr = candidates[i]
+        if type(tr) == "table" then
+            local tx = tonumber(tr.x)
+            local ty = tonumber(tr.y)
+            local tw = tonumber(tr.w)
+            local th = tonumber(tr.h)
+            if _ov.is_finite_num(tx) and _ov.is_finite_num(ty)
+                and _ov.is_finite_num(tw) and _ov.is_finite_num(th)
+                and tw > 0 and th > 0
+            then
+                return tx, ty, tw, th
+            end
+        end
+    end
+    return nil
+end
+
+-- Pure read-only Balatro tile-to-pixel bounding box transform.
+-- Prefers interpolated card.VT, falling back to logical card.T.
+function _ov.card_screen_rect(card, sw, sh)
+    local rect = nil
+    pcall(function()
+        if type(card) ~= "table" or type(G) ~= "table" then
+            return
+        end
+        local ts = tonumber(G.TILESIZE)
+        local tsc = tonumber(G.TILESCALE)
+        if not (_ov.is_finite_num(ts) and _ov.is_finite_num(tsc) and ts > 0 and tsc > 0) then
+            return
+        end
+        local tx, ty, tw, th = _ov.extract_node_rect(card)
+        if tx == nil then
+            return
+        end
+        local scale = ts * tsc
+        local room_tx = 0
+        local room_ty = 0
+        if type(G.ROOM) == "table" and type(G.ROOM.T) == "table" then
+            local rx = tonumber(G.ROOM.T.x)
+            local ry = tonumber(G.ROOM.T.y)
+            if _ov.is_finite_num(rx) then room_tx = rx end
+            if _ov.is_finite_num(ry) then room_ty = ry end
+        end
+        local px = (tx + room_tx) * scale
+        local py = (ty + room_ty) * scale
+        local pw = tw * scale
+        local ph = th * scale
+        if not (_ov.is_finite_num(px) and _ov.is_finite_num(py)
+            and _ov.is_finite_num(pw) and _ov.is_finite_num(ph))
+        then
+            return
+        end
+        if pw < 4 or ph < 4 then
+            return
+        end
+        local screen_w = tonumber(sw) or 1280
+        local screen_h = tonumber(sh) or 720
+        if (px + pw) < -20 or px > (screen_w + 20)
+            or (py + ph) < -20 or py > (screen_h + 20)
+        then
+            return
+        end
+        rect = { x = px, y = py, w = pw, h = ph }
+    end)
+    return rect
+end
+
+function _ov.safe_area_card_at(area, idx0)
+    if type(area) ~= "table" or type(area.cards) ~= "table" then
+        return nil
+    end
+    local n = tonumber(idx0)
+    if not _ov.is_finite_num(n) or n < 0 then
+        return nil
+    end
+    local idx1 = math.floor(n) + 1
+    if idx1 < 1 or idx1 > #area.cards then
+        return nil
+    end
+    local card = area.cards[idx1]
+    if type(card) ~= "table" then
+        return nil
+    end
+    return card
+end
+
+function _ov.resolve_action(state, use_sticky)
+    local st = type(state) == "table" and state or {}
+    local sel = st.selected_action
+    if type(sel) ~= "table" and use_sticky and type(HUD._sticky) == "table" then
+        sel = HUD._sticky.selected_action
+    end
+    if type(sel) == "table" and type(sel.targets) == "table" then
+        return {
+            action_type = tostring(sel.action_type or "Unknown"),
+            label = tostring(sel.label or "-"),
+            prob = finite_number(sel.prob, nil, 0, 1),
+            source = tostring(sel.source or "policy"):lower(),
+            targets = _ov.normalize_targets(sel.targets),
+            kind = tostring(st.action_kind or "other"),
+        }
+    end
+    if type(st.top_actions) == "table" and type(st.top_actions[1]) == "table" then
+        local t1 = st.top_actions[1]
+        if type(t1.targets) == "table" then
+            return {
+                action_type = tostring(t1.action_type or "Unknown"),
+                label = tostring(t1.label or "-"),
+                prob = finite_number(t1.prob, nil, 0, 1),
+                source = tostring(t1.source or "policy"):lower(),
+                targets = _ov.normalize_targets(t1.targets),
+                kind = tostring(st.action_kind or "other"),
+            }
+        end
+    end
+    -- Legacy fallback from target_area + target_indices + hand_targets
+    local area = tostring(st.target_area or "none"):lower()
+    local indices = type(st.target_indices) == "table" and st.target_indices or {}
+    local htargets = type(st.hand_targets) == "table" and st.hand_targets or {}
+    local targets = _ov.normalize_targets(nil)
+    local kind = tostring(st.action_kind or "other"):lower()
+    if area == "hand" then
+        targets.hand = indices
+    elseif area == "shop" then
+        targets.shop_jokers = indices
+    elseif area == "pack" then
+        targets.pack_cards = indices
+        targets.hand = htargets
+    elseif area == "jokers" then
+        targets.jokers = indices
+    elseif area == "consumables" then
+        targets.consumables = indices
+        targets.hand = htargets
+    end
+    if kind == "reroll" then targets.button = "reroll"
+    elseif kind == "next_round" then targets.button = "next_round"
+    elseif kind == "cash_out" then targets.button = "cash_out"
+    elseif kind == "select" then targets.button = "select_blind"
+    elseif kind == "skip" and tostring(st.phase or ""):lower() == "blind_select" then
+        targets.button = "skip_blind"
+    end
+    local has_any = targets.button ~= nil
+        or #targets.hand > 0
+        or #targets.shop_jokers > 0
+        or #targets.shop_booster > 0
+        or #targets.shop_vouchers > 0
+        or #targets.pack_cards > 0
+        or #targets.jokers > 0
+        or #targets.consumables > 0
+    if not has_any then
+        return nil
+    end
+    return {
+        action_type = kind,
+        label = tostring(st.action_label or "-"),
+        prob = nil,
+        source = "policy",
+        targets = targets,
+        kind = kind,
+    }
+end
+
+function _ov.suppressed_reason(state, control, live, eval_res)
+    local st = type(state) == "table" and state or {}
+    local ctl = type(control) == "table" and control or {}
+    local raw = normalize_status_raw(st.status)
+    if raw == "DISCONNECTED" or raw == "LAUNCHING..." or raw == "LAUNCHING"
+        or raw == "WAITING" or raw == "WAIT" or raw == "MENU"
+        or raw == "MANUAL_WAIT" or raw == "AUTO:OFF" or raw == "AUTO_OFF"
+    then
+        return "inactive_status"
+    end
+    if ctl.paused == true or st.paused == true or raw == "PAUSED" then
+        return "paused"
+    end
+    local lifecycle = tostring(st.lifecycle or ""):lower()
+    if lifecycle == "menu" or lifecycle == "game_over" or lifecycle == "victory"
+        or lifecycle == "overlay" or st.overlay_open == true
+    then
+        return "lifecycle_" .. lifecycle
+    end
+    if type(eval_res) == "table" then
+        if eval_res.reset_run == true or eval_res.reason == "paused"
+            or eval_res.reason == "waiting" or eval_res.reason == "launching"
+            or eval_res.reason == "disconnected" or eval_res.reason == "victory"
+        then
+            return tostring(eval_res.reason or "eval_clear")
+        end
+        if eval_res.reason == "mismatch" and eval_res.mismatch_field == "phase" then
+            return "phase_transition"
+        end
+    end
+    local state_phase = trim_str(st.phase or ""):lower()
+    if type(live) == "table" and live.phase ~= nil and state_phase ~= "" and state_phase ~= "-" then
+        local live_phase = trim_str(live.phase):lower()
+        if live_phase ~= "" and live_phase ~= state_phase then
+            return "phase_mismatch"
+        end
+    end
+    local now_wall = 0
+    pcall(function()
+        now_wall = os.time and os.time() or 0
+    end)
+    local upd = tonumber(st.updated_at) or 0
+    if upd > 0 and now_wall > 0 and (now_wall - upd) > HUD.STALE_TIMEOUT_S then
+        return "stale"
+    end
+    return nil
+end
+
+function _ov.badge_text(act, role)
+    if role == "pack_target" or role == "consumable_target" then
+        return "TARGET"
+    end
+    local parts = {}
+    if type(act.prob) == "number" then
+        parts[#parts + 1] = string.format("%.0f%%", act.prob * 100.0)
+    else
+        local at = tostring(act.action_type or ""):upper()
+        if at == "PLAYHAND" or at == "PLAY" then parts[#parts + 1] = "PLAY"
+        elseif at == "DISCARD" then parts[#parts + 1] = "DISC"
+        elseif at == "SELLCARD" or at == "SELL" then parts[#parts + 1] = "SELL"
+        elseif at == "PICKPACKCARD" or at == "PACK" then parts[#parts + 1] = "PICK"
+        elseif at == "USECONSUMABLE" or at == "USE" then parts[#parts + 1] = "USE"
+        else parts[#parts + 1] = "AI" end
+    end
+    if act.source == "pimc" then
+        parts[#parts + 1] = "PIMC"
+    end
+    return table.concat(parts, " ")
+end
+
+function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
+    local reason = _ov.suppressed_reason(state, HUD.control, live, eval_res)
+    if reason ~= nil then
+        _ov.clear_highlights()
+        return {}, reason
+    end
+    local st = type(state) == "table" and state or {}
+    local cur_phase = trim_str((type(live) == "table" and live.phase) or st.phase or ""):lower()
+    if HUD._last_highlight_phase ~= nil and cur_phase ~= "" and cur_phase ~= "-"
+        and HUD._last_highlight_phase ~= cur_phase
+        and type(eval_res) == "table" and eval_res.clear == true
+    then
+        _ov.clear_highlights()
+        HUD._last_highlight_phase = cur_phase
+        return {}, "phase_changed"
+    end
+    if cur_phase ~= "" and cur_phase ~= "-" then
+        HUD._last_highlight_phase = cur_phase
+    end
+
+    local act = _ov.resolve_action(st, use_sticky)
+    if not act then
+        _ov.clear_highlights()
+        return {}, "no_action"
+    end
+
+    local items = {}
+    local targets = act.targets
+    local at_low = tostring(act.action_type or ""):lower()
+    local is_pack_pick = (at_low == "pickpackcard" or at_low == "pack")
+    local is_use_cons = (at_low == "useconsumable" or at_low == "use")
+
+    local function push_area_items(area_name, area_obj, indices, role)
+        if type(indices) ~= "table" or #indices == 0 then
+            return
+        end
+        local col = _ov.highlight_color(act.action_type, act.kind, role)
+        local badge_txt = _ov.badge_text(act, role)
+        local seen = {}
+        for i = 1, #indices do
+            local idx0 = tonumber(indices[i])
+            if _ov.is_finite_num(idx0) and idx0 >= 0 then
+                local k = math.floor(idx0)
+                if not seen[k] then
+                    seen[k] = true
+                    local card = _ov.safe_area_card_at(area_obj, k)
+                    if card then
+                        local rect = _ov.card_screen_rect(card, sw, sh)
+                        if rect then
+                            items[#items + 1] = {
+                                area = area_name,
+                                index0 = k,
+                                role = role or "primary",
+                                x = rect.x,
+                                y = rect.y,
+                                w = rect.w,
+                                h = rect.h,
+                                color = col,
+                                badge = badge_txt,
+                                source = act.source,
+                                action_type = act.action_type,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local g_tbl = (type(G) == "table") and G or nil
+    if g_tbl then
+        -- Dual-highlight support: pack_cards + target hand simultaneously,
+        -- or consumeables + target hand simultaneously.
+        push_area_items("pack_cards", g_tbl.pack_cards, targets.pack_cards, "primary")
+        push_area_items("shop_jokers", g_tbl.shop_jokers, targets.shop_jokers, "primary")
+        push_area_items("shop_booster", g_tbl.shop_booster, targets.shop_booster, "primary")
+        push_area_items("shop_vouchers", g_tbl.shop_vouchers, targets.shop_vouchers, "primary")
+        push_area_items("jokers", g_tbl.jokers, targets.jokers, "primary")
+        push_area_items("consumeables", g_tbl.consumeables, targets.consumables, "primary")
+        local hand_role = is_pack_pick and "pack_target"
+            or (is_use_cons and "consumable_target" or "primary")
+        push_area_items("hand", g_tbl.hand, targets.hand, hand_role)
+    end
+
+    if type(targets.button) == "string" and #targets.button > 0 then
+        local bkey = targets.button:lower()
+        local blabel = _ov.BUTTON_LABELS[bkey] or bkey:upper()
+        local pct = (type(act.prob) == "number")
+            and string.format("  %.0f%%", act.prob * 100.0)
+            or ""
+        local tag = (act.source == "pimc") and " [PIMC]" or ""
+        local col = _ov.highlight_color(act.action_type, act.kind, "button")
+        items[#items + 1] = {
+            area = "button",
+            button = bkey,
+            role = "button",
+            label = blabel .. pct .. tag,
+            color = col,
+            source = act.source,
+            action_type = act.action_type,
+        }
+    end
+
+    HUD._active_overlay_highlights = items
+    return items, nil
+end
+
+function _ov.draw(lg, font, ctx)
+    pcall(function()
+        if not (lg and type(lg.rectangle) == "function") then
+            _ov.clear_highlights()
+            return
+        end
+        local c = type(ctx) == "table" and ctx or {}
+        local sw, sh = 1280, 720
+        if type(lg.getDimensions) == "function" then
+            sw, sh = lg.getDimensions()
+        end
+        local items = _ov.build_items(
+            HUD.state,
+            c.live,
+            c.eval,
+            sw,
+            sh,
+            c.use_sticky == true
+        )
+        if #items == 0 then
+            return
+        end
+        local prev_r, prev_g, prev_b, prev_a = 1, 1, 1, 1
+        if type(lg.getColor) == "function" then
+            prev_r, prev_g, prev_b, prev_a = lg.getColor()
+        end
+        local prev_lw = nil
+        if type(lg.getLineWidth) == "function" then
+            prev_lw = lg.getLineWidth()
+        end
+        local alpha_scale = (c.use_sticky == true) and STICKY_DIM_ALPHA or 1.0
+        local th = text_height(font)
+
+        for i = 1, #items do
+            local item = items[i]
+            local col = item.color or _ov.COLORS.button
+            if item.area == "button" then
+                if type(lg.print) == "function" then
+                    local lbl = tostring(item.label or "ACTION")
+                    local pw = text_width(font, lbl) + 22
+                    local ph = th + 10
+                    local bx = math.max(8, (sw - pw) * 0.5)
+                    local by = math.max(36, sh - ph - 18)
+                    lg.setColor(0.08, 0.11, 0.16, 0.90 * alpha_scale)
+                    lg.rectangle("fill", bx, by, pw, ph, 7, 7)
+                    lg.setColor(col[1], col[2], col[3], 0.95 * alpha_scale)
+                    if type(lg.setLineWidth) == "function" then
+                        lg.setLineWidth(2.4)
+                    end
+                    lg.rectangle("line", bx, by, pw, ph, 7, 7)
+                    lg.setColor(col[1], col[2], col[3], 1.0 * alpha_scale)
+                    lg.print(lbl, bx + 11, by + 5)
+                end
+            else
+                local rx, ry, rw, rh = item.x, item.y, item.w, item.h
+                lg.setColor(col[1], col[2], col[3], 0.14 * alpha_scale)
+                lg.rectangle("fill", rx, ry, rw, rh, 8, 8)
+                lg.setColor(col[1], col[2], col[3], 0.36 * alpha_scale)
+                if type(lg.setLineWidth) == "function" then
+                    lg.setLineWidth(6.0)
+                end
+                lg.rectangle("line", rx - 2, ry - 2, rw + 4, rh + 4, 9, 9)
+                lg.setColor(col[1], col[2], col[3], 0.96 * alpha_scale)
+                if type(lg.setLineWidth) == "function" then
+                    lg.setLineWidth(3.0)
+                end
+                lg.rectangle("line", rx, ry, rw, rh, 8, 8)
+                local badge_txt = tostring(item.badge or "")
+                if #badge_txt > 0 and type(lg.print) == "function" then
+                    local bw = text_width(font, badge_txt) + 10
+                    local bh = th + 4
+                    local bx = math.max(2, math.min(sw - bw - 2, rx + (rw - bw) * 0.5))
+                    local by = math.max(2, ry - bh - 2)
+                    lg.setColor(0.06, 0.09, 0.14, 0.92 * alpha_scale)
+                    lg.rectangle("fill", bx, by, bw, bh, 5, 5)
+                    lg.setColor(col[1], col[2], col[3], 0.95 * alpha_scale)
+                    if type(lg.setLineWidth) == "function" then
+                        lg.setLineWidth(1.4)
+                    end
+                    lg.rectangle("line", bx, by, bw, bh, 5, 5)
+                    lg.setColor(0.98, 0.99, 1.0, 1.0 * alpha_scale)
+                    lg.print(badge_txt, bx + 5, by + 2)
+                end
+            end
+        end
+
+        if prev_lw ~= nil and type(lg.setLineWidth) == "function" then
+            lg.setLineWidth(prev_lw)
+        end
+        if type(lg.setColor) == "function" then
+            lg.setColor(prev_r, prev_g, prev_b, prev_a)
+        end
+    end)
+end
+
+HUD._highlight_color_for_action = _ov.highlight_color
+HUD._card_screen_rect = _ov.card_screen_rect
+HUD._clear_overlay_highlights = _ov.clear_highlights
+HUD._build_overlay_highlight_items = _ov.build_items
+HUD._draw_action_highlights = _ov.draw
+
 local function draw_hud()
     pcall(function()
         if not (love and love.graphics) then
@@ -4780,9 +5639,15 @@ local function draw_hud()
             HUD._sticky.action_label = clean_act_label
             HUD._sticky.action_kind = raw_act_kind
             HUD._sticky.top_candidates = copy_sanitized_candidates(HUD.state.top_candidates)
+            HUD._sticky.top_actions = _ov.copy_top_actions(HUD.state.top_actions)
+            HUD._sticky.selected_action = _ov.copy_selected_action(HUD.state.selected_action)
             if type(p_win) == "number" then
                 HUD._sticky.p_win = p_win
             end
+            if type(HUD.state.est_score) == "number" then
+                HUD._sticky.est_score = HUD.state.est_score
+            end
+            HUD._sticky.is_lethal = HUD.state.is_lethal == true
             HUD._sticky.run_key = tostring(HUD.state.ante or 1) .. ":" .. tostring(HUD.state.round or 0)
         end
 
@@ -4832,11 +5697,62 @@ local function draw_hud()
             round_str = "--"
             infer_str = "--"
         end
+        -- Draw pure read-only in-game card/shop/pack/button highlights BEFORE
+        -- the panel body so the panel always remains legible on top.
+        _ov.draw(lg, prev_font, {
+            live = live,
+            eval = eval,
+            badge = badge,
+            use_sticky = use_sticky,
+        })
+
         local eff_action_label = use_sticky and HUD._sticky.action_label or clean_act_label
         local eff_action_kind = use_sticky and (HUD._sticky.action_kind or "other") or raw_act_kind
         local eff_candidates = use_sticky
             and (HUD._sticky.top_candidates or {})
             or copy_sanitized_candidates(HUD.state.top_candidates)
+        local eff_top_actions = use_sticky
+            and (HUD._sticky.top_actions or {})
+            or _ov.copy_top_actions(HUD.state.top_actions)
+        local eff_est_score = HUD.state.est_score
+        if eff_est_score == nil and use_sticky then
+            eff_est_score = HUD._sticky.est_score
+        end
+        local eff_is_lethal = (HUD.state.is_lethal == true)
+            or (use_sticky and HUD._sticky.is_lethal == true)
+        local show_score_line = (not eval.reset_run)
+            and (not is_menu) and (not is_new_run) and (not is_victory) and (not is_game_over)
+            and (type(eff_est_score) == "number")
+            and ((not eval.clear) or use_sticky)
+        local est_score_fmt = show_score_line and _ov.format_est_score(eff_est_score) or nil
+        local score_line = nil
+        if est_score_fmt then
+            score_line = "Est " .. est_score_fmt
+        end
+        local show_top3_list = (not eval.reset_run)
+            and (not is_menu) and (not is_new_run) and (not is_victory) and (not is_game_over)
+            and ((not eval.clear) or use_sticky)
+            and (#eff_top_actions > 0)
+        local top3_lines = {}
+        if show_top3_list then
+            for i = 1, math.min(3, #eff_top_actions) do
+                local a = eff_top_actions[i]
+                local pimc_tag = (a.source == "pimc") and " [PIMC]" or ""
+                local lbl = truncate(a.label or "-", 24)
+                local txt = string.format(
+                    "%d. %s  %.0f%%%s",
+                    a.rank or i,
+                    lbl,
+                    (tonumber(a.prob) or 0) * 100.0,
+                    pimc_tag
+                )
+                top3_lines[#top3_lines + 1] = {
+                    text = txt,
+                    color = _ov.highlight_color(a.action_type, eff_action_kind, nil),
+                    rank = a.rank or i,
+                }
+            end
+        end
         local thinking_cue = is_overlay and "[HOLD]" or thinking_dots_label(now_s)
         local act_alpha = use_sticky and STICKY_DIM_ALPHA or 1.0
         local act_r, act_g, act_b = action_kind_color(eff_action_kind)
@@ -5106,19 +6022,29 @@ local function draw_hud()
         else
             local header_w = text_width(prev_font, status) + 28
                 + text_width(prev_font, "Win " .. pwin_str) + 18
+            local top3_max_w = 0
+            for i = 1, #top3_lines do
+                local tw = text_width(prev_font, top3_lines[i].text)
+                if tw > top3_max_w then top3_max_w = tw end
+            end
+            local score_w = score_line
+                and (text_width(prev_font, score_line) + (eff_is_lethal and 62 or 0))
+                or 0
             local max_w = math.max(
                 header_w,
                 text_width(prev_font, act_line),
-                text_width(prev_font, cand_line),
+                #top3_lines > 0 and top3_max_w or text_width(prev_font, cand_line),
+                score_w,
                 text_width(prev_font, meta_line),
                 text_width(prev_font, source_line),
                 text_width(prev_font, update_line or ""),
                 row_w
             )
             w = math.min(math.max(300, max_w + pad_x * 2 + 8), math.max(300, sw - 20))
-            -- Minimal panel: header + bar + Now + Top + meta + update + source + button footer
-            -- (no recent-action ghost/residue feed).
-            h = pad_y * 2 + (lh + 2) + 12 + lh + lh + (lh + 2)
+            local top_rows_h = (#top3_lines > 0) and (#top3_lines * lh) or lh
+            local score_row_h = score_line and lh or 0
+            -- Full panel: header + 8px bar + optional Est/LETHAL + Now + Top-3/Top + meta + update + source + button footer
+            h = pad_y * 2 + (lh + 2) + 14 + score_row_h + lh + top_rows_h + (lh + 2)
                 + (update_line and (lh + 2) or 0) + lh + btn_h
             if type(HUD.ui.x) ~= "number" then
                 HUD.ui.x = math.max(10, sw - w - 14)
@@ -5366,15 +6292,34 @@ local function draw_hud()
 
             -- Win% progress bar (continuous 3-stop RGB ramp + smooth lerp)
             local bar_w = w - pad_x * 2
-            local bar_h = 6
+            local bar_h = 8
             lg.setColor(0.18, 0.23, 0.31, 0.95)
-            lg.rectangle("fill", x + pad_x, cy, bar_w, bar_h, 3, 3)
+            lg.rectangle("fill", x + pad_x, cy, bar_w, bar_h, 4, 4)
             if type(bar_pwin) == "number" then
                 local frac = math.max(0, math.min(1, bar_pwin))
                 lg.setColor(wr, wg, wb, 0.95)
-                lg.rectangle("fill", x + pad_x, cy, bar_w * frac, bar_h, 3, 3)
+                lg.rectangle("fill", x + pad_x, cy, bar_w * frac, bar_h, 4, 4)
             end
             cy = cy + bar_h + 6
+
+            -- Optional Est score + LETHAL badge row
+            if score_line then
+                lg.setColor(0.84, 0.90, 0.98, use_sticky and STICKY_DIM_ALPHA or 0.96)
+                lg.print(score_line, x + pad_x, cy)
+                if eff_is_lethal then
+                    local lw = text_width(prev_font, "LETHAL") + 12
+                    local lbx = x + pad_x + text_width(prev_font, score_line) + 8
+                    local lbh = math.max(14, lh - 3)
+                    lg.setColor(0.22, 0.90, 0.45, 0.28)
+                    lg.rectangle("fill", lbx, cy - 1, lw, lbh, 4, 4)
+                    lg.setColor(0.22, 0.90, 0.45, 0.96)
+                    lg.setLineWidth(1.2)
+                    lg.rectangle("line", lbx, cy - 1, lw, lbh, 4, 4)
+                    lg.setColor(0.29, 0.96, 0.56, 1.0)
+                    lg.print("LETHAL", lbx + 6, cy)
+                end
+                cy = cy + lh
+            end
 
             -- Current action / sticky decision (dimmed 0.72) / guidance
             if is_victory then
@@ -5391,14 +6336,28 @@ local function draw_hud()
             lg.print(act_line, x + pad_x, cy)
             cy = cy + lh
 
-            -- Top-2 candidates / sticky candidates (dimmed 0.72) / cleared
-            if use_sticky then
-                lg.setColor(0.74, 0.85, 0.98, STICKY_DIM_ALPHA)
+            -- Top-3 ranked actions with probabilities & [PIMC] tag, or legacy Top-2 line
+            if #top3_lines > 0 then
+                for i = 1, #top3_lines do
+                    local row = top3_lines[i]
+                    local rc = row.color or { 0.74, 0.85, 0.98 }
+                    local ra = (i == 1) and 0.98 or 0.82
+                    if use_sticky then
+                        ra = ra * STICKY_DIM_ALPHA
+                    end
+                    lg.setColor(rc[1], rc[2], rc[3], ra)
+                    lg.print(row.text, x + pad_x, cy)
+                    cy = cy + lh
+                end
             else
-                lg.setColor(0.74, 0.85, 0.98, 0.95)
+                if use_sticky then
+                    lg.setColor(0.74, 0.85, 0.98, STICKY_DIM_ALPHA)
+                else
+                    lg.setColor(0.74, 0.85, 0.98, 0.95)
+                end
+                lg.print(cand_line, x + pad_x, cy)
+                cy = cy + lh
             end
-            lg.print(cand_line, x + pad_x, cy)
-            cy = cy + lh
 
             -- Meta line (includes Pacing Normal/Turbo and minimal review_status)
             lg.setColor(0.78, 0.84, 0.92, 0.88)
