@@ -2658,19 +2658,50 @@ def main() -> None:
             ),
             physics_summary_version=want_ps_version,
             allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
+            use_v41_cls_readout=want_v41_cls_readout,
+            v41_cls_readout_init_std=want_v41_cls_readout_init_std,
+            use_v41_new_feature_adapter=want_v41_new_feat_adapter,
+            v41_new_feature_init_std=want_v41_new_feat_init_std,
+            v42_readout_mode=want_v42_readout_mode,
+            v42_readout_gate_init=want_v42_readout_gate_init,
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
         model.use_bf16_autocast = False
         model.eval()
     else:
-        if want_ps_version is not None or allow_ps_upgrade:
+        if (
+            want_ps_version is not None
+            or allow_ps_upgrade
+            or want_post_readout
+            or want_split_heads
+            or want_physics_skip
+            or want_v41_cls_readout is not None
+            or want_v41_new_feat_adapter is not None
+            or want_v42_readout_mode is not None
+        ):
             model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
                 args.checkpoint,
                 device=device,
                 dropout=0.0,
+                use_post_readout_queries=True if want_post_readout else None,
+                num_readout_queries=want_num_queries if want_post_readout else None,
+                use_split_phase_heads=True if want_split_heads else None,
+                readout_fuse_mode=(
+                    str(want_readout_fuse) if want_readout_fuse is not None else None
+                ),
+                use_physics_skip=True if want_physics_skip else None,
+                physics_skip_dim=(
+                    int(want_physics_skip_dim) if want_physics_skip_dim is not None else None
+                ),
                 physics_summary_version=want_ps_version,
                 allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
+                use_v41_cls_readout=want_v41_cls_readout,
+                v41_cls_readout_init_std=want_v41_cls_readout_init_std,
+                use_v41_new_feature_adapter=want_v41_new_feat_adapter,
+                v41_new_feature_init_std=want_v41_new_feat_init_std,
+                v42_readout_mode=want_v42_readout_mode,
+                v42_readout_gate_init=want_v42_readout_gate_init,
                 use_ema=want_ema,
             )
         else:

@@ -668,21 +668,6 @@ def build_train_cmd(
         cmd.append("--allow-v9-to-v11-warmstart")
     if spec.allow_v10_to_v11_warmstart:
         cmd.append("--allow-v10-to-v11-warmstart")
-    if spec.use_v41_cls_readout:
-        cmd.append("--use-v41-cls-readout")
-    if spec.v41_cls_readout_init_std is not None:
-        cmd.extend(
-            ["--v41-cls-readout-init-std", repr(float(spec.v41_cls_readout_init_std))]
-        )
-    if spec.use_v41_new_feature_adapter:
-        cmd.append("--use-v41-new-feature-adapter")
-    if spec.v41_new_feature_init_std is not None:
-        cmd.extend(
-            [
-                "--v41-new-feature-init-std",
-                repr(float(spec.v41_new_feature_init_std)),
-            ]
-        )
     if spec.v42_readout_mode is not None:
         cmd.extend(["--v42-readout-mode", str(spec.v42_readout_mode)])
     if spec.v42_readout_gate_init is not None:
@@ -735,8 +720,6 @@ def build_train_cmd(
         cmd.extend(["--deck-mixture", str(spec.deck_mixture)])
     if spec.fdr_weighted_selection:
         cmd.append("--fdr-weighted-selection")
-    if spec.physics_summary_version is not None:
-        cmd.extend(["--physics-summary-version", str(int(spec.physics_summary_version))])
     if spec.play_score_prior_init is not None:
         cmd.extend(["--play-score-prior-init", repr(float(spec.play_score_prior_init))])
     if spec.checkpoint_in is not None:
@@ -1348,7 +1331,17 @@ def run_train_segment(
             }
         # Keep the original segment cycle target: train_token_ppo --resume-partial
         # subtracts the checkpoint's restored `cycle` and runs only the remainder.
+        # Strip one-shot start-segment flags so partial resume cannot crash or
+        # double-apply startup mutations.
         spec.checkpoint_in = spec.checkpoint_out
+        spec.reinit_v42_readout = False
+        spec.v42_apply_asymmetric_sp = False
+        if spec.extra_train_flags:
+            spec.extra_train_flags = [
+                f
+                for f in spec.extra_train_flags
+                if str(f) not in ("--init-from-ema", "--reset-exit-schedule")
+            ]
     if spec.summary_out.exists() and not spec.checkpoint_out.exists():
         with contextlib.suppress(Exception):
             spec.summary_out.unlink()

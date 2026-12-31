@@ -170,7 +170,7 @@ PYTHONPATH=src "$TORCH_PY" scripts/run_v42.py \
 PYTHONPATH=src "$TORCH_PY" scripts/run_v42.py \
   --mode readout-ab \
   --out-dir artifacts/v42_readout_ab \
-  --compare
+  --compare-only
 ```
 
 > **Note on Hardware & Safety**: Never rebuild or overwrite `src/balatro_fsd/_native.abi3.so` while either pilot arm is running. Keep host RAM under 80% (stop if `> 85%` or swap growth `> 2GB`). Do not run Arm A and Arm B concurrently on the same GPU/MPS device.

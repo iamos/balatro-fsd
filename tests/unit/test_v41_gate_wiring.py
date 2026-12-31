@@ -45,7 +45,7 @@ class TestV41CliAndSegmentWiring(unittest.TestCase):
         self.assertIsNone(defaults.v41_cls_readout_init_std)
         self.assertIsNone(defaults.v41_new_feature_init_std)
         self.assertEqual(float(defaults.v41_adapter_lr_mult), 1.0)
-        self.assertEqual(int(defaults.physics_summary_version), 1)
+        self.assertIsNone(defaults.physics_summary_version)
 
         enabled = parser.parse_args(
             [

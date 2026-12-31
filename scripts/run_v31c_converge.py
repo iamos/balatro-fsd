@@ -535,8 +535,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--white-guard-pct", type=float, default=DEFAULT_WHITE_GUARD_PCT)
     parser.add_argument("--max-segments", type=int, default=0, help="0 = unlimited")
     parser.add_argument("--cutoff-time", default=None, help="HH:MM, ISO datetime, epoch, or seconds")
-    parser.add_argument("--dry-run", "--plan-only", dest="dry_run", action="store_true")
-    parser.add_argument("--resume", action="store_true", help="Compatibility flag; partial resume is automatic")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true")
     parser.add_argument("--extra-train-flag", action="append", default=[])
     return parser
 

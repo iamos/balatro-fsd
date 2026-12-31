@@ -248,8 +248,6 @@ def build_readout_ab_command(
         "0.0",
         "--kl-kickstart-steps",
         "0",
-        "--kl-anchor-checkpoint",
-        str(start_checkpoint),
         "--async-prefetch-mode",
         "lag1",
         "--public-baseline-source",
@@ -257,7 +255,6 @@ def build_readout_ab_command(
         "--no-start-checkpoint-use-ema",
         "--seed-prefix",
         str(seed_prefix),
-        "--use-v41-cls-readout",
         "--use-v41-new-feature-adapter",
         "--v41-new-feature-init-std",
         repr(float(DEFAULT_V41_NEW_FEATURE_INIT_STD)),
@@ -269,6 +266,8 @@ def build_readout_ab_command(
         "--v42-head-lr-mult",
         str(cfg["v42_head_lr_mult"]),
     ]
+    if not use_v42_layer_fused_pma:
+        cmd.append("--use-v41-cls-readout")
     if v42_decoupled_readout:
         cmd.append("--v42-decoupled-readout")
     if use_v42_layer_fused_pma:
@@ -523,8 +522,6 @@ def build_main_command(
         "0.0",
         "--kl-kickstart-steps",
         "0",
-        "--kl-anchor-checkpoint",
-        str(resume),
         "--async-prefetch-mode",
         "lag1",
         "--public-baseline-source",
@@ -1234,6 +1231,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--dry-run", action="store_true", default=False)
     p.add_argument("--compare", action="store_true", default=False)
+    p.add_argument(
+        "--compare-only",
+        action="store_true",
+        default=False,
+        help="Render comparison report from existing arm outputs without running training.",
+    )
     return p
 
 
@@ -1294,7 +1297,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "readout-ab":
         out_dir = Path(args.out_dir or DEFAULT_AB_OUT_DIR)
-        if args.compare and not args.dry_run:
+        if args.compare_only and not args.dry_run:
             md, payload = render_comparison_markdown(out_dir, segments=args.segments)
             print(md, flush=True)
             report_path = out_dir / "readout_ab_comparison.md"

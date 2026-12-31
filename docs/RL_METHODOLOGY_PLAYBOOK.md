@@ -347,6 +347,7 @@ cli_scope_checked: true # §6.4 Scope 확인 및 parser 검증 완료 여부
 ### 6.4 CLI 플래그 검증표 (코드 교차검증)
 
 > 검증 방법: `scripts/train_token_ppo.py`, `scripts/run_v32a_converge.py`, `src/balatro_fsd/training/segment_runner.py`, `src/balatro_fsd/training/ppo_trainer.py`, `scripts/eval_token_transformer.py`의 argparse/`build_train_cmd` 정적 검사(read-only). `file:line`은 `main @ affc762` 기준.
+> **권장 단일 프리셋 (`feat/cli-cleanup-and-arg-fixes`)**: v43 Pure-RL 표준 실행 시 ~40개 `--extra-train-flag` 대신 **`--preset v43-{auto,mps,cuda,cpu}`**(`src/balatro_fsd/cli_presets.py`)를 사용한다.
 > **Scope 표기**: `trainer` (`train_token_ppo.py`) · `converge` (`run_v32a_converge.py`) · `eval` (`eval_token_transformer.py`) · `trainer-only -> --extra-train-flag` (converge 미노출, token 단위 전달 필수) · `converge-only` (trainer 미노출) · `branch` (main 미병합).
 
 | 플래그 | 상태 | Scope | 코드 근거 (`file:line`) | 비고 |
@@ -357,7 +358,7 @@ cli_scope_checked: true # §6.4 Scope 확인 및 parser 검증 완료 여부
 | `--use-v42-layer-fused-pma` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:375`, `run_v32a_converge.py:2928`, `segment_runner.py:695` | A3 opt-in |
 | `--v42-pma-pol-queries` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:384`, `run_v32a_converge.py:2929` | 기본 4 |
 | `--v42-pma-val-queries` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:390`, `run_v32a_converge.py:2930` | 기본 4 |
-| `--v43-val-l3-grad-scale` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:396`, `run_v32a_converge.py:2931`, `segment_runner.py:702`, `token_model.py:1350-1361` | 범위 `[0.0,1.0]`; trainer 기본 1.0 |
+| `--v43-val-l3-grad-scale` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:396`, `run_v32a_converge.py:2931`, `segment_runner.py:702`, `token_model.py:1350-1361` | 범위 `[0.0,1.0]`; 기본 `None`(체크포인트 config 보존, fresh init 1.0) |
 | `--use-v43-phase-routed-pma` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:405`, `run_v32a_converge.py:2932` | `--use-v42-layer-fused-pma` 필수 |
 | `--use-v43-combat-macro-gate` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:414`, `run_v32a_converge.py:2933` | pointer_v1 + split phase + physics skip 필수 |
 | `--v42-backbone-lr-mult` / `--v42-head-lr-mult` / `--v42-gate-lr` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:424,433,442`, `run_v32a_converge.py:2935-2937` | warm-start 안전 가드 |
@@ -365,12 +366,12 @@ cli_scope_checked: true # §6.4 Scope 확인 및 parser 검증 완료 여부
 | `--v42-sp-mode` | `[검증됨]` | `converge-only` | `run_v32a_converge.py:2938`, `segment_runner.py:753` | choices: `off`, `on_start`, `adaptive` |
 | `--v42-sp-cooldown` | `[검증됨]` | `converge-only` | `run_v32a_converge.py:2942` | `adaptive` S&P 쿨다운(기본 4) |
 | `--v42-sp-l0-2-lambda` / `--v42-sp-l3-val-lambda` / `--v42-sp-pol-lambda` / `--v42-sp-seed` | `[검증됨]` | `trainer` / `converge` | `train_token_ppo.py:463-481`, `run_v32a_converge.py:2939-2943` | V42-R2 3-tier S&P 하이퍼파라미터 |
-| `--warmstart-shrink-alpha` | `[검증됨]` | `trainer-only -> --extra-train-flag` | `scripts/train_token_ppo.py:843`, `ppo_trainer.py:6569` | B1 uniform S&P, 기본 1.0=OFF. **다중 세그먼트 run에 유지 금지(1-seg 분리 실행)** |
+| `--warmstart-shrink-alpha` | `[검증됨]` | `trainer-only -> --extra-train-flag` | `scripts/train_token_ppo.py:843`, `ppo_trainer.py:6569` | B1 uniform S&P, 기본 1.0=OFF. 적용 시 `ema_state_dict` 자동 재동기화. **다중 세그먼트 run에 유지 금지(1-seg 분리 실행)** |
 | `--warmstart-perturb-std` | `[검증됨]` | `trainer-only -> --extra-train-flag` | `scripts/train_token_ppo.py:849`, `ppo_trainer.py:6570` | B1 uniform S&P, 기본 0.0=OFF. **1-seg 분리 실행** |
 | `--warmstart-perturb-seed` | `[검증됨]` | `trainer-only -> --extra-train-flag` | `scripts/train_token_ppo.py:855`, `ppo_trainer.py:6571` | B1 uniform S&P, 기본 0 |
 | `--critic-mode hl_gauss` | `[검증됨]` | `trainer` / `converge` | `scripts/train_token_ppo.py:1251`, `run_v32a_converge.py:2906` | B9, choices `scalar`/`hl_gauss` |
 | `--critic-num-bins 51` | `[검증됨]` | `trainer` / `converge` | `scripts/train_token_ppo.py:1277`, `run_v32a_converge.py:2907` | 기본 51 |
-| `--kl-anchor-checkpoint` | `[검증됨]` | `trainer` / `converge` | `scripts/train_token_ppo.py:163`, `run_v32a_converge.py:2909`, `ppo_trainer.py:6888` | B2 Kickstarting anchor (자체 `_anchor_cfg` 로드) |
+| `--kl-anchor-checkpoint` | `[검증됨]` | `trainer` / `converge` | `scripts/train_token_ppo.py:163`, `run_v32a_converge.py:2909`, `ppo_trainer.py:6888` | B2 Kickstarting anchor (`kl_beta0 > 0`일 때만 로드) |
 | `--kl-beta0` | `[검증됨]` | `trainer` / `converge` | `scripts/train_token_ppo.py:1413`, `run_v32a_converge.py:2910` | trainer 기본 0.05, converge preset `DEFAULT_KL_BETA0` |
 | `--kl-kickstart-steps` | `[검증됨]` | `trainer` / `converge` | `scripts/train_token_ppo.py:1289`, `run_v32a_converge.py:2911`, `policy_math.py:2235` | env-step 기준 beta→0 선형 감쇠 |
 | `--combat-ent-mult` | `[검증됨]` | `trainer-only -> --extra-train-flag` | `scripts/train_token_ppo.py:1327` | 기본 0.35; Wave 1 `0.0` 사용 |
@@ -385,6 +386,8 @@ cli_scope_checked: true # §6.4 Scope 확인 및 parser 검증 완료 여부
 | `--v41-new-feature-init-std` | `[검증됨]` | `trainer` / `converge` / `eval` | `scripts/train_token_ppo.py:317`, `run_v32a_converge.py:2919`, `eval_token_transformer.py:2489` | v41 adapter init |
 | `--v41-adapter-lr-mult` | `[검증됨]` | `trainer-only -> --extra-train-flag` | `scripts/train_token_ppo.py:326`, `scripts/run_v42.py:200`, `scripts/run_v41.py:264` | converge 직접 인자 아님 |
 | Filtered BC collector/trainer flags (`--max-csell`, `--max-hl1-fatal`, `--out-filtered`, `--dataset`) | `[검증됨-브랜치]` | `branch` | `feat/v43-wave-b-queue` commit `5447098`: `scripts/collect_filtered_winner_bc.py`, `scripts/train_filtered_winner_bc.py` | main `affc762` 미병합 — 사용 시 체리픽/머지 필요 |
+| 제거된 dead 플래그 (`--init-checkpoint`, `--value-mean-override`, `--value-std-override`, `--pipelined-rollout`, `run_v31c_converge.py --resume`/`--plan-only`) | `[제거됨]` | — | `feat/cli-cleanup-and-arg-fixes` | 테스트 참조 0건 무영향/중복 alias 정리 |
+| `--preset v43-{auto,mps,cuda,cpu}` | `[검증됨-브랜치]` | `trainer` / `converge` | `src/balatro_fsd/cli_presets.py` (`feat/cli-cleanup-and-arg-fixes`) | Pure-RL v43 단일 프리셋 (`--init-from-ema` BooleanOptionalAction 지원) |
 | `--num-layers` (6L+ student 생성) | `[미구현 / v44+ 후보]` | — | `src/balatro_fsd/training/ppo_trainer.py:6403` (`num_layers=4` 하드코딩) | `NEEDS_CODE_FIX` — 6L+ scaling 선행 조건 |
 | PPG / DAAC / IDAAC | `[미구현 / v44+ 후보]` | — | 대응 CLI 플래그/모듈 없음 | `NEEDS_CODE_FIX` |
 | JSRL / Plasticity Injection / ReDo / SIL / PAIR | `[미구현 / v44+ 후보]` | — | 대응 CLI 플래그/모듈 없음 | `NEEDS_CODE_FIX` |

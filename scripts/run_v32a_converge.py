@@ -2141,6 +2141,7 @@ _PRESET_HANDLED_KEYS: frozenset[str] = frozenset(
         "target_kl",
         "cycles",
         "ppo_total_cycles",
+        "post_eval_interval",
         "critic_mode",
         "critic_num_bins",
         "critic_sigma_ratio",
@@ -2186,6 +2187,14 @@ _PRESET_TO_CONVERGE_DEST: tuple[tuple[str, str], ...] = (
     ("async_prefetch_mode", "async_prefetch_mode"),
     ("public_baseline_source", "public_baseline_source"),
     ("weight_decay", "weight_decay"),
+    ("physics_summary_version", "physics_summary_version"),
+    ("v42_readout_mode", "v42_readout_mode"),
+    ("use_v42_layer_fused_pma", "use_v42_layer_fused_pma"),
+    ("v42_pma_pol_queries", "v42_pma_pol_queries"),
+    ("v42_pma_val_queries", "v42_pma_val_queries"),
+    ("v43_val_l3_grad_scale", "v43_val_l3_grad_scale"),
+    ("use_v43_phase_routed_pma", "use_v43_phase_routed_pma"),
+    ("use_v43_combat_macro_gate", "use_v43_combat_macro_gate"),
 )
 
 _TRAIN_PARSER_CACHE: argparse.ArgumentParser | None = None
@@ -2297,6 +2306,7 @@ def resolve_converge_preset_args(
         args._resolved_preset = dict(preset)
         args._resolved_preset_name = str(preset_name)
         args._preset_extra_train_flags = list(preset_extra)
+        args._explicit_dests = frozenset(explicit)
     else:
         if extra_tokens:
             train_parser = _load_train_parser()
@@ -2304,6 +2314,7 @@ def resolve_converge_preset_args(
         args._resolved_preset = {}
         args._resolved_preset_name = str(preset_name) if preset_name else None
         args._preset_extra_train_flags = []
+        args._explicit_dests = frozenset(explicit)
     return args
 
 
@@ -2607,7 +2618,26 @@ def _load_or_init_progress(args: argparse.Namespace, progress_path: Path) -> dic
     if progress_path.exists():
         data = json.loads(progress_path.read_text(encoding="utf-8"))
         data.setdefault("segments", {})
-        data.setdefault("convergence", initial_v32a_convergence_state(args))
+        conv = data.setdefault("convergence", initial_v32a_convergence_state(args))
+        explicit = set(getattr(args, "_explicit_dests", ()) or ())
+        for key, cast in (
+            ("base_lr", float),
+            ("lr_min_frac", float),
+            ("lr_floor", float),
+            ("lr_decay_patience", int),
+            ("stop_patience", int),
+            ("warmup_segments", int),
+            ("white_guard_pct", float),
+        ):
+            if key in explicit:
+                conv[key] = cast(getattr(args, key))
+        if (
+            "stop_patience" in explicit
+            and conv.get("status") == "converged_stop"
+            and int(conv.get("stop_patience", 0)) > int(conv.get("no_improve_streak", 0))
+        ):
+            conv["status"] = "running"
+            data["status"] = "running"
         return data
     data = _new_progress(args)
     atomic_write_json(progress_path, data)

@@ -104,15 +104,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Optional resume/init token checkpoint. When omitted (and --init-checkpoint "
-            "is unset), a fresh random-init 4L d=256 model is created."
+            "Optional resume/init token checkpoint. When omitted, "
+            "a fresh random-init 4L d=256 model is created."
         ),
-    )
-    parser.add_argument(
-        "--init-checkpoint",
-        type=Path,
-        default=None,
-        help="Optional init/resume checkpoint alias for --checkpoint (omit for fresh init).",
     )
     parser.add_argument(
         "--out",
@@ -395,10 +389,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--v43-val-l3-grad-scale",
         type=float,
-        default=1.0,
+        default=None,
         help=(
             "Opt-in V43: scale critic/p_win gradients flowing into encoder L3 "
-            "(in [0.0, 1.0]; 0.0 isolates L3 from critic rank collapse; default 1.0)."
+            "(in [0.0, 1.0]; 0.0 isolates L3 from critic rank collapse; default "
+            "None preserves checkpoint config or 1.0 for fresh init)."
         ),
     )
     parser.add_argument(
@@ -570,10 +565,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--p-win-trunk-grad-scale",
         type=float,
-        default=1.0,
+        default=None,
         help=(
             "Gradient scale applied to trunk features entering p_win_calib_head "
-            "(default 1.0 = full, 0.0 = detached, v37b uses 0.15)."
+            "(default None preserves checkpoint config or 1.0 for fresh init; "
+            "0.0 = detached, v37b uses 0.15)."
         ),
     )
     parser.add_argument(
@@ -833,10 +829,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--init-from-ema",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help=(
             "Load ema_state_dict weights instead of online state_dict when warm-starting "
-            "from --checkpoint / --init-checkpoint."
+            "from --checkpoint (supports --no-init-from-ema to override presets)."
         ),
     )
     parser.add_argument(
@@ -870,10 +867,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--physics-summary-version",
         type=int,
         choices=[PHYSICS_SUMMARY_VERSION_LEGACY, PHYSICS_SUMMARY_VERSION_H3],
-        default=PHYSICS_SUMMARY_VERSION_LEGACY,
+        default=None,
         help=(
-            "physics_summary feature version (default 1 legacy zeros; 2 enables H3 "
-            "slots 50..63). v1->v2 warm-start requires the explicit flag below."
+            "physics_summary feature version (default None preserves checkpoint "
+            "config or 1 for fresh init; 2 enables H3 slots 50..63). v1->v2 "
+            "warm-start requires the explicit flag below."
         ),
     )
     parser.add_argument(
@@ -991,15 +989,6 @@ def build_parser() -> argparse.ArgumentParser:
             "MPS/CUDA. Rollout collection, GAE, advantage normalization, value targets, "
             "KL metrics, and optimizer step stay fp32 (default off = fp32 unless "
             "--auto-hw enables bf16 and the flag is not explicitly overridden)."
-        ),
-    )
-    parser.add_argument(
-        "--pipelined-rollout",
-        action="store_true",
-        help=(
-            "Double-buffered 1-step pipelined PPO: a single background worker collects "
-            "cycle t+1 with a separate CPU snapshot model while the main thread performs "
-            "the cycle-t PPO update (default off = synchronous rollout then update)."
         ),
     )
     parser.add_argument(
@@ -1225,18 +1214,6 @@ def build_parser() -> argparse.ArgumentParser:
             "calibration heads (value/critic prefixes plus p_win_calib_head and "
             "aux_survival_head). Never unfreezes after critic warmup updates."
         ),
-    )
-    parser.add_argument(
-        "--value-mean-override",
-        type=float,
-        default=None,
-        help="Optional runtime override for reward/value normalization mean (checkpoint stats untouched).",
-    )
-    parser.add_argument(
-        "--value-std-override",
-        type=float,
-        default=None,
-        help="Optional runtime override for reward/value normalization std (checkpoint stats untouched).",
     )
     parser.add_argument(
         "--play-score-prior-init",

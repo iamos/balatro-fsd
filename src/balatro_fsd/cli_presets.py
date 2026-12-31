@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from balatro_fsd.training.obs_versions import OBS_VERSION_V9
+from balatro_fsd.training.obs_versions import OBS_VERSION_V9, OBS_VERSION_V11
 from balatro_fsd.util.json_safe import json_safe_cli as _json_safe
 
 REVIEW_SCRIPT = "review_lost_games.py"
@@ -43,6 +43,12 @@ V39C_PRESET_NAMES: tuple[str, ...] = (
     "v39c-mps",
     "v39c-cuda",
     "v39c-cpu",
+)
+V43_PRESET_NAMES: tuple[str, ...] = (
+    "v43-auto",
+    "v43-mps",
+    "v43-cuda",
+    "v43-cpu",
 )
 # Explicit registry of reserved/used EXIT_TRAIN windows. v39c must never
 # overlap any of these prior-generation/evaluation/reserved windows.
@@ -86,6 +92,7 @@ TRAIN_PRESET_NAMES: tuple[str, ...] = (
     "v38c-cuda",
     "v38c-cpu",
     *V39C_PRESET_NAMES,
+    *V43_PRESET_NAMES,
 )
 CALIBRATE_PRESET_NAMES: tuple[str, ...] = (
     "v38c-auto",
@@ -747,6 +754,96 @@ def _train_v38c_auto_preset(device: str) -> dict[str, Any]:
     }
 
 
+def _train_v43_pure_rl_preset(device: str) -> dict[str, Any]:
+    """Pure-RL v43 standard preset (replaces ~40 repeated --extra-train-flag tokens)."""
+    return {
+        "device": device,
+        "deck": "b_red",
+        "obs_version": OBS_VERSION_V11,
+        "physics_summary_version": 2,
+        "policy_head_mode": "pointer_v1",
+        "enable_subset_scorer": True,
+        "reward_mode": "pure_win",
+        "stop_on_win": True,
+        "stake_mixture": "8:0.85,1:0.15",
+        "lr": 3.0e-6,
+        "weight_decay": 1.0e-4,
+        "kl_beta0": 0.0,
+        "exit_coef": 0.0,
+        "exit_coef_final": 0.0,
+        "gamma": 0.996,
+        "gae_lambda": 0.96,
+        "gae_lambda_combat": 0.88,
+        "gae_lambda_macro": 0.975,
+        "play_score_prior_init": 10.0,
+        "shop_ent_target": 0.5,
+        "shop_ent_mult": 1.0,
+        "shop_ent_lr": 0.25,
+        "shop_ent_mult_max": 6.0,
+        "combat_ent_mult": 0.0,
+        "subset_ent_floor": 0.85,
+        "subset_ent_boost": 2.0,
+        "subset_ent_coef": 0.0002,
+        "sub_ent_target_floor": 0.85,
+        "sub_ent_target_ceil": 1.05,
+        "include_pack_in_shop_ent": True,
+        "fix_trailing_microbatch_weight": True,
+        "lr_warmup_cycles": 10,
+        "skip_lr_mult": 5.0,
+        "skip_weight_decay": 0.0,
+        "val_calib_coef": 0.0,
+        "use_physics_skip": True,
+        "physics_skip_dim": 64,
+        "use_nonlinear_physics_skip": True,
+        "use_context_conditioned_physics_skip": True,
+        "use_aux_survival_head": True,
+        "aux_survival_coef": 0.08,
+        "use_p_win_head": True,
+        "p_win_coef": 1.0,
+        "p_win_lr_mult": 20.0,
+        "p_win_trunk_grad_scale": 0.15,
+        "pwin_calib_mask_fdr_replay": True,
+        "use_mean_pool_readout_skip": True,
+        "use_l2_readout_skip": True,
+        "use_post_readout_queries": True,
+        "num_readout_queries": 4,
+        "readout_fuse_mode": "concat",
+        "use_split_phase_heads": True,
+        "use_dual_privileged_critic": True,
+        "v42_readout_mode": "replace",
+        "use_v42_layer_fused_pma": True,
+        "v42_pma_pol_queries": 4,
+        "v42_pma_val_queries": 4,
+        "v43_val_l3_grad_scale": 0.0,
+        "use_v43_phase_routed_pma": True,
+        "use_v43_combat_macro_gate": True,
+        "critic_mode": "hl_gauss",
+        "critic_num_bins": 51,
+        "critic_sigma_ratio": 0.75,
+        "init_from_ema": False,
+        "ema_decay": 0.9985,
+        "amp_bf16": True,
+        "torch_threads": 2,
+        "n_envs": 256,
+        "rollout_steps": 32768,
+        "minibatch_size": 4096,
+        "n_epochs": 4,
+        "target_kl": 0.03,
+        "cycles": 100,
+        "ppo_total_cycles": 3056,
+        "post_eval_interval": 100,
+        "seed_prefix": "TOKEN_TRAIN_V43_",
+        "async_ring_buffer": True,
+        "async_prefetch_mode": "lag1",
+        "public_baseline_source": "collector",
+        "fdr_mix_ratio": 0.25,
+        "fdr_min_ante": 1,
+        "fdr_max_ante": 5,
+        "fdr_ring_cap": 512,
+        "fdr_max_replays": 4,
+    }
+
+
 def _calibrate_v38c_auto_presets(device: str) -> dict[str, dict[str, Any]]:
     return {
         "collect": {
@@ -805,13 +902,21 @@ def get_preset(
         )
     if name == "legacy":
         return {}
+    is_v43 = name in V43_PRESET_NAMES
     is_v39c = name in V39C_PRESET_NAMES
-    device_token = name.split("v39c-" if is_v39c else "v38c-", 1)[1]
+    if is_v43:
+        device_token = name.split("v43-", 1)[1]
+    elif is_v39c:
+        device_token = name.split("v39c-", 1)[1]
+    else:
+        device_token = name.split("v38c-", 1)[1]
     device = (
         resolve_auto_device(torch_module)
         if device_token == "auto"
         else device_token
     )
+    if script == TRAIN_SCRIPT and is_v43:
+        return _train_v43_pure_rl_preset(_normalize_device(device))
     if script == REVIEW_SCRIPT:
         safe_threads = detect_safe_rayon_threads(physical_cores)
         preset = _review_v38c_preset(

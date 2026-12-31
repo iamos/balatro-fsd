@@ -221,6 +221,7 @@ V41_ADAPTER_PARAM_PREFIXES: tuple[str, ...] = (
     "v42_layer_mix_logits",
     "v42_pol_pma_",
     "v42_val_pma_",
+    "v43_pol_pma_",
     "v42_readout_gate",
     "v42_pol_readout_gate",
     "v42_val_readout_gate",
@@ -244,6 +245,7 @@ V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
     "pointer_type_head",
     "pointer_type_embed",
     "pointer_type_skip_",
+    "v43_combat_macro_gate",
     "pointer_entity",
     "pointer_card_",
     "policy_head.",
@@ -5175,17 +5177,16 @@ def run_critic(
     allow_v9_to_v10 = bool(getattr(args, "allow_v9_to_v10_warmstart", False))
     allow_v9_to_v11 = bool(getattr(args, "allow_v9_to_v11_warmstart", False))
     allow_v10_to_v11 = bool(getattr(args, "allow_v10_to_v11_warmstart", False))
-    want_ps_version = int(
-        getattr(
-            args,
-            "physics_summary_version",
-            PHYSICS_SUMMARY_VERSION_LEGACY,
-        )
-        or PHYSICS_SUMMARY_VERSION_LEGACY
+    raw_ps_version = getattr(args, "physics_summary_version", None)
+    want_ps_version = (
+        int(raw_ps_version)
+        if raw_ps_version is not None
+        else PHYSICS_SUMMARY_VERSION_LEGACY
     )
     allow_ps_upgrade = bool(
         getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
     )
+    warm_info: dict[str, int] = {"modified_weights": 0, "protected_weights": 0, "skipped_weights": 0}
     model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
         args.checkpoint,
         device=device,
@@ -5895,9 +5896,6 @@ def init_fresh_token_model(
 
 
 def resolve_input_checkpoint(args: argparse.Namespace) -> Path | None:
-    init_ckpt = getattr(args, "init_checkpoint", None)
-    if init_ckpt is not None:
-        return Path(init_ckpt)
     ckpt = getattr(args, "checkpoint", None)
     return Path(ckpt) if ckpt is not None else None
 
@@ -6360,9 +6358,14 @@ def run_ppo(
     want_v43_combat_macro_gate = bool(
         getattr(args, "use_v43_combat_macro_gate", False)
     )
-    p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
-    skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
-    v41_adapter_lr_mult = float(getattr(args, "v41_adapter_lr_mult", 1.0) or 1.0)
+    raw_p_win_lr_mult = getattr(args, "p_win_lr_mult", None)
+    p_win_lr_mult = 1.0 if raw_p_win_lr_mult is None else float(raw_p_win_lr_mult)
+    raw_skip_lr_mult = getattr(args, "skip_lr_mult", None)
+    skip_lr_mult = 1.0 if raw_skip_lr_mult is None else float(raw_skip_lr_mult)
+    raw_v41_adapter_lr_mult = getattr(args, "v41_adapter_lr_mult", None)
+    v41_adapter_lr_mult = (
+        1.0 if raw_v41_adapter_lr_mult is None else float(raw_v41_adapter_lr_mult)
+    )
     v42_gate_lr = validate_v42_gate_lr_arg(args)
     raw_v42_backbone_lr_mult = getattr(args, "v42_backbone_lr_mult", 1.0)
     v42_backbone_lr_mult = _validate_lr_mult(
@@ -6382,17 +6385,16 @@ def run_ppo(
         and (abs(skip_lr_mult - 1.0) > 1e-12 or skip_weight_decay_arg is not None)
     )
     want_dual_priv = bool(getattr(args, "use_dual_privileged_critic", False))
-    want_ps_version = int(
-        getattr(
-            args,
-            "physics_summary_version",
-            PHYSICS_SUMMARY_VERSION_LEGACY,
-        )
-        or PHYSICS_SUMMARY_VERSION_LEGACY
+    raw_ps_version = getattr(args, "physics_summary_version", None)
+    want_ps_version = (
+        int(raw_ps_version)
+        if raw_ps_version is not None
+        else PHYSICS_SUMMARY_VERSION_LEGACY
     )
     allow_ps_upgrade = bool(
         getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
     )
+    warm_info: dict[str, int] = {"modified_weights": 0, "protected_weights": 0, "skipped_weights": 0}
     if want_physics_skip or want_dual_priv:
         want_split_heads = True
     if input_checkpoint is None:
@@ -6495,7 +6497,9 @@ def run_ppo(
             physics_skip_dim=(
                 want_physics_skip_dim if want_physics_skip else None
             ),
-            physics_summary_version=want_ps_version,
+            physics_summary_version=(
+                int(raw_ps_version) if raw_ps_version is not None else None
+            ),
             allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
             separate_physics_skip_heads=True if want_separate_skip else None,
             use_nonlinear_physics_skip=True if want_nonlinear_skip else None,
@@ -6884,7 +6888,7 @@ def run_ppo(
     teacher_device = torch.device(getattr(args, "teacher_device", "cpu"))
     kl_anchor_checkpoint = getattr(args, "kl_anchor_checkpoint", None)
     anchor_model = None
-    if kl_anchor_checkpoint is not None:
+    if kl_anchor_checkpoint is not None and float(getattr(args, "kl_beta0", 0.0)) > 0.0:
         anchor_model, _anchor_cfg, _anchor_stats, _am, _av, _ast = load_token_checkpoint(
             Path(kl_anchor_checkpoint), device=device, dropout=0.0
         )
@@ -6967,7 +6971,8 @@ def run_ppo(
     kl_kickstart_steps = int(getattr(args, "kl_kickstart_steps", 0) or 0)
     kl_kickstart_steps_done = int(online_state.get("kl_kickstart_steps_done", 0) or 0)
     shop_ent_target = float(getattr(args, "shop_ent_target", 0.0) or 0.0)
-    shop_ent_lr = float(getattr(args, "shop_ent_lr", 0.25) or 0.25)
+    raw_shop_ent_lr = getattr(args, "shop_ent_lr", None)
+    shop_ent_lr = 0.25 if raw_shop_ent_lr is None else float(raw_shop_ent_lr)
     base_shop_ent_mult = float(getattr(args, "shop_ent_mult", 1.0))
     shop_ent_mult_max = max(
         base_shop_ent_mult, float(getattr(args, "shop_ent_mult_max", 6.0) or 6.0)
@@ -6989,7 +6994,8 @@ def run_ppo(
     )
     sub_ent_boost = float(getattr(args, "subset_ent_boost", 1.0) or 1.0)
     sub_ent_target_ceil = float(getattr(args, "sub_ent_target_ceil", 0.0) or 0.0)
-    sub_ent_lr = float(getattr(args, "sub_ent_lr", 0.15) or 0.15)
+    raw_sub_ent_lr = getattr(args, "sub_ent_lr", None)
+    sub_ent_lr = 0.15 if raw_sub_ent_lr is None else float(raw_sub_ent_lr)
     base_sub_ent_coef = float(getattr(args, "subset_ent_coef", 0.002))
     sub_ent_band_active = sub_ent_target_floor > 0.0 or sub_ent_target_ceil > 0.0
     if sub_ent_target_ceil > 0.0:
@@ -7022,6 +7028,12 @@ def run_ppo(
     ema_update_plan: dict[str, Any] | None = None
     ema_warmup_keys: set[str] = set()
     ema_warmup_step = int(online_state.get("ema_warmup_step", 0) or 0)
+    weights_mutated_at_startup = bool(
+        warm_info.get("modified_weights", 0) > 0
+        or bool(getattr(args, "reinit_v42_readout", False))
+        or bool(reset_meta.get("reset_critic_head", False))
+        or bool(reset_meta.get("reset_calibration_heads", False))
+    )
     if ema_decay > 0.0:
         loaded_ema: dict[str, torch.Tensor] | None = None
         if input_checkpoint is not None and input_checkpoint.exists():
@@ -7047,6 +7059,7 @@ def run_ppo(
             if (
                 not bool(getattr(args, "reset_online_state", False))
                 and not bool(getattr(args, "init_from_ema", False))
+                and not weights_mutated_at_startup
             ):
                 cand_ema = raw_ckpt_ema.get("ema_state_dict")
                 if (
@@ -7253,6 +7266,14 @@ def run_ppo(
                 log_label="safe_reprojection",
             )
         )
+        if ema_state_dict is not None:
+            ema_state_dict = {
+                k: v.detach().to(device=device).clone()
+                for k, v in model.state_dict().items()
+            }
+            ema_update_plan = _build_ema_update_plan(
+                ema_state_dict, model, warmup_keys=ema_warmup_keys
+            )
 
     async_requested = bool(getattr(args, "async_ring_buffer", False))
     async_max_policy_lag_cycles = int(
@@ -7298,6 +7319,8 @@ def run_ppo(
             hard_seeds=run_hard_seeds,
             stop_on_win=bool(args.stop_on_win),
             stake_mixture=stake_mixture,
+            deck_mixture=deck_mixture,
+            fdr_weighted_selection=fdr_weighted_selection,
             enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
             pointer_mode=bool(pointer_mode),
             optimize_order=bool(getattr(args, "optimize_order", False)),
