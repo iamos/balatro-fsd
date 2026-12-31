@@ -6699,9 +6699,13 @@ def _run_agent_locked(
             t_gs0 = time.perf_counter()
             pre_snapshot: dict[str, Any] | None = None
             pre_mask: dict[str, Any] | None = None
+            step_recv_timing: dict[str, Any] = {}
             try:
                 _pace_auto_state_poll()
                 state_sample = live_state_source.fetch()
+                _rt_after_fetch = getattr(live_state_source, "last_recv_timing", None)
+                if isinstance(_rt_after_fetch, Mapping):
+                    step_recv_timing = dict(_rt_after_fetch)
                 gamestate = state_sample.gamestate
                 pre_snapshot = state_sample.snapshot
                 pre_mask = state_sample.mask
@@ -7274,6 +7278,11 @@ def _run_agent_locked(
                     try:
                         _pace_auto_state_poll()
                         pack_sample = live_state_source.fetch()
+                        _rt_after_pack = getattr(
+                            live_state_source, "last_recv_timing", None
+                        )
+                        if isinstance(_rt_after_pack, Mapping):
+                            step_recv_timing = dict(_rt_after_pack)
                         state_sample = pack_sample
                         gamestate = pack_sample.gamestate
                         pack_pre_snapshot = pack_sample.snapshot
@@ -9509,6 +9518,10 @@ def _run_agent_locked(
                 action_transition_reconciled = False
                 action_transition_reconcile_polls = 0
                 action_transition_reconcile_error: str | None = None
+                reconciled_sample: Any = None
+                reconciled_snapshot: Mapping[str, Any] | None = None
+                reconciled_source = STATE_SOURCE_EXPORTER
+                skip_invalidate_after_reconcile = False
                 refusal_error: str | None = None
                 transport_error: str | None = None
                 transport_recoverable = False
@@ -9795,6 +9808,7 @@ def _run_agent_locked(
                                         _heartbeat_tick()
                                         probe_sample: Any = None
                                         probe_reason: str | None = None
+                                        _probe_src: str | None = None
                                         try:
                                             if (
                                                 str(
@@ -9875,6 +9889,16 @@ def _run_agent_locked(
                                                     snapshot=probe_snapshot,
                                                 ):
                                                     reconciled = True
+                                                    reconciled_sample = probe_sample
+                                                    reconciled_snapshot = probe_snapshot
+                                                    reconciled_source = str(
+                                                        _probe_src
+                                                        or getattr(
+                                                            probe_sample,
+                                                            "source",
+                                                            STATE_SOURCE_EXPORTER,
+                                                        )
+                                                    )
                                                     reconciled_elapsed_ms = (
                                                         time.perf_counter() - t_cmd0
                                                     ) * 1000.0
@@ -10046,7 +10070,11 @@ def _run_agent_locked(
                             else None
                         ),
                     }
-                recv_timing = getattr(live_state_source, "last_recv_timing", None)
+                recv_timing = (
+                    step_recv_timing
+                    if step_recv_timing
+                    else getattr(live_state_source, "last_recv_timing", None)
+                )
                 rt_map = recv_timing if isinstance(recv_timing, Mapping) else {}
                 fsd_meta_map = (
                     state_fsd_meta if isinstance(state_fsd_meta, Mapping) else {}
@@ -10433,6 +10461,31 @@ def _run_agent_locked(
 
                 if action_barrier.state is BarrierState.DISPATCHING:
                     action_barrier.mark_dispatched()
+                    if reconciled_sample is not None:
+                        rec_obs = (
+                            reconciled_snapshot
+                            if isinstance(reconciled_snapshot, Mapping)
+                            else getattr(reconciled_sample, "snapshot", None)
+                        )
+                        if not isinstance(rec_obs, Mapping):
+                            rec_obs = getattr(reconciled_sample, "gamestate", None)
+                        rec_meta = _sample_fsd_meta(reconciled_sample)
+                        action_barrier.observe(
+                            rec_obs, rec_meta, source=reconciled_source
+                        )
+                        if (
+                            action_barrier.state is BarrierState.IDLE_READY
+                            and getattr(reconciled_sample, "source", None)
+                            == STATE_SOURCE_EXPORTER
+                            and getattr(reconciled_sample, "player_view", None)
+                            is not None
+                        ):
+                            commit_fn = getattr(
+                                live_state_source, "_commit_exporter_sample", None
+                            )
+                            if callable(commit_fn):
+                                commit_fn(reconciled_sample, reconciled_source)
+                                skip_invalidate_after_reconcile = True
 
                 no_blind_resync_count = 0
                 no_blind_refusal_cooldown_until = 0.0
@@ -10489,15 +10542,18 @@ def _run_agent_locked(
                 last_rpc_ms = total_rpc_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 # A successful action advances the run: never replay the
-                # pre-action cached exporter view on the next poll.
-                invalidate_cached = getattr(
-                    live_state_source, "invalidate_cached_view", None
-                )
-                if callable(invalidate_cached):
-                    try:
-                        invalidate_cached()
-                    except Exception:  # noqa: BLE001 - best-effort cache hygiene
-                        pass
+                # pre-action cached exporter view on the next poll (unless
+                # ack-timeout reconciliation just committed the verified
+                # post-action settled Exporter view above).
+                if not skip_invalidate_after_reconcile:
+                    invalidate_cached = getattr(
+                        live_state_source, "invalidate_cached_view", None
+                    )
+                    if callable(invalidate_cached):
+                        try:
+                            invalidate_cached()
+                        except Exception:  # noqa: BLE001 - best-effort cache hygiene
+                            pass
                 overlap_pending_key = None
                 overlap_pending_polls = 0
                 _emit_hud("PAUSED" if paused else "RUNNING")

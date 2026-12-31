@@ -93,6 +93,11 @@ IN_FLIGHT_HARD_RECEIVE_CAP_S = 0.25
 # arrives or the barrier transitions to RECOVERING.
 BARRIER_POLL_RECEIVE_TIMEOUT_S = 0.25
 BARRIER_POLL_MAX_ITERATIONS = 640
+# When action_rpc has already returned complete (or reconciled), bound how long
+# fetch() waits for a missing/dropped post-action Exporter frame before
+# recovering via a single gamestate() RPC (strictly keeping stale-frame
+# rejection inside ActionBarrierFSM).
+EXPORTER_POST_RPC_COMMIT_TIMEOUT_S = 0.50
 
 
 class LiveStateError(RuntimeError):
@@ -1545,20 +1550,36 @@ class LiveStateSource:
         if self._action_barrier.is_blocking and self.state_source == STATE_SOURCE_EXPORTER:
             # While the action barrier is awaiting commit/settle, wait up to one
             # full exporter push tick per poll and never replay the stale
-            # pre-action view or fall back to RPC before commit/settle timeout
-            # transitions the barrier to RECOVERING.
+            # pre-action view or fall back to RPC prematurely. Once action_rpc
+            # has already returned, bound AWAITING_COMMIT waits for a genuinely
+            # missing/dropped frame to EXPORTER_POST_RPC_COMMIT_TIMEOUT_S so an
+            # idle post-action board never stalls for the full 3.0s watchdog.
             poll_timeout_s = min(
                 max(self.exporter_receive_timeout_s, 0.0),
                 BARRIER_POLL_RECEIVE_TIMEOUT_S,
             )
+            barrier_commit_timeout_s = float(
+                getattr(self._action_barrier, "commit_timeout_s", 3.0)
+            )
+            barrier_settle_timeout_s = float(
+                getattr(self._action_barrier, "settle_timeout_s", 5.0)
+            )
+            is_awaiting_settle = (
+                self._action_barrier.state is BarrierState.AWAITING_SETTLE
+            )
             max_wait_s = (
-                float(getattr(self._action_barrier, "settle_timeout_s", 5.0))
-                if self._action_barrier.state is BarrierState.AWAITING_SETTLE
-                else float(getattr(self._action_barrier, "commit_timeout_s", 3.0))
+                barrier_settle_timeout_s
+                if is_awaiting_settle
+                else min(barrier_commit_timeout_s, EXPORTER_POST_RPC_COMMIT_TIMEOUT_S)
             )
             max_wait_s = max(max_wait_s, 0.0)
+            barrier_clock = getattr(self._action_barrier, "_clock", time.monotonic)
             deadline = time.monotonic() + max_wait_s + IN_FLIGHT_HARD_BOUND_MARGIN_S
             reason: str | None = None
+            post_rpc_bound_reason = (
+                "no new PlayerView received before timeout "
+                f"(post-RPC {max_wait_s:.2f}s bound)"
+            )
             for _ in range(BARRIER_POLL_MAX_ITERATIONS):
                 sample, reason, source_kind = self._exporter_sample(
                     receive_timeout_s=poll_timeout_s,
@@ -1571,7 +1592,35 @@ class LiveStateSource:
                         if isinstance(sample.snapshot, Mapping)
                         else sample.gamestate
                     )
+                    prev_barrier_state = self._action_barrier.state
                     self._action_barrier.observe(obs, sample.fsd_meta, source=kind)
+                    if (
+                        prev_barrier_state is BarrierState.AWAITING_COMMIT
+                        and self._action_barrier.state is BarrierState.AWAITING_COMMIT
+                    ):
+                        # Stale pre-action frame was rejected by the barrier; do
+                        # not cache or return it. Keep polling within the bound.
+                        anchor = getattr(self._action_barrier, "anchor", None)
+                        if (
+                            anchor is not None
+                            and max_wait_s < barrier_commit_timeout_s
+                            and (float(barrier_clock()) - float(anchor.started_at))
+                            >= max_wait_s
+                        ):
+                            if self.fallback_to_balatrobot:
+                                return self._rpc_sample(
+                                    fallback_used=True,
+                                    fallback_reason=post_rpc_bound_reason,
+                                )
+                            raise LiveStateUnavailableError(
+                                "exporter state source unavailable: "
+                                f"{post_rpc_bound_reason}"
+                            )
+                        remaining_s = deadline - time.monotonic()
+                        if remaining_s <= 0.0:
+                            break
+                        time.sleep(min(IN_FLIGHT_RETRY_SLEEP_S, remaining_s))
+                        continue
                     if self._action_barrier.state is not BarrierState.RECOVERING:
                         return self._commit_exporter_sample(sample, kind)
                     return sample
@@ -1594,6 +1643,23 @@ class LiveStateSource:
                     )
                 if not self._action_barrier.is_blocking:
                     return self._fetch_once()
+                if self._action_barrier.state is BarrierState.AWAITING_COMMIT:
+                    anchor = getattr(self._action_barrier, "anchor", None)
+                    if (
+                        anchor is not None
+                        and max_wait_s < barrier_commit_timeout_s
+                        and (float(barrier_clock()) - float(anchor.started_at))
+                        >= max_wait_s
+                    ):
+                        if self.fallback_to_balatrobot:
+                            return self._rpc_sample(
+                                fallback_used=True,
+                                fallback_reason=post_rpc_bound_reason,
+                            )
+                        raise LiveStateUnavailableError(
+                            "exporter state source unavailable: "
+                            f"{post_rpc_bound_reason}"
+                        )
                 remaining_s = deadline - time.monotonic()
                 if remaining_s <= 0.0:
                     break
@@ -1615,7 +1681,14 @@ class LiveStateSource:
             if self.fallback_to_balatrobot:
                 return self._rpc_sample(
                     fallback_used=True,
-                    fallback_reason=reason or "action barrier poll deadline exhausted",
+                    fallback_reason=(
+                        post_rpc_bound_reason
+                        if (
+                            self._action_barrier.state is BarrierState.AWAITING_COMMIT
+                            and max_wait_s < barrier_commit_timeout_s
+                        )
+                        else (reason or "action barrier poll deadline exhausted")
+                    ),
                 )
             raise LiveStateUnavailableError(
                 "exporter state source unavailable: "

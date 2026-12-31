@@ -419,7 +419,7 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
             or _value_changed(anchor.pre_state_fp, state_fp)
         )
 
-    if kind == "Sell":
+    if kind in ("Sell", "SellCard"):
         if (
             joker_n is not None
             and anchor.pre_joker_n is not None
@@ -438,7 +438,7 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
             and dollars > anchor.pre_dollars
         )
 
-    if kind == "Use":
+    if kind in ("Use", "UseConsumable"):
         if (
             consumable_n is not None
             and anchor.pre_consumable_n is not None
@@ -481,7 +481,7 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
     if kind == "SkipPack":
         return phase in ("shop", "blind_select")
 
-    if kind == "SwapJokers":
+    if kind in ("SwapJokers", "SwapJokersLeft", "SwapJokersRight"):
         if _value_changed(anchor.pre_state_fp, state_fp):
             return True
         if (
