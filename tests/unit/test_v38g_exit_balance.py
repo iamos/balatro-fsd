@@ -1285,21 +1285,21 @@ class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
             # VSR replay parity: PhysicsPlanKey now includes ante/round/aux_hash so
             # cached probe plans cannot leak across public states; records/arrays
             # hashes are refreshed (report summary hash unchanged).
-            print(
-                f"GOLDEN_HASHES report={report_sha} records={records_sha} arrays={arrays_sha}",
-                flush=True,
-            )
+            # Physics parity fixes after the previous golden refresh (edition
+            # double-count / lucky-retrigger / copier parity, truncated tail
+            # evaluation) refresh all three deterministic hashes; behavior stays
+            # fixed under the explicit legacy opt-out.
             self.assertEqual(
                 report_sha,
-                "4ceefb186d27fea79140b0ad43cf920900c596718958fd10c24b6c73cf872d0a",
+                "db09b15673b53a928f7a980f095a0b4d532732132dbc9b5fefc3382f4f536289",
             )
             self.assertEqual(
                 records_sha,
-                "615eeb53bf74d826f5ff15263e0471b9f20be288a5e5832765264e24a3996150",
+                "e2621ce526e3fed21d4a8e875f377bac466ce3432e80ff5553332372bf0fc387",
             )
             self.assertEqual(
                 arrays_sha,
-                "7939fb3c933a1b3b185cd4c863e82c986cd6bd6bcf3e47de26b148ad3d900407",
+                "ae60d25c01699e68640cb9753ddd8af1b29c5db3eadf5d8bec2ec8fa1a17aada",
             )
             self.assertFalse(report["config"]["pwin_tie_score_ratio"])
             self.assertNotIn("balanced_extraction", report)

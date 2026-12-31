@@ -768,15 +768,15 @@ class TestLearnerValuePubReuse(unittest.TestCase):
         np.testing.assert_array_equal(adv_reuse, exp_adv)
         np.testing.assert_array_equal(ret_reuse, exp_ret)
         self.assertEqual(info_reuse["value_std_used"], stats["value_std_used"])
-        # The public tail bootstrap was needed and differs from private, proving
-        # no V_priv mixing occurred.
+        # The public truncated-value tail was needed and differs from the
+        # private tail bootstrap, proving no V_priv mixing occurred.
         mixed_adv, _mixed_ret, _ = finalize_rollout_gae_arrays(
             rewards_raw=np.asarray(buffer.rewards[:n], dtype=np.float32),
             values_baseline=np.asarray(buffer.value_pub[:n], dtype=np.float32),
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=np.asarray(buffer.truncated[:n], dtype=bool),
             truncated_values=np.asarray(buffer.truncated_values[:n], dtype=np.float32),
-            truncated_values_valid=np.asarray(buffer.truncated_values_valid[:n], dtype=bool),
+            truncated_values_valid=np.zeros(n, dtype=bool),
             phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
             actions=np.asarray(buffer.actions[:n], dtype=np.int64),
             n_envs=1,
