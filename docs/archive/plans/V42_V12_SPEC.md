@@ -1,6 +1,6 @@
 # V42 v12 Observation Spec (Draft / Planning Only)
 
-> Scope: documentation summary derived from `docs/plans/V42_MULTIDECK_AUDIT.md`.
+> Scope: documentation summary derived from `docs/archive/plans/V42_MULTIDECK_AUDIT.md`.
 > This document does **not** change any Rust/Python encoder, fixtures, `_native.abi3.so`,
 > or checkpoints. In code, `DEFAULT_OBS_VERSION` remains `v7` (`obs_versions.py:25`),
 > while active v41–v43 training runs pass `--obs-version v11_zero_drop_p2` explicitly.

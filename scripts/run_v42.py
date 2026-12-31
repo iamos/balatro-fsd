@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified V42 entry point for Readout A/B Pilot and Tier-1 Multi-Deck + PLR Main.
 
-Follows ``docs/plans/V42_READOUT_AB_PILOT_PLAN.md`` strictly:
+Follows ``docs/archive/plans/V42_READOUT_AB_PILOT_PLAN.md`` strictly:
 - Zero-Heuristic Pure-RL, Public-State-Only inference
 - Fighting-spirit standard defaults ON
 - Repo-relative paths only; Python interpreter via ``$TORCH_PY`` (or ``sys.executable``)

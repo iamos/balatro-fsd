@@ -31,7 +31,7 @@
 | **10** | **P1** | 4/5 | **`+3–6pp` Greedy Gold-500** (교정 탐색·상점 피벗 증류) | M | `Python-only` | ExIt Gen2 + `positive_mining` 재분석 (`EXIT_TRAIN_0..1999`, 교정 `p_win_calib_head` + 탐색 오버라이드) | #1 (탐색 검증) |
 | **11** | **P1** | 4/5 | 무설정 Windows 배포·관전 UX 완성 | M | `Full-stack` | S4-short 경량 패키징 & CI 릴리스 (`windows-latest` baseline x86-64 `_native.pyd` + `.pt` + CPU-torch + `SHA256SUMS.txt` + 원클릭 런처) | #8, #9 (S2+S3) |
 | **12** | **P1** | 4/5 | Tier 1~4 지연 분리 계측 완성 + Rust 미세 최적화 | M | `Rust-rebuild` | Rust 리빌드 묶음 (Latency Phase B `c8bbdf7` + `encode_live_frame_json` `0aa0997` 완료; optional PyO3 borrow / `discard_subsets.rs` `high_lut` 잔여) | 학습 유휴 시 |
-| **13** | **P2** | 3/5 | 희소 overflow 완전 제거 (`0/164,200` eval, 학습 `<=0.00342%`) | M | `Rust-rebuild` | `v12` 관측 스펙(`docs/plans/V42_V12_SPEC.md`) + F5 상점 overflow(`>8`) 및 Painted `hand > 16` u32/u64 비트마스크 | v42 라인 종료 후 |
+| **13** | **P2** | 3/5 | 희소 overflow 완전 제거 (`0/164,200` eval, 학습 `<=0.00342%`) | M | `Rust-rebuild` | `v12` 관측 스펙(`docs/archive/plans/V42_V12_SPEC.md`) + F5 상점 overflow(`>8`) 및 Painted `hand > 16` u32/u64 비트마스크 | v42 라인 종료 후 |
 | **14** | **P2** | 4/5 | 학습 SPS `+8–16%` + 용량 천장 확장 | M | `Python-only` | 하드웨어 SPS & `Python P2-LibOpt` (주요 항목 `04366a2` 완료; `--profile-collector` 실측 및 `6L × d=256+` A/B 잔여) | `6L`은 #3 충족 후 |
 | **15** | **P2** | 3/5 | 저장소 위생·유지보수성 대폭 개선 | L | `Python-only` | 저장소/모놀리식 정리 (`git worktree` 87건 / 병합 브랜치 73건, 대형 파일 분할, `eval_token_transformer.py` 구 36-macro 분기 정리) | 단계적 수행 |
 | **16** | **P2** | 3/5 | PyTorch 무의존 추론 + 장기 쇼케이스/실게임 검증 | L | `Full-stack` | S4-long ONNX/Rust fp32 전환 + Wave 4.5 Cyber Aquarium(Endless Ante 12+) + Windows Steam 리플레이 점수 Differential 테스트 | #9, #11 |
@@ -169,7 +169,7 @@
 - [x] [Rust-rebuild | core-infer] `eval_arena` `FxHashMap`/`FxHashSet` + `&str` check 완료 (commits: `e1fd4ad`, `0966ff4`; merges: `b2b72e0`, `ab7daa0`)
 - [x] [Rust-rebuild | core-infer] **Latency 4-Tier Phase B (`R1`–`R3`)** 완료 (feature: `4d82a0e`; merge: `c8bbdf7`; `R1` `eval_arena` `encode_ms`/`step_physics_ms`/`mean_batch_latency_ms`, `R2` `anytime_pimc` `world_init_ms`/`eval_ms`/`early_stop_check_ms`, `R3` `closed_loop_pool` `init_ms`/`step_ms` + PyO3 노출; `bitexact_cycle1.json` 20/20 exact)
 - [ ] [Rust-rebuild | core-infer] 소규모 Rust 감사 정리: optional PyO3 input-action borrow, `crates/balatro-infer/src/discard_subsets.rs:281-300` `if n > 8` `high_lut` (`live_order.rs:633` `.unwrap_or(cur)`는 이미 panic-safe로 유지)
-- [ ] [Rust-rebuild | core-infer] `v12` 관측 스펙(`docs/plans/V42_V12_SPEC.md`) + F5 상점 `>8` 바우처/부스터 예약·확장 + Painted `hand > 16` u32/u64 subset bitmask (v42 라인 종료 후 착수)
+- [ ] [Rust-rebuild | core-infer] `v12` 관측 스펙(`docs/archive/plans/V42_V12_SPEC.md`) + F5 상점 `>8` 바우처/부스터 예약·확장 + Painted `hand > 16` u32/u64 subset bitmask (v42 라인 종료 후 착수)
 - [ ] [Rust-rebuild | core-infer] **[P3 / v12 Observation Schema | OBS-V12-01]** **조커별 한계 점수 기여도 (Per-Joker Marginal Contribution) 사전 계산 피처** (2026-12-31 RED-PURPLE 라이브 감사):
   - **설계 경계 (중복·불일치 금지)**: 정상(앞면) 상태에서 "직전 핸드의 과거 득점 로그"를 그대로 모델 입력에 추가하는 것은 기존 `physics_summary`와 중복되며 sim2live 불일치 위험이 크므로 **도입하지 않음**.
   - **구현 계획**: 차기 `v12` 관측 스키마 설계 시, Rust 시뮬레이터와 라이브 공통으로 **"각 보유 조커를 제외했을 때 현재 기대 점수가 얼마나 감소하는지(한계 기여도)"**를 사전 계산해 조커 토큰 피처에 포함하는 방안을 A/B 검토 (상점 매매·조커 교체 판단력 강화 목적).

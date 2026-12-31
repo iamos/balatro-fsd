@@ -10,7 +10,7 @@
 
 요청된 라벨 `L3-DEEP-DIAG`, `V42-TRANSFORMER-ARCH-AUDIT`, `V42-POOLING-DIAG`는 `docs/`, `artifacts/v41_run/`, `artifacts/v42_readout_ab/` 검색에서 **정확히 일치하는 산출물이 발견되지 않았다**. 따라서 해당 이름의 수치를 임의로 재인용하지 않았고, 동일 취지의 기존 진단 근거를 다음 위치에 교차 참조한다.
 
-- V41 `seg6` 대표 표현 진단치와 L3[0] 붕괴 해석: `docs/plans/V42_READOUT_AB_PILOT_PLAN.md:13-36` (layers E90 `[22,25,23,10]`, mean-pool `39`, final-CLS `9`, `cls_to_pool_ratio 0.4399`, `blind_shop_cos 0.9103`, `dormant 0.34%`), 실제 eval JSON: `artifacts/v41_run/main/eval_entity_token_v41_main_seg6_gold500.json:1357-1389`.
+- V41 `seg6` 대표 표현 진단치와 L3[0] 붕괴 해석: `docs/archive/plans/V42_READOUT_AB_PILOT_PLAN.md:13-36` (layers E90 `[22,25,23,10]`, mean-pool `39`, final-CLS `9`, `cls_to_pool_ratio 0.4399`, `blind_shop_cos 0.9103`, `dormant 0.34%`), 실제 eval JSON: `artifacts/v41_run/main/eval_entity_token_v41_main_seg6_gold500.json:1357-1389`.
 - V41/V42 후속 백로그(V42-R1/R2/R3): `docs/BACKLOG.md:114-141`.
 - V41 학습/성능/전투 진단 요약: `artifacts/v41_run/V41_REPORT.md`.
 - `L3 ffn_delta` 붕괴(`e90: 15->7`)는 `docs/BACKLOG.md:119,131`에만 언급되며, 현재 코드/`ReprHealthCollector`에 해당 텐서·지표 구현은 없다(§3.6 참조).
@@ -147,7 +147,7 @@ Token batch (B=n_envs=256; rollout N=32768 = 256×128)
 | hand_levels (84) | 12 hands×4(level, log chips×mult, played, round flag), most_played 12 one-hot, 12×2 chips/mult abs log | zero cats | `token_encoder.rs:974-1004` |
 | deck_summary (100) | full/remaining suit·rank counts, enhancements/seals/editions, suit shape(dominant, frac-0.25, max/min/spread/entropy), discard EV/upgrade prob, boss score ratio, dead 44..47 | zero cats | `token_encoder.rs:1006-1161` |
 | vouchers (33) | 32 voucher multi-hot + `min(2,count/8)` | zero cats | `token_encoder.rs:1163-1179` |
-| tags (48) | held 24 + blind_tags 24 (duplicates collapse to 1.0; F16 known gap) | zero cats | `token_encoder.rs:1181-1204`; `docs/plans/V42_V12_SPEC.md:64-66` |
+| tags (48) | held 24 + blind_tags 24 (duplicates collapse to 1.0; F16 known gap) | zero cats | `token_encoder.rs:1181-1204`; `docs/archive/plans/V42_V12_SPEC.md:64-66` |
 
 - subtype enum: `0 none,1 joker,2 tarot,3 planet,4 spectral,5 voucher,6 booster,7 playing card` (`token_encoder.rs:294-301`; `token_encoder.py:221-228`).
 - `item_id` registry: 150 jokers + 52 consumables + 32 vouchers + 33 boosters = 267 keys → id 1..267, unknown 0 (`token_encoder.rs:481-483`; `vocab.rs:13-164,166-219,221-254,256-290,350-369`). Playing card는 item_id 0.
@@ -169,7 +169,7 @@ Token batch (B=n_envs=256; rollout N=32768 = 256×128)
 ### 2.6 Padding mask·truncation(F5)·Rust→Python 전달
 
 - **mask 규약**: `pad_mask=True`가 padding/empty, `False`가 valid. Rust `u8` 0/1 → PyO3 bool → NumPy bool view (`token_encoder.rs:312-332,1495-1501`; `crates/balatro-py/src/json_api.rs:215-217`; `policy_math.py:872-873`). 모델은 `full_pad_mask = [False, pad_mask[:,1:]]`로 index 0을 항상 valid로 강제 (`token_model.py:1819-1822`).
-- **truncation/F5**: `push_row`가 cap 초과 행을 삭제하고 `truncation[group]`만 증가 (`token_encoder.rs:852-877`). shop은 `items → vouchers → boosters` 순이라 items가 cap 8을 채우면 vouchers/boosters가 먼저 잘린다 (`token_encoder.rs:1440-1448,1598-1677`; `docs/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md:54-64`). 잘린 entity는 토큰/포인터 비트 모두에서 사라지고, 누적 카운터만 telemetry로 제공된다 (`native_collector.py:1504-1537`; `ppo_trainer.py:7186-7216`). v11은 F5 미해결 상태다 (`tests/unit/test_zero_drop_sensitivity.py:90-96`; `docs/BACKLOG.md:104`).
+- **truncation/F5**: `push_row`가 cap 초과 행을 삭제하고 `truncation[group]`만 증가 (`token_encoder.rs:852-877`). shop은 `items → vouchers → boosters` 순이라 items가 cap 8을 채우면 vouchers/boosters가 먼저 잘린다 (`token_encoder.rs:1440-1448,1598-1677`; `docs/archive/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md:54-64`). 잘린 entity는 토큰/포인터 비트 모두에서 사라지고, 누적 카운터만 telemetry로 제공된다 (`native_collector.py:1504-1537`; `ppo_trainer.py:7186-7216`). v11은 F5 미해결 상태다 (`tests/unit/test_zero_drop_sensitivity.py:90-96`; `docs/BACKLOG.md:104`).
 - 초기 reset 시 truncation은 `aggregate_outcomes`가 step outcome만 합산하므로 누적 totals에서 누락될 수 있다 `[추론]` (`crates/balatro-infer/src/hybrid_env/single.rs:959-985,1485-1504`; `vec_pool.rs:523-562`).
 
 ---
@@ -248,7 +248,7 @@ x2  = x1 + v
   2. Pre-LN residual stream은 branch 출력을 무스케일로 계속 더하며, final `self.norm`은 `cls_out`에만 적용된다.
   3. `layer_e90`는 layer 출력의 **token index 0(CLS/GLOBAL)만** hook하여 SVD effective rank를 계산한 값이다 (`src/balatro_fsd/diagnostics/repr_health.py:556-565,782-795,457-510`). V41 `[22,25,23,10]`은 전체 토큰이나 FFN delta의 rank가 아니다.
   4. `ReprHealthCollector`는 FFN activation의 `dormant_pct`만 측정하며, `ffn_delta` norm/rank/E90 지표는 코드에 없다 (`repr_health.py:567-577,712-730,796-810`). `docs/BACKLOG.md:119,131`의 `ffn_delta e90 15→7`은 현재 저장소에서 재현 불가한 외부/이전 진단 인용이다.
-  5. V41 `use_v41_cls_readout` + `init_std=0.0`은 additive readout projection을 zero-init했고, `L3[0]`이 readout anchor로 지배했다 (`token_model.py:1349-1369,1918-1929`; `docs/plans/V42_READOUT_AB_PILOT_PLAN.md:30-36`). V42 `replace`는 `L3[0]`을 main readout에서 제거하지만, L3 non-CLS 토큰은 여전히 pooled mean/max와 post-readout query KV로 들어간다 (`token_model.py:1600-1601,1662-1673`).
+  5. V41 `use_v41_cls_readout` + `init_std=0.0`은 additive readout projection을 zero-init했고, `L3[0]`이 readout anchor로 지배했다 (`token_model.py:1349-1369,1918-1929`; `docs/archive/plans/V42_READOUT_AB_PILOT_PLAN.md:30-36`). V42 `replace`는 `L3[0]`을 main readout에서 제거하지만, L3 non-CLS 토큰은 여전히 pooled mean/max와 post-readout query KV로 들어간다 (`token_model.py:1600-1601,1662-1673`).
 - **가설 `[추론]`**: Pre-LN 4L + residual norm 성장 + readout/head 공동 적응 + L3 전용 보호 부재가 L3 표현 붕괴를 촉진할 수 있다. 다만 현재 telemetry(residual norm, FFN delta rank, all-token E90)가 없어 인과는 미확정이다.
 
 ### 3.6 Dropout/정밀도/MPS 경로
@@ -428,7 +428,7 @@ L = L_pg
 - **Critic warmup**: cycle 시작 시 `remaining = total - online_state.get("critic_warmup_updates_done", 0)`; 각 MB update 후 remaining 감소, 0이면 unfreeze (`ppo_trainer.py:5922-5927,3347-3358`). **버그(코드 확인)**: `online_state["critic_warmup_updates_done"]`를 갱신하는 line `7464-7467` 뒤 같은 cycle에서 `online_state = {...}` 새 dict로 덮어쓰며 해당 키가 빠져 저장되지 않는다 (`ppo_trainer.py:7998-8010`). 따라서 segment/process마다 warmup 4 updates가 반복된다.
 - **EMA**: `e=decay·e+(1-decay)θ`, 신규 param fast-warmup `min(decay,(1+step)/(10+step))` (`ppo_trainer.py:892-932`). V42 `ema_decay=0` → 비활성; V41은 `0.9985`+EMA eval.
 - **Warm-start / Shrink-and-Perturb**: `apply_warmstart_shrink_perturb`는 linear ≥2D `.weight`만 대상으로 `θ'=λθ+σ·noise(seed+idx)`; embedding/LayerNorm/bias/p_win_calib_head 보호; V42 flags 미전달로 `alpha=1.0,std=0.0` no-op (`ppo_trainer.py:519-569,5716-5732`; `train_token_ppo.py:729-745`). V42-R2의 `include_prefixes` 3-tier λ 확장은 미구현 (§6).
-- **deck_mixture/stake_mixture**: Rust `sample_deck/sample_stake`는 run seed FNV hash + domain separation(`\x1fdeck`) deterministic. V42 readout-ab는 `deck_mixture=None`(b_red), `stake_mix=[(8,1.0)]` (Gold only) (`native_collector.py:121-161`; `crates/balatro-infer/src/hybrid_env/single.rs:696-745`). V42 main은 `deck_mixture` opt-in 및 `fdr_weighted_selection=True` 기본 (`run_v42.py:32-39,281-308`; `docs/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md`).
+- **deck_mixture/stake_mixture**: Rust `sample_deck/sample_stake`는 run seed FNV hash + domain separation(`\x1fdeck`) deterministic. V42 readout-ab는 `deck_mixture=None`(b_red), `stake_mix=[(8,1.0)]` (Gold only) (`native_collector.py:121-161`; `crates/balatro-infer/src/hybrid_env/single.rs:696-745`). V42 main은 `deck_mixture` opt-in 및 `fdr_weighted_selection=True` 기본 (`run_v42.py:32-39,281-308`; `docs/archive/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md`).
 - **PLR / FDR weighted selection**: Rust `FdrConfig.weighted_selection` weight=`(max(priority,0)+1)*(1+staleness)`; staleness=`generation-last_generation` (`fdr.rs:24-56,239-277,558-585`). **정정 (`main @ 1f1fedf`, `ACADEMIC-RIGOR-AUDIT`)**: async 모드(`async_ring_buffer=True`)에서도 `ppo_trainer.py:7886-7896` 및 `shared_ring.py:462,690`이 `"set_fdr_priority"` 비블로킹 IPC 제어 메시지를 이미 배선하고 있어 dead code가 아니다(non-async 경로와 동일하게 priority 갱신 가능). `reset_queue` push/pop API는 존재하나 training loop에서 호출되지 않는다 (`single.rs:539-573`; `crates/balatro-py/src/vec_env.rs:1138-1155`; test/verify만 사용).
 - **Seed / resume**: env prefix `{seed_prefix}C{ppo_cycle}_`, episode seed counter; V42 두 arm은 동일 `seed_prefix=TOKEN_TRAIN_V42_AB_`를 공유해 paired seed stream을 형성 (`ppo_trainer.py:6301,7161-7163`; `run_v42.py:139`). `next_seed`는 저장/증가만 하고 env seed에 사용되지 않음 (`ppo_trainer.py:7231,8002`). Per-cycle atomic checkpoint(`tmp→fsync→replace`) + partial resume 시 optimizer/RNG 복원 (`ppo_trainer.py:4170-4256,5965-5996`; `segment_runner.py:1106-1153`). 정상 segment 전환은 weights만 load하고 Adam moments 초기화.
 - **평가/선택**: `white100`(DIAG_PROBE_W 100, stake1), `gold500`(GOLD_BENCH 500, stake8), `--stop-on-win`; eval은 CPU/online weights, `--use-ema-eval`는 V42 미사용 (`segment_runner.py:703-783`; `eval_token_transformer.py:2083-2087`). V42 readout-ab 판정 매트릭스는 `policy_head_in_e90>=25, final_cls_e90>=20, cls_to_pool_ratio>=0.70, blind_shop_cos<0.85`, gold `>=27.2`, white `>=85`, SLA/NaN gate (`run_v42.py:440-593`).
@@ -474,8 +474,8 @@ L = L_pg
 - **V42-R1 (L0–L3 Layer-Fused Multi-Query PMA)**: P0-3(L3 표현 붕괴), P0-5(context/mask 오염), P1-8(L3-only query 우회)에 직접 대응. 현재 미구현. `docs/BACKLOG.md:118-135`.
 - **V42-R2 (Selective Asymmetric Shrink-and-Perturb)**: P1-7(LR 경계), P1-9/10(안정성)과 결합. 현재 `apply_warmstart_shrink_perturb`는 include_prefixes 없이 선형 weight에만 적용되며 V42에서 no-op. `docs/BACKLOG.md:126-136`.
 - **V42-R3 (Policy/Value Decoupled Readout)**: P0-4 공유 병목의 직접 해법. `pol_readout_proj`/`val_readout_proj` 미구현, 예상 +524,544 params. `docs/BACKLOG.md:137-141`.
-- **V42 Phase 1 Multi-deck/PLR**: P1-9 strict priority dead code, P1-13 F5 truncation과 직결. `docs/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md`.
-- **V42 Readout pilot protocol**: P0-1/P0-2/P0-6 실험 통제 이슈는 `docs/plans/V42_READOUT_AB_PILOT_PLAN.md:107-175,181-219`의 pre-registered control/decision matrix와 대조 수정이 필요하다.
+- **V42 Phase 1 Multi-deck/PLR**: P1-9 strict priority dead code, P1-13 F5 truncation과 직결. `docs/archive/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md`.
+- **V42 Readout pilot protocol**: P0-1/P0-2/P0-6 실험 통제 이슈는 `docs/archive/plans/V42_READOUT_AB_PILOT_PLAN.md:107-175,181-219`의 pre-registered control/decision matrix와 대조 수정이 필요하다.
 
 ---
 

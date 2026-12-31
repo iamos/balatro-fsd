@@ -222,7 +222,7 @@ All targets are locked **before** launching the pilot. Evaluation uses developme
 
 ## 5. Transition to V42 Tier-1 Multi-Deck + PLR Main Training
 
-Once the winning readout mode (`WINNER_MODE ∈ {replace, balance_gate}`) is selected from the Decision Matrix, V42 main training combines that readout with the Rust-native Phase 1 multi-deck & PLR infrastructure (`docs/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md`):
+Once the winning readout mode (`WINNER_MODE ∈ {replace, balance_gate}`) is selected from the Decision Matrix, V42 main training combines that readout with the Rust-native Phase 1 multi-deck & PLR infrastructure (`docs/archive/plans/V42_PHASE1_MULTIDECK_PLR_IMPL.md`):
 
 ### 5.1 Next-Stage Configuration
 
