@@ -1769,6 +1769,305 @@ class ModLuaSyncTest(unittest.TestCase):
         self.assertLessEqual(len(result["message"]), nu.MAX_STATUS_MESSAGE_LEN)
 
 
+class ModLuaAutoRestartAndRuntimePreservationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.repo = self.tmp / "repo"
+        self.appdata = self.tmp / "appdata"
+        self.appdata.mkdir(parents=True, exist_ok=True)
+        _make_mods(self.repo)
+        self.mods_root = self.appdata / "Balatro" / "Mods"
+        self.marker = self.repo / "artifacts" / "mod_auto_restart.json"
+
+    def _seed_target(self) -> None:
+        first = nu.sync_mods(self.repo, appdata=self.appdata, sleep_fn=lambda _s: None)
+        self.assertTrue(first["ok"], first)
+        self.assertEqual(first["changed_count"], 4)
+
+    def test_release_tag_up_to_date_still_syncs_modified_local_lua(self) -> None:
+        pe = _pe_bytes(extra=b"INSTALLED")
+        _write_native(self.repo, pe)
+        release, sums, _digest = _release(pe, tag="model-v43-best-gold")
+        fetch, download, calls = _callbacks(pe, sums)
+        self._seed_target()
+        target_lua = self.mods_root / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+        target_lua.write_text("return 'stale-hud'\n", encoding="utf-8")
+        self.assertNotEqual(
+            target_lua.read_bytes(),
+            (self.repo / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").read_bytes(),
+        )
+        logs: list[str] = []
+        result = nu.run_update(
+            self.repo,
+            appdata=self.appdata,
+            release=release,
+            fetch_asset_text=fetch,
+            download_asset=download,
+            sync_native=True,
+            sync_mods_enabled=True,
+            allow_dev_build=False,
+            which=lambda _name: None,
+            auto_restart_balatro=False,
+            now_fn=lambda: 1_700_000_000.0,
+            sleep_fn=lambda _s: None,
+            log=logs.append,
+        )
+        # Release/native is reported up-to-date, yet mod hash sync still happens.
+        self.assertEqual(result["release_tag"], "model-v43-best-gold")
+        self.assertFalse(result["native_updated"])
+        self.assertEqual(result["mods_changed_count"], 1)
+        self.assertEqual(result["mods_changed_files"], ["BalatroFSD_HUD/BalatroFSD_HUD.lua"])
+        self.assertTrue(result["lua_changed"])
+        self.assertEqual(result["phase"], "updated")
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["notice"], RESTART_NOTICE)
+        self.assertEqual(calls["download"], [])
+        self.assertEqual(
+            target_lua.read_text(encoding="utf-8"),
+            (self.repo / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").read_text(
+                encoding="utf-8"
+            ),
+        )
+        self.assertTrue(any("BalatroFSD_HUD/BalatroFSD_HUD.lua" in line for line in logs))
+
+    def test_identical_hashes_do_not_overwrite_or_restart(self) -> None:
+        self._seed_target()
+        before = {
+            path: (path.stat().st_mtime_ns, path.read_bytes())
+            for path in self.mods_root.rglob("*")
+            if path.is_file()
+        }
+        stop_calls: list[int] = []
+        launch_calls: list[int] = []
+
+        def fail_running() -> bool:
+            raise AssertionError("running check must not run when no mod files changed")
+
+        result = nu.run_update(
+            self.repo,
+            appdata=self.appdata,
+            sync_native=False,
+            sync_mods_enabled=True,
+            allow_release=False,
+            allow_dev_build=False,
+            now_fn=lambda: 1_700_000_000.0,
+            sleep_fn=lambda _s: None,
+            balatro_running_fn=fail_running,
+            stop_balatro_fn=lambda: stop_calls.append(1) or True,
+            launch_balatro_fn=lambda: launch_calls.append(1) or True,
+            restart_marker_path=self.marker,
+        )
+        self.assertEqual(result["phase"], "idle")
+        self.assertEqual(result["message"], "Up to date")
+        self.assertEqual(result["mods_changed_count"], 0)
+        self.assertEqual(stop_calls, [])
+        self.assertEqual(launch_calls, [])
+        self.assertFalse(result["balatro_restarted"])
+        self.assertFalse(self.marker.exists())
+        for path, (mtime, data) in before.items():
+            self.assertEqual(path.stat().st_mtime_ns, mtime)
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_runtime_files_preserved_and_never_copied_from_source(self) -> None:
+        self._seed_target()
+        hud_target = self.mods_root / "BalatroFSD_HUD"
+        runtime = {
+            "fsd_hud_config.json": '{"repo_dir":"C:/repo","auto_launch":true}\n',
+            "fsd_hud_state.json": '{"state":"keep"}\n',
+            "fsd_hud_control.json": '{"pause":false}\n',
+            "fsd_agent.lock": '{"pid":4242}\n',
+            "fsd_update_status.json": '{"seq":9}\n',
+            "fsd_custom_runtime.json": '{"keep":true}\n',
+            "fsd_hud_launch.log": "log-sentinel\n",
+            "launch_auto_sync.vbs": "vbs-sentinel\n",
+            "fsd_repo_root.txt": "C:/repo\n",
+        }
+        for name, text in runtime.items():
+            (hud_target / name).write_text(text, encoding="utf-8")
+        (hud_target / "BalatroFSD_HUD.lua").write_text("return 'stale'\n", encoding="utf-8")
+        # Even if a runtime-named file appears in the repo source dir it must be skipped.
+        (self.repo / "mods" / "BalatroFSD_HUD" / "fsd_hud_config.json").write_text(
+            '{"repo_dir":"C:/evil"}\n', encoding="utf-8"
+        )
+        (self.repo / "mods" / "BalatroFSD_HUD" / "fsd_custom_runtime.json").write_text(
+            '{"keep":false}\n', encoding="utf-8"
+        )
+        # Target Lua is read-only to simulate Windows attribute issues.
+        target_lua = hud_target / "BalatroFSD_HUD.lua"
+        os.chmod(target_lua, 0o444)
+        result = nu.run_update(
+            self.repo,
+            appdata=self.appdata,
+            sync_native=False,
+            sync_mods_enabled=True,
+            allow_release=False,
+            allow_dev_build=False,
+            auto_restart_balatro=False,
+            now_fn=lambda: 1_700_000_000.0,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(result["phase"], "updated")
+        self.assertTrue(result["lua_changed"])
+        self.assertEqual(result["mods_changed_files"], ["BalatroFSD_HUD/BalatroFSD_HUD.lua"])
+        self.assertEqual(
+            target_lua.read_text(encoding="utf-8"),
+            (self.repo / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").read_text(
+                encoding="utf-8"
+            ),
+        )
+        for name, text in runtime.items():
+            self.assertEqual((hud_target / name).read_text(encoding="utf-8"), text, name)
+        self.assertFalse(list(self.mods_root.rglob("*.tmp*")))
+
+    def test_lua_update_restarts_running_balatro_and_cooldown_blocks_loop(self) -> None:
+        self._seed_target()
+        hud_target = self.mods_root / "BalatroFSD_HUD"
+        target_lua = hud_target / "BalatroFSD_HUD.lua"
+        target_lua.write_text("return 'stale-v0'\n", encoding="utf-8")
+        source_lua = self.repo / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+        source_lua.write_text("return 'hud-v2'\n", encoding="utf-8")
+        stop_calls: list[int] = []
+        launch_calls: list[int] = []
+        logs: list[str] = []
+
+        def stop_balatro() -> bool:
+            stop_calls.append(1)
+            return True
+
+        def launch_balatro() -> bool:
+            launch_calls.append(1)
+            return True
+
+        first = nu.run_update(
+            self.repo,
+            appdata=self.appdata,
+            sync_native=False,
+            sync_mods_enabled=True,
+            allow_release=False,
+            allow_dev_build=False,
+            auto_restart_balatro=True,
+            restart_cooldown_s=45.0,
+            restart_marker_path=self.marker,
+            now_fn=lambda: 10_000.0,
+            sleep_fn=lambda _s: None,
+            balatro_running_fn=lambda: True,
+            stop_balatro_fn=stop_balatro,
+            launch_balatro_fn=launch_balatro,
+            log=logs.append,
+        )
+        self.assertEqual(first["phase"], "updated")
+        self.assertEqual(first["mods_changed_count"], 1)
+        self.assertTrue(first["balatro_restarted"])
+        self.assertEqual(first["balatro_restart_action"], "restarted")
+        self.assertEqual(first["mod_restart_result"]["action"], "restarted")
+        self.assertIn("Balatro restarted", first["message"])
+        self.assertEqual(stop_calls, [1])
+        self.assertEqual(launch_calls, [1])
+        self.assertTrue(self.marker.is_file())
+        self.assertEqual(target_lua.read_text(encoding="utf-8"), "return 'hud-v2'\n")
+        self.assertTrue(any("steam://rungameid/2379780" in line for line in logs))
+        saved = nu.read_status(
+            self.repo / "artifacts" / nu.DEFAULT_STATUS_FILENAME
+        )
+        assert saved is not None
+        self.assertTrue(saved["balatro_restarted"])
+        self.assertEqual(saved["balatro_restart_action"], "restarted")
+
+        # Second update inside the cooldown window: file synced, no kill/relaunch.
+        source_lua.write_text("return 'hud-v3'\n", encoding="utf-8")
+        logs2: list[str] = []
+        second = nu.run_update(
+            self.repo,
+            appdata=self.appdata,
+            sync_native=False,
+            sync_mods_enabled=True,
+            allow_release=False,
+            allow_dev_build=False,
+            auto_restart_balatro=True,
+            restart_cooldown_s=45.0,
+            restart_marker_path=self.marker,
+            now_fn=lambda: 10_005.0,
+            sleep_fn=lambda _s: None,
+            balatro_running_fn=lambda: True,
+            stop_balatro_fn=stop_balatro,
+            launch_balatro_fn=launch_balatro,
+            log=logs2.append,
+        )
+        self.assertEqual(second["mods_changed_count"], 1)
+        self.assertEqual(target_lua.read_text(encoding="utf-8"), "return 'hud-v3'\n")
+        self.assertFalse(second["balatro_restarted"])
+        self.assertEqual(second["balatro_restart_action"], "cooldown_blocked")
+        self.assertEqual(second["mod_restart_result"]["action"], "cooldown_blocked")
+        self.assertEqual(stop_calls, [1])
+        self.assertEqual(launch_calls, [1])
+        self.assertTrue(any("cooldown" in line for line in logs2))
+        # After cooldown expires a new mod change may relaunch again.
+        source_lua.write_text("return 'hud-v4'\n", encoding="utf-8")
+        third = nu.run_update(
+            self.repo,
+            appdata=self.appdata,
+            sync_native=False,
+            sync_mods_enabled=True,
+            allow_release=False,
+            allow_dev_build=False,
+            auto_restart_balatro=True,
+            restart_cooldown_s=45.0,
+            restart_marker_path=self.marker,
+            now_fn=lambda: 10_100.0,
+            sleep_fn=lambda _s: None,
+            balatro_running_fn=lambda: True,
+            stop_balatro_fn=stop_balatro,
+            launch_balatro_fn=launch_balatro,
+        )
+        self.assertTrue(third["balatro_restarted"])
+        self.assertEqual(stop_calls, [1, 1])
+        self.assertEqual(launch_calls, [1, 1])
+
+    def test_dry_run_performs_no_copy_kill_or_relaunch(self) -> None:
+        self._seed_target()
+        hud_target = self.mods_root / "BalatroFSD_HUD"
+        target_lua = hud_target / "BalatroFSD_HUD.lua"
+        target_lua.write_text("return 'stale'\n", encoding="utf-8")
+        source_lua = self.repo / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+        source_lua.write_text("return 'hud-dryrun-new'\n", encoding="utf-8")
+        calls: list[str] = []
+        logs: list[str] = []
+
+        def forbid(name: str):
+            def _inner() -> bool:
+                calls.append(name)
+                raise AssertionError(f"dry-run must not call {name}")
+
+            return _inner
+
+        result = nu.run_update(
+            self.repo,
+            appdata=self.appdata,
+            sync_native=False,
+            sync_mods_enabled=True,
+            allow_release=False,
+            allow_dev_build=False,
+            dry_run=True,
+            auto_restart_balatro=True,
+            restart_marker_path=self.marker,
+            balatro_running_fn=forbid("running"),
+            stop_balatro_fn=forbid("stop"),
+            launch_balatro_fn=forbid("launch"),
+            log=logs.append,
+        )
+        self.assertEqual(result["outcome"], "dry_run")
+        self.assertEqual(result["mods_planned_count"], 1)
+        self.assertEqual(result["mods_planned_changes"], ["BalatroFSD_HUD/BalatroFSD_HUD.lua"])
+        self.assertTrue(result["would_restart_balatro"])
+        self.assertEqual(calls, [])
+        self.assertEqual(target_lua.read_text(encoding="utf-8"), "return 'stale'\n")
+        self.assertFalse(self.marker.exists())
+        self.assertTrue(any("DRYRUN" in line for line in logs))
+        self.assertTrue(any("steam://rungameid/2379780" in line for line in logs))
+
+
 class StatusAndUxTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -2426,6 +2725,46 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         self.assertEqual(
             nu.resolve_mods_root(mods_root="custom-mods"), Path("custom-mods")
         )
+
+    def test_ps1_wires_mods_root_auto_restart_and_health_wait(self) -> None:
+        text = LAUNCHER_PATH.read_text(encoding="utf-8")
+        _assert_ps_delimiters_balanced(text)
+        self.assertIn("[switch]$NoBalatroAutoRestart", text)
+        self.assertIn("$script:NoBalatroAutoRestart = [bool]$NoBalatroAutoRestart", text)
+        updater_fn = _extract_ps_function(text, "Invoke-NativeModUpdater")
+        bg_fn = _extract_ps_function(text, "Start-NativeModUpdaterBackground")
+        for name, body in (("Invoke", updater_fn), ("Background", bg_fn)):
+            self.assertIn("--mods-root", body, name)
+            self.assertIn("Split-Path -Parent $HudDirectory", body, name)
+            self.assertIn("--auto-restart-balatro", body, name)
+            self.assertIn("--no-auto-restart-balatro", body, name)
+            self.assertIn("$script:NoBalatroAutoRestart", body, name)
+        for name in ("Invoke-NativeModUpdater", "Wait-NativeModUpdaterBackground"):
+            body = _extract_ps_function(text, name)
+            for needle in (
+                "mods_changed_files",
+                "balatro_restarted",
+                "balatro_restart_action",
+                "mod files updated (",
+                "Balatro terminated and relaunched via Steam",
+            ):
+                self.assertIn(needle, body, (name, needle))
+        wait_fn = _extract_ps_function(
+            text, "Wait-BalatroBotServerHealthAfterRestart"
+        )
+        self.assertIn("Test-BalatroBotServerHealth", wait_fn)
+        self.assertIn("Start-Sleep -Milliseconds 500", wait_fn)
+        self.assertIn("if ($script:DryRun)", wait_fn)
+        main = _ps_main(text)
+        self.assertIn(
+            "Wait-BalatroBotServerHealthAfterRestart -Url $script:BalatroBotUrl",
+            main,
+        )
+        self.assertLess(
+            main.index("Wait-BalatroBotServerHealthAfterRestart -Url $script:BalatroBotUrl"),
+            main.index("Start-Process @startParams"),
+        )
+        self.assertIn("$updaterInfo.BalatroRestarted = [bool]$backgroundWait.BalatroRestarted", main)
 
 
 class GitHubAuthTokenFallbackTest(unittest.TestCase):

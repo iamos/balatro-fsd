@@ -56,6 +56,7 @@ param(
     [string]$LockFile = "",
     [switch]$AutoRestart,
     [switch]$NoAutoRestart,
+    [switch]$NoBalatroAutoRestart,
     [switch]$NoRepeatLastRun,
     [ValidateSet("balatrobot", "exporter")]
     [string]$StateSource = "exporter",
@@ -78,6 +79,7 @@ $ErrorActionPreference = "Stop"
 $script:DryRun = [bool]$DryRun
 $script:AutoRestart = [bool]$AutoRestart
 $script:NoAutoRestart = [bool]$NoAutoRestart
+$script:NoBalatroAutoRestart = [bool]$NoBalatroAutoRestart
 $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
 $script:ExporterPort = [int]$ExporterPort
@@ -1899,6 +1901,27 @@ function Ensure-BalatroBotServer {
     }
 }
 
+function Wait-BalatroBotServerHealthAfterRestart {
+    param(
+        [string]$Url = "http://127.0.0.1:12346",
+        [int]$TimeoutSeconds = 30
+    )
+    if ($script:DryRun) {
+        Write-LiveLog "DRYRUN" ("would wait up to " + $TimeoutSeconds + "s for BalatroBot server health after Balatro relaunch at " + $Url + " before agent launch")
+        return $false
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-BalatroBotServerHealth -Url $Url) {
+            Write-LiveLog "INFO" ("BalatroBot server healthy after Balatro relaunch: " + $Url)
+            return $true
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-LiveLog "WARN" ("BalatroBot server not healthy within " + $TimeoutSeconds + "s after Balatro relaunch; continuing with agent --wait-for-server")
+    return $false
+}
+
 function Get-CratesTreeHash {
     param([string]$Repo)
     if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -2229,11 +2252,14 @@ function Invoke-NativeModUpdater {
         Handled = $false
         NativeReady = $false
         RestartRequired = $false
+        ModsChangedFiles = @()
+        BalatroRestarted = $false
+        RestartAction = ""
         Message = ""
         ExitCode = -1
     }
     if ($script:DryRun) {
-        Write-LiveLog "DRYRUN" "would run src\balatro_fsd\live\native_updater.py (release _native.pyd preferred; dev cargo fallback only when local source newer + cargo; mod Lua sync + atomic status JSON for HUD)"
+        Write-LiveLog "DRYRUN" "would run src\balatro_fsd\live\native_updater.py (release _native.pyd preferred; dev cargo fallback only when local source newer + cargo; unconditional SHA-256 mod Lua sync + auto Balatro restart/cooldown + atomic status JSON for HUD)"
         return $result
     }
     $updaterScript = Join-Path (Join-Path (Join-Path (Join-Path $Repo "src") "balatro_fsd") "live") "native_updater.py"
@@ -2253,6 +2279,15 @@ function Invoke-NativeModUpdater {
     $updaterArgs = @($updaterScript, "--repo-root", $Repo, "--status-file", $statusFile)
     if ($HudDirectory) {
         $updaterArgs += @("--hud-dir", $HudDirectory)
+        $modsRoot = Split-Path -Parent $HudDirectory
+        if ($modsRoot) {
+            $updaterArgs += @("--mods-root", $modsRoot)
+        }
+    }
+    if ((-not $script:NoBalatroAutoRestart) -and (-not $script:NoAutoRestart)) {
+        $updaterArgs += "--auto-restart-balatro"
+    } else {
+        $updaterArgs += "--no-auto-restart-balatro"
     }
     if ($null -eq (Get-Command $python -ErrorAction SilentlyContinue)) {
         Write-LiveLog "WARN" ("updater python not found: " + $python + "; continuing with launcher native gate")
@@ -2314,8 +2349,26 @@ function Invoke-NativeModUpdater {
                         if ($status.PSObject.Properties.Name -contains "restart_required") {
                             $result.RestartRequired = [bool]$status.restart_required
                         }
-                        if ($result.RestartRequired) {
-                            Write-LiveLog "INFO" "HUD mod files changed; update applies on next Balatro restart"
+                        if ($status.PSObject.Properties.Name -contains "mods_changed_files") {
+                            try {
+                                $result.ModsChangedFiles = @($status.mods_changed_files | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+                            } catch {
+                                $result.ModsChangedFiles = @()
+                            }
+                        }
+                        if ($status.PSObject.Properties.Name -contains "balatro_restarted") {
+                            try { $result.BalatroRestarted = [bool]$status.balatro_restarted } catch { $result.BalatroRestarted = $false }
+                        }
+                        if ($status.PSObject.Properties.Name -contains "balatro_restart_action") {
+                            $result.RestartAction = [string]$status.balatro_restart_action
+                        }
+                        if (@($result.ModsChangedFiles).Count -gt 0) {
+                            Write-LiveLog "INFO" ("mod files updated (" + @($result.ModsChangedFiles).Count + "): " + (@($result.ModsChangedFiles) -join ", "))
+                        }
+                        if ($result.BalatroRestarted) {
+                            Write-LiveLog "INFO" "HUD mod files changed while Balatro running; Balatro terminated and relaunched via Steam"
+                        } elseif ($result.RestartRequired) {
+                            Write-LiveLog "INFO" ("HUD mod files changed (" + $result.RestartAction + "); update applies on next Balatro restart")
                         }
                     } else {
                         Write-LiveLog "WARN" "updater status JSON was not refreshed by this run; not trusting it"
@@ -2381,6 +2434,15 @@ function Start-NativeModUpdaterBackground {
     )
     if ($HudDirectory) {
         $updaterArgs += @("--hud-dir", $HudDirectory)
+        $modsRoot = Split-Path -Parent $HudDirectory
+        if ($modsRoot) {
+            $updaterArgs += @("--mods-root", $modsRoot)
+        }
+    }
+    if ((-not $script:NoBalatroAutoRestart) -and (-not $script:NoAutoRestart)) {
+        $updaterArgs += "--auto-restart-balatro"
+    } else {
+        $updaterArgs += "--no-auto-restart-balatro"
     }
     $tag = ""
     if (($null -ne $ReleaseInfo) -and $ReleaseInfo.ContainsKey("Tag")) {
@@ -2452,6 +2514,9 @@ function Wait-NativeModUpdaterBackground {
         Handled = $false
         NativeReady = $false
         RestartRequired = $false
+        ModsChangedFiles = @()
+        BalatroRestarted = $false
+        RestartAction = ""
         Message = ""
     }
     if ($TimeoutMs -lt 1) {
@@ -2525,6 +2590,27 @@ function Wait-NativeModUpdaterBackground {
                         }
                         if ($status.PSObject.Properties.Name -contains "restart_required") {
                             $result.RestartRequired = [bool]$status.restart_required
+                        }
+                        if ($status.PSObject.Properties.Name -contains "mods_changed_files") {
+                            try {
+                                $result.ModsChangedFiles = @($status.mods_changed_files | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+                            } catch {
+                                $result.ModsChangedFiles = @()
+                            }
+                        }
+                        if ($status.PSObject.Properties.Name -contains "balatro_restarted") {
+                            try { $result.BalatroRestarted = [bool]$status.balatro_restarted } catch { $result.BalatroRestarted = $false }
+                        }
+                        if ($status.PSObject.Properties.Name -contains "balatro_restart_action") {
+                            $result.RestartAction = [string]$status.balatro_restart_action
+                        }
+                        if (@($result.ModsChangedFiles).Count -gt 0) {
+                            Write-LiveLog "INFO" ("mod files updated (" + @($result.ModsChangedFiles).Count + "): " + (@($result.ModsChangedFiles) -join ", "))
+                        }
+                        if ($result.BalatroRestarted) {
+                            Write-LiveLog "INFO" "HUD mod files changed while Balatro running; Balatro terminated and relaunched via Steam"
+                        } elseif ($result.RestartRequired) {
+                            Write-LiveLog "INFO" ("HUD mod files changed (" + $result.RestartAction + "); update applies on next Balatro restart")
                         }
                     } else {
                         Write-LiveLog "WARN" "background updater status JSON was not refreshed by this run; not trusting it"
@@ -2728,6 +2814,9 @@ try {
                 Handled = $false
                 NativeReady = $false
                 RestartRequired = $false
+                ModsChangedFiles = @()
+                BalatroRestarted = $false
+                RestartAction = ""
                 Message = ""
                 ExitCode = 0
             }
@@ -2742,9 +2831,17 @@ try {
                     if ($backgroundWait.StatusRefreshed -and $backgroundWait.TerminalStatus -and (-not $backgroundWait.TimedOut)) {
                         $updaterInfo.NativeReady = $backgroundWait.NativeReady
                         $updaterInfo.RestartRequired = $backgroundWait.RestartRequired
+                        $updaterInfo.ModsChangedFiles = @($backgroundWait.ModsChangedFiles)
+                        $updaterInfo.BalatroRestarted = [bool]$backgroundWait.BalatroRestarted
+                        $updaterInfo.RestartAction = [string]$backgroundWait.RestartAction
                         $updaterInfo.Message = $backgroundWait.Message
-                        if ($updaterInfo.RestartRequired) {
-                            Write-LiveLog "INFO" "native/mod update applied; restart Balatro to load changes"
+                        if (@($updaterInfo.ModsChangedFiles).Count -gt 0) {
+                            Write-LiveLog "INFO" ("background updater synced mod files (" + @($updaterInfo.ModsChangedFiles).Count + "): " + (@($updaterInfo.ModsChangedFiles) -join ", "))
+                        }
+                        if ($updaterInfo.BalatroRestarted) {
+                            Write-LiveLog "INFO" "native/mod update applied; Balatro was terminated and relaunched via Steam to load updated Lua"
+                        } elseif ($updaterInfo.RestartRequired) {
+                            Write-LiveLog "INFO" ("native/mod update applied (" + $updaterInfo.RestartAction + "); restart Balatro to load changes")
                         }
                         Write-LiveLog "INFO" ("background native/mod updater completed: " + $updaterInfo.Message + "; proceeding before agent launch")
                     } else {
@@ -2803,6 +2900,9 @@ try {
                             $nativeReady = $false
                         }
                     }
+                }
+                if ($nativeReady -and $updaterInfo.BalatroRestarted) {
+                    [void](Wait-BalatroBotServerHealthAfterRestart -Url $script:BalatroBotUrl -TimeoutSeconds 30)
                 }
                 if ($nativeReady) {
                     if (-not (Ensure-BalatroBotServer -Url $script:BalatroBotUrl)) {

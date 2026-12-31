@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,34 @@ NATIVE_STATE_SCHEMA = "win11_native_update_v1"
 NATIVE_VERSION_MARKER = "balatro_fsd._native"
 FORBIDDEN_NATIVE_MARKERS = ("heuristic-v3",)
 MOD_DIRS = ("BalatroFSD_Exporter", "BalatroFSD_HUD")
+# Only source payload/metadata files are ever copied into the live Mods tree.
+# Runtime state files written by the HUD/agent/launcher are never source-synced
+# and are never deleted or overwritten by the mod sync.
+MOD_PAYLOAD_SUFFIXES = (".lua", ".json", ".toml")
+PROTECTED_RUNTIME_FILES = frozenset(
+    {
+        "fsd_hud_config.json",
+        "fsd_hud_config.json.bak",
+        "fsd_hud_state.json",
+        "fsd_hud_control.json",
+        "fsd_agent.lock",
+        "fsd_update_status.json",
+        "fsd_agent.log",
+        "fsd_hud_launch.log",
+        "live_autolaunch.log",
+        "fsd_repo_root.txt",
+        "launch_agent.vbs",
+        "launch_auto_sync.vbs",
+        "launch_manual_sync.vbs",
+        "launch_agent_direct.vbs",
+    }
+)
+BALATRO_STEAM_APP_ID = "2379780"
+BALATRO_STEAM_URL = f"steam://rungameid/{BALATRO_STEAM_APP_ID}"
+BALATRO_PROCESS_IMAGE = "Balatro.exe"
+MOD_AUTO_RESTART_COOLDOWN_S = 45.0
+MOD_AUTO_RESTART_MARKER_REL = Path("artifacts") / "mod_auto_restart.json"
+MOD_AUTO_RESTART_MARKER_SCHEMA = "win11_mod_auto_restart_v1"
 RESTART_NOTICE = "Mod updated - applies on next restart"
 NATIVE_RESTART_NOTICE = "Native binary updated - applies on next restart"
 COMBINED_RESTART_NOTICE = "Native binary + mods updated - applies on next restart"
@@ -749,6 +778,17 @@ def _cargo_build_env(
     return env
 
 
+def _clear_readonly_best_effort(path: Path) -> None:
+    """Clear a Windows read-only attribute (safe no-op on non-Windows/absent)."""
+    try:
+        if path.exists():
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    except Exception:  # noqa: BLE001 - best-effort attribute reset
+        pass
+
+
 def _replace_file_with_backup(
     tmp: Path,
     target: Path,
@@ -760,12 +800,14 @@ def _replace_file_with_backup(
     """Windows-safe replace: retry os.replace, then backup/swap/restore."""
     last_exc: OSError | None = None
     attempts = max(1, int(retries))
+    _clear_readonly_best_effort(target)
     for attempt in range(attempts):
         try:
             os.replace(tmp, target)
             return
         except OSError as exc:
             last_exc = exc
+            _clear_readonly_best_effort(target)
             if attempt + 1 < attempts:
                 sleep_fn(retry_delay_s)
     backup = target.with_name(target.name + ".bak")
@@ -773,6 +815,7 @@ def _replace_file_with_backup(
     if target.exists():
         try:
             if backup.exists():
+                _clear_readonly_best_effort(backup)
                 backup.unlink()
             os.replace(target, backup)
             moved_old = True
@@ -780,9 +823,11 @@ def _replace_file_with_backup(
             moved_old = False
     if moved_old:
         try:
+            _clear_readonly_best_effort(target)
             os.replace(tmp, target)
             try:
                 if backup.exists():
+                    _clear_readonly_best_effort(backup)
                     backup.unlink()
             except OSError:
                 pass
@@ -791,6 +836,7 @@ def _replace_file_with_backup(
             last_exc = exc
             restored = False
             try:
+                _clear_readonly_best_effort(target)
                 os.replace(backup, target)
                 restored = True
             except OSError:
@@ -802,6 +848,7 @@ def _replace_file_with_backup(
             if restored:
                 try:
                     if backup.exists():
+                        _clear_readonly_best_effort(backup)
                         backup.unlink()
                 except OSError:
                     pass
@@ -821,6 +868,8 @@ def _atomic_install_bytes(
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = target_path.with_name(f"{target_path.name}.tmp.{os.getpid()}")
     try:
+        if tmp.exists():
+            _clear_readonly_best_effort(tmp)
         with tmp.open("wb") as handle:
             handle.write(data)
             handle.flush()
@@ -838,6 +887,7 @@ def _atomic_install_bytes(
     finally:
         try:
             if tmp.exists():
+                _clear_readonly_best_effort(tmp)
                 tmp.unlink()
         except OSError:
             pass
@@ -919,8 +969,11 @@ def write_status(
     native_sha256: str = "",
     release_tag: str = "",
     mods_changed_count: int = 0,
+    mods_changed_files: Sequence[str] | None = None,
     lua_changed: bool = False,
     restart_required: bool = False,
+    balatro_restarted: bool = False,
+    balatro_restart_action: str = "",
     notice: str = "",
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -947,8 +1000,13 @@ def write_status(
         "native_sha256": str(native_sha256 or ""),
         "release_tag": _concise(release_tag, 64),
         "mods_changed_count": max(0, int(mods_changed_count)),
+        "mods_changed_files": [
+            str(item) for item in (mods_changed_files or []) if str(item)
+        ],
         "lua_changed": bool(lua_changed),
         "restart_required": bool(restart_required),
+        "balatro_restarted": bool(balatro_restarted),
+        "balatro_restart_action": _concise(balatro_restart_action, 48),
         "notice": _concise(notice),
     }
     if status_path:
@@ -979,6 +1037,27 @@ def _is_within_root(path: Path, root: Path) -> bool:
     return True
 
 
+def _is_protected_runtime_file(rel: Path) -> bool:
+    """True for HUD/agent/launcher runtime state that must never be overwritten."""
+    lowered = [part.lower() for part in rel.parts]
+    if not lowered:
+        return False
+    name = lowered[-1]
+    if name in PROTECTED_RUNTIME_FILES:
+        return True
+    if name.startswith("fsd_") and name.endswith((".json", ".lock", ".log")):
+        return True
+    if name.endswith((".tmp", ".bak")) or ".tmp." in name or ".bak." in name:
+        return True
+    return any(part in PROTECTED_RUNTIME_FILES for part in lowered)
+
+
+def _is_syncable_mod_payload(rel: Path) -> bool:
+    if _is_protected_runtime_file(rel):
+        return False
+    return rel.suffix.lower() in MOD_PAYLOAD_SUFFIXES
+
+
 def sync_mods(
     repo_dir: Path | str,
     *,
@@ -988,16 +1067,23 @@ def sync_mods(
     retries: int = 3,
     sleep_fn: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
+    apply: bool = True,
 ) -> dict[str, Any]:
-    """Copy only changed mod files from repo ``mods/`` into the target Mods root."""
+    """Copy changed source mod files from repo ``mods/`` into the target Mods root.
+
+    Hash comparison is unconditional: it never depends on the GitHub Release tag
+    or manifest ``version`` fields. Runtime files are never overwritten/deleted.
+    """
     repo = Path(repo_dir)
     source_root = repo / "mods"
     target_root = resolve_mods_root(mods_root=mods_root, appdata=appdata)
     result: dict[str, Any] = {
         "ok": False,
+        "applied": bool(apply),
         "mods_root": str(target_root) if target_root is not None else "",
         "changed_files": [],
         "skipped_files": [],
+        "protected_files": [],
         "changed_count": 0,
         "skipped_count": 0,
         "lua_changed": False,
@@ -1012,6 +1098,7 @@ def sync_mods(
 
     changed: list[str] = result["changed_files"]
     skipped: list[str] = result["skipped_files"]
+    protected: list[str] = result["protected_files"]
     errors: list[str] = result["errors"]
     for mod_name in mod_dirs:
         src_mod = source_root / mod_name
@@ -1024,11 +1111,21 @@ def sync_mods(
             if any(part == ".." for part in rel.parts):
                 errors.append(f"unsafe mod path: {mod_name}/{rel.as_posix()}")
                 continue
+            key = f"{mod_name}/{rel.as_posix()}"
+            if _is_protected_runtime_file(rel):
+                protected.append(key)
+                if log is not None:
+                    log(f"[mods] preserved runtime file (not synced): {key}")
+                continue
+            if not _is_syncable_mod_payload(rel):
+                skipped.append(key)
+                if log is not None:
+                    log(f"[mods] skipped non-payload file: {key}")
+                continue
             target = target_root / mod_name / rel
             if not _is_within_root(target, target_root):
                 errors.append(f"mod target escapes root: {mod_name}/{rel.as_posix()}")
                 continue
-            key = f"{mod_name}/{rel.as_posix()}"
             try:
                 data = src.read_bytes()
                 src_sha = sha256_bytes(data)
@@ -1043,6 +1140,13 @@ def sync_mods(
                 except OSError as exc:
                     errors.append(f"mod hash failed {key}: {type(exc).__name__}")
                     continue
+            if not apply:
+                changed.append(key)
+                if rel.suffix.lower() == ".lua":
+                    result["lua_changed"] = True
+                if log is not None:
+                    log(f"[mods] DRYRUN would update {key}")
+                continue
             try:
                 _atomic_install_bytes(
                     data, target, retries=retries, sleep_fn=sleep_fn
@@ -1057,6 +1161,9 @@ def sync_mods(
                 log(f"[mods] updated {key}")
     result["changed_count"] = len(changed)
     result["skipped_count"] = len(skipped)
+    if changed and log is not None:
+        verb = "synced" if apply else "would sync"
+        log(f"[mods] {verb} {len(changed)} file(s): " + ", ".join(changed))
     result["ok"] = not errors
     return result
 
@@ -1754,6 +1861,277 @@ def sync_dev_cargo_native(
         return result
 
 
+def is_balatro_running(
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    timeout_s: float = 10.0,
+) -> bool:
+    """Return True when a Balatro.exe process is currently running (Windows)."""
+    if os.name != "nt":
+        return False
+    try:
+        completed = runner(
+            [
+                "tasklist",
+                "/FI",
+                f"IMAGENAME eq {BALATRO_PROCESS_IMAGE}",
+                "/FO",
+                "CSV",
+                "/NH",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001 - process probe must never break update
+        return False
+    stdout = str(getattr(completed, "stdout", "") or "")
+    return BALATRO_PROCESS_IMAGE.lower() in stdout.lower()
+
+
+def stop_balatro_process(
+    *,
+    timeout_s: float = 5.0,
+    running_fn: Callable[[], bool] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    runner: Callable[..., Any] = subprocess.run,
+) -> bool:
+    """Force-stop Balatro.exe and wait up to ``timeout_s`` for exit (Windows)."""
+    if os.name != "nt":
+        return False
+    check_running = running_fn or is_balatro_running
+    try:
+        runner(
+            ["taskkill", "/IM", BALATRO_PROCESS_IMAGE, "/F"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001 - fall through to bounded wait check
+        pass
+    steps = max(1, int(round(max(0.0, timeout_s) / 0.25)))
+    for _ in range(steps):
+        try:
+            if not check_running():
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        sleep_fn(0.25)
+    try:
+        return not check_running()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def launch_balatro_steam(*, runner: Callable[..., Any] = subprocess.run) -> bool:
+    """Relaunch Balatro through the Steam protocol URL (Windows)."""
+    if os.name != "nt":
+        return False
+    try:
+        startfile = getattr(os, "startfile", None)
+        if callable(startfile):
+            startfile(BALATRO_STEAM_URL)
+            return True
+    except Exception:  # noqa: BLE001 - fallback to cmd start below
+        pass
+    try:
+        completed = runner(
+            ["cmd", "/c", "start", "", BALATRO_STEAM_URL],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        return int(getattr(completed, "returncode", 1)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def read_mod_restart_marker(marker_path: Path | str) -> float | None:
+    """Read the last automatic Balatro relaunch timestamp (unix seconds)."""
+    path = Path(marker_path)
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        for key in ("last_restart_unix", "restarted_at", "timestamp"):
+            value = payload.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value)
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def write_mod_restart_marker(
+    marker_path: Path | str,
+    *,
+    now_unix: float,
+    updated_files: Sequence[str] = (),
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    payload = {
+        "schema": MOD_AUTO_RESTART_MARKER_SCHEMA,
+        "last_restart_unix": float(now_unix),
+        "updated_files": [str(item) for item in updated_files],
+    }
+    return _write_json_atomic(Path(marker_path), payload, sleep_fn=sleep_fn)
+
+
+def maybe_restart_balatro_for_mod_updates(
+    updated_files: Sequence[str],
+    *,
+    marker_path: Path | str,
+    auto_restart_enabled: bool = True,
+    dry_run: bool = False,
+    cooldown_s: float = MOD_AUTO_RESTART_COOLDOWN_S,
+    now_fn: Callable[[], float] = time.time,
+    running_fn: Callable[[], bool] | None = None,
+    stop_fn: Callable[[], bool] | None = None,
+    launch_fn: Callable[[], bool] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Terminate and Steam-relaunch Balatro once after mod payload updates.
+
+    Guarded by: updated file count > 0, DryRun off, auto-restart enabled, a
+    running Balatro process, and a timestamped cooldown marker (at most one
+    automatic relaunch per ``cooldown_s`` window).
+    """
+    files = [str(item) for item in updated_files if str(item)]
+    result: dict[str, Any] = {
+        "attempted": False,
+        "restarted": False,
+        "stopped": False,
+        "launched": False,
+        "action": "no_mod_update",
+        "reason": "",
+        "cooldown_remaining_s": 0.0,
+        "updated_files": files,
+        "marker_path": str(marker_path),
+    }
+    if not files:
+        return result
+    if dry_run:
+        result["action"] = "dry_run"
+        if log is not None:
+            log(
+                "[mods] DRYRUN would terminate/relaunch running Balatro via "
+                + BALATRO_STEAM_URL
+                + " if cooldown allows after updating "
+                + str(len(files))
+                + " mod file(s)"
+            )
+        return result
+    if not auto_restart_enabled:
+        result["action"] = "disabled"
+        result["reason"] = "auto-restart disabled"
+        if log is not None:
+            log("[mods] automatic Balatro relaunch disabled; updated mods apply on next restart")
+        return result
+    now_value = float(now_fn())
+    last_restart = read_mod_restart_marker(marker_path)
+    if last_restart is not None:
+        elapsed = now_value - last_restart
+        if elapsed < float(cooldown_s):
+            remaining = max(0.0, float(cooldown_s) - elapsed)
+            result["action"] = "cooldown_blocked"
+            result["reason"] = f"cooldown active ({remaining:.1f}s remaining)"
+            result["cooldown_remaining_s"] = remaining
+            if log is not None:
+                log(
+                    "[mods] WARN skipping automatic Balatro restart: cooldown active "
+                    f"({remaining:.1f}s remaining, cooldown={float(cooldown_s):.0f}s); "
+                    "continuing without terminate/relaunch"
+                )
+            return result
+    check_running = running_fn or is_balatro_running
+    try:
+        running = bool(check_running())
+    except Exception:  # noqa: BLE001
+        running = False
+    if not running:
+        result["action"] = "not_running"
+        result["reason"] = "Balatro process not running"
+        if log is not None:
+            log("[mods] Balatro is not running; synced mods will load on next launch")
+        return result
+    result["attempted"] = True
+    marker_ok = write_mod_restart_marker(
+        marker_path,
+        now_unix=now_value,
+        updated_files=files,
+        sleep_fn=sleep_fn,
+    )
+    if not marker_ok and log is not None:
+        log("[mods] WARN could not write auto-restart cooldown marker; continuing once")
+    if log is not None:
+        log(
+            "[mods] detected running Balatro with "
+            + str(len(files))
+            + " updated mod file(s): "
+            + ", ".join(files)
+            + "; terminating to reload Lovely Lua mods"
+        )
+    resolver = stop_fn
+    if resolver is None:
+        resolver = lambda: stop_balatro_process(  # noqa: E731
+            timeout_s=5.0,
+            running_fn=check_running,
+            sleep_fn=sleep_fn,
+        )
+    try:
+        stopped = bool(resolver())
+    except Exception:  # noqa: BLE001
+        stopped = False
+    result["stopped"] = stopped
+    if not stopped:
+        result["action"] = "stop_failed"
+        result["reason"] = "Balatro did not exit within bounded wait"
+        if log is not None:
+            log(
+                "[mods] WARN failed to stop Balatro within 5s bounded wait; "
+                "skipping Steam relaunch to avoid duplicate instances"
+            )
+        return result
+    launcher = launch_fn or launch_balatro_steam
+    if log is not None:
+        log("[mods] Balatro stopped; relaunching via " + BALATRO_STEAM_URL)
+    try:
+        launched = bool(launcher())
+    except Exception:  # noqa: BLE001
+        launched = False
+    result["launched"] = launched
+    if not launched:
+        result["action"] = "relaunch_failed"
+        result["reason"] = "Steam relaunch failed"
+        if log is not None:
+            log("[mods] WARN Steam relaunch failed for " + BALATRO_STEAM_URL)
+        return result
+    result["restarted"] = True
+    result["action"] = "restarted"
+    if log is not None:
+        log(
+            "[mods] Balatro terminated and relaunched via Steam ("
+            + BALATRO_STEAM_URL
+            + "); updated mods load in the new session"
+        )
+    return result
+
+
 def run_update(
     repo_dir: Path | str,
     *,
@@ -1777,6 +2155,12 @@ def run_update(
     allow_release: bool = True,
     allow_dev_build: bool = True,
     dry_run: bool = False,
+    auto_restart_balatro: bool = True,
+    restart_cooldown_s: float = MOD_AUTO_RESTART_COOLDOWN_S,
+    restart_marker_path: Path | str | None = None,
+    balatro_running_fn: Callable[[], bool] | None = None,
+    stop_balatro_fn: Callable[[], bool] | None = None,
+    launch_balatro_fn: Callable[[], bool] | None = None,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run mod sync + native sync and write concise structured status JSON."""
@@ -1801,12 +2185,18 @@ def run_update(
             native_sha256=str(state.get("native_sha256") or ""),
             release_tag=str(state.get("release_tag") or ""),
             mods_changed_count=int(state.get("mods_changed_count") or 0),
+            mods_changed_files=list(state.get("mods_changed_files") or []),
             lua_changed=bool(state.get("lua_changed")),
             restart_required=bool(state.get("restart_required")),
+            balatro_restarted=bool(state.get("balatro_restarted")),
+            balatro_restart_action=str(state.get("balatro_restart_action") or ""),
             notice=str(state.get("notice") or ""),
             now_fn=now_fn,
             sleep_fn=sleep_fn,
         )
+        if state.get("mod_restart_result") is not None:
+            payload = dict(payload)
+            payload["mod_restart_result"] = state["mod_restart_result"]
         if log is not None:
             log(f"[native-updater] [{phase}] {payload['message']}")
         return payload
@@ -1819,8 +2209,11 @@ def run_update(
         "native_sha256": "",
         "release_tag": "",
         "mods_changed_count": 0,
+        "mods_changed_files": [],
         "lua_changed": False,
         "restart_required": False,
+        "balatro_restarted": False,
+        "balatro_restart_action": "",
         "notice": "",
     }
     local_initial = check_local_native(repo)
@@ -1828,16 +2221,51 @@ def run_update(
     state["native_sha256"] = str(local_initial.get("sha256") or "")
 
     if dry_run:
+        planned_mods: dict[str, Any] = {"changed_files": [], "errors": []}
+        resolved_plan_root = resolve_mods_root(mods_root=mods_root, appdata=appdata)
+        if sync_mods_enabled and resolved_plan_root is not None:
+            try:
+                planned_mods = sync_mods(
+                    repo,
+                    mods_root=resolved_plan_root,
+                    mod_dirs=MOD_DIRS,
+                    sleep_fn=sleep_fn,
+                    log=log,
+                    apply=False,
+                )
+            except Exception:  # noqa: BLE001 - dry run must never fail
+                planned_mods = {"changed_files": [], "errors": ["dry-run plan error"]}
+        planned_files = list(planned_mods.get("changed_files") or [])
         plan = {
             "phase": "idle",
             "message": "Dry run: no changes",
             "outcome": "dry_run",
             "native_ready": state["native_ready"],
             "native_local_valid": bool(local_initial.get("valid")),
-            "mods_root": str(resolve_mods_root(mods_root=mods_root, appdata=appdata) or ""),
+            "mods_root": str(resolved_plan_root or ""),
+            "mods_planned_changes": planned_files,
+            "mods_planned_count": len(planned_files),
+            "would_restart_balatro": bool(planned_files and auto_restart_balatro),
+            "auto_restart_balatro": bool(auto_restart_balatro),
             "status_path": str(status_file),
         }
         if log is not None:
+            if planned_files:
+                log(
+                    "[native-updater] DRYRUN would sync "
+                    + str(len(planned_files))
+                    + " mod file(s): "
+                    + ", ".join(planned_files)
+                )
+            else:
+                log("[native-updater] DRYRUN mod files already up to date (no copy)")
+            log(
+                "[native-updater] DRYRUN would terminate/relaunch Balatro via "
+                + BALATRO_STEAM_URL
+                + " only if running and cooldown allows (auto_restart_balatro="
+                + str(bool(auto_restart_balatro))
+                + ")"
+            )
             log(
                 "[native-updater] dry-run plan: check local native, prefer release "
                 + NATIVE_ASSET_NAME
@@ -1878,11 +2306,44 @@ def run_update(
                     log=log,
                 )
             state["mods_changed_count"] = int(mods_result.get("changed_count") or 0)
+            state["mods_changed_files"] = list(mods_result.get("changed_files") or [])
             state["lua_changed"] = bool(mods_result.get("lua_changed"))
             if mods_result.get("errors"):
                 mods_error = str(mods_result["errors"][0])
                 if log is not None:
                     log(f"[mods] WARN {mods_error}")
+            if state["mods_changed_count"] > 0:
+                marker = (
+                    Path(restart_marker_path)
+                    if restart_marker_path is not None
+                    else repo / MOD_AUTO_RESTART_MARKER_REL
+                )
+                try:
+                    restart_result = maybe_restart_balatro_for_mod_updates(
+                        state["mods_changed_files"],
+                        marker_path=marker,
+                        auto_restart_enabled=bool(auto_restart_balatro),
+                        dry_run=False,
+                        cooldown_s=float(restart_cooldown_s),
+                        now_fn=now_fn,
+                        running_fn=balatro_running_fn,
+                        stop_fn=stop_balatro_fn,
+                        launch_fn=launch_balatro_fn,
+                        sleep_fn=sleep_fn,
+                        log=log,
+                    )
+                except Exception as exc:  # noqa: BLE001 - restart never blocks update
+                    restart_result = {
+                        "attempted": False,
+                        "restarted": False,
+                        "action": "error",
+                        "reason": _concise(f"{type(exc).__name__}: {exc}", 80),
+                    }
+                    if log is not None:
+                        log(f"[mods] WARN auto-restart failed safely: {restart_result['reason']}")
+                state["balatro_restarted"] = bool(restart_result.get("restarted"))
+                state["balatro_restart_action"] = str(restart_result.get("action") or "")
+                state["mod_restart_result"] = restart_result
 
         native_error = ""
         native_reason = ""
@@ -2079,9 +2540,11 @@ def run_update(
             state["native_ready"] = bool(local_initial.get("valid"))
 
         lua_changed = bool(state.get("lua_changed"))
-        restart_required = bool(lua_changed or native_updated)
+        balatro_restarted = bool(state.get("balatro_restarted"))
+        pending_lua = bool(lua_changed and not balatro_restarted)
+        restart_required = bool(pending_lua or native_updated)
         state["restart_required"] = restart_required
-        state["notice"] = restart_notice_for(lua_changed, native_updated)
+        state["notice"] = restart_notice_for(pending_lua, native_updated)
 
         if sync_native and not native_updated and not native_up_to_date and native_error:
             if mods_error:
@@ -2117,8 +2580,8 @@ def run_update(
                     message = "Mod sync failed; native ready"
                 else:
                     message = "Mod and native sync failed"
-            state["restart_required"] = bool(lua_changed or native_updated)
-            state["notice"] = restart_notice_for(lua_changed, native_updated)
+            state["restart_required"] = bool(pending_lua or native_updated)
+            state["notice"] = restart_notice_for(pending_lua, native_updated)
             return emit("error", message)
 
         if native_updated or state["mods_changed_count"]:
@@ -2135,6 +2598,8 @@ def run_update(
             else:
                 message = " + ".join(parts)
                 state["outcome"] = "updated"
+            if balatro_restarted:
+                message = _concise(" + ".join(parts) + " - Balatro restarted", 96)
             return emit("updated", message)
 
         state["outcome"] = "up_to_date"
@@ -2145,8 +2610,10 @@ def run_update(
     except Exception as exc:  # noqa: BLE001 - never block agent launch
         lua_changed = bool(state.get("lua_changed"))
         native_updated = bool(state.get("native_updated"))
-        state["restart_required"] = bool(lua_changed or native_updated)
-        state["notice"] = restart_notice_for(lua_changed, native_updated)
+        balatro_restarted = bool(state.get("balatro_restarted"))
+        pending_lua = bool(lua_changed and not balatro_restarted)
+        state["restart_required"] = bool(pending_lua or native_updated)
+        state["notice"] = restart_notice_for(pending_lua, native_updated)
         state["outcome"] = "error"
         return emit(
             "error",
@@ -2174,6 +2641,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-mods", action="store_true", help="Sync native only")
     parser.add_argument("--no-dev-build", action="store_true", help="Disable cargo fallback")
     parser.add_argument("--python-exe", default="", help="Interpreter for PYO3_PYTHON")
+    restart_group = parser.add_mutually_exclusive_group()
+    restart_group.add_argument(
+        "--auto-restart-balatro",
+        dest="auto_restart_balatro",
+        action="store_true",
+        default=True,
+        help="Terminate and Steam-relaunch running Balatro when mod files update (default)",
+    )
+    restart_group.add_argument(
+        "--no-auto-restart-balatro",
+        dest="auto_restart_balatro",
+        action="store_false",
+        help="Do not terminate/relaunch Balatro when mod files update",
+    )
+    parser.add_argument(
+        "--restart-cooldown-seconds",
+        type=float,
+        default=MOD_AUTO_RESTART_COOLDOWN_S,
+        help="Minimum seconds between automatic Balatro relaunches",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON result")
     args = parser.parse_args(argv)
 
@@ -2204,6 +2691,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sync_mods_enabled=not args.skip_mods,
         allow_dev_build=not args.no_dev_build,
         dry_run=bool(args.dry_run),
+        auto_restart_balatro=bool(args.auto_restart_balatro),
+        restart_cooldown_s=float(args.restart_cooldown_seconds),
         log=(lambda line: print(line, flush=True)),
     )
     if args.json:
