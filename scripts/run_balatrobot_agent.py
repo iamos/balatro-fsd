@@ -266,6 +266,12 @@ class HudStickyDecisionState:
         self.action_label: str = "-"
         self.action_kind: str = "other"
         self.top_candidates: list[dict[str, Any]] = []
+        self.top_actions: list[dict[str, Any]] = []
+        self.selected_action: dict[str, Any] | None = None
+        self.est_score: float | int | None = None
+        self.chips: float | int = 0
+        self.blind_chips: float | int = 0
+        self.is_lethal: bool = False
         self.p_win: float | None = None
         self.prev_p_win: float | None = None
         self.p_win_delta: float | None = None
@@ -275,6 +281,12 @@ class HudStickyDecisionState:
         self.action_label = "-"
         self.action_kind = "other"
         self.top_candidates = []
+        self.top_actions = []
+        self.selected_action = None
+        self.est_score = None
+        self.chips = 0
+        self.blind_chips = 0
+        self.is_lethal = False
         self.p_win = None
         self.prev_p_win = None
         self.p_win_delta = None
@@ -287,6 +299,12 @@ class HudStickyDecisionState:
         action_kind: Any,
         top_candidates: list[Mapping[str, Any]] | None,
         p_win: float | None,
+        top_actions: list[Mapping[str, Any]] | None = None,
+        selected_action: Mapping[str, Any] | None = None,
+        est_score: float | int | None = None,
+        chips: float | int | None = None,
+        blind_chips: float | int | None = None,
+        is_lethal: bool | None = None,
     ) -> None:
         clean_label = _sanitize_hud_action_label(action_label)
         if clean_label != "-":
@@ -300,6 +318,18 @@ class HudStickyDecisionState:
                         entry["label"] = _sanitize_hud_action_label(entry["label"])
                     sanitized_candidates.append(entry)
                 self.top_candidates = sanitized_candidates
+            if top_actions is not None:
+                self.top_actions = [dict(a) for a in top_actions]
+            if selected_action is not None:
+                self.selected_action = dict(selected_action)
+        if est_score is not None:
+            self.est_score = est_score
+        if chips is not None:
+            self.chips = chips
+        if blind_chips is not None:
+            self.blind_chips = blind_chips
+        if is_lethal is not None:
+            self.is_lethal = bool(is_lethal)
         cur_p_win, delta = _compute_p_win_fields(p_win, self._last_valid_p_win)
         if cur_p_win is not None:
             self.prev_p_win = self._last_valid_p_win
@@ -319,6 +349,12 @@ class HudStickyDecisionState:
         action_kind: Any = None,
         top_candidates: list[Mapping[str, Any]] | None = None,
         p_win: float | None = None,
+        top_actions: list[Mapping[str, Any]] | None = None,
+        selected_action: Mapping[str, Any] | None = None,
+        est_score: float | int | None = None,
+        chips: float | int | None = None,
+        blind_chips: float | int | None = None,
+        is_lethal: bool | None = None,
     ) -> dict[str, Any]:
         transitioning = str(status or "").upper() in _TRANSITIONING_HUD_STATUSES
         clean_label = _sanitize_hud_action_label(action_label)
@@ -326,6 +362,10 @@ class HudStickyDecisionState:
             resolved_label = self.action_label
             resolved_kind = self.action_kind
             resolved_candidates = [dict(c) for c in self.top_candidates]
+            resolved_top_actions = [dict(a) for a in self.top_actions]
+            resolved_selected = (
+                dict(self.selected_action) if self.selected_action is not None else None
+            )
         else:
             resolved_label = clean_label
             resolved_kind = str(action_kind or "other")
@@ -340,6 +380,18 @@ class HudStickyDecisionState:
                 resolved_candidates = [dict(c) for c in self.top_candidates]
             else:
                 resolved_candidates = []
+            if top_actions:
+                resolved_top_actions = [dict(a) for a in top_actions]
+            elif transitioning and self.top_actions:
+                resolved_top_actions = [dict(a) for a in self.top_actions]
+            else:
+                resolved_top_actions = []
+            if selected_action is not None:
+                resolved_selected = dict(selected_action)
+            elif transitioning and self.selected_action is not None:
+                resolved_selected = dict(self.selected_action)
+            else:
+                resolved_selected = None
 
         if p_win is not None:
             cur_p_win = round(float(p_win), 4)
@@ -353,11 +405,30 @@ class HudStickyDecisionState:
             cur_p_win = self.p_win if transitioning else None
             p_win_delta = self.p_win_delta if transitioning else None
 
+        resolved_est = (
+            est_score
+            if est_score is not None
+            else (self.est_score if transitioning else None)
+        )
+        resolved_chips = chips if chips is not None else self.chips
+        resolved_blind = blind_chips if blind_chips is not None else self.blind_chips
+        resolved_lethal = (
+            bool(is_lethal)
+            if is_lethal is not None
+            else (self.is_lethal if transitioning else False)
+        )
+
         has_sticky = resolved_label != "-"
         return {
             "action_label": resolved_label,
             "action_kind": resolved_kind,
             "top_candidates": resolved_candidates,
+            "top_actions": resolved_top_actions,
+            "selected_action": resolved_selected,
+            "est_score": resolved_est,
+            "chips": resolved_chips,
+            "blind_chips": resolved_blind,
+            "is_lethal": resolved_lethal,
             "p_win": cur_p_win,
             "p_win_delta": p_win_delta,
             "transitioning": bool(transitioning),
@@ -3290,6 +3361,298 @@ def describe_action(
     }
 
 
+_HUD_BUTTON_ACTION_MAP: dict[str, str] = {
+    "Reroll": "reroll",
+    "NextRound": "next_round",
+    "SelectBlind": "select_blind",
+    "SkipBlind": "skip_blind",
+    "CashOut": "cash_out",
+}
+
+
+def _safe_nonneg_int_list(values: Any) -> list[int]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    out: list[int] = []
+    for item in values:
+        if isinstance(item, bool):
+            continue
+        try:
+            idx = int(item)
+        except (TypeError, ValueError):
+            continue
+        if idx >= 0:
+            out.append(idx)
+    return out
+
+
+def build_action_targets(action: list[Any] | None) -> dict[str, Any]:
+    """Return normalized 0-based HUD highlight target mapping for an action."""
+    targets: dict[str, Any] = {
+        "hand": [],
+        "shop_jokers": [],
+        "shop_booster": [],
+        "shop_vouchers": [],
+        "pack_cards": [],
+        "jokers": [],
+        "consumables": [],
+        "button": None,
+    }
+    if not action or not isinstance(action, (list, tuple)):
+        return targets
+    op = str(action[0])
+    if op in ("PlayHand", "Discard"):
+        if len(action) >= 2:
+            targets["hand"] = _safe_nonneg_int_list(action[1])
+    elif op in ("BuyCard", "BuyAndUse"):
+        if len(action) >= 2 and not isinstance(action[1], bool):
+            try:
+                idx = int(action[1])
+                if idx >= 0:
+                    targets["shop_jokers"] = [idx]
+            except (TypeError, ValueError):
+                pass
+    elif op == "OpenBooster":
+        if len(action) >= 2 and not isinstance(action[1], bool):
+            try:
+                idx = int(action[1])
+                if idx >= 0:
+                    targets["shop_booster"] = [idx]
+            except (TypeError, ValueError):
+                pass
+    elif op == "RedeemVoucher":
+        if len(action) >= 2 and not isinstance(action[1], bool):
+            try:
+                idx = int(action[1])
+                if idx >= 0:
+                    targets["shop_vouchers"] = [idx]
+            except (TypeError, ValueError):
+                pass
+    elif op == "PickPackCard":
+        if len(action) >= 2 and not isinstance(action[1], bool):
+            try:
+                idx = int(action[1])
+                if idx >= 0:
+                    targets["pack_cards"] = [idx]
+            except (TypeError, ValueError):
+                pass
+        targets["hand"] = _safe_nonneg_int_list(_selected_hand_targets(list(action)))
+    elif op == "UseConsumable":
+        if len(action) >= 2 and not isinstance(action[1], bool):
+            try:
+                idx = int(action[1])
+                if idx >= 0:
+                    targets["consumables"] = [idx]
+            except (TypeError, ValueError):
+                pass
+        targets["hand"] = _safe_nonneg_int_list(_selected_hand_targets(list(action)))
+    elif op == "SellCard":
+        if len(action) >= 3 and not isinstance(action[2], bool):
+            area = str(action[1])
+            try:
+                idx = int(action[2])
+            except (TypeError, ValueError):
+                idx = -1
+            if idx >= 0:
+                if area == "jokers":
+                    targets["jokers"] = [idx]
+                elif area == "consumables":
+                    targets["consumables"] = [idx]
+    elif op in _HUD_BUTTON_ACTION_MAP:
+        targets["button"] = _HUD_BUTTON_ACTION_MAP[op]
+    return targets
+
+
+def _clamp_prob_float(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        prob = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(prob):
+        return 0.0
+    return round(max(0.0, min(1.0, prob)), 4)
+
+
+def _finite_score_number(value: Any) -> float | int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if num.is_integer():
+        return int(num)
+    return round(num, 2)
+
+
+def compute_hud_score_fields(
+    snapshot: Mapping[str, Any] | None,
+    est_score: Any,
+) -> dict[str, Any]:
+    """Compute backward-compatible numeric score & lethal fields for HUD JSON."""
+    snap = snapshot if isinstance(snapshot, Mapping) else {}
+    chips_num = _finite_score_number(snap.get("chips"))
+    if chips_num is None:
+        chips_num = 0
+    blind_raw = snap.get("blind_chips")
+    if blind_raw is None and isinstance(snap.get("blind"), Mapping):
+        blind_raw = snap["blind"].get("chips")
+    blind_num = _finite_score_number(blind_raw)
+    if blind_num is None:
+        blind_num = 0
+    est_num = _finite_score_number(est_score)
+    is_lethal = bool(
+        est_num is not None
+        and float(blind_num) > 0.0
+        and (float(chips_num) + float(est_num)) >= float(blind_num)
+    )
+    return {
+        "est_score": est_num,
+        "chips": chips_num,
+        "blind_chips": blind_num,
+        "is_lethal": is_lethal,
+    }
+
+
+def is_pimc_decision_source(
+    source: Any,
+    *,
+    overlap_extra: Mapping[str, Any] | None = None,
+    pimc_status: Any = None,
+) -> bool:
+    """Return True when the active decision came from a PIMC override."""
+    src_low = str(source or "").strip().lower()
+    if isinstance(overlap_extra, Mapping) and "override_accepted" in overlap_extra:
+        return bool(overlap_extra.get("override_accepted") is True)
+    if "pimc" in src_low:
+        return True
+    pimc_low = str(pimc_status or "").strip().lower()
+    return pimc_low in ("override", "overridden", "accepted")
+
+
+def build_hud_action_entry(
+    action: list[Any] | None,
+    snapshot: Mapping[str, Any],
+    *,
+    rank: int,
+    prob: Any,
+    source: str = "policy",
+    label_override: str | None = None,
+) -> dict[str, Any]:
+    """Build a normalized HUD candidate / selected_action dict."""
+    act_list = list(action) if isinstance(action, (list, tuple)) else []
+    desc = describe_action(act_list or None, dict(snapshot))
+    raw_label = label_override if label_override is not None else desc["action_label"]
+    clean_label = _sanitize_hud_action_label(raw_label)
+    norm_source = "pimc" if str(source or "").strip().lower() == "pimc" else "policy"
+    return {
+        "rank": int(rank),
+        "label": clean_label,
+        "action_type": str(act_list[0]) if act_list else "Unknown",
+        "prob": _clamp_prob_float(prob),
+        "source": norm_source,
+        "targets": build_action_targets(act_list or None),
+    }
+
+
+def _actions_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _actions_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def build_top_actions_and_selected(
+    decision: Any,
+    snapshot: Mapping[str, Any],
+    *,
+    chosen_action: list[Any] | None = None,
+    pimc_override: bool | None = None,
+    max_k: int = 3,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Build top-K ``top_actions`` and rank-1 ``selected_action`` for HUD JSON."""
+    limit = max(1, int(max_k))
+    proposals = list(getattr(decision, "proposals", None) or [])
+    if pimc_override is None:
+        is_pimc = "pimc" in str(getattr(decision, "source", "") or "").lower()
+    else:
+        is_pimc = bool(pimc_override)
+    selected_src = "pimc" if is_pimc else "policy"
+
+    top_actions: list[dict[str, Any]] = []
+    for idx, prop in enumerate(proposals[:limit], start=1):
+        prop_act = list(getattr(prop, "action", None) or [])
+        prop_prob = getattr(prop, "prob", 0.0)
+        entry = build_hud_action_entry(
+            prop_act,
+            snapshot,
+            rank=idx,
+            prob=prop_prob,
+            source="policy",
+        )
+        top_actions.append(entry)
+
+    raw_selected = (
+        list(chosen_action)
+        if chosen_action is not None
+        else (
+            list(getattr(decision, "action", None))
+            if getattr(decision, "action", None) is not None
+            else None
+        )
+    )
+    if not raw_selected:
+        if top_actions:
+            return top_actions, dict(top_actions[0])
+        return top_actions, None
+
+    matched_prob: float | None = None
+    matched_idx: int | None = None
+    for idx, prop in enumerate(proposals):
+        prop_act = list(getattr(prop, "action", None) or [])
+        if _actions_equal(prop_act, raw_selected):
+            matched_prob = _clamp_prob_float(getattr(prop, "prob", 0.0))
+            if idx < len(top_actions):
+                matched_idx = idx
+            break
+    if matched_prob is None:
+        if proposals and not is_pimc:
+            matched_prob = _clamp_prob_float(getattr(proposals[0], "prob", 0.0))
+        elif not proposals:
+            matched_prob = 1.0
+        else:
+            matched_prob = 0.0
+
+    selected_entry = build_hud_action_entry(
+        raw_selected,
+        snapshot,
+        rank=1,
+        prob=matched_prob,
+        source=selected_src,
+    )
+
+    if is_pimc:
+        reordered: list[dict[str, Any]] = [dict(selected_entry)]
+        for i, entry in enumerate(top_actions):
+            if matched_idx is not None and i == matched_idx:
+                continue
+            if len(reordered) >= limit:
+                break
+            copied = dict(entry)
+            copied["rank"] = len(reordered) + 1
+            reordered.append(copied)
+        top_actions = reordered
+    elif not top_actions:
+        top_actions = [dict(selected_entry)]
+
+    return top_actions, selected_entry
+
+
 def _action_key(action: list[Any]) -> str:
     return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
 
@@ -4039,7 +4402,10 @@ def _run_agent_locked(
     denied_consumable_actions: set[str] = set()
     last_control_token: Any = None
     last_p_win: float | None = None
-    last_est_score: float | None = None
+    last_est_score: float | int | None = None
+    last_chips: float | int = 0
+    last_blind_chips: float | int = 0
+    last_is_lethal: bool = False
     last_live_state: dict[str, Any] | None = None
     last_action = "-"
     last_action_kind = "other"
@@ -4053,6 +4419,8 @@ def _run_agent_locked(
     last_rerolls_this_shop = 0
     last_reroll_guard_overridden = False
     top_candidates: list[dict[str, Any]] = []
+    last_top_actions: list[dict[str, Any]] = []
+    last_selected_action: dict[str, Any] | None = None
     recent_actions: list[str] = []
     last_inference_ms = 0.0
     infer_global_pass_count = 0
@@ -4380,12 +4748,66 @@ def _run_agent_locked(
             hud_busy_status = value
 
     def _reset_sticky_hud_decision() -> None:
-        nonlocal last_p_win, last_action_kind, last_action_label, top_candidates
+        nonlocal last_p_win, last_est_score, last_chips, last_blind_chips
+        nonlocal last_is_lethal, last_action_kind, last_action_label
+        nonlocal top_candidates, last_top_actions, last_selected_action
         sticky_hud.reset()
         last_p_win = None
+        last_est_score = None
+        last_chips = 0
+        last_blind_chips = 0
+        last_is_lethal = False
         last_action_kind = "other"
         last_action_label = "-"
         top_candidates = []
+        last_top_actions = []
+        last_selected_action = None
+
+    def _apply_hud_decision_preview(
+        *,
+        action: list[Any] | None,
+        desc: Mapping[str, Any],
+        p_win_val: float | None,
+        est_score_val: Any,
+        snapshot_val: Mapping[str, Any],
+        candidates_val: list[dict[str, Any]],
+        top_actions_val: list[dict[str, Any]],
+        selected_action_val: dict[str, Any] | None,
+    ) -> None:
+        nonlocal last_p_win, last_est_score, last_chips, last_blind_chips
+        nonlocal last_is_lethal, last_action, last_action_kind
+        nonlocal last_action_label, last_target_area, last_target_indices
+        nonlocal last_hand_targets, top_candidates, last_top_actions
+        nonlocal last_selected_action
+        score_fields = compute_hud_score_fields(snapshot_val, est_score_val)
+        last_p_win = p_win_val
+        last_est_score = score_fields["est_score"]
+        last_chips = score_fields["chips"]
+        last_blind_chips = score_fields["blind_chips"]
+        last_is_lethal = score_fields["is_lethal"]
+        last_action = _action_label(action)
+        last_action_kind = str(desc.get("action_kind") or "other")
+        last_action_label = _sanitize_hud_action_label(desc.get("action_label"))
+        last_target_area = str(desc.get("target_area") or "none")
+        last_target_indices = list(desc.get("target_indices") or [])
+        last_hand_targets = list(desc.get("hand_targets") or [])
+        top_candidates = list(candidates_val)
+        last_top_actions = [dict(a) for a in top_actions_val]
+        last_selected_action = (
+            dict(selected_action_val) if selected_action_val is not None else None
+        )
+        sticky_hud.update(
+            action_label=last_action_label,
+            action_kind=last_action_kind,
+            top_candidates=top_candidates,
+            p_win=last_p_win,
+            top_actions=last_top_actions,
+            selected_action=last_selected_action,
+            est_score=last_est_score,
+            chips=last_chips,
+            blind_chips=last_blind_chips,
+            is_lethal=last_is_lethal,
+        )
 
     def _effective_lifecycle_status(status: str) -> str:
         status_upper = str(status or "").upper()
@@ -4412,12 +4834,22 @@ def _run_agent_locked(
             action_kind=last_action_kind,
             top_candidates=top_candidates,
             p_win=last_p_win,
+            top_actions=last_top_actions,
+            selected_action=last_selected_action,
+            est_score=last_est_score,
+            chips=last_chips,
+            blind_chips=last_blind_chips,
+            is_lethal=last_is_lethal,
         )
         hud_payload = {
                 "status": status,
                 "step": hud_step,
                 "p_win": sticky_fields["p_win"],
                 "p_win_delta": sticky_fields["p_win_delta"],
+                "est_score": sticky_fields["est_score"],
+                "chips": sticky_fields["chips"],
+                "blind_chips": sticky_fields["blind_chips"],
+                "is_lethal": sticky_fields["is_lethal"],
                 "last_action": last_action,
                 "action_kind": sticky_fields["action_kind"],
                 "action_label": sticky_fields["action_label"],
@@ -4431,6 +4863,8 @@ def _run_agent_locked(
                 "rerolls_this_shop": int(last_rerolls_this_shop),
                 "reroll_guard_overridden": bool(last_reroll_guard_overridden),
                 "top_candidates": sticky_fields["top_candidates"],
+                "top_actions": sticky_fields["top_actions"],
+                "selected_action": sticky_fields["selected_action"],
                 "recent_actions": list(recent_actions),
                 "phase": last_phase,
                 "ante": last_ante,
@@ -6775,6 +7209,9 @@ def _run_agent_locked(
                 last_hands_left = None
             last_hand_signature = _hand_signature_from_snapshot(snapshot)
             last_state_key = _gamestate_fingerprint(snapshot)
+            _snap_scores = compute_hud_score_fields(snapshot, last_est_score)
+            last_chips = _snap_scores["chips"]
+            last_blind_chips = _snap_scores["blind_chips"]
             _anomaly_call(
                 "observe_public_state",
                 snapshot=snapshot,
@@ -8099,6 +8536,17 @@ def _run_agent_locked(
                 }
                 for prop in (decision.proposals or [])[:2]
             ]
+            decision_is_pimc = is_pimc_decision_source(
+                getattr(decision, "source", ""),
+                overlap_extra=last_overlap_extra,
+                pimc_status=pimc_status,
+            )
+            step_top_actions, step_selected_action = build_top_actions_and_selected(
+                decision,
+                snapshot,
+                pimc_override=decision_is_pimc,
+                max_k=3,
+            )
 
             action_succeeded = False
             transport_failed = False
@@ -8138,7 +8586,34 @@ def _run_agent_locked(
                 dwell_ready=not bool(overlap_pending),
             )
             if not auth.should_execute:
-                _emit_hud(agent_fsm.state.value)
+                preview_action = (
+                    list(decision.action)
+                    if getattr(decision, "action", None) is not None
+                    else None
+                )
+                preview_desc = describe_action(preview_action, snapshot)
+                preview_est = _chosen_play_hand_estimate(
+                    snapshot,
+                    preview_action,
+                    fallback=decision.expected_score,
+                )
+                _apply_hud_decision_preview(
+                    action=preview_action,
+                    desc=preview_desc,
+                    p_win_val=decision.p_win,
+                    est_score_val=preview_est,
+                    snapshot_val=snapshot,
+                    candidates_val=top_candidates,
+                    top_actions_val=step_top_actions,
+                    selected_action_val=step_selected_action,
+                )
+                last_inference_ms = inference_ms
+                last_probe_ms = probe_ms
+                last_subset_ms = subset_ms
+                last_model_ms = model_ms
+                last_pimc_ms = pimc_ms
+                last_pimc_status = pimc_status
+                _emit_hud(agent_fsm.state.value, force=True)
                 if args.dry_run:
                     break
                 _sleep_with_heartbeat(agent_fsm.poll_interval_s(IDLE_BACKOFF_MIN_S))
@@ -8547,6 +9022,41 @@ def _run_agent_locked(
                     chosen_action,
                     fallback=decision.expected_score,
                 )
+                step_top_actions, step_selected_action = build_top_actions_and_selected(
+                    decision,
+                    snapshot,
+                    chosen_action=chosen_action,
+                    pimc_override=decision_is_pimc,
+                    max_k=3,
+                )
+                # Pre-action HUD push: emit selected card highlights, top-3
+                # probs, and p_win gauge immediately before action execution in
+                # FSD and confirmed AUTO-PILOT modes (and dry-run / step).
+                _apply_hud_decision_preview(
+                    action=chosen_action,
+                    desc=desc,
+                    p_win_val=decision.p_win,
+                    est_score_val=action_est_score,
+                    snapshot_val=snapshot,
+                    candidates_val=top_candidates,
+                    top_actions_val=step_top_actions,
+                    selected_action_val=step_selected_action,
+                )
+                last_target_source = str(target_telemetry["target_source"])
+                last_target_mask = int(target_telemetry["target_mask"])
+                last_inference_ms = inference_ms
+                last_probe_ms = probe_ms
+                last_subset_ms = subset_ms
+                last_model_ms = model_ms
+                last_pimc_ms = pimc_ms
+                last_pimc_status = pimc_status
+                if not args.dry_run:
+                    pre_status = (
+                        "PAUSED"
+                        if paused
+                        else ("DWELL" if last_dwell_active else "RUNNING")
+                    )
+                    _emit_hud(pre_status, force=True)
                 action_desc = _format_commands(display_commands)
                 p_win_txt = (
                     f"{decision.p_win * 100.0:.1f}%"
@@ -8580,19 +9090,16 @@ def _run_agent_locked(
 
                 if args.dry_run:
                     hud_step += 1
-                    last_p_win = decision.p_win
-                    last_est_score = action_est_score
-                    last_action = _action_label(chosen_action)
-                    last_action_kind = desc["action_kind"]
-                    last_action_label = _sanitize_hud_action_label(desc["action_label"])
-                    sticky_hud.update(
-                        action_label=last_action_label,
-                        action_kind=last_action_kind,
-                        top_candidates=top_candidates,
-                        p_win=decision.p_win,
+                    _apply_hud_decision_preview(
+                        action=chosen_action,
+                        desc=desc,
+                        p_win_val=decision.p_win,
+                        est_score_val=action_est_score,
+                        snapshot_val=snapshot,
+                        candidates_val=top_candidates,
+                        top_actions_val=step_top_actions,
+                        selected_action_val=step_selected_action,
                     )
-                    last_target_area = desc["target_area"]
-                    last_target_indices = desc["target_indices"]
                     last_hand_targets = list(target_telemetry["hand_targets"])
                     last_target_source = str(target_telemetry["target_source"])
                     last_target_mask = int(target_telemetry["target_mask"])
@@ -9682,19 +10189,16 @@ def _run_agent_locked(
                 amber_acorn_tracker.note_action(chosen_action, snapshot)
                 # Action succeeded: update diegetic HUD state.
                 hud_step += 1
-                last_p_win = decision.p_win
-                last_est_score = action_est_score
-                last_action = _action_label(chosen_action)
-                last_action_kind = desc["action_kind"]
-                last_action_label = _sanitize_hud_action_label(desc["action_label"])
-                sticky_hud.update(
-                    action_label=last_action_label,
-                    action_kind=last_action_kind,
-                    top_candidates=top_candidates,
-                    p_win=decision.p_win,
+                _apply_hud_decision_preview(
+                    action=chosen_action,
+                    desc=desc,
+                    p_win_val=decision.p_win,
+                    est_score_val=action_est_score,
+                    snapshot_val=snapshot,
+                    candidates_val=top_candidates,
+                    top_actions_val=step_top_actions,
+                    selected_action_val=step_selected_action,
                 )
-                last_target_area = desc["target_area"]
-                last_target_indices = desc["target_indices"]
                 last_hand_targets = list(target_telemetry["hand_targets"])
                 last_target_source = str(target_telemetry["target_source"])
                 last_target_mask = int(target_telemetry["target_mask"])
