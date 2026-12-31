@@ -384,12 +384,15 @@ class LiveLogRotateStaleGameOverTest(unittest.TestCase):
                 self.assertEqual(recs[-1]["event"], "session_end", recs)
                 self.assertGreater(len(recs), 3, recs)
 
-            all_game_overs = [
-                r
-                for recs in records_by_file
-                for r in recs
-                if r.get("event") == "game_over"
-            ]
+            all_game_overs = sorted(
+                (
+                    r
+                    for recs in records_by_file
+                    for r in recs
+                    if r.get("event") == "game_over"
+                ),
+                key=lambda r: str(r.get("timestamp") or ""),
+            )
             self.assertEqual(len(all_game_overs), 2, all_game_overs)
             self.assertEqual(all_game_overs[0]["result"], "WIN")
             self.assertEqual(all_game_overs[0]["wins"], 1)
@@ -477,12 +480,15 @@ class LiveLogRotateStaleGameOverTest(unittest.TestCase):
             self.assertEqual(code, 0, combined)
             files = sorted(auto_dir.glob("*.jsonl"))
             self.assertEqual(len(files), 2, [p.name for p in files])
-            all_game_overs = [
-                r
-                for p in files
-                for r in _read_jsonl(p)
-                if r.get("event") == "game_over"
-            ]
+            all_game_overs = sorted(
+                (
+                    r
+                    for p in files
+                    for r in _read_jsonl(p)
+                    if r.get("event") == "game_over"
+                ),
+                key=lambda r: str(r.get("timestamp") or ""),
+            )
             self.assertEqual(len(all_game_overs), 2, all_game_overs)
             self.assertEqual(all_game_overs[0]["result"], "LOSS")
             self.assertEqual(all_game_overs[0]["losses"], 1)
