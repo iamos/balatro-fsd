@@ -18,7 +18,7 @@
 > [!NOTE]
 > Unofficial research project, no Balatro assets included, requires your own legal copy of Balatro.
 
-<!-- TODO: Add gameplay demo video/GIF -->
+[<!-- TODO: Add gameplay demo video/GIF -->](https://github.com/user-attachments/assets/dd8d8f35-d6c4-415c-9c92-526f5dd707d5)
 
 A self-contained, local Balatro AI research stack: a Pure-RL entity-token Transformer policy, a deterministic Rust simulator/solver (`jackdaw-balatro`), and a real-time in-game HUD / Windows 11 live agent.
 No cloud service, no hidden RNG, no future deck-order leaks.
