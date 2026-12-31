@@ -457,12 +457,14 @@ def load_l2_init_anchor_state_dict(
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(payload, Mapping):
         raise ValueError(f"L2-Init anchor checkpoint {path} is not a mapping")
-    model_sd = payload.get("model_state_dict")
+    model_sd = payload.get("state_dict")
+    if not isinstance(model_sd, Mapping):
+        model_sd = payload.get("model_state_dict")
     if not isinstance(model_sd, Mapping):
         if all(isinstance(v, torch.Tensor) for v in payload.values()):
             return {str(k): v.detach() for k, v in payload.items()}
         raise ValueError(
-            f"L2-Init anchor checkpoint {path} missing 'model_state_dict'"
+            f"L2-Init anchor checkpoint {path} missing 'state_dict' / 'model_state_dict'"
         )
     ema_sd = payload.get("ema_state_dict")
     out: dict[str, torch.Tensor] = {str(k): v.detach() for k, v in model_sd.items()}

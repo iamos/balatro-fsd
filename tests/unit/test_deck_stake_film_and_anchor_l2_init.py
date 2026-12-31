@@ -155,7 +155,7 @@ class TestDeckStakeFilmAndAnchorL2Init(unittest.TestCase):
             ckpt_path = Path(tmpdir) / "anchor.pt"
             torch.save(
                 {
-                    "model_state_dict": m_anchor.state_dict(),
+                    "state_dict": m_anchor.state_dict(),
                     "ema_state_dict": {
                         k: v.clone() + (0.5 if k == "global_proj.0.weight" else 0.0)
                         for k, v in m_anchor.state_dict().items()
@@ -164,6 +164,11 @@ class TestDeckStakeFilmAndAnchorL2Init(unittest.TestCase):
                 ckpt_path,
             )
             anchor_sd = load_l2_init_anchor_state_dict(ckpt_path)
+
+            ckpt_legacy = Path(tmpdir) / "anchor_legacy.pt"
+            torch.save({"model_state_dict": m_anchor.state_dict()}, ckpt_legacy)
+            legacy_sd = load_l2_init_anchor_state_dict(ckpt_legacy)
+            self.assertIn("global_proj.0.weight", legacy_sd)
 
         snap = snapshot_l2_init_params(m_live, anchor_state_dict=anchor_sd)
         live_names = {id(p): n for n, p in m_live.named_parameters()}
@@ -191,6 +196,10 @@ class TestDeckStakeFilmAndAnchorL2Init(unittest.TestCase):
         m_film, cfg_film, _s2, _vm2, _vs2, _os2 = load_token_checkpoint(
             ckpt_path, device="cpu", use_ema=True, use_deck_stake_film=True
         )
+        anchor_sd = load_l2_init_anchor_state_dict(ckpt_path)
+        self.assertGreater(len(anchor_sd), 200)
+        snap = snapshot_l2_init_params(m_film, anchor_state_dict=anchor_sd)
+        self.assertGreater(len(snap), 50)
         self.assertTrue(cfg_film.get("use_deck_stake_film"))
         m_base.eval()
         m_film.eval()
