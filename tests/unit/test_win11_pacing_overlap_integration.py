@@ -895,7 +895,7 @@ class _FakePimcResult:
         best_action: int,
         *,
         chunks_done: int = 2,
-        rollouts_done: int = 6,
+        rollouts_done: int = 8,
         early_stopped: bool = False,
         cancelled: bool = False,
         finished: bool = True,
@@ -1150,7 +1150,7 @@ class RunnerPacingAndOverlapTest(unittest.TestCase):
             self.assertGreaterEqual(rec["anim_overlap_ms"], 0.0)
             self.assertEqual(rec["overlap_pimc_status"], "ready")
             self.assertEqual(rec["overlap_pimc_chunks"], 2)
-            self.assertEqual(rec["overlap_pimc_rollouts"], 6)
+            self.assertEqual(rec["overlap_pimc_rollouts"], 8)
             for key in ("infer_ms", "gamestate_rpc_ms", "action_rpc_ms", "step_total_ms"):
                 self.assertIn(key, rec)
 
