@@ -181,6 +181,7 @@ E._start_run_hook_installed = false
 E._run_hook_owner = nil
 E._run_hook_table = nil
 E._run_hook_wrappers = setmetatable({}, { __mode = "k" })
+E._screenwipe_hook_wrappers = setmetatable({}, { __mode = "k" })
 E._last_watch_fp = nil
 E._watch_initialized = false
 
@@ -3670,6 +3671,102 @@ function E._capture_joker_trigger(card, eval_type, amt, percent, dir, extra)
     end
 end
 
+local function is_screenwipe_nil_error(err)
+    if type(err) ~= "string" then
+        return false
+    end
+    local lower = err:lower()
+    return lower:find("screenwipe", 1, true) ~= nil
+        and lower:find("nil", 1, true) ~= nil
+end
+
+local function run_with_screenwipe_add_event_guard(root, fn, skip_when_nil, ...)
+    local em = is_table(root) and root.E_MANAGER or nil
+    local orig_add_event = is_table(em) and type(em.add_event) == "function" and em.add_event or nil
+    local had_own_add_event = is_table(em) and rawget(em, "add_event") ~= nil or false
+    local guarded_add_event = nil
+    local wrapped_events = nil
+    if orig_add_event ~= nil then
+        wrapped_events = setmetatable({}, { __mode = "k" })
+        guarded_add_event = function(self, event, queue, front, ...)
+            if is_table(event) and type(event.func) == "function" and not wrapped_events[event.func] then
+                local orig_ev_func = event.func
+                local wrapped_ev_func
+                wrapped_ev_func = function(...)
+                    if skip_when_nil and root.screenwipe == nil then
+                        return true
+                    end
+                    local ok, r1, r2, r3, r4 = pcall(
+                        run_with_screenwipe_add_event_guard,
+                        root,
+                        orig_ev_func,
+                        skip_when_nil,
+                        ...
+                    )
+                    if not ok then
+                        if is_screenwipe_nil_error(r1) then
+                            return true
+                        end
+                        error(r1, 0)
+                    end
+                    return r1, r2, r3, r4
+                end
+                wrapped_events[wrapped_ev_func] = true
+                event.func = wrapped_ev_func
+            end
+            return orig_add_event(self, event, queue, front, ...)
+        end
+        em.add_event = guarded_add_event
+    end
+    local ok, r1, r2, r3, r4 = pcall(fn, ...)
+    if orig_add_event ~= nil and em.add_event == guarded_add_event then
+        if had_own_add_event then
+            em.add_event = orig_add_event
+        else
+            em.add_event = nil
+        end
+    end
+    if not ok then
+        error(r1, 0)
+    end
+    return r1, r2, r3, r4
+end
+
+local function install_screenwipe_func_guard(root, func_name, skip_when_nil)
+    if not is_table(root) or not is_table(root.FUNCS) then
+        return false
+    end
+    local orig = root.FUNCS[func_name]
+    if type(orig) ~= "function" then
+        return false
+    end
+    if E._screenwipe_hook_wrappers[orig] == true then
+        return true
+    end
+    local wrapper = function(...)
+        if skip_when_nil and root.screenwipe == nil then
+            return
+        end
+        local ok, r1, r2, r3, r4 = pcall(
+            run_with_screenwipe_add_event_guard,
+            root,
+            orig,
+            skip_when_nil,
+            ...
+        )
+        if not ok then
+            if is_screenwipe_nil_error(r1) then
+                return
+            end
+            error(r1, 0)
+        end
+        return r1, r2, r3, r4
+    end
+    E._screenwipe_hook_wrappers[wrapper] = true
+    root.FUNCS[func_name] = wrapper
+    return true
+end
+
 function E.install_game_hooks(g)
     local root = is_table(g) and g or rawget(_G, "G")
     if not is_table(root) then
@@ -3678,6 +3775,10 @@ function E.install_game_hooks(g)
     if not is_table(root) then
         return false
     end
+    -- Guard Balatro 1.0.1o G.FUNCS.wipe_off / wipe_on against queued REAL-timer
+    -- events indexing G.screenwipe after it has been cleared to nil.
+    install_screenwipe_func_guard(root, "wipe_off", true)
+    install_screenwipe_func_guard(root, "wipe_on", false)
     if not E._trigger_eval_hook_installed
         and is_table(root.FUNCS)
         and type(root.FUNCS.evaluate_play) == "function"
@@ -5208,6 +5309,7 @@ function E.install_hooks()
     E._hooks_installed = true
     local prev_update = love.update
     love.update = function(dt, ...)
+        pcall(E.install_game_hooks, G)
         prev_update(dt, ...)
         pcall(E.tick)
         pcall(E.diag_tick)

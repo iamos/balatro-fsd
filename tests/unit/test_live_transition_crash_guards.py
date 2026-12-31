@@ -163,6 +163,47 @@ class TransitionStateMachineTest(unittest.TestCase):
         )
         self.assertEqual(len(f4.calls), count_before)
 
+    def test_restart_from_menu_skips_redundant_menu_rpc(self) -> None:
+        cli = _load_cli_module()
+
+        class FakeClient:
+            def __init__(self, states: list[str]):
+                self.states = states
+                self.idx = 0
+                self.calls: list[str] = []
+
+            def menu(self) -> dict[str, Any]:
+                self.calls.append("menu")
+                return {"ok": True}
+
+            def gamestate(self) -> dict[str, Any]:
+                self.calls.append("gamestate")
+                st = self.states[min(self.idx, len(self.states) - 1)]
+                self.idx += 1
+                return {"state": st}
+
+            def start(self, **kwargs: Any) -> dict[str, Any]:
+                self.calls.append("start")
+                return {"ok": True}
+
+        client = FakeClient(["MENU", "MENU"])
+        state = cli.TransitionState(post_start_cooldown_s=0.0)
+        ok = cli._restart_run(
+            client,
+            deck="RED",
+            stake="WHITE",
+            menu_timeout_s=1.0,
+            menu_poll_s=0.0,
+            menu_stable_polls=2,
+            menu_cooldown_s=0.0,
+            transition_state=state,
+            from_phase="MENU",
+        )
+        self.assertTrue(ok)
+        self.assertNotIn("menu", client.calls)
+        self.assertEqual(client.calls, ["gamestate", "gamestate", "start"])
+        self.assertFalse(state.transition_in_progress)
+
 
 class SingleInstanceLockAtomicityTest(unittest.TestCase):
     def _concurrent_acquire(self, lock_path: Path, n: int = 8) -> list[Any]:
@@ -380,9 +421,10 @@ class AgentTransitionAndCooldownTest(unittest.TestCase):
             max_steps=4,
         )
         self.assertEqual(code, 0, f"out={out} err={err}")
-        # UNKNOWN never restarts; initial MENU startup path starts exactly once;
-        # subsequent MENU during post-start cooldown is suppressed.
-        self.assertEqual(events.count("menu"), 1)
+        # UNKNOWN never restarts; initial MENU startup path skips redundant
+        # menu() RPC and starts exactly once; subsequent MENU during post-start
+        # cooldown is suppressed.
+        self.assertEqual(events.count("menu"), 0)
         self.assertEqual(events.count("start"), 1)
         self.assertIn("startup MENU transition", out)
 
@@ -532,6 +574,131 @@ class WindowsLauncherAndLuaGuardTest(unittest.TestCase):
         call2()
         launches_table2 = stale["lua"].globals().MOCK_LAUNCHES
         self.assertGreaterEqual(len(launches_table2), 1)
+
+    def test_exporter_screenwipe_nil_guards_wipe_off_and_wipe_on(self) -> None:
+        from tests.unit.test_win11_live_autolaunch import (
+            LuaRuntime,
+            _lua_static_syntax_check,
+        )
+
+        exporter_path = REPO / "mods" / "BalatroFSD_Exporter" / "BalatroFSD_Exporter.lua"
+        source = exporter_path.read_text(encoding="utf-8")
+        _lua_static_syntax_check(source)
+        self.assertIn("install_screenwipe_func_guard", source)
+        self.assertIn("run_with_screenwipe_add_event_guard", source)
+        self.assertIn("pcall(E.install_game_hooks, G)", source)
+        if LuaRuntime is None:
+            return
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.globals().EXPORTER_SOURCE = source
+        result = lua.execute(
+            """
+            _G._BALATRO_FSD_EXPORTER_LOADED = nil
+            BalatroFSD_Exporter = nil
+            local orig_wipe_off_calls = 0
+            local orig_wipe_on_calls = 0
+            local queue = {}
+            local EventManager = {}
+            EventManager.__index = EventManager
+            function EventManager:add_event(ev)
+                queue[#queue + 1] = ev
+            end
+            love = { update = function(dt) end }
+            G = {
+                E_MANAGER = setmetatable({}, EventManager),
+                screenwipe = nil,
+                FUNCS = {
+                    wipe_off = function()
+                        orig_wipe_off_calls = orig_wipe_off_calls + 1
+                        G.E_MANAGER:add_event({
+                            func = function()
+                                -- Simulates Balatro button_callbacks.lua:3200
+                                local _ = G.screenwipe.states
+                                G.E_MANAGER:add_event({
+                                    func = function()
+                                        local _nested = G.screenwipe.T
+                                        return true
+                                    end
+                                })
+                                return true
+                            end
+                        })
+                    end,
+                    wipe_on = function(raise_other)
+                        orig_wipe_on_calls = orig_wipe_on_calls + 1
+                        G.E_MANAGER:add_event({
+                            func = function()
+                                if raise_other then
+                                    error("unrelated failure")
+                                end
+                                local _ = G.screenwipe.states
+                                return true
+                            end
+                        })
+                    end,
+                },
+            }
+            local chunk, err = load(EXPORTER_SOURCE, "BalatroFSD_Exporter.lua")
+            assert(chunk, err)
+            local E = chunk()
+            assert(E.install_hooks())
+            -- Running love.update installs screenwipe guards before prev_update.
+            love.update(0.016)
+            local wrapped_off = G.FUNCS.wipe_off
+            local wrapped_on = G.FUNCS.wipe_on
+            -- Re-installing hooks must be idempotent (no double-wrap).
+            E.install_game_hooks(G)
+            assert(G.FUNCS.wipe_off == wrapped_off, "wipe_off double-wrapped")
+            assert(G.FUNCS.wipe_on == wrapped_on, "wipe_on double-wrapped")
+
+            -- 1. wipe_off with screenwipe == nil must be a safe no-op.
+            G.FUNCS.wipe_off()
+            assert(orig_wipe_off_calls == 0, "wipe_off should skip when screenwipe is nil")
+            assert(#queue == 0, "wipe_off queued event when screenwipe is nil")
+            assert(rawget(G.E_MANAGER, "add_event") == nil, "add_event shadowed on instance")
+
+            -- 2. wipe_off queues event while screenwipe ~= nil, then screenwipe becomes nil.
+            G.screenwipe = { states = {}, T = {} }
+            G.FUNCS.wipe_off()
+            assert(orig_wipe_off_calls == 1, "wipe_off should run when screenwipe exists")
+            assert(#queue == 1, "wipe_off should queue event")
+            assert(rawget(G.E_MANAGER, "add_event") == nil, "add_event shadowed after wipe_off")
+            G.screenwipe = nil
+            local done1 = queue[1].func()
+            assert(done1 == true, "guarded wipe_off event must return true when screenwipe is nil")
+
+            -- 3. Nested event queued by wipe_off is also guarded.
+            queue = {}
+            G.screenwipe = { states = {}, T = {} }
+            G.FUNCS.wipe_off()
+            assert(#queue == 1)
+            local done_outer = queue[1].func()
+            assert(done_outer == true)
+            assert(#queue == 2, "outer event should enqueue nested event")
+            G.screenwipe = nil
+            local done_nested = queue[2].func()
+            assert(done_nested == true, "nested wipe_off event must return true when screenwipe is nil")
+
+            -- 4. wipe_on still runs when screenwipe == nil, guards screenwipe nil error in event.
+            queue = {}
+            G.screenwipe = nil
+            G.FUNCS.wipe_on(false)
+            assert(orig_wipe_on_calls == 1, "wipe_on must run even when screenwipe starts nil")
+            assert(#queue == 1)
+            assert(rawget(G.E_MANAGER, "add_event") == nil, "add_event shadowed after wipe_on")
+            local done_on = queue[1].func()
+            assert(done_on == true, "wipe_on event should swallow screenwipe nil index")
+
+            -- 5. Unrelated errors must still propagate.
+            queue = {}
+            G.FUNCS.wipe_on(true)
+            local ok_other, err_other = pcall(queue[1].func)
+            assert(not ok_other, "unrelated error must not be swallowed")
+            assert(tostring(err_other):find("unrelated failure", 1, true) ~= nil)
+            return "ok"
+            """
+        )
+        self.assertEqual(result, "ok")
 
 
 if __name__ == "__main__":

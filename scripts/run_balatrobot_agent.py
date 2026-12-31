@@ -2657,12 +2657,15 @@ def _restart_run(
                 ttl_s=max(0.001, deadline - t_menu),
                 now=t_menu,
             )
-        try:
-            client.menu()
-        except BalatroBotRPCError as exc:
-            err_name = (exc.error_name or "").upper()
-            if "INVALID_STATE" not in err_name and exc.code != -32002:
-                raise
+        # Skip redundant menu() RPC when already in MENU so we do not trigger
+        # an overlapping go_to_menu()/screenwipe transition right before start().
+        if source_phase is not SessionPhase.MENU:
+            try:
+                client.menu()
+            except BalatroBotRPCError as exc:
+                err_name = (exc.error_name or "").upper()
+                if "INVALID_STATE" not in err_name and exc.code != -32002:
+                    raise
 
         stable_count = 0
         in_menu = False
