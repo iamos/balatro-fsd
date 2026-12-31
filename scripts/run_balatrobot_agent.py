@@ -1833,7 +1833,51 @@ def _map_overlap_scheduler_decision(
         mapped_action = _overlap_action_from_best(best, candidates)
     elif status == "fallback":
         mapped_action = _overlap_action_from_best(best, [])
+    def _attach_guard_fields(fields: Mapping[str, Any]) -> None:
+        try:
+            current_extra = getattr(scheduler_decision, "extra", None)
+            if isinstance(current_extra, dict):
+                current_extra.update(fields)
+            elif isinstance(current_extra, Mapping):
+                setattr(
+                    scheduler_decision,
+                    "extra",
+                    {**dict(current_extra), **dict(fields)},
+                )
+            else:
+                setattr(scheduler_decision, "extra", dict(fields))
+        except Exception:  # noqa: BLE001 - telemetry must never break decision
+            pass
+
+    baseline_action = getattr(baseline, "action", None)
+
+    def _non_override_guard_fields(reason: str) -> dict[str, Any]:
+        policy_prob = policy_top_probability(
+            baseline_action, getattr(baseline, "proposals", None)
+        )
+        raw_delta: Any = None
+        if isinstance(extra, Mapping) and extra.get("search_delta") is not None:
+            raw_delta = extra.get("search_delta")
+        else:
+            raw_delta = getattr(scheduler_decision, "search_delta", None)
+        search_delta: float | None = None
+        if (
+            isinstance(raw_delta, (int, float))
+            and not isinstance(raw_delta, bool)
+            and math.isfinite(float(raw_delta))
+        ):
+            search_delta = float(raw_delta)
+        return {
+            "override_accepted": False,
+            "override_rejected_reason": reason,
+            "override_guard_reason": reason,
+            "policy_prob": policy_prob,
+            "search_delta": search_delta,
+        }
+
     if mapped_action is None:
+        if status == "ready":
+            _attach_guard_fields(_non_override_guard_fields("unmapped_action"))
         return baseline
     phase = str(snapshot.get("phase") or "")
     if mapped_action and str(mapped_action[0]) == "Reroll":
@@ -1846,7 +1890,6 @@ def _map_overlap_scheduler_decision(
         )
         if guarded is not None:
             mapped_action = list(guarded)
-    baseline_action = getattr(baseline, "action", None)
 
     def _same_action(left: Any, right: Any) -> bool:
         if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
@@ -1869,16 +1912,7 @@ def _map_overlap_scheduler_decision(
             policy_prob=policy_prob,
         )
         fields = guard.telemetry_fields()
-        try:
-            current_extra = getattr(scheduler_decision, "extra", None)
-            if isinstance(current_extra, dict):
-                current_extra.update(fields)
-            elif isinstance(current_extra, Mapping):
-                setattr(scheduler_decision, "extra", {**dict(current_extra), **fields})
-            else:
-                setattr(scheduler_decision, "extra", dict(fields))
-        except Exception:  # noqa: BLE001 - telemetry must never break decision
-            pass
+        _attach_guard_fields(fields)
         try:
             scheduler_decision.search_delta = guard.search_delta
             scheduler_decision.valid_worlds = guard.valid_worlds
@@ -1886,6 +1920,8 @@ def _map_overlap_scheduler_decision(
             pass
         if not guard.accepted:
             return baseline
+    elif status == "ready":
+        _attach_guard_fields(_non_override_guard_fields("same_action"))
     source = str(getattr(baseline, "source", "") or "")
     overlap_source = f"{source}:overlap_pimc" if source else "overlap_pimc"
     return ActionDecision(
@@ -5994,6 +6030,11 @@ def _run_agent_locked(
             "chips": snap.get("chips"),
             "blind_chips": snap.get("blind_chips"),
         }
+        for key, value in last_overlap_extra.items():
+            if key in rec:
+                continue
+            if value is None or isinstance(value, (bool, int, float, str)):
+                rec[key] = value
         if isinstance(extra_fields, Mapping):
             rec.update(extra_fields)
         return rec
