@@ -417,6 +417,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--use-deck-stake-film",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in zero-init DeckStakeFiLM modulating policy/value readout from "
+            "stake + 5 stake flags + 15 deck one-hots + 6 deck-rule scalars "
+            "(27 dims; requires global_token_dim >= 211; 0-ULP warm-start compatible)."
+        ),
+    )
+    parser.add_argument(
         "--v42-backbone-lr-mult",
         type=float,
         default=1.0,
@@ -918,6 +928,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in decoupled L2-Init anchor coefficient applied after optimizer.step() "
             "as p += lr * coef * (theta_init - p) (default 0.0 = OFF; 0 new state_dict keys)."
+        ),
+    )
+    parser.add_argument(
+        "--l2-init-anchor-checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Optional fixed-origin checkpoint path for decoupled L2-Init anchor weights "
+            "(prefers ema_state_dict when shape-compatible; default None anchors to run start)."
         ),
     )
     parser.add_argument(

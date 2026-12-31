@@ -445,23 +445,70 @@ def validate_l2_init_coef_arg(args: Any) -> float:
     return _validate_l2_init_coef(getattr(args, "l2_init_coef", 0.0))
 
 
-def snapshot_l2_init_params(model: torch.nn.Module) -> dict[int, torch.Tensor]:
+def load_l2_init_anchor_state_dict(
+    anchor_path: str | Path,
+) -> dict[str, torch.Tensor]:
+    """Safely load a fixed-origin L2-Init anchor checkpoint state dict on CPU.
+
+    Prefers ``ema_state_dict`` when present and shape-compatible with
+    ``model_state_dict``; falls back to ``model_state_dict``.
+    """
+    path = Path(anchor_path)
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"L2-Init anchor checkpoint {path} is not a mapping")
+    model_sd = payload.get("model_state_dict")
+    if not isinstance(model_sd, Mapping):
+        if all(isinstance(v, torch.Tensor) for v in payload.values()):
+            return {str(k): v.detach() for k, v in payload.items()}
+        raise ValueError(
+            f"L2-Init anchor checkpoint {path} missing 'model_state_dict'"
+        )
+    ema_sd = payload.get("ema_state_dict")
+    out: dict[str, torch.Tensor] = {str(k): v.detach() for k, v in model_sd.items()}
+    if isinstance(ema_sd, Mapping):
+        for k, v in ema_sd.items():
+            sk = str(k)
+            if (
+                sk in out
+                and isinstance(v, torch.Tensor)
+                and tuple(v.shape) == tuple(out[sk].shape)
+            ):
+                out[sk] = v.detach()
+    return out
+
+
+def snapshot_l2_init_params(
+    model: torch.nn.Module,
+    anchor_state_dict: Mapping[str, torch.Tensor] | None = None,
+) -> dict[int, torch.Tensor]:
     """Snapshot trainable non-excluded weights for decoupled L2-Init.
 
-    Kept strictly outside ``nn.Module`` buffers so ``state_dict`` keys are
-    100% unchanged and existing checkpoints remain fully compatible.
-    Excludes LayerNorm, Embedding, bias, <2D, gate, and ``p_win_calib_head``.
+    When ``anchor_state_dict`` is supplied, each tracked weight anchors to the
+    fixed origin tensor from that checkpoint (falling back to the current param
+    only if absent). Kept strictly outside ``nn.Module`` buffers so
+    ``state_dict`` keys are 100% unchanged. Excludes LayerNorm, Embedding, bias,
+    <2D, gate, ``p_win_calib_head``, and ``deck_stake_film``.
     """
     no_wd_ids = _no_weight_decay_param_ids(model)
     snap: dict[int, torch.Tensor] = {}
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if "p_win_calib_head" in name:
+        if "p_win_calib_head" in name or "deck_stake_film" in name:
             continue
         if _is_weight_decay_excluded(name, param, no_wd_ids):
             continue
-        snap[id(param)] = param.detach().clone()
+        anchor_t = anchor_state_dict.get(name) if anchor_state_dict is not None else None
+        if (
+            isinstance(anchor_t, torch.Tensor)
+            and tuple(anchor_t.shape) == tuple(param.shape)
+        ):
+            snap[id(param)] = anchor_t.detach().to(
+                device=param.device, dtype=param.dtype
+            ).clone()
+        else:
+            snap[id(param)] = param.detach().clone()
     return snap
 
 
@@ -1210,6 +1257,7 @@ def _classify_param_module(name: str) -> str:
             "v42_pol_pma_",
             "v42_val_pma_",
             "v43_pol_pma_",
+            "deck_stake_film.",
             "v42_readout_gate",
             "v42_pol_readout_gate",
             "v42_val_readout_gate",
@@ -6043,6 +6091,7 @@ def fresh_token_config(
     v43_val_l3_grad_scale: float = 1.0,
     use_v43_phase_routed_pma: bool = False,
     use_v43_combat_macro_gate: bool = False,
+    use_deck_stake_film: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     layout = obs_layout_for_version(obs_version)
@@ -6116,6 +6165,7 @@ def fresh_token_config(
         "v43_val_l3_grad_scale": float(v43_val_l3_grad_scale),
         "use_v43_phase_routed_pma": bool(use_v43_phase_routed_pma),
         "use_v43_combat_macro_gate": bool(use_v43_combat_macro_gate),
+        "use_deck_stake_film": bool(use_deck_stake_film),
     }
 
 
@@ -6163,6 +6213,7 @@ def init_fresh_token_model(
     v43_val_l3_grad_scale: float = 1.0,
     use_v43_phase_routed_pma: bool = False,
     use_v43_combat_macro_gate: bool = False,
+    use_deck_stake_film: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -6209,6 +6260,7 @@ def init_fresh_token_model(
         v43_val_l3_grad_scale=v43_val_l3_grad_scale,
         use_v43_phase_routed_pma=use_v43_phase_routed_pma,
         use_v43_combat_macro_gate=use_v43_combat_macro_gate,
+        use_deck_stake_film=use_deck_stake_film,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -6291,6 +6343,9 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     )
     kwargs["use_v43_combat_macro_gate"] = bool(
         getattr(model, "use_v43_combat_macro_gate", False)
+    )
+    kwargs["use_deck_stake_film"] = bool(
+        getattr(model, "use_deck_stake_film", False)
     )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
@@ -6682,6 +6737,7 @@ def run_ppo(
     want_v43_combat_macro_gate = bool(
         getattr(args, "use_v43_combat_macro_gate", False)
     )
+    want_deck_stake_film = bool(getattr(args, "use_deck_stake_film", False))
     raw_p_win_lr_mult = getattr(args, "p_win_lr_mult", None)
     p_win_lr_mult = 1.0 if raw_p_win_lr_mult is None else float(raw_p_win_lr_mult)
     raw_skip_lr_mult = getattr(args, "skip_lr_mult", None)
@@ -6781,6 +6837,7 @@ def run_ppo(
             v43_val_l3_grad_scale=want_v43_val_l3_scale,
             use_v43_phase_routed_pma=want_v43_phase_routed_pma,
             use_v43_combat_macro_gate=want_v43_combat_macro_gate,
+            use_deck_stake_film=want_deck_stake_film,
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -6877,6 +6934,7 @@ def run_ppo(
             use_v43_combat_macro_gate=(
                 True if want_v43_combat_macro_gate else None
             ),
+            use_deck_stake_film=(True if want_deck_stake_film else None),
             reinit_v42_readout=bool(getattr(args, "reinit_v42_readout", False)),
             use_dual_privileged_critic=True if want_dual_priv else None,
             value_v_min=value_v_min_arg,
@@ -6979,6 +7037,9 @@ def run_ppo(
     )
     cfg["use_v43_combat_macro_gate"] = bool(
         getattr(model, "use_v43_combat_macro_gate", False)
+    )
+    cfg["use_deck_stake_film"] = bool(
+        getattr(model, "use_deck_stake_film", False)
     )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
@@ -7161,7 +7222,13 @@ def run_ppo(
         )
     l2_init_params: dict[int, torch.Tensor] | None = None
     if l2_init_coef > 0.0:
-        l2_init_params = snapshot_l2_init_params(model)
+        anchor_ckpt_raw = getattr(args, "l2_init_anchor_checkpoint", None)
+        anchor_sd: dict[str, torch.Tensor] | None = None
+        anchor_label = "self"
+        if anchor_ckpt_raw not in (None, ""):
+            anchor_sd = load_l2_init_anchor_state_dict(str(anchor_ckpt_raw))
+            anchor_label = Path(str(anchor_ckpt_raw)).name
+        l2_init_params = snapshot_l2_init_params(model, anchor_state_dict=anchor_sd)
         _mb_per_epoch = max(
             1, math.ceil(int(args.rollout_steps) / max(1, int(args.minibatch_size)))
         )
@@ -7170,7 +7237,8 @@ def run_ppo(
             float(args.lr), l2_init_coef, _steps_per_seg
         )
         print(
-            f"[l2-init] coef={l2_init_coef:g} params={len(l2_init_params)} "
+            f"[l2-init] coef={l2_init_coef:g} anchor={anchor_label} "
+            f"params={len(l2_init_params)} "
             f"base_lr={float(args.lr):.3e} steps_per_seg={_steps_per_seg} "
             f"effective_shrink_per_seg={_eff_shrink:.6f} ({_eff_shrink * 100.0:.3f}%)",
             flush=True,

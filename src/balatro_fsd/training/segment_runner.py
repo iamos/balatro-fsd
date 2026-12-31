@@ -533,6 +533,7 @@ class SegmentSpec:
     v43_val_l3_grad_scale: float | None = None
     use_v43_phase_routed_pma: bool = False
     use_v43_combat_macro_gate: bool = False
+    use_deck_stake_film: bool = False
     reinit_v42_readout: bool = False
     v42_backbone_lr_mult: float | None = None
     v42_head_lr_mult: float | None = None
@@ -690,6 +691,8 @@ def build_train_cmd(
         cmd.append("--use-v43-phase-routed-pma")
     if spec.use_v43_combat_macro_gate:
         cmd.append("--use-v43-combat-macro-gate")
+    if spec.use_deck_stake_film:
+        cmd.append("--use-deck-stake-film")
     if spec.reinit_v42_readout:
         cmd.append("--reinit-v42-readout")
     if spec.v42_backbone_lr_mult is not None:

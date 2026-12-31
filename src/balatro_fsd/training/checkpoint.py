@@ -1577,6 +1577,7 @@ def load_token_checkpoint(
     v43_val_l3_grad_scale: float | None = None,
     use_v43_phase_routed_pma: bool | None = None,
     use_v43_combat_macro_gate: bool | None = None,
+    use_deck_stake_film: bool | None = None,
     reinit_v42_readout: bool = False,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
@@ -1966,6 +1967,9 @@ def load_token_checkpoint(
     if use_v43_combat_macro_gate is not None:
         kwargs["use_v43_combat_macro_gate"] = bool(use_v43_combat_macro_gate)
         cfg["use_v43_combat_macro_gate"] = bool(use_v43_combat_macro_gate)
+    if use_deck_stake_film is not None:
+        kwargs["use_deck_stake_film"] = bool(use_deck_stake_film)
+        cfg["use_deck_stake_film"] = bool(use_deck_stake_film)
     resolved_new_feature_init_scale = float(
         kwargs.get(
             "v41_new_feature_init_scale",
@@ -2206,6 +2210,10 @@ def load_token_checkpoint(
                     ("v43_combat_macro_gate.", "v43_combat_macro_gate_scale")
                 )
             )
+            or (
+                bool(getattr(model, "use_deck_stake_film", False))
+                and k.startswith("deck_stake_film.")
+            )
         ]
         subset_missing = [
             k
@@ -2310,6 +2318,8 @@ def load_token_checkpoint(
         cfg["use_v43_phase_routed_pma"] = True
     if bool(getattr(model, "use_v43_combat_macro_gate", False)):
         cfg["use_v43_combat_macro_gate"] = True
+    if bool(getattr(model, "use_deck_stake_film", False)):
+        cfg["use_deck_stake_film"] = True
 
     def _reinit_v42_cls_proj(proj: Any) -> None:
         if proj is None:
@@ -2819,6 +2829,7 @@ _V41_MODEL_CONFIG_FIELDS: tuple[tuple[str, str, object], ...] = (
     ("v43_val_l3_grad_scale", "v43_val_l3_grad_scale", 1.0),
     ("use_v43_phase_routed_pma", "use_v43_phase_routed_pma", False),
     ("use_v43_combat_macro_gate", "use_v43_combat_macro_gate", False),
+    ("use_deck_stake_film", "use_deck_stake_film", False),
 )
 
 

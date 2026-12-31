@@ -600,6 +600,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         v43_val_l3_grad_scale: float = 1.0,
         use_v43_phase_routed_pma: bool = False,
         use_v43_combat_macro_gate: bool = False,
+        use_deck_stake_film: bool = False,
     ) -> None:
         super().__init__()
         layout = obs_layout_for_version(obs_version)
@@ -1361,6 +1362,12 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.v43_val_l3_grad_scale = val_l3_scale
         self.use_v43_phase_routed_pma = bool(use_v43_phase_routed_pma)
         self.use_v43_combat_macro_gate = bool(use_v43_combat_macro_gate)
+        self.use_deck_stake_film = bool(use_deck_stake_film)
+        if self.use_deck_stake_film and self.global_token_dim < 211:
+            raise ValueError(
+                "use_deck_stake_film=True requires global_token_dim >= 211 "
+                f"(v9_all_deck/v10_zero_drop/v11_zero_drop_p2), got {self.global_token_dim}"
+            )
         if self.use_v43_phase_routed_pma and not self.use_v42_layer_fused_pma:
             raise ValueError(
                 "use_v43_phase_routed_pma=True requires use_v42_layer_fused_pma=True"
@@ -1530,6 +1537,16 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.v43_combat_macro_gate_scale = nn.Parameter(
                 torch.ones(POINTER_NUM_ACTION_TYPES, dtype=torch.float32)
             )
+
+        self.deck_stake_film: nn.Sequential | None = None
+        if self.use_deck_stake_film:
+            self.deck_stake_film = nn.Sequential(
+                nn.Linear(27, 64),
+                nn.SiLU(),
+                nn.Linear(64, 4 * self.d_model),
+            )
+            nn.init.zeros_(self.deck_stake_film[2].weight)
+            nn.init.zeros_(self.deck_stake_film[2].bias)
 
         self.v42_readout_gate: nn.Parameter | None = None
         self.v42_pol_readout_gate: nn.Parameter | None = None
@@ -2450,6 +2467,19 @@ class BalatroEntityTokenTransformer(nn.Module):
                     ).to(dtype=cls_out.dtype)
             cls_out = self.norm(cls_out)
             val_cls_out = cls_out
+        if self.deck_stake_film is not None:
+            ds_cond = torch.cat(
+                [
+                    global_feats[:, 8:9],
+                    global_feats[:, 181:186],
+                    global_feats[:, 190:211],
+                ],
+                dim=-1,
+            ).to(dtype=cls_out.dtype)
+            film_out = self.deck_stake_film(ds_cond).to(dtype=cls_out.dtype)
+            g_pol, b_pol, g_val, b_val = film_out.chunk(4, dim=-1)
+            cls_out = cls_out * (1.0 + g_pol) + b_pol
+            val_cls_out = val_cls_out * (1.0 + g_val) + b_val
         hand_out = None
         hand_pad_mask = None
         if self.enable_subset_scorer:
@@ -3832,6 +3862,7 @@ def model_kwargs_from_config(
         "v43_val_l3_grad_scale": float(cfg.get("v43_val_l3_grad_scale", 1.0)),
         "use_v43_phase_routed_pma": bool(cfg.get("use_v43_phase_routed_pma", False)),
         "use_v43_combat_macro_gate": bool(cfg.get("use_v43_combat_macro_gate", False)),
+        "use_deck_stake_film": bool(cfg.get("use_deck_stake_film", False)),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))
@@ -3872,6 +3903,7 @@ PHYSICS_SKIP_PARAM_PREFIXES: tuple[str, ...] = (
     "pointer_type_skip_mlp_shop.",
     "v43_combat_macro_gate.",
     "v43_combat_macro_gate_scale",
+    "deck_stake_film.",
     "value_skip_mlp_combat.",
     "value_skip_mlp_shop.",
     "value_priv_skip_mlp_combat.",
