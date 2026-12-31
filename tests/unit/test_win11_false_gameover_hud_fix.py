@@ -704,7 +704,7 @@ class ExporterTransientPhaseFixTest(unittest.TestCase):
 
 
 class LauncherOverlapDefaultsTest(unittest.TestCase):
-    def test_start_ps1_exporter_defaults_live_overlap_pimc(self) -> None:
+    def test_start_ps1_exporter_defaults_live_overlap_pimc_off(self) -> None:
         from tests.unit.test_win11_live_autolaunch import _assert_ps_delimiters_balanced
 
         text = (
@@ -713,16 +713,34 @@ class LauncherOverlapDefaultsTest(unittest.TestCase):
         _assert_ps_delimiters_balanced(text)
         self.assertIn('[string]$StateSource = "exporter"', text)
         self.assertIn("[int]$ExporterPort = 47830", text)
+        self.assertIn("[switch]$EnableLiveOverlapPimc", text)
         self.assertIn("[switch]$NoLiveOverlapPimc", text)
+        self.assertIn("$LiveOverlapPimcEnabled = $false", text)
+        self.assertIn(
+            'if ($PSBoundParameters.ContainsKey("EnableLiveOverlapPimc") '
+            "-and $EnableLiveOverlapPimc)",
+            text,
+        )
+        self.assertIn("if ($NoLiveOverlapPimc)", text)
+        self.assertIn('if ($StateSource -ne "exporter")', text)
         self.assertIn('if ($StateSource -eq "exporter")', text)
-        self.assertIn("if (-not $NoLiveOverlapPimc)", text)
+        self.assertIn("if ($LiveOverlapPimcEnabled)", text)
         self.assertIn('$AgentArgs += "--live-overlap-pimc"', text)
+        self.assertNotIn("if (-not $NoLiveOverlapPimc)", text)
         self.assertIn('$AgentArgs += "--no-auto-restart"', text)
 
         sync_text = (
             REPO / "scripts" / "win11" / "sync_and_launch_live.ps1"
         ).read_text(encoding="utf-8")
         _assert_ps_delimiters_balanced(sync_text)
+        self.assertIn("[switch]$EnableLiveOverlapPimc", sync_text)
+        self.assertIn("[switch]$NoLiveOverlapPimc", sync_text)
+        self.assertIn(
+            'if (($script:StateSource -eq "exporter") '
+            "-and $script:EnableLiveOverlapPimc "
+            "-and (-not $script:NoLiveOverlapPimc))",
+            sync_text,
+        )
         self.assertIn("--live-overlap-pimc", sync_text)
 
     def test_hud_vbs_and_direct_launch_include_exporter_live_overlap(self) -> None:

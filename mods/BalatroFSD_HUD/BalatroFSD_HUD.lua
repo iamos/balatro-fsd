@@ -525,11 +525,15 @@ local function update_run_marker_and_maybe_reset(state, live, eval_res)
     end
 
     if ante ~= nil or round ~= nil or wl_total ~= nil then
-        HUD._last_run_marker = {
-            ante = ante,
-            round = round,
-            wl_total = wl_total,
-        }
+        local marker = HUD._run_marker_scratch
+        if type(marker) ~= "table" then
+            marker = {}
+            HUD._run_marker_scratch = marker
+        end
+        marker.ante = ante
+        marker.round = round
+        marker.wl_total = wl_total
+        HUD._last_run_marker = marker
     end
     if should_reset then
         reset_sticky_and_anim()
@@ -595,15 +599,29 @@ local function is_windows()
     return appdata ~= nil and #appdata > 0
 end
 
+function HUD._get_time_s_inner()
+    return love and love.timer and love.timer.getTime and love.timer.getTime() or os.time()
+end
+
 local function get_time_s()
     local now = 0
-    local ok_t, t_val = pcall(function()
-        return love and love.timer and love.timer.getTime and love.timer.getTime() or os.time()
-    end)
+    local ok_t, t_val = pcall(HUD._get_time_s_inner)
     if ok_t and type(t_val) == "number" then
         now = t_val
     end
     return now
+end
+
+function HUD._get_wall_time_s_inner()
+    return os.time and os.time() or 0
+end
+
+function HUD._get_wall_time_s()
+    local ok_w, w_val = pcall(HUD._get_wall_time_s_inner)
+    if ok_w and type(w_val) == "number" then
+        return w_val
+    end
+    return 0
 end
 
 local function normalize_pacing(value)
@@ -1061,78 +1079,96 @@ local function live_card_short(card)
     return nil
 end
 
+HUD._LIVE_STATE_MAP = {
+    { "BLIND_SELECT", "blind_select" },
+    { "SELECTING_HAND", "selecting_hand" },
+    { "ROUND_EVAL", "round_eval" },
+    { "SHOP", "shop" },
+    { "TAROT_PACK", "pack_opening" },
+    { "PLANET_PACK", "pack_opening" },
+    { "SPECTRAL_PACK", "pack_opening" },
+    { "STANDARD_PACK", "pack_opening" },
+    { "BUFFOON_PACK", "pack_opening" },
+    { "SMODS_BOOSTER_OPENED", "pack_opening" },
+    { "BOOSTER_OPENED", "pack_opening" },
+    { "GAME_OVER", "game_over" },
+}
+
+function HUD._read_live_game_snapshot_inner()
+    if type(G) ~= "table" then return nil end
+    local s = {}
+    local game = G.GAME
+    if type(game) == "table" then
+        local ante = nil
+        if type(game.round_resets) == "table" then
+            ante = tonumber(game.round_resets.ante)
+        end
+        if ante == nil then ante = tonumber(game.ante) end
+        if ante ~= nil then s.ante = ante end
+        local round = tonumber(game.round)
+        if round ~= nil then s.round = round end
+        local hands = nil
+        local discards = nil
+        if type(game.current_round) == "table" then
+            hands = tonumber(game.current_round.hands_left)
+            discards = tonumber(game.current_round.discards_left)
+        end
+        if hands == nil then hands = tonumber(game.hands_left) end
+        if discards == nil then discards = tonumber(game.discards_left) end
+        if hands ~= nil then s.hands_left = hands end
+        if discards ~= nil then s.discards_left = discards end
+    end
+    local st = tonumber(G.STATE)
+    if st ~= nil and type(G.STATES) == "table" then
+        local names = HUD._LIVE_STATE_MAP
+        for i = 1, #names do
+            local entry = names[i]
+            local code = tonumber(G.STATES[entry[1]])
+            if code ~= nil and code == st then
+                s.phase = entry[2]
+                break
+            end
+        end
+    end
+    local hand = G.hand
+    if type(hand) == "table" and type(hand.cards) == "table" and #hand.cards > 0 then
+        local tokens = HUD._live_hand_tokens
+        if type(tokens) ~= "table" then
+            tokens = {}
+            HUD._live_hand_tokens = tokens
+        else
+            for i = #tokens, 1, -1 do
+                tokens[i] = nil
+            end
+        end
+        local tn = 0
+        for i = 1, #hand.cards do
+            local tok = live_card_short(hand.cards[i])
+            if tok and #tok > 0 then
+                tn = tn + 1
+                tokens[tn] = tok
+            end
+        end
+        if tn > 0 then
+            table.sort(tokens)
+            s.hand_signature = table.concat(tokens, ",")
+        end
+    end
+    if s.ante ~= nil or s.round ~= nil or s.phase ~= nil or s.hands_left ~= nil
+        or s.discards_left ~= nil or s.hand_signature ~= nil
+    then
+        return s
+    end
+    return nil
+end
+
 -- Best-effort read-only snapshot of live Balatro G (Public-State-Only fields only).
 local function read_live_game_snapshot()
-    local snap = nil
-    pcall(function()
-        if type(G) ~= "table" then return end
-        local s = {}
-        local game = G.GAME
-        if type(game) == "table" then
-            local ante = nil
-            if type(game.round_resets) == "table" then
-                ante = tonumber(game.round_resets.ante)
-            end
-            if ante == nil then ante = tonumber(game.ante) end
-            if ante ~= nil then s.ante = ante end
-            local round = tonumber(game.round)
-            if round ~= nil then s.round = round end
-            local hands = nil
-            local discards = nil
-            if type(game.current_round) == "table" then
-                hands = tonumber(game.current_round.hands_left)
-                discards = tonumber(game.current_round.discards_left)
-            end
-            if hands == nil then hands = tonumber(game.hands_left) end
-            if discards == nil then discards = tonumber(game.discards_left) end
-            if hands ~= nil then s.hands_left = hands end
-            if discards ~= nil then s.discards_left = discards end
-        end
-        local st = tonumber(G.STATE)
-        if st ~= nil and type(G.STATES) == "table" then
-            local names = {
-                { "BLIND_SELECT", "blind_select" },
-                { "SELECTING_HAND", "selecting_hand" },
-                { "ROUND_EVAL", "round_eval" },
-                { "SHOP", "shop" },
-                { "TAROT_PACK", "pack_opening" },
-                { "PLANET_PACK", "pack_opening" },
-                { "SPECTRAL_PACK", "pack_opening" },
-                { "STANDARD_PACK", "pack_opening" },
-                { "BUFFOON_PACK", "pack_opening" },
-                { "SMODS_BOOSTER_OPENED", "pack_opening" },
-                { "BOOSTER_OPENED", "pack_opening" },
-                { "GAME_OVER", "game_over" },
-            }
-            for i = 1, #names do
-                local code = tonumber(G.STATES[names[i][1]])
-                if code ~= nil and code == st then
-                    s.phase = names[i][2]
-                    break
-                end
-            end
-        end
-        local hand = G.hand
-        if type(hand) == "table" and type(hand.cards) == "table" and #hand.cards > 0 then
-            local tokens = {}
-            for i = 1, #hand.cards do
-                local tok = live_card_short(hand.cards[i])
-                if tok and #tok > 0 then
-                    tokens[#tokens + 1] = tok
-                end
-            end
-            if #tokens > 0 then
-                table.sort(tokens)
-                s.hand_signature = table.concat(tokens, ",")
-            end
-        end
-        if s.ante ~= nil or s.round ~= nil or s.phase ~= nil or s.hands_left ~= nil
-            or s.discards_left ~= nil or s.hand_signature ~= nil
-        then
-            snap = s
-        end
-    end)
-    return snap
+    local ok, snap = pcall(HUD._read_live_game_snapshot_inner)
+    if ok then
+        return snap
+    end
+    return nil
 end
 
 local STATUS_COLORS = {
@@ -4290,14 +4326,13 @@ local TRANSITION_STATUSES = {
     AUTO_OFF = true,
 }
 
+function HUD._is_overlay_menu_open_inner()
+    return (type(G) == "table" and G.OVERLAY_MENU) and true or false
+end
+
 local function is_overlay_menu_open()
-    local open = false
-    pcall(function()
-        if type(G) == "table" and G.OVERLAY_MENU then
-            open = true
-        end
-    end)
-    return open
+    local ok, open = pcall(HUD._is_overlay_menu_open_inner)
+    return ok and open == true
 end
 
 -- Returns true if live G.hand.highlighted matches recommended target_indices
@@ -5147,73 +5182,87 @@ function _ov.extract_node_rect(node)
     if type(node) ~= "table" then
         return nil
     end
-    local candidates = { node.VT, node.T }
-    for i = 1, #candidates do
-        local tr = candidates[i]
-        if type(tr) == "table" then
-            local tx = tonumber(tr.x)
-            local ty = tonumber(tr.y)
-            local tw = tonumber(tr.w)
-            local th = tonumber(tr.h)
-            if _ov.is_finite_num(tx) and _ov.is_finite_num(ty)
-                and _ov.is_finite_num(tw) and _ov.is_finite_num(th)
-                and tw > 0 and th > 0
-            then
-                return tx, ty, tw, th
-            end
+    local tr = node.VT
+    if type(tr) == "table" then
+        local tx = tonumber(tr.x)
+        local ty = tonumber(tr.y)
+        local tw = tonumber(tr.w)
+        local th = tonumber(tr.h)
+        if _ov.is_finite_num(tx) and _ov.is_finite_num(ty)
+            and _ov.is_finite_num(tw) and _ov.is_finite_num(th)
+            and tw > 0 and th > 0
+        then
+            return tx, ty, tw, th
+        end
+    end
+    tr = node.T
+    if type(tr) == "table" then
+        local tx = tonumber(tr.x)
+        local ty = tonumber(tr.y)
+        local tw = tonumber(tr.w)
+        local th = tonumber(tr.h)
+        if _ov.is_finite_num(tx) and _ov.is_finite_num(ty)
+            and _ov.is_finite_num(tw) and _ov.is_finite_num(th)
+            and tw > 0 and th > 0
+        then
+            return tx, ty, tw, th
         end
     end
     return nil
 end
 
+function _ov._card_screen_rect_inner(card, sw, sh)
+    if type(card) ~= "table" or type(G) ~= "table" then
+        return nil
+    end
+    local ts = tonumber(G.TILESIZE)
+    local tsc = tonumber(G.TILESCALE)
+    if not (_ov.is_finite_num(ts) and _ov.is_finite_num(tsc) and ts > 0 and tsc > 0) then
+        return nil
+    end
+    local tx, ty, tw, th = _ov.extract_node_rect(card)
+    if tx == nil then
+        return nil
+    end
+    local scale = ts * tsc
+    local room_tx = 0
+    local room_ty = 0
+    if type(G.ROOM) == "table" and type(G.ROOM.T) == "table" then
+        local rx = tonumber(G.ROOM.T.x)
+        local ry = tonumber(G.ROOM.T.y)
+        if _ov.is_finite_num(rx) then room_tx = rx end
+        if _ov.is_finite_num(ry) then room_ty = ry end
+    end
+    local px = (tx + room_tx) * scale
+    local py = (ty + room_ty) * scale
+    local pw = tw * scale
+    local ph = th * scale
+    if not (_ov.is_finite_num(px) and _ov.is_finite_num(py)
+        and _ov.is_finite_num(pw) and _ov.is_finite_num(ph))
+    then
+        return nil
+    end
+    if pw < 4 or ph < 4 then
+        return nil
+    end
+    local screen_w = tonumber(sw) or 1280
+    local screen_h = tonumber(sh) or 720
+    if (px + pw) < -20 or px > (screen_w + 20)
+        or (py + ph) < -20 or py > (screen_h + 20)
+    then
+        return nil
+    end
+    return { x = px, y = py, w = pw, h = ph }
+end
+
 -- Pure read-only Balatro tile-to-pixel bounding box transform.
 -- Prefers interpolated card.VT, falling back to logical card.T.
 function _ov.card_screen_rect(card, sw, sh)
-    local rect = nil
-    pcall(function()
-        if type(card) ~= "table" or type(G) ~= "table" then
-            return
-        end
-        local ts = tonumber(G.TILESIZE)
-        local tsc = tonumber(G.TILESCALE)
-        if not (_ov.is_finite_num(ts) and _ov.is_finite_num(tsc) and ts > 0 and tsc > 0) then
-            return
-        end
-        local tx, ty, tw, th = _ov.extract_node_rect(card)
-        if tx == nil then
-            return
-        end
-        local scale = ts * tsc
-        local room_tx = 0
-        local room_ty = 0
-        if type(G.ROOM) == "table" and type(G.ROOM.T) == "table" then
-            local rx = tonumber(G.ROOM.T.x)
-            local ry = tonumber(G.ROOM.T.y)
-            if _ov.is_finite_num(rx) then room_tx = rx end
-            if _ov.is_finite_num(ry) then room_ty = ry end
-        end
-        local px = (tx + room_tx) * scale
-        local py = (ty + room_ty) * scale
-        local pw = tw * scale
-        local ph = th * scale
-        if not (_ov.is_finite_num(px) and _ov.is_finite_num(py)
-            and _ov.is_finite_num(pw) and _ov.is_finite_num(ph))
-        then
-            return
-        end
-        if pw < 4 or ph < 4 then
-            return
-        end
-        local screen_w = tonumber(sw) or 1280
-        local screen_h = tonumber(sh) or 720
-        if (px + pw) < -20 or px > (screen_w + 20)
-            or (py + ph) < -20 or py > (screen_h + 20)
-        then
-            return
-        end
-        rect = { x = px, y = py, w = pw, h = ph }
-    end)
-    return rect
+    local ok, rect = pcall(_ov._card_screen_rect_inner, card, sw, sh)
+    if ok then
+        return rect
+    end
+    return nil
 end
 
 function _ov.safe_area_card_at(area, idx0)
@@ -5723,10 +5772,7 @@ function _ov.suppressed_reason(state, control, live, eval_res)
             return "phase_mismatch"
         end
     end
-    local now_wall = 0
-    pcall(function()
-        now_wall = os.time and os.time() or 0
-    end)
+    local now_wall = HUD._get_wall_time_s()
     local upd = tonumber(st.updated_at) or 0
     if upd > 0 and now_wall > 0 and (now_wall - upd) > HUD.STALE_TIMEOUT_S then
         return "stale"
@@ -5911,38 +5957,37 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
     return items, nil
 end
 
-function _ov.draw(lg, font, ctx)
-    pcall(function()
-        if not (lg and type(lg.rectangle) == "function") then
-            _ov.clear_highlights()
-            return
-        end
-        local c = type(ctx) == "table" and ctx or {}
-        local sw, sh = 1280, 720
-        if type(lg.getDimensions) == "function" then
-            sw, sh = lg.getDimensions()
-        end
-        local items = _ov.build_items(
-            HUD.state,
-            c.live,
-            c.eval,
-            sw,
-            sh,
-            c.use_sticky == true
-        )
-        if #items == 0 then
-            return
-        end
-        local prev_r, prev_g, prev_b, prev_a = 1, 1, 1, 1
-        if type(lg.getColor) == "function" then
-            prev_r, prev_g, prev_b, prev_a = lg.getColor()
-        end
-        local prev_lw = nil
-        if type(lg.getLineWidth) == "function" then
-            prev_lw = lg.getLineWidth()
-        end
-        local alpha_scale = (c.use_sticky == true) and STICKY_DIM_ALPHA or 1.0
-        local th = text_height(font)
+function _ov._draw_inner(lg, font, ctx)
+    if not (lg and type(lg.rectangle) == "function") then
+        _ov.clear_highlights()
+        return
+    end
+    local c = type(ctx) == "table" and ctx or {}
+    local sw, sh = 1280, 720
+    if type(lg.getDimensions) == "function" then
+        sw, sh = lg.getDimensions()
+    end
+    local items = _ov.build_items(
+        HUD.state,
+        c.live,
+        c.eval,
+        sw,
+        sh,
+        c.use_sticky == true
+    )
+    if #items == 0 then
+        return
+    end
+    local prev_r, prev_g, prev_b, prev_a = 1, 1, 1, 1
+    if type(lg.getColor) == "function" then
+        prev_r, prev_g, prev_b, prev_a = lg.getColor()
+    end
+    local prev_lw = nil
+    if type(lg.getLineWidth) == "function" then
+        prev_lw = lg.getLineWidth()
+    end
+    local alpha_scale = (c.use_sticky == true) and STICKY_DIM_ALPHA or 1.0
+    local th = text_height(font)
 
         for i = 1, #items do
             local item = items[i]
@@ -6000,10 +6045,13 @@ function _ov.draw(lg, font, ctx)
         if prev_lw ~= nil and type(lg.setLineWidth) == "function" then
             lg.setLineWidth(prev_lw)
         end
-        if type(lg.setColor) == "function" then
-            lg.setColor(prev_r, prev_g, prev_b, prev_a)
-        end
-    end)
+    if type(lg.setColor) == "function" then
+        lg.setColor(prev_r, prev_g, prev_b, prev_a)
+    end
+end
+
+function _ov.draw(lg, font, ctx)
+    pcall(_ov._draw_inner, lg, font, ctx)
 end
 
 HUD._highlight_color_for_action = _ov.highlight_color
@@ -6012,35 +6060,358 @@ HUD._clear_overlay_highlights = _ov.clear_highlights
 HUD._build_overlay_highlight_items = _ov.build_items
 HUD._draw_action_highlights = _ov.draw
 
-local function draw_hud()
-    pcall(function()
-        if not (love and love.graphics) then
-            return
+function HUD._cands_sig_matches(cache, cands)
+    if cache.raw_cands ~= cands then
+        return false
+    end
+    local n = type(cands) == "table" and #cands or 0
+    if cache.raw_cands_n ~= n then
+        return false
+    end
+    local lim = math.min(4, n)
+    for i = 1, lim do
+        local c = cands[i]
+        local is_t = type(c) == "table"
+        local lbl = is_t and c.label or nil
+        local prob = is_t and c.prob or nil
+        if cache["cl" .. i] ~= lbl or cache["cp" .. i] ~= prob then
+            return false
         end
-        load_ui_prefs()
+    end
+    return true
+end
 
-        local lg = love.graphics
-        local sw, sh = lg.getDimensions()
-        local r, g, b, a = lg.getColor()
-        local prev_font = lg.getFont()
-        local lh = text_height(prev_font) + 4
-        local pad_x = 12
-        local pad_y = 9
+function HUD._snapshot_cands_sig(cache, cands)
+    cache.raw_cands = cands
+    local n = type(cands) == "table" and #cands or 0
+    cache.raw_cands_n = n
+    local lim = math.min(4, n)
+    for i = 1, lim do
+        local c = cands[i]
+        local is_t = type(c) == "table"
+        cache["cl" .. i] = is_t and c.label or nil
+        cache["cp" .. i] = is_t and c.prob or nil
+    end
+    for i = lim + 1, 4 do
+        cache["cl" .. i] = nil
+        cache["cp" .. i] = nil
+    end
+end
 
-        local now_s = get_time_s()
-        local now_wall = 0
-        pcall(function()
-            now_wall = os.time and os.time() or 0
-        end)
-        local auto_on = effective_auto_on()
-        local live = read_live_game_snapshot()
-        local badge = resolve_status_badge(HUD.state, HUD.control, {
-            now_s = now_s,
-            now_wall = now_wall,
-            live = live,
-            auto_on = auto_on,
-        })
-        local eval = evaluate_action_rows(HUD.state, {
+function HUD._actions_sig_matches(cache, actions)
+    if cache.raw_actions ~= actions then
+        return false
+    end
+    local n = type(actions) == "table" and #actions or 0
+    if cache.raw_actions_n ~= n then
+        return false
+    end
+    local lim = math.min(3, n)
+    for i = 1, lim do
+        local a = actions[i]
+        local is_t = type(a) == "table"
+        if cache["al" .. i] ~= (is_t and a.label or nil)
+            or cache["ap" .. i] ~= (is_t and a.prob or nil)
+            or cache["at" .. i] ~= (is_t and a.action_type or nil)
+            or cache["as" .. i] ~= (is_t and a.source or nil)
+            or cache["ar" .. i] ~= (is_t and a.rank or nil)
+            or cache["aa" .. i] ~= (is_t and a.target_area or nil)
+            or cache["ab" .. i] ~= (is_t and a.button_key or nil)
+            or cache["ati" .. i] ~= (is_t and a.target_indices or nil)
+            or cache["aht" .. i] ~= (is_t and a.hand_targets or nil)
+        then
+            return false
+        end
+    end
+    return true
+end
+
+function HUD._snapshot_actions_sig(cache, actions)
+    cache.raw_actions = actions
+    local n = type(actions) == "table" and #actions or 0
+    cache.raw_actions_n = n
+    local lim = math.min(3, n)
+    for i = 1, lim do
+        local a = actions[i]
+        local is_t = type(a) == "table"
+        cache["al" .. i] = is_t and a.label or nil
+        cache["ap" .. i] = is_t and a.prob or nil
+        cache["at" .. i] = is_t and a.action_type or nil
+        cache["as" .. i] = is_t and a.source or nil
+        cache["ar" .. i] = is_t and a.rank or nil
+        cache["aa" .. i] = is_t and a.target_area or nil
+        cache["ab" .. i] = is_t and a.button_key or nil
+        cache["ati" .. i] = is_t and a.target_indices or nil
+        cache["aht" .. i] = is_t and a.hand_targets or nil
+    end
+    for i = lim + 1, 3 do
+        cache["al" .. i] = nil
+        cache["ap" .. i] = nil
+        cache["at" .. i] = nil
+        cache["as" .. i] = nil
+        cache["ar" .. i] = nil
+        cache["aa" .. i] = nil
+        cache["ab" .. i] = nil
+        cache["ati" .. i] = nil
+        cache["aht" .. i] = nil
+    end
+end
+
+function HUD._draw_cache_matches(cache, st, ctrl, ui, live, auto_on, sw, sh, now_s, now_wall)
+    if not cache or not cache.valid then
+        return false
+    end
+    local has_live = type(live) == "table"
+    local tgt = HUD._action_target
+    local has_tgt = type(tgt) == "table"
+    if cache.sw ~= sw
+        or cache.sh ~= sh
+        or cache.compact ~= ui.compact
+        or cache.mode ~= ctrl.mode
+        or cache.ctrl_paused ~= ctrl.paused
+        or cache.ctrl_pacing ~= ctrl.pacing
+        or cache.ctrl_auto_restart ~= ctrl.auto_restart
+        or cache.auto_on ~= auto_on
+        or cache.last_receive_t ~= HUD._last_receive_t
+        or cache.last_action_t ~= HUD._last_action_t
+        or cache.idle_since_t ~= HUD._idle_since_t
+        or cache.has_live ~= has_live
+        or cache.has_tgt ~= has_tgt
+    then
+        return false
+    end
+    if has_live then
+        if cache.live_phase ~= live.phase
+            or cache.live_ante ~= live.ante
+            or cache.live_round ~= live.round
+            or cache.live_hands ~= live.hands_left
+            or cache.live_discards ~= live.discards_left
+            or cache.live_sig ~= live.hand_signature
+        then
+            return false
+        end
+    end
+    if has_tgt then
+        if cache.tgt_ref ~= tgt
+            or cache.tgt_phase ~= tgt.phase
+            or cache.tgt_ante ~= tgt.ante
+            or cache.tgt_round ~= tgt.round
+            or cache.tgt_hands ~= tgt.hands_left
+            or cache.tgt_discards ~= tgt.discards_left
+            or cache.tgt_sig ~= tgt.hand_signature
+            or cache.tgt_akey ~= tgt.action_state_key
+            or cache.tgt_skey ~= tgt.state_key
+        then
+            return false
+        end
+    end
+    if cache.status ~= st.status
+        or cache.lifecycle ~= st.lifecycle
+        or cache.overlay_open ~= st.overlay_open
+        or cache.overlay_kind ~= st.overlay_kind
+        or cache.st_paused ~= st.paused
+        or cache.st_auto_restart ~= st.auto_restart
+        or cache.phase ~= st.phase
+        or cache.ante ~= st.ante
+        or cache.round ~= st.round
+        or cache.hands_left ~= st.hands_left
+        or cache.discards_left ~= st.discards_left
+        or cache.hand_cards ~= st.hand_cards
+        or cache.hand_signature ~= st.hand_signature
+        or cache.action_state_key ~= st.action_state_key
+        or cache.action_key ~= st.action_key
+        or cache.state_key ~= st.state_key
+        or cache.updated_at ~= st.updated_at
+        or cache.action_updated_at ~= st.action_updated_at
+        or cache.action_label ~= st.action_label
+        or cache.last_action ~= st.last_action
+        or cache.action_kind ~= st.action_kind
+        or cache.p_win ~= st.p_win
+        or cache.est_score ~= st.est_score
+        or cache.is_lethal ~= st.is_lethal
+        or cache.wins ~= st.wins
+        or cache.losses ~= st.losses
+        or cache.inference_ms ~= st.inference_ms
+        or cache.review_status ~= st.review_status
+        or cache.pacing_mode ~= st.pacing_mode
+        or cache.state_source ~= st.state_source
+        or cache.overlap_pimc_status ~= st.overlap_pimc_status
+        or cache.overlap_pimc_active ~= st.overlap_pimc_active
+        or cache.run_deck ~= st.run_deck
+        or cache.run_stake ~= st.run_stake
+        or cache.last_deck ~= st.last_deck
+        or cache.last_stake ~= st.last_stake
+        or cache.deck ~= st.deck
+        or cache.stake ~= st.stake
+        or cache.run_challenge ~= st.run_challenge
+        or cache.lifecycle_fields_present ~= st.lifecycle_fields_present
+        or cache.run_won ~= st.run_won
+    then
+        return false
+    end
+    if not HUD._cands_sig_matches(cache, st.top_candidates) then
+        return false
+    end
+    if not HUD._actions_sig_matches(cache, st.top_actions) then
+        return false
+    end
+    if cache.eval_has_age then
+        local elapsed_s = now_s - cache.eval_now_s
+        local elapsed_w = now_wall - cache.eval_now_wall
+        if elapsed_s < 0 or elapsed_w < 0 then
+            return false
+        end
+        local eff_age = cache.eval_age + math.max(elapsed_s, elapsed_w)
+        if (cache.eval_age >= HUD.ACTION_STALE_S) ~= (eff_age >= HUD.ACTION_STALE_S) then
+            return false
+        end
+    elseif cache.eval_now_wall ~= now_wall then
+        return false
+    end
+    return true
+end
+
+function HUD._draw_cache_store(cache, st, ctrl, ui, live, auto_on, sw, sh, now_s, now_wall, eval, fresh_cands, fresh_top_actions, display_lines)
+    cache.valid = true
+    cache.sw = sw
+    cache.sh = sh
+    cache.compact = ui.compact
+    cache.mode = ctrl.mode
+    cache.ctrl_paused = ctrl.paused
+    cache.ctrl_pacing = ctrl.pacing
+    cache.ctrl_auto_restart = ctrl.auto_restart
+    cache.auto_on = auto_on
+    cache.last_receive_t = HUD._last_receive_t
+    cache.last_action_t = HUD._last_action_t
+    cache.idle_since_t = HUD._idle_since_t
+    local has_live = type(live) == "table"
+    cache.has_live = has_live
+    if has_live then
+        cache.live_phase = live.phase
+        cache.live_ante = live.ante
+        cache.live_round = live.round
+        cache.live_hands = live.hands_left
+        cache.live_discards = live.discards_left
+        cache.live_sig = live.hand_signature
+    end
+    local tgt = HUD._action_target
+    local has_tgt = type(tgt) == "table"
+    cache.has_tgt = has_tgt
+    if has_tgt then
+        cache.tgt_ref = tgt
+        cache.tgt_phase = tgt.phase
+        cache.tgt_ante = tgt.ante
+        cache.tgt_round = tgt.round
+        cache.tgt_hands = tgt.hands_left
+        cache.tgt_discards = tgt.discards_left
+        cache.tgt_sig = tgt.hand_signature
+        cache.tgt_akey = tgt.action_state_key
+        cache.tgt_skey = tgt.state_key
+    end
+    cache.status = st.status
+    cache.lifecycle = st.lifecycle
+    cache.overlay_open = st.overlay_open
+    cache.overlay_kind = st.overlay_kind
+    cache.st_paused = st.paused
+    cache.st_auto_restart = st.auto_restart
+    cache.phase = st.phase
+    cache.ante = st.ante
+    cache.round = st.round
+    cache.hands_left = st.hands_left
+    cache.discards_left = st.discards_left
+    cache.hand_cards = st.hand_cards
+    cache.hand_signature = st.hand_signature
+    cache.action_state_key = st.action_state_key
+    cache.action_key = st.action_key
+    cache.state_key = st.state_key
+    cache.updated_at = st.updated_at
+    cache.action_updated_at = st.action_updated_at
+    cache.action_label = st.action_label
+    cache.last_action = st.last_action
+    cache.action_kind = st.action_kind
+    cache.p_win = st.p_win
+    cache.est_score = st.est_score
+    cache.is_lethal = st.is_lethal
+    cache.wins = st.wins
+    cache.losses = st.losses
+    cache.inference_ms = st.inference_ms
+    cache.review_status = st.review_status
+    cache.pacing_mode = st.pacing_mode
+    cache.state_source = st.state_source
+    cache.overlap_pimc_status = st.overlap_pimc_status
+    cache.overlap_pimc_active = st.overlap_pimc_active
+    cache.run_deck = st.run_deck
+    cache.run_stake = st.run_stake
+    cache.last_deck = st.last_deck
+    cache.last_stake = st.last_stake
+    cache.deck = st.deck
+    cache.stake = st.stake
+    cache.run_challenge = st.run_challenge
+    cache.lifecycle_fields_present = st.lifecycle_fields_present
+    cache.run_won = st.run_won
+    HUD._snapshot_cands_sig(cache, st.top_candidates)
+    HUD._snapshot_actions_sig(cache, st.top_actions)
+    cache.eval_now_s = now_s
+    cache.eval_now_wall = now_wall
+    if type(eval) == "table" and type(eval.age) == "number" then
+        cache.eval_has_age = true
+        cache.eval_age = eval.age
+    else
+        cache.eval_has_age = false
+        cache.eval_age = nil
+    end
+    cache.eval = eval
+    cache.sanitized_cands = fresh_cands
+    cache.copied_top_actions = fresh_top_actions
+    cache.display_lines = display_lines
+end
+
+local function draw_hud()
+    if not (love and love.graphics) then
+        return
+    end
+    load_ui_prefs()
+
+    local lg = love.graphics
+    local sw, sh = lg.getDimensions()
+    local r, g, b, a = lg.getColor()
+    local prev_font = lg.getFont()
+    local lh = text_height(prev_font) + 4
+    local pad_x = 12
+    local pad_y = 9
+
+    local now_s = get_time_s()
+    local now_wall = HUD._get_wall_time_s()
+    local auto_on = effective_auto_on()
+    local live = read_live_game_snapshot()
+    local badge = resolve_status_badge(HUD.state, HUD.control, {
+        now_s = now_s,
+        now_wall = now_wall,
+        live = live,
+        auto_on = auto_on,
+    })
+
+    local cache = HUD._draw_cache
+    if type(cache) ~= "table" then
+        cache = { valid = false, hits = 0, misses = 0 }
+        HUD._draw_cache = cache
+    end
+    local cache_hit = HUD._draw_cache_matches(
+        cache, HUD.state, HUD.control, HUD.ui, live, auto_on, sw, sh, now_s, now_wall
+    )
+    local eval
+    local fresh_cands
+    local fresh_top_actions
+    local display_lines
+    if cache_hit then
+        cache.hits = (cache.hits or 0) + 1
+        eval = cache.eval
+        fresh_cands = cache.sanitized_cands
+        fresh_top_actions = cache.copied_top_actions
+        display_lines = cache.display_lines
+    else
+        cache.misses = (cache.misses or 0) + 1
+        eval = evaluate_action_rows(HUD.state, {
             now_s = now_s,
             now_wall = now_wall,
             live = live,
@@ -6051,6 +6422,14 @@ local function draw_hud()
             paused = HUD.control.paused,
             auto_on = auto_on,
         })
+        fresh_cands = copy_sanitized_candidates(HUD.state.top_candidates)
+        fresh_top_actions = _ov.copy_top_actions(HUD.state.top_actions)
+        display_lines = build_display_lines()
+        HUD._draw_cache_store(
+            cache, HUD.state, HUD.control, HUD.ui, live, auto_on, sw, sh, now_s, now_wall,
+            eval, fresh_cands, fresh_top_actions, display_lines
+        )
+    end
 
         local status = badge.label
         local sr, sg, sb = badge.r, badge.g, badge.b
@@ -6102,9 +6481,16 @@ local function draw_hud()
             if cur_sticky_phase ~= "" and cur_sticky_phase ~= "-" then
                 HUD._sticky.phase = cur_sticky_phase
             end
-            HUD._sticky.top_candidates = copy_sanitized_candidates(HUD.state.top_candidates)
-            HUD._sticky.top_actions = _ov.copy_top_actions(HUD.state.top_actions)
-            HUD._sticky.selected_action = _ov.copy_selected_action(HUD.state.selected_action)
+            if not cache_hit or HUD._sticky.top_candidates ~= fresh_cands then
+                HUD._sticky.top_candidates = fresh_cands
+            end
+            if not cache_hit or HUD._sticky.top_actions ~= fresh_top_actions then
+                HUD._sticky.top_actions = fresh_top_actions
+            end
+            if not cache_hit or cache.sticky_sel_ref ~= HUD.state.selected_action then
+                HUD._sticky.selected_action = _ov.copy_selected_action(HUD.state.selected_action)
+                cache.sticky_sel_ref = HUD.state.selected_action
+            end
             if type(p_win) == "number" then
                 HUD._sticky.p_win = p_win
             end
@@ -6174,10 +6560,10 @@ local function draw_hud()
         local eff_action_kind = use_sticky and (HUD._sticky.action_kind or "other") or raw_act_kind
         local eff_candidates = use_sticky
             and (HUD._sticky.top_candidates or {})
-            or copy_sanitized_candidates(HUD.state.top_candidates)
+            or fresh_cands
         local eff_top_actions = use_sticky
             and (HUD._sticky.top_actions or {})
-            or _ov.copy_top_actions(HUD.state.top_actions)
+            or fresh_top_actions
         local eff_est_score = HUD.state.est_score
         if eff_est_score == nil and use_sticky then
             eff_est_score = HUD._sticky.est_score
@@ -6197,25 +6583,41 @@ local function draw_hud()
             and (not is_menu) and (not is_new_run) and (not is_victory) and (not is_game_over)
             and ((not eval.clear) or use_sticky)
             and (#eff_top_actions > 0)
-        local top3_lines = {}
-        if show_top3_list then
-            for i = 1, math.min(3, #eff_top_actions) do
-                local a = eff_top_actions[i]
-                local pimc_tag = (a.source == "pimc") and " [PIMC]" or ""
-                local lbl = truncate(a.label or "-", 24)
-                local txt = string.format(
-                    "%d. %s  %.0f%%%s",
-                    a.rank or i,
-                    lbl,
-                    (tonumber(a.prob) or 0) * 100.0,
-                    pimc_tag
-                )
-                top3_lines[#top3_lines + 1] = {
-                    text = txt,
-                    color = _ov.highlight_color(a.action_type, eff_action_kind, nil),
-                    rank = a.rank or i,
-                }
+        local top3_lines
+        if cache_hit
+            and cache.top3_lines ~= nil
+            and cache.top3_show == show_top3_list
+            and cache.top3_use_sticky == use_sticky
+            and cache.top3_action_kind == eff_action_kind
+            and cache.top3_actions_ref == eff_top_actions
+        then
+            top3_lines = cache.top3_lines
+        else
+            top3_lines = {}
+            if show_top3_list then
+                for i = 1, math.min(3, #eff_top_actions) do
+                    local a = eff_top_actions[i]
+                    local pimc_tag = (a.source == "pimc") and " [PIMC]" or ""
+                    local lbl = truncate(a.label or "-", 24)
+                    local txt = string.format(
+                        "%d. %s  %.0f%%%s",
+                        a.rank or i,
+                        lbl,
+                        (tonumber(a.prob) or 0) * 100.0,
+                        pimc_tag
+                    )
+                    top3_lines[#top3_lines + 1] = {
+                        text = txt,
+                        color = _ov.highlight_color(a.action_type, eff_action_kind, nil),
+                        rank = a.rank or i,
+                    }
+                end
             end
+            cache.top3_lines = top3_lines
+            cache.top3_show = show_top3_list
+            cache.top3_use_sticky = use_sticky
+            cache.top3_action_kind = eff_action_kind
+            cache.top3_actions_ref = eff_top_actions
         end
         local thinking_cue = is_overlay and "[HOLD]" or thinking_dots_label(now_s)
         local act_alpha = use_sticky and STICKY_DIM_ALPHA or 1.0
@@ -6225,7 +6627,6 @@ local function draw_hud()
         local pacing = normalize_pacing(HUD.control.pacing) or "normal"
         local pacing_str = "Pacing " .. (pacing == "turbo" and "Turbo" or "Normal")
         local review_label = review_status_label(HUD.state.review_status)
-        local display_lines = build_display_lines()
         local source_line = display_lines.source_line
         local update_line = (HUD.update and HUD.update.line) or nil
         if type(update_line) ~= "string" or #update_line == 0 then
@@ -6857,9 +7258,12 @@ local function draw_hud()
             lg.setFont(prev_font)
         end
         lg.setColor(r, g, b, a)
-    end)
 end
-HUD._draw_hud = draw_hud
+
+HUD._draw_hud_inner = draw_hud
+HUD._draw_hud = function()
+    pcall(draw_hud)
+end
 
 local function trigger_shortcut(key)
     local consumed = false
@@ -7236,8 +7640,18 @@ local function install_hooks()
         end
         local prev_update = love.update
         love.update = function(dt, ...)
-            pcall(install_balatrobot_viewed_back_compat)
-            pcall(HUD.install_balatrobot_seed_entropy_compat)
+            if not HUD._viewed_back_compat_installed then
+                local ok_vb, done_vb = pcall(install_balatrobot_viewed_back_compat)
+                if ok_vb and done_vb == true then
+                    HUD._viewed_back_compat_installed = true
+                end
+            end
+            if not HUD._seed_entropy_compat_installed then
+                local ok_se, done_se = pcall(HUD.install_balatrobot_seed_entropy_compat)
+                if ok_se and done_se == true then
+                    HUD._seed_entropy_compat_installed = true
+                end
+            end
             local now_upd = get_time_s()
             local bus_conn = bus_is_connected()
             if bus_conn or bus_has_pending_inbound() then
@@ -7262,7 +7676,7 @@ local function install_hooks()
             if prev_draw then
                 pcall(prev_draw, ...)
             end
-            draw_hud()
+            pcall(draw_hud)
         end
 
         local prev_keypressed = love.keypressed
@@ -7305,10 +7719,24 @@ local function install_hooks()
     end)
 end
 
+function HUD._try_install_compat_shims()
+    if not HUD._viewed_back_compat_installed then
+        local ok_vb, done_vb = pcall(install_balatrobot_viewed_back_compat)
+        if ok_vb and done_vb == true then
+            HUD._viewed_back_compat_installed = true
+        end
+    end
+    if not HUD._seed_entropy_compat_installed then
+        local ok_se, done_se = pcall(HUD.install_balatrobot_seed_entropy_compat)
+        if ok_se and done_se == true then
+            HUD._seed_entropy_compat_installed = true
+        end
+    end
+end
+
 pcall(resolve_mod_dir)
 install_hooks()
-pcall(install_balatrobot_viewed_back_compat)
-pcall(HUD.install_balatrobot_seed_entropy_compat)
+HUD._try_install_compat_shims()
 pcall(maybe_launch_auto_sync)
 
 return HUD

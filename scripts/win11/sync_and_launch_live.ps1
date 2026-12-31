@@ -70,6 +70,7 @@ param(
     [switch]$StartPaused,
     [switch]$AutoLogRotate,
     [switch]$NoAutoLogRotate,
+    [switch]$EnableLiveOverlapPimc,
     [switch]$NoLiveOverlapPimc,
     [switch]$SkipServerStart
 )
@@ -90,6 +91,7 @@ $script:Stake = [string]$Stake
 $script:StartPaused = [bool]$StartPaused
 $script:AutoLogRotate = [bool]$AutoLogRotate
 $script:NoAutoLogRotate = [bool]$NoAutoLogRotate
+$script:EnableLiveOverlapPimc = [bool]$EnableLiveOverlapPimc
 $script:NoLiveOverlapPimc = [bool]$NoLiveOverlapPimc
 $script:SkipServerStart = [bool]$SkipServerStart
 $script:ReleaseTag = [string]$ReleaseTag
@@ -2675,7 +2677,7 @@ function Build-AgentArguments {
         "--state-source", $script:StateSource,
         "--exporter-port", "$script:ExporterPort"
     )
-    if (($script:StateSource -eq "exporter") -and (-not $script:NoLiveOverlapPimc)) {
+    if (($script:StateSource -eq "exporter") -and $script:EnableLiveOverlapPimc -and (-not $script:NoLiveOverlapPimc)) {
         $agentArgs += "--live-overlap-pimc"
     }
     $autoRestartEnabled = $true

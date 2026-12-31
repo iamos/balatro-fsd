@@ -559,10 +559,18 @@ class Ps1LauncherDefaultsTest(unittest.TestCase):
         self.assertIn('$agentArgs += "--no-auto-restart"', fn)
         self.assertIn("$script:AutoRestart", fn)
         self.assertIn("$script:NoAutoRestart", fn)
-        # Coherent exporter + overlap activation defaults/switches.
+        # Coherent exporter + opt-in overlap defaults/switches (default OFF).
         self.assertIn('[string]$StateSource = "exporter"', sync_text)
+        self.assertIn("[switch]$EnableLiveOverlapPimc", sync_text)
         self.assertIn("[switch]$NoLiveOverlapPimc", sync_text)
+        self.assertIn("$script:EnableLiveOverlapPimc", fn)
         self.assertIn("$script:NoLiveOverlapPimc", fn)
+        self.assertIn(
+            'if (($script:StateSource -eq "exporter") '
+            "-and $script:EnableLiveOverlapPimc "
+            "-and (-not $script:NoLiveOverlapPimc))",
+            fn,
+        )
         self.assertIn('$agentArgs += "--live-overlap-pimc"', fn)
 
     def test_sync_ps1_forwards_agent_launch_config_fields(self) -> None:

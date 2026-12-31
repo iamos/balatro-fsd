@@ -252,6 +252,18 @@ def _extract_valid_seed(meta: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+def _live_physics_record_fields(policy: Any) -> dict[str, Any]:
+    """Return low-cost additive telemetry describing the live physics backend."""
+    backend = getattr(policy, "live_physics_backend", None)
+    if not isinstance(backend, str) or not backend:
+        return {}
+    fields: dict[str, Any] = {"live_physics_backend": backend}
+    reason = getattr(policy, "live_physics_fallback_reason", None)
+    if isinstance(reason, str) and reason:
+        fields["live_physics_fallback_reason"] = reason
+    return fields
+
+
 def _extract_blind_info(
     snapshot: Mapping[str, Any] | None,
 ) -> tuple[str | None, str | None]:
@@ -6791,6 +6803,7 @@ def _run_agent_locked(
                 continue
             if value is None or isinstance(value, (bool, int, float, str)):
                 rec[key] = value
+        rec.update(_live_physics_record_fields(policy))
         if isinstance(extra_fields, Mapping):
             rec.update(extra_fields)
         return rec
@@ -9053,6 +9066,9 @@ def _run_agent_locked(
                             infer_with_pad_ms=inference_error_with_pad_ms
                         )
                     )
+                    inference_error_record.update(
+                        _live_physics_record_fields(policy)
+                    )
                     _append_jsonl(args.log_jsonl, inference_error_record)
                     _observe_committed_infer_latency(
                         stage="inference_error",
@@ -9305,6 +9321,7 @@ def _run_agent_locked(
                             **_overlap_record_fields(
                                 infer_with_pad_ms=infer_with_pad_ms
                             ),
+                            **_live_physics_record_fields(policy),
                             **(
                                 {
                                     "pimc_ms": round(pimc_ms, 3),
@@ -9797,6 +9814,7 @@ def _run_agent_locked(
                             **_overlap_record_fields(
                                 infer_with_pad_ms=infer_with_pad_ms
                             ),
+                            **_live_physics_record_fields(policy),
                             **(
                                 {
                                     "pimc_ms": round(pimc_ms, 3),
@@ -10775,6 +10793,7 @@ def _run_agent_locked(
                         **_overlap_record_fields(
                             infer_with_pad_ms=infer_with_pad_ms
                         ),
+                        **_live_physics_record_fields(policy),
                         **(
                             {
                                 "pimc_ms": round(pimc_ms, 3),

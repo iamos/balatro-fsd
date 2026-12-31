@@ -1772,6 +1772,33 @@ local function current_phase(g)
     return phase
 end
 
+function E._ui_has_cash_out_button_inner(g)
+    local round_eval = is_table(g) and g.round_eval or nil
+    if is_table(round_eval) then
+        if round_eval.cash_out_button ~= nil then
+            return true
+        end
+        if type(round_eval.get_UIE_by_ID) == "function" then
+            if round_eval:get_UIE_by_ID("cash_out_button") ~= nil then
+                return true
+            end
+        end
+    end
+    local ui = is_table(g) and g.I or nil
+    local boxes = is_table(ui) and ui.UIBOX or nil
+    if is_table(boxes) then
+        for i = 1, #boxes do
+            local box = boxes[i]
+            if is_table(box) and type(box.get_UIE_by_ID) == "function" then
+                if box:get_UIE_by_ID("cash_out_button") ~= nil then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function event_queue_settled(queue)
     if not is_table(queue) then
         return false
@@ -1790,33 +1817,28 @@ local function event_queue_settled(queue)
 end
 
 local function ui_has_cash_out_button(g)
-    local ok, found = pcall(function()
-        local round_eval = is_table(g) and g.round_eval or nil
-        if is_table(round_eval) then
-            if round_eval.cash_out_button ~= nil then
-                return true
-            end
-            if type(round_eval.get_UIE_by_ID) == "function" then
-                if round_eval:get_UIE_by_ID("cash_out_button") ~= nil then
-                    return true
-                end
-            end
-        end
-        local ui = is_table(g) and g.I or nil
-        local boxes = is_table(ui) and ui.UIBOX or nil
-        if is_table(boxes) then
-            for i = 1, #boxes do
-                local box = boxes[i]
-                if is_table(box) and type(box.get_UIE_by_ID) == "function" then
-                    if box:get_UIE_by_ID("cash_out_button") ~= nil then
-                        return true
-                    end
-                end
-            end
-        end
-        return false
-    end)
+    local ok, found = pcall(E._ui_has_cash_out_button_inner, g)
     return ok and found == true
+end
+
+function E._round_eval_ready_inner(g)
+    if g.round_eval == nil then
+        return false
+    end
+    if g.STATE_COMPLETE == false then
+        return false
+    end
+    local controller = g.CONTROLLER
+    if is_table(controller) and controller.locked == true then
+        return false
+    end
+    local em = g.E_MANAGER
+    local queues = is_table(em) and em.queues or nil
+    local base = is_table(queues) and queues.base or nil
+    if not event_queue_settled(base) then
+        return false
+    end
+    return ui_has_cash_out_button(g)
 end
 
 -- Read-only public readiness probe for the round-evaluation cash-out screen.
@@ -1827,25 +1849,7 @@ local function round_eval_ready(g, phase)
     if phase ~= "round_eval" or not is_table(g) then
         return false
     end
-    local ok, ready = pcall(function()
-        if g.round_eval == nil then
-            return false
-        end
-        if g.STATE_COMPLETE == false then
-            return false
-        end
-        local controller = g.CONTROLLER
-        if is_table(controller) and controller.locked == true then
-            return false
-        end
-        local em = g.E_MANAGER
-        local queues = is_table(em) and em.queues or nil
-        local base = is_table(queues) and queues.base or nil
-        if not event_queue_settled(base) then
-            return false
-        end
-        return ui_has_cash_out_button(g)
-    end)
+    local ok, ready = pcall(E._round_eval_ready_inner, g)
     return ok and ready == true
 end
 
@@ -1982,229 +1986,240 @@ local function next_state_epoch(g, cur_phase, bod, skips_count, board_fp)
     return math.floor(E._state_epoch)
 end
 
--- Inspect public-only readiness state for speculative PIMC and safe action
--- execution. Missing E_MANAGER/STATE_COMPLETE fields in simplified mocks are
--- treated as settled; real game false/incomplete values always block.
-local function inspect_readiness(g, phase)
-    local result = {
-        phase_ready = false,
-        anim_idle = false,
-        state_complete = false,
-        controller_locked = false,
-        blind_on_deck = nil,
-        blind_status_on_deck = nil,
-        skips_count = 0,
-        pack_open = false,
-        tag_transition_pending = false,
-        blind_select_ready = false,
-        queues_base_len = 0,
-        queues_main_len = 0,
-        queues_other_len = 0,
-        queues_pending_n = 0,
-        queue_summary = {
+function E._scan_event_queue(q, out)
+    if not is_table(q) then
+        return nil, true
+    end
+    local settled = true
+    local pending = out.queues_pending_n
+    for i = 1, #q do
+        local ev = q[i]
+        -- Non-blocking background/animation events (blocking == false)
+        -- must not keep phase_ready/anim_idle pinned false indefinitely.
+        if ev ~= nil and not (is_table(ev) and (ev.complete == true or ev.blocking == false)) then
+            pending = pending + 1
+            settled = false
+        end
+    end
+    out.queues_pending_n = pending
+    return #q, settled
+end
+
+function E._reset_readiness_table(t)
+    t.phase_ready = false
+    t.anim_idle = false
+    t.state_complete = false
+    t.controller_locked = false
+    t.blind_on_deck = nil
+    t.blind_status_on_deck = nil
+    t.skips_count = 0
+    t.pack_open = false
+    t.tag_transition_pending = false
+    t.blind_select_ready = false
+    t.queues_base_len = 0
+    t.queues_main_len = 0
+    t.queues_other_len = 0
+    t.queues_pending_n = 0
+    local qs = t.queue_summary
+    if is_table(qs) then
+        qs.base = 0
+        qs.main = 0
+        qs.other = 0
+        qs.pending_blocking = 0
+    else
+        t.queue_summary = {
             base = 0,
             main = 0,
             other = 0,
             pending_blocking = 0,
-        },
-        pack_cards_n = 0,
-        shop_jokers_n = 0,
-        shop_vouchers_n = 0,
-        shop_booster_n = 0,
-        hand_cards_n = 0,
-        joker_cards_n = 0,
-        round_eval_ready = false,
-        raw_state = "UNKNOWN",
-        actionable = false,
-    }
-    if not is_table(g) then
-        return result
-    end
-    local ok, computed = pcall(function()
-        local cur_phase = phase or current_phase(g)
-        local raw_state_name = resolve_state_name(g)
-        if type(raw_state_name) ~= "string" or raw_state_name == "" then
-            raw_state_name = g.STATE ~= nil and tostring(g.STATE) or "UNKNOWN"
-        end
-        local raw_state = raw_state_name:upper()
-        local em = g.E_MANAGER
-        local queues = is_table(em) and em.queues or nil
-        local game = is_table(g.GAME) and g.GAME or {}
-        local rr = is_table(game.round_resets) and game.round_resets or {}
-        local blind_states = is_table(rr.blind_states) and rr.blind_states or {}
-        local bod = normalize_blind_on_deck(g)
-        local raw_status = bod ~= nil and blind_states[bod] or nil
-        if raw_status == nil and bod ~= nil then
-            raw_status = blind_states[bod:lower()]
-        end
-        local blind_status = normalize_blind_status(raw_status)
-        local skips_count = int_or(game.skips, 0)
-        local pack_cards_n = #area_cards(g.pack_cards)
-        local pack_open = cur_phase == "pack_opening"
-            or (is_table(g.pack_cards) and g.pack_cards.REMOVED ~= true and pack_cards_n > 0)
-        local out = {
-            state_complete = g.STATE_COMPLETE ~= false,
-            controller_locked = is_table(g.CONTROLLER) and g.CONTROLLER.locked == true,
-            blind_on_deck = bod,
-            blind_status_on_deck = blind_status,
-            skips_count = skips_count,
-            pack_open = pack_open,
-            tag_transition_pending = false,
-            blind_select_ready = false,
-            queues_base_len = 0,
-            queues_main_len = 0,
-            queues_other_len = 0,
-            queues_pending_n = 0,
-            pack_cards_n = pack_cards_n,
-            shop_jokers_n = #area_cards(g.shop_jokers),
-            shop_vouchers_n = #area_cards(g.shop_vouchers),
-            shop_booster_n = #area_cards(g.shop_booster),
-            hand_cards_n = #area_cards(g.hand),
-            joker_cards_n = #area_cards(g.jokers),
-            round_eval_ready = round_eval_ready(g, cur_phase),
-            raw_state = raw_state,
-            actionable = false,
         }
-        local base_settled = true
-        local all_settled = true
-        local function scan_queue(q)
-            if not is_table(q) then
-                return nil, true
+    end
+    t.pack_cards_n = 0
+    t.shop_jokers_n = 0
+    t.shop_vouchers_n = 0
+    t.shop_booster_n = 0
+    t.hand_cards_n = 0
+    t.joker_cards_n = 0
+    t.round_eval_ready = false
+    t.raw_state = "UNKNOWN"
+    t.actionable = false
+    return t
+end
+
+function E._inspect_readiness_inner(g, phase, out)
+    local cur_phase = phase or current_phase(g)
+    local raw_state_name = resolve_state_name(g)
+    if type(raw_state_name) ~= "string" or raw_state_name == "" then
+        raw_state_name = g.STATE ~= nil and tostring(g.STATE) or "UNKNOWN"
+    end
+    local raw_state = raw_state_name:upper()
+    local em = g.E_MANAGER
+    local queues = is_table(em) and em.queues or nil
+    local game = is_table(g.GAME) and g.GAME or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local blind_states = is_table(rr.blind_states) and rr.blind_states or {}
+    local bod = normalize_blind_on_deck(g)
+    local raw_status = bod ~= nil and blind_states[bod] or nil
+    if raw_status == nil and bod ~= nil then
+        raw_status = blind_states[bod:lower()]
+    end
+    local blind_status = normalize_blind_status(raw_status)
+    local skips_count = int_or(game.skips, 0)
+    local pack_cards_n = #area_cards(g.pack_cards)
+    local pack_open = cur_phase == "pack_opening"
+        or (is_table(g.pack_cards) and g.pack_cards.REMOVED ~= true and pack_cards_n > 0)
+    out.state_complete = g.STATE_COMPLETE ~= false
+    out.controller_locked = is_table(g.CONTROLLER) and g.CONTROLLER.locked == true
+    out.blind_on_deck = bod
+    out.blind_status_on_deck = blind_status
+    out.skips_count = skips_count
+    out.pack_open = pack_open
+    out.tag_transition_pending = false
+    out.blind_select_ready = false
+    out.queues_base_len = 0
+    out.queues_main_len = 0
+    out.queues_other_len = 0
+    out.queues_pending_n = 0
+    out.pack_cards_n = pack_cards_n
+    out.shop_jokers_n = #area_cards(g.shop_jokers)
+    out.shop_vouchers_n = #area_cards(g.shop_vouchers)
+    out.shop_booster_n = #area_cards(g.shop_booster)
+    out.hand_cards_n = #area_cards(g.hand)
+    out.joker_cards_n = #area_cards(g.jokers)
+    out.round_eval_ready = round_eval_ready(g, cur_phase)
+    out.raw_state = raw_state
+    out.actionable = false
+    local base_settled = true
+    local all_settled = true
+    if is_table(queues) then
+        local base_len, base_ok = E._scan_event_queue(queues.base, out)
+        out.queues_base_len = base_len or 0
+        if base_len ~= nil then
+            base_settled = base_ok == true
+            if not base_settled then
+                all_settled = false
             end
-            local settled = true
-            for i = 1, #q do
-                local ev = q[i]
-                -- Non-blocking background/animation events (blocking == false)
-                -- must not keep phase_ready/anim_idle pinned false indefinitely.
-                if ev ~= nil and not (is_table(ev) and (ev.complete == true or ev.blocking == false)) then
-                    out.queues_pending_n = out.queues_pending_n + 1
-                    settled = false
-                end
-            end
-            return #q, settled
         end
-        if is_table(queues) then
-            local base_len, base_ok = scan_queue(queues.base)
-            out.queues_base_len = base_len or 0
-            if base_len ~= nil then
-                base_settled = base_ok == true
-                if not base_settled then
+        local main_len, main_ok = E._scan_event_queue(queues.main, out)
+        out.queues_main_len = main_len or 0
+        if main_len ~= nil and main_ok ~= true then
+            all_settled = false
+        end
+        for k, q in pairs(queues) do
+            if k ~= "base" and k ~= "main" and is_table(q) then
+                local other_len, other_ok = E._scan_event_queue(q, out)
+                out.queues_other_len = out.queues_other_len + (other_len or 0)
+                if other_ok ~= true then
                     all_settled = false
                 end
             end
-            local main_len, main_ok = scan_queue(queues.main)
-            out.queues_main_len = main_len or 0
-            if main_len ~= nil and main_ok ~= true then
-                all_settled = false
-            end
-            for k, q in pairs(queues) do
-                if k ~= "base" and k ~= "main" and is_table(q) then
-                    local other_len, other_ok = scan_queue(q)
-                    out.queues_other_len = out.queues_other_len + (other_len or 0)
-                    if other_ok ~= true then
-                        all_settled = false
-                    end
-                end
-            end
         end
-        out.queue_summary = {
-            base = out.queues_base_len,
-            main = out.queues_main_len,
-            other = out.queues_other_len,
-            pending_blocking = out.queues_pending_n,
-        }
-        out.tag_transition_pending = (
-            cur_phase == "blind_select"
-            and (out.queues_pending_n > 0 or out.blind_status_on_deck == "Skipped")
-        )
-        out.blind_select_ready = inspect_blind_select_ready(
-            g,
-            cur_phase,
-            out.blind_on_deck,
-            out.blind_status_on_deck
-        )
-        -- Logical readiness: public state settled enough to start speculative
-        -- background PIMC after deterministic actions or at draw/shop entry.
-        local phase_ready = false
-        if cur_phase ~= "game_over"
-            and g.STATE_COMPLETE ~= false
-            and out.controller_locked ~= true
-            and base_settled
-        then
-            if cur_phase == "round_eval" then
-                phase_ready = out.round_eval_ready == true
-            elseif cur_phase == "selecting_hand" then
-                phase_ready = out.hand_cards_n > 0
-            elseif cur_phase == "shop" then
-                phase_ready = is_table(g.shop)
-                    or (
-                        is_table(g.shop_jokers)
-                        and is_table(g.shop_vouchers)
-                        and is_table(g.shop_booster)
-                    )
-            elseif cur_phase == "pack_opening" then
-                phase_ready = is_table(g.pack_cards) and out.pack_cards_n > 0
-            elseif cur_phase == "blind_select" then
-                if g.E_MANAGER == nil and g.blind_select_opts == nil then
-                    -- Simplified mock compatibility only when neither queue nor
-                    -- blind_select UI metadata is present.
-                    phase_ready = (
-                        out.tag_transition_pending ~= true
-                        and out.pack_open ~= true
-                    )
-                else
-                    phase_ready = (
-                        out.blind_select_ready == true
-                        and out.tag_transition_pending ~= true
-                        and out.pack_open ~= true
-                    )
-                end
-            end
-        end
-        -- Raw-state gating: transitional/unrecognized frames (HAND_PLAYED,
-        -- DRAW_TO_HAND, NEW_ROUND, PLAY_TAROT, MENU, ...) must never report
-        -- ready/actionable even when the schema-safe phase falls back to the
-        -- last active phase and leftover hand cards/hands_left remain.
-        local raw_matches_phase = false
-        if cur_phase == "selecting_hand" then
-            raw_matches_phase = raw_state == "SELECTING_HAND"
-        elseif cur_phase == "blind_select" then
-            raw_matches_phase = raw_state == "BLIND_SELECT"
-        elseif cur_phase == "round_eval" then
-            raw_matches_phase = raw_state == "ROUND_EVAL"
+    end
+    local qs = out.queue_summary
+    qs.base = out.queues_base_len
+    qs.main = out.queues_main_len
+    qs.other = out.queues_other_len
+    qs.pending_blocking = out.queues_pending_n
+    out.tag_transition_pending = (
+        cur_phase == "blind_select"
+        and (out.queues_pending_n > 0 or out.blind_status_on_deck == "Skipped")
+    )
+    out.blind_select_ready = inspect_blind_select_ready(
+        g,
+        cur_phase,
+        out.blind_on_deck,
+        out.blind_status_on_deck
+    )
+    -- Logical readiness: public state settled enough to start speculative
+    -- background PIMC after deterministic actions or at draw/shop entry.
+    local phase_ready = false
+    if cur_phase ~= "game_over"
+        and g.STATE_COMPLETE ~= false
+        and out.controller_locked ~= true
+        and base_settled
+    then
+        if cur_phase == "round_eval" then
+            phase_ready = out.round_eval_ready == true
+        elseif cur_phase == "selecting_hand" then
+            phase_ready = out.hand_cards_n > 0
         elseif cur_phase == "shop" then
-            raw_matches_phase = raw_state == "SHOP"
+            phase_ready = is_table(g.shop)
+                or (
+                    is_table(g.shop_jokers)
+                    and is_table(g.shop_vouchers)
+                    and is_table(g.shop_booster)
+                )
         elseif cur_phase == "pack_opening" then
-            raw_matches_phase = PACK_RAW_STATES[raw_state] == true
-        elseif cur_phase == "game_over" then
-            raw_matches_phase = raw_state == "GAME_OVER" or raw_state == "GAME_WON"
+            phase_ready = is_table(g.pack_cards) and out.pack_cards_n > 0
+        elseif cur_phase == "blind_select" then
+            if g.E_MANAGER == nil and g.blind_select_opts == nil then
+                -- Simplified mock compatibility only when neither queue nor
+                -- blind_select UI metadata is present.
+                phase_ready = (
+                    out.tag_transition_pending ~= true
+                    and out.pack_open ~= true
+                )
+            else
+                phase_ready = (
+                    out.blind_select_ready == true
+                    and out.tag_transition_pending ~= true
+                    and out.pack_open ~= true
+                )
+            end
         end
-        if TRANSITIONAL_RAW_STATES[raw_state] == true then
-            raw_matches_phase = false
-        end
-        if not raw_matches_phase then
-            phase_ready = false
-        end
-        if cur_phase == "round_eval" and out.round_eval_ready ~= true then
-            phase_ready = false
-        end
-        out.phase_ready = phase_ready == true
-        -- Animation idle: logical ready plus every E_MANAGER queue settled
-        -- (no pending card move/flip/scoring events) and input unlocked.
-        out.anim_idle = out.phase_ready
-            and all_settled
-            and out.controller_locked ~= true
-            and g.STATE_COMPLETE ~= false
-        out.actionable = raw_matches_phase
-            and out.phase_ready == true
-            and out.anim_idle == true
-            and (cur_phase ~= "round_eval" or out.round_eval_ready == true)
-        return out
-    end)
-    if ok and is_table(computed) then
-        for k, v in pairs(computed) do
-            result[k] = v
-        end
+    end
+    -- Raw-state gating: transitional/unrecognized frames (HAND_PLAYED,
+    -- DRAW_TO_HAND, NEW_ROUND, PLAY_TAROT, MENU, ...) must never report
+    -- ready/actionable even when the schema-safe phase falls back to the
+    -- last active phase and leftover hand cards/hands_left remain.
+    local raw_matches_phase = false
+    if cur_phase == "selecting_hand" then
+        raw_matches_phase = raw_state == "SELECTING_HAND"
+    elseif cur_phase == "blind_select" then
+        raw_matches_phase = raw_state == "BLIND_SELECT"
+    elseif cur_phase == "round_eval" then
+        raw_matches_phase = raw_state == "ROUND_EVAL"
+    elseif cur_phase == "shop" then
+        raw_matches_phase = raw_state == "SHOP"
+    elseif cur_phase == "pack_opening" then
+        raw_matches_phase = PACK_RAW_STATES[raw_state] == true
+    elseif cur_phase == "game_over" then
+        raw_matches_phase = raw_state == "GAME_OVER" or raw_state == "GAME_WON"
+    end
+    if TRANSITIONAL_RAW_STATES[raw_state] == true then
+        raw_matches_phase = false
+    end
+    if not raw_matches_phase then
+        phase_ready = false
+    end
+    if cur_phase == "round_eval" and out.round_eval_ready ~= true then
+        phase_ready = false
+    end
+    out.phase_ready = phase_ready == true
+    -- Animation idle: logical ready plus every E_MANAGER queue settled
+    -- (no pending card move/flip/scoring events) and input unlocked.
+    out.anim_idle = out.phase_ready
+        and all_settled
+        and out.controller_locked ~= true
+        and g.STATE_COMPLETE ~= false
+    out.actionable = raw_matches_phase
+        and out.phase_ready == true
+        and out.anim_idle == true
+        and (cur_phase ~= "round_eval" or out.round_eval_ready == true)
+    return out
+end
+
+-- Inspect public-only readiness state for speculative PIMC and safe action
+-- execution. Missing E_MANAGER/STATE_COMPLETE fields in simplified mocks are
+-- treated as settled; real game false/incomplete values always block.
+local function inspect_readiness(g, phase, reuse_tbl)
+    local result = is_table(reuse_tbl) and E._reset_readiness_table(reuse_tbl) or E._reset_readiness_table({})
+    if not is_table(g) then
+        return result
+    end
+    local ok = pcall(E._inspect_readiness_inner, g, phase, result)
+    if not ok then
+        E._reset_readiness_table(result)
     end
     if resolve_inactive_phase(g) ~= nil then
         result.phase_ready = false
@@ -2748,7 +2763,7 @@ local function triggers_fp()
     return table.concat(parts, "\1")
 end
 
-local function fingerprint_state(g, now)
+local function fingerprint_state(g, now, board_fp_override, readiness_override)
     if not is_table(g) then
         return "nil"
     end
@@ -2761,7 +2776,10 @@ local function fingerprint_state(g, now)
         end
     end
     local phase = current_phase(g)
-    local readiness = inspect_readiness(g, phase)
+    local readiness = (
+        is_table(readiness_override)
+        and (readiness_override ~= E._readiness_probe or E._readiness_probe_phase == phase)
+    ) and readiness_override or inspect_readiness(g, phase)
     add("state", g.STATE)
     add("phase", phase)
     add("states", tostring(g.STATES))
@@ -2778,7 +2796,8 @@ local function fingerprint_state(g, now)
     add("fsd.blind_status_on_deck", readiness.blind_status_on_deck)
     add("fsd.queues_pending_n", readiness.queues_pending_n)
     add("fsd.pack_open", readiness.pack_open and "1" or "0")
-    add("fsd.state_fingerprint", public_state_fingerprint(g))
+    local board_fp = (type(board_fp_override) == "string") and board_fp_override or public_state_fingerprint(g)
+    add("fsd.state_fingerprint", board_fp)
     local life = run_lifecycle_snapshot(g, phase)
     add("fsd.run_generation", life.run_generation)
     add("fsd.run_start_kind", life.run_start_kind)
@@ -3167,13 +3186,19 @@ function E.extract_run_seed_from_game(game)
     return seed
 end
 
--- Lifecycle digest: irreversible hash of the run seed.
+-- Lifecycle digest: irreversible hash of the run seed (cached by seed).
 local function run_digest_for_game(game)
     local seed = E.extract_run_seed_from_game(game)
     if seed == nil then
         return nil
     end
-    return stable_hash_hex("fsd_run|" .. seed)
+    if E._run_digest_cache_seed == seed and E._run_digest_cache_value ~= nil then
+        return E._run_digest_cache_value
+    end
+    local digest = stable_hash_hex("fsd_run|" .. seed)
+    E._run_digest_cache_seed = seed
+    E._run_digest_cache_value = digest
+    return digest
 end
 
 local function game_challenge_value(game)
@@ -3190,64 +3215,68 @@ local function game_challenge_value(game)
     return ""
 end
 
+function E._classify_overlay_kind_str(c)
+    if type(c) ~= "string" or c == "" then
+        return nil, false
+    end
+    local low = c:lower()
+    if low:find("option", 1, true) then
+        return "options", true
+    elseif low:find("run_info", 1, true)
+        or low:find("runinfo", 1, true)
+        or low:find("run info", 1, true)
+    then
+        return "run_info", true
+    elseif low:find("deck", 1, true) then
+        return "deck_view", true
+    elseif low:find("pause", 1, true) then
+        return "pause", true
+    end
+    return nil, true
+end
+
+function E._read_overlay_state_inner(g)
+    local om = g.OVERLAY_MENU
+    if om == nil or om == false then
+        return false, "none"
+    end
+    local has_id = false
+    if is_table(om) then
+        local matched, saw
+        local cfg = om.config
+        if is_table(cfg) then
+            matched, saw = E._classify_overlay_kind_str(cfg.id)
+            if saw then has_id = true end
+            if matched ~= nil then return true, matched end
+            matched, saw = E._classify_overlay_kind_str(cfg.ID)
+            if saw then has_id = true end
+            if matched ~= nil then return true, matched end
+            matched, saw = E._classify_overlay_kind_str(cfg.key)
+            if saw then has_id = true end
+            if matched ~= nil then return true, matched end
+        end
+        matched, saw = E._classify_overlay_kind_str(om.id)
+        if saw then has_id = true end
+        if matched ~= nil then return true, matched end
+        matched, saw = E._classify_overlay_kind_str(om.ID)
+        if saw then has_id = true end
+        if matched ~= nil then return true, matched end
+        matched, saw = E._classify_overlay_kind_str(om.key)
+        if saw then has_id = true end
+        if matched ~= nil then return true, matched end
+    end
+    return true, has_id and "other" or "overlay"
+end
+
 local function read_overlay_state(g)
-    local open = false
-    local kind = "none"
-    local ok = pcall(function()
-        local om = g.OVERLAY_MENU
-        if om == nil or om == false then
-            return
-        end
-        open = true
-        kind = "overlay"
-        local candidates = {}
-        local has_id = false
-        if is_table(om) then
-            local cfg = om.config
-            if is_table(cfg) then
-                candidates[#candidates + 1] = cfg.id
-                candidates[#candidates + 1] = cfg.ID
-                candidates[#candidates + 1] = cfg.key
-            end
-            candidates[#candidates + 1] = om.id
-            candidates[#candidates + 1] = om.ID
-            candidates[#candidates + 1] = om.key
-        end
-        local matched = nil
-        for i = 1, #candidates do
-            local c = candidates[i]
-            if type(c) == "string" and c ~= "" then
-                has_id = true
-                local low = c:lower()
-                if low:find("option", 1, true) then
-                    matched = "options"
-                elseif low:find("run_info", 1, true)
-                    or low:find("runinfo", 1, true)
-                    or low:find("run info", 1, true)
-                then
-                    matched = "run_info"
-                elseif low:find("deck", 1, true) then
-                    matched = "deck_view"
-                elseif low:find("pause", 1, true) then
-                    matched = "pause"
-                end
-                if matched ~= nil then
-                    break
-                end
-            end
-        end
-        if matched ~= nil then
-            kind = matched
-        elseif has_id then
-            kind = "other"
-        else
-            kind = "overlay"
-        end
-    end)
+    if not is_table(g) then
+        return false, "none"
+    end
+    local ok, open, kind = pcall(E._read_overlay_state_inner, g)
     if not ok then
         return false, "none"
     end
-    return open, kind
+    return open == true, kind or "none"
 end
 
 run_lifecycle_snapshot = function(g, phase)
@@ -3299,18 +3328,37 @@ run_lifecycle_snapshot = function(g, phase)
     return out
 end
 
-local function watch_state_token(g)
-    local life = run_lifecycle_snapshot(g, current_phase(g))
-    return table.concat({
-        tostring(life.overlay_open),
-        tostring(life.overlay_kind),
-        tostring(life.settings_paused),
-        tostring(life.run_generation),
-        tostring(life.run_start_kind),
-        tostring(life.endless),
-        tostring(life.win_screen),
-        tostring(life.inactive_phase or ""),
-    }, "|")
+local function watch_state_token(g, phase_hint)
+    local root = is_table(g) and g or {}
+    local game = is_table(root.GAME) and root.GAME or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local phase = (type(phase_hint) == "string") and phase_hint or current_phase(root)
+    local generation = math.floor(number_or(E._run_generation, 0))
+    if generation < 0 then
+        generation = 0
+    end
+    local start_kind = E._run_start_kind
+    if start_kind ~= "new" and start_kind ~= "continue" then
+        start_kind = "unknown"
+    end
+    local ante = math.floor(finite_or(number_or(rr.ante, number_or(game.ante, 1)), 1))
+    local win_ante = number_or(game.win_ante, 8)
+    local overlay_open, overlay_kind = read_overlay_state(root)
+    local settings_paused = is_table(root.SETTINGS) and root.SETTINGS.paused == true or false
+    local endless = (game.won == true) and (ante > win_ante)
+    local win_screen = (game.won == true) and (phase == "round_eval")
+    local inactive = nil
+    if phase ~= "game_over" then
+        inactive = resolve_inactive_phase(root)
+    end
+    return tostring(overlay_open == true)
+        .. "|" .. tostring(overlay_kind)
+        .. "|" .. tostring(settings_paused)
+        .. "|" .. tostring(generation)
+        .. "|" .. tostring(start_kind)
+        .. "|" .. tostring(endless)
+        .. "|" .. tostring(win_screen)
+        .. "|" .. tostring(inactive or "")
 end
 
 -- Public card token for the exported state fingerprint. Hidden/face-down cards
@@ -3347,6 +3395,74 @@ local function public_area_state_token(area)
     return table.concat(parts, "\1")
 end
 
+function E._public_state_fingerprint_inner(g)
+    local phase = current_phase(g)
+    local game = is_table(g.GAME) and g.GAME or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local cr = is_table(game.current_round) and game.current_round or {}
+    local parts = {}
+    local n = 0
+    n = n + 1; parts[n] = "phase=" .. fp_scalar(phase)
+    n = n + 1; parts[n] = "ante=" .. fp_scalar(finite_or(number_or(rr.ante, number_or(game.ante, 1)), 1))
+    n = n + 1; parts[n] = "round=" .. fp_scalar(finite_or(number_or(game.round, 0), 0))
+    n = n + 1; parts[n] = "dollars=" .. fp_scalar(finite_or(number_or(game.dollars, 0), 0))
+    n = n + 1; parts[n] = "chips=" .. fp_scalar(finite_or(number_or(game.chips, 0), 0))
+    n = n + 1; parts[n] = "skips=" .. fp_scalar(finite_or(number_or(game.skips, 0), 0))
+    n = n + 1; parts[n] = "hands_played=" .. fp_scalar(finite_or(number_or(game.hands_played, 0), 0))
+    n = n + 1; parts[n] = "unused_discards=" .. fp_scalar(finite_or(number_or(game.unused_discards, 0), 0))
+    n = n + 1; parts[n] = "hands_left=" .. fp_scalar(finite_or(number_or(cr.hands_left, 0), 0))
+    n = n + 1; parts[n] = "discards_left=" .. fp_scalar(finite_or(number_or(cr.discards_left, 0), 0))
+    n = n + 1; parts[n] = "round_hands_played=" .. fp_scalar(finite_or(number_or(cr.hands_played, 0), 0))
+    n = n + 1; parts[n] = "discards_used=" .. fp_scalar(finite_or(number_or(cr.discards_used, 0), 0))
+    n = n + 1; parts[n] = "reroll_cost=" .. fp_scalar(finite_or(number_or(cr.reroll_cost, 5), 5))
+    n = n + 1; parts[n] = "free_rerolls=" .. fp_scalar(finite_or(number_or(cr.free_rerolls, 0), 0))
+    if phase == "round_eval" then
+        n = n + 1; parts[n] = "cash_out=" .. fp_scalar(finite_or(number_or(cr.dollars, 0), 0))
+    end
+    n = n + 1; parts[n] = "back=" .. fp_scalar(selected_back_key(g))
+    n = n + 1; parts[n] = "stake=" .. fp_scalar(stake_level(g))
+    n = n + 1; parts[n] = "run_generation=" .. fp_scalar(math.max(0, math.floor(number_or(E._run_generation, 0))))
+    n = n + 1; parts[n] = "challenge=" .. fp_scalar(game_challenge_value(game))
+    n = n + 1; parts[n] = "win_ante=" .. fp_scalar(finite_or(number_or(game.win_ante, 8), 8))
+    local digest = run_digest_for_game(game)
+    if digest ~= nil then
+        n = n + 1; parts[n] = "run_digest=" .. fp_scalar(digest)
+    end
+    n = n + 1; parts[n] = "blind_on_deck=" .. fp_scalar(optional_string_field(game.blind_on_deck) or "")
+    n = n + 1; parts[n] = "boss_rerolled=" .. fp_scalar(rr.boss_rerolled == true)
+    n = n + 1; parts[n] = "won=" .. fp_scalar(game.won == true)
+    local blind = is_table(game.blind) and game.blind or nil
+    if blind ~= nil then
+        n = n + 1; parts[n] = "blind_key=" .. fp_scalar(blind.key)
+        n = n + 1; parts[n] = "blind_name=" .. fp_scalar(blind.name)
+        n = n + 1; parts[n] = "blind_chips=" .. fp_scalar(blind.chips)
+        n = n + 1; parts[n] = "blind_mult=" .. fp_scalar(blind.mult)
+        n = n + 1; parts[n] = "blind_dollars=" .. fp_scalar(blind.dollars)
+        n = n + 1; parts[n] = "blind_boss=" .. fp_scalar(blind.boss == true)
+        n = n + 1; parts[n] = "blind_disabled=" .. fp_scalar(blind.disabled == true)
+    else
+        n = n + 1; parts[n] = "blind=~"
+    end
+    local consumeables = g.consumeables or g.consumables
+    local shop_visible = shop_open(g, phase)
+    local pack_visible = phase == "pack_opening"
+    n = n + 1; parts[n] = "hand_n=" .. fp_scalar(#area_cards(g.hand))
+    n = n + 1; parts[n] = "jokers_n=" .. fp_scalar(#area_cards(g.jokers))
+    n = n + 1; parts[n] = "consumables_n=" .. fp_scalar(#area_cards(consumeables))
+    n = n + 1; parts[n] = "shop_jokers_n=" .. fp_scalar(#area_cards(g.shop_jokers))
+    n = n + 1; parts[n] = "shop_vouchers_n=" .. fp_scalar(#area_cards(g.shop_vouchers))
+    n = n + 1; parts[n] = "shop_booster_n=" .. fp_scalar(#area_cards(g.shop_booster))
+    n = n + 1; parts[n] = "pack_cards_n=" .. fp_scalar(#area_cards(g.pack_cards))
+    n = n + 1; parts[n] = "hand=" .. public_area_state_token(g.hand)
+    n = n + 1; parts[n] = "jokers=" .. public_area_state_token(g.jokers)
+    n = n + 1; parts[n] = "consumables=" .. public_area_state_token(consumeables)
+    n = n + 1; parts[n] = "shop_jokers=" .. (shop_visible and public_area_state_token(g.shop_jokers) or "")
+    n = n + 1; parts[n] = "shop_vouchers=" .. (shop_visible and public_area_state_token(g.shop_vouchers) or "")
+    n = n + 1; parts[n] = "shop_booster=" .. (shop_visible and public_area_state_token(g.shop_booster) or "")
+    n = n + 1; parts[n] = "pack_cards=" .. (pack_visible and public_area_state_token(g.pack_cards) or "")
+    return stable_hash_hex(table.concat(parts, "\30"))
+end
+
 -- Deterministic fingerprint over public state only: phase, ante, round,
 -- hands_left, discards_left, dollars, and public hand/joker/shop slots/cards.
 -- Face-down cards never contribute hidden key/ability; unrevealed shop/pack
@@ -3355,79 +3471,7 @@ public_state_fingerprint = function(g)
     if not is_table(g) then
         return stable_hash_hex("nil")
     end
-    local ok, result = pcall(function()
-        local phase = current_phase(g)
-        local game = is_table(g.GAME) and g.GAME or {}
-        local rr = is_table(game.round_resets) and game.round_resets or {}
-        local cr = is_table(game.current_round) and game.current_round or {}
-        local parts = {}
-        local function add(key, value)
-            parts[#parts + 1] = key .. "=" .. fp_scalar(value)
-        end
-        add("phase", phase)
-        add("ante", finite_or(number_or(rr.ante, number_or(game.ante, 1)), 1))
-        add("round", finite_or(number_or(game.round, 0), 0))
-        add("dollars", finite_or(number_or(game.dollars, 0), 0))
-        add("chips", finite_or(number_or(game.chips, 0), 0))
-        add("skips", finite_or(number_or(game.skips, 0), 0))
-        add("hands_played", finite_or(number_or(game.hands_played, 0), 0))
-        add("unused_discards", finite_or(number_or(game.unused_discards, 0), 0))
-        add("hands_left", finite_or(number_or(cr.hands_left, 0), 0))
-        add("discards_left", finite_or(number_or(cr.discards_left, 0), 0))
-        add("round_hands_played", finite_or(number_or(cr.hands_played, 0), 0))
-        add("discards_used", finite_or(number_or(cr.discards_used, 0), 0))
-        add("reroll_cost", finite_or(number_or(cr.reroll_cost, 5), 5))
-        add("free_rerolls", finite_or(number_or(cr.free_rerolls, 0), 0))
-        if phase == "round_eval" then
-            add("cash_out", finite_or(number_or(cr.dollars, 0), 0))
-        end
-        add("back", selected_back_key(g))
-        add("stake", stake_level(g))
-        add("run_generation", math.max(0, math.floor(number_or(E._run_generation, 0))))
-        add("challenge", game_challenge_value(game))
-        add("win_ante", finite_or(number_or(game.win_ante, 8), 8))
-        local digest = run_digest_for_game(game)
-        if digest ~= nil then
-            add("run_digest", digest)
-        end
-        add("blind_on_deck", optional_string_field(game.blind_on_deck) or "")
-        add("boss_rerolled", rr.boss_rerolled == true)
-        add("won", game.won == true)
-        local blind = is_table(game.blind) and game.blind or nil
-        if blind ~= nil then
-            add("blind_key", blind.key)
-            add("blind_name", blind.name)
-            add("blind_chips", blind.chips)
-            add("blind_mult", blind.mult)
-            add("blind_dollars", blind.dollars)
-            add("blind_boss", blind.boss == true)
-            add("blind_disabled", blind.disabled == true)
-        else
-            add("blind", "~")
-        end
-        local consumeables = g.consumeables or g.consumables
-        local shop_visible = shop_open(g, phase)
-        local pack_visible = phase == "pack_opening"
-        add("hand_n", #area_cards(g.hand))
-        add("jokers_n", #area_cards(g.jokers))
-        add("consumables_n", #area_cards(consumeables))
-        add("shop_jokers_n", #area_cards(g.shop_jokers))
-        add("shop_vouchers_n", #area_cards(g.shop_vouchers))
-        add("shop_booster_n", #area_cards(g.shop_booster))
-        add("pack_cards_n", #area_cards(g.pack_cards))
-        parts[#parts + 1] = "hand=" .. public_area_state_token(g.hand)
-        parts[#parts + 1] = "jokers=" .. public_area_state_token(g.jokers)
-        parts[#parts + 1] = "consumables=" .. public_area_state_token(consumeables)
-        parts[#parts + 1] = "shop_jokers="
-            .. (shop_visible and public_area_state_token(g.shop_jokers) or "")
-        parts[#parts + 1] = "shop_vouchers="
-            .. (shop_visible and public_area_state_token(g.shop_vouchers) or "")
-        parts[#parts + 1] = "shop_booster="
-            .. (shop_visible and public_area_state_token(g.shop_booster) or "")
-        parts[#parts + 1] = "pack_cards="
-            .. (pack_visible and public_area_state_token(g.pack_cards) or "")
-        return stable_hash_hex(table.concat(parts, "\30"))
-    end)
+    local ok, result = pcall(E._public_state_fingerprint_inner, g)
     if ok and type(result) == "string" then
         return result
     end
@@ -3580,10 +3624,13 @@ local function compute_ui_fingerprint(g)
     return stable_hash_hex("ui|" .. hl_fp .. "|" .. tostring(hl_cnt))
 end
 
-local function build_fsd_meta(g, phase, now, frame_id_override)
-    local readiness = inspect_readiness(g, phase)
+local function build_fsd_meta(g, phase, now, frame_id_override, board_fp_override, readiness_override)
+    local readiness = (
+        is_table(readiness_override)
+        and (readiness_override ~= E._readiness_probe or E._readiness_probe_phase == phase)
+    ) and readiness_override or inspect_readiness(g, phase)
     local meta = new_object()
-    local board_fp = public_state_fingerprint(g)
+    local board_fp = (type(board_fp_override) == "string") and board_fp_override or public_state_fingerprint(g)
     meta.state_epoch = next_state_epoch(
         g,
         phase,
@@ -3960,7 +4007,7 @@ end
 -- PlayerView assembly
 -- ---------------------------------------------------------------------------
 
-function E.serialize_player_view(g, now, frame_id_override)
+function E.serialize_player_view(g, now, frame_id_override, board_fp_override, readiness_override)
     g = g or G
     pcall(E.install_game_hooks, g)
     reset_card_ids(g)
@@ -3990,7 +4037,7 @@ function E.serialize_player_view(g, now, frame_id_override)
     out.discard_size = #area_cards(g and g.discard)
     out.last_score = build_last_score(g)
     out.last_play = build_last_play(g)
-    local fsd_meta = build_fsd_meta(g, phase, now, frame_id_override)
+    local fsd_meta = build_fsd_meta(g, phase, now, frame_id_override, board_fp_override, readiness_override)
     out.fsd_meta = fsd_meta
     out.round_eval_ready = fsd_meta.round_eval_ready == true
     out.win_verified = verified_win == true
@@ -4925,9 +4972,9 @@ function E.deliver(payload, now, state_key)
     return false
 end
 
-local function export_document(root, now, frame_id_override)
+local function export_document(root, now, frame_id_override, board_fp_override, readiness_override)
     local t_exp0 = now_seconds()
-    local view = E.serialize_player_view(root, now, frame_id_override)
+    local view = E.serialize_player_view(root, now, frame_id_override, board_fp_override, readiness_override)
     local phase = type(view.phase) == "string" and view.phase or current_phase(root)
     local game = is_table(view.game) and view.game or {}
     local state_key = tostring(phase)
@@ -4955,13 +5002,13 @@ function E.push_once(g, now)
     local highlight_only = same_board and ui_fp_probe ~= E._last_delivered_ui_fp
     local candidate_frame_id = (E._frame_id or 0) + (same_board and 0 or 1)
     local ok_build, payload, state_key, phase, board_fp, ui_fp =
-        pcall(export_document, root, now, candidate_frame_id)
+        pcall(export_document, root, now, candidate_frame_id, board_fp_probe)
     if not ok_build then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload: " .. tostring(payload)
         return false, nil
     end
-    local ok_fp, fp = pcall(fingerprint_state, root, now)
+    local ok_fp, fp = pcall(fingerprint_state, root, now, board_fp_probe)
     if ok_fp and type(fp) == "string" then
         E._cached_fp = fp
         E._cached_payload = payload
@@ -4982,13 +5029,15 @@ function E.push_once(g, now)
     return ok, payload
 end
 
+function E._now_seconds_inner()
+    if love and love.timer and love.timer.getTime then
+        return love.timer.getTime()
+    end
+    return os.clock()
+end
+
 now_seconds = function()
-    local ok, t = pcall(function()
-        if love and love.timer and love.timer.getTime then
-            return love.timer.getTime()
-        end
-        return os.clock()
-    end)
+    local ok, t = pcall(E._now_seconds_inner)
     if ok and type(t) == "number" then
         return t
     end
@@ -5100,48 +5149,58 @@ local function diag_write_line(path, line)
     return true, nil
 end
 
+function E._diag_timestamp_inner()
+    return os.date("!%Y-%m-%dT%H:%M:%SZ")
+end
+
 local function diag_timestamp()
-    local ok, stamp = pcall(function()
-        return os.date("!%Y-%m-%dT%H:%M:%SZ")
-    end)
+    local ok, stamp = pcall(E._diag_timestamp_inner)
     if ok and type(stamp) == "string" and stamp ~= "" then
         return stamp
     end
     return tostring(os.time and os.time() or 0)
 end
 
-local function diag_fps()
-    local ok, value = pcall(function()
-        if love and love.timer then
-            if type(love.timer.getFPS) == "function" then
-                local fps = love.timer.getFPS()
-                if type(fps) == "number" then
-                    return fps
-                end
-            end
-            if type(love.timer.getDelta) == "function" then
-                local delta = love.timer.getDelta()
-                if type(delta) == "number" and delta > 0 then
-                    return 1.0 / delta
-                end
+function E._diag_fps_inner()
+    if love and love.timer then
+        if type(love.timer.getFPS) == "function" then
+            local fps = love.timer.getFPS()
+            if type(fps) == "number" then
+                return fps
             end
         end
-        return 0
-    end)
+        if type(love.timer.getDelta) == "function" then
+            local delta = love.timer.getDelta()
+            if type(delta) == "number" and delta > 0 then
+                return 1.0 / delta
+            end
+        end
+    end
+    return 0
+end
+
+local function diag_fps()
+    local ok, value = pcall(E._diag_fps_inner)
     if ok and type(value) == "number" and value == value then
         return math.max(0, value)
     end
     return 0
 end
 
+function E._diag_lua_kb_inner()
+    return collectgarbage("count")
+end
+
 local function diag_lua_kb()
-    local ok, kb = pcall(function()
-        return collectgarbage("count")
-    end)
+    local ok, kb = pcall(E._diag_lua_kb_inner)
     if ok and type(kb) == "number" and kb == kb then
         return kb
     end
     return 0
+end
+
+function E._diag_encode_line(record)
+    return E.encode_json(record) .. "\n"
 end
 
 function E.write_diag_record(g, phase, now)
@@ -5167,9 +5226,7 @@ function E.write_diag_record(g, phase, now)
         lua_kb = diag_lua_kb(),
         round_eval_ready = round_eval_ready(root, phase),
     }
-    local ok_encode, line = pcall(function()
-        return E.encode_json(record) .. "\n"
-    end)
+    local ok_encode, line = pcall(E._diag_encode_line, record)
     if not ok_encode or type(line) ~= "string" then
         E.stats.diag_errors = (E.stats.diag_errors or 0) + 1
         diag_warn(line or "encode failed")
@@ -5239,9 +5296,17 @@ function E.tick(g, now)
     end
     local readiness_now = nil
     if phase_now_probe ~= nil then
-        local ok_ready, ready = pcall(inspect_readiness, root, phase_now_probe)
+        local probe_tbl = E._readiness_probe
+        if not is_table(probe_tbl) then
+            probe_tbl = {}
+            E._readiness_probe = probe_tbl
+        end
+        local ok_ready, ready = pcall(inspect_readiness, root, phase_now_probe, probe_tbl)
         if ok_ready and is_table(ready) then
             readiness_now = ready
+            E._readiness_probe_phase = phase_now_probe
+        else
+            E._readiness_probe_phase = nil
         end
     end
     local phase_ready_now = readiness_now ~= nil and readiness_now.phase_ready == true
@@ -5263,7 +5328,7 @@ function E.tick(g, now)
     -- Lightweight watch-state edge check: overlay open/close, settings pause,
     -- MENU entry/exit, run generation/kind changes bypass the normal 0.25s
     -- throttle via the existing urgent-edge path (still capped by 0.1s).
-    local watch_now = watch_state_token(root)
+    local watch_now = watch_state_token(root, phase_now_probe)
     if E._last_watch_fp == nil and E._watch_initialized ~= true then
         E._last_watch_fp = watch_now
         E._watch_initialized = true
@@ -5294,7 +5359,8 @@ function E.tick(g, now)
         end
     end
     E._last_tick_t = now
-    local ok_fp, fp = pcall(fingerprint_state, root, now)
+    local board_fp_probe = public_state_fingerprint(root)
+    local ok_fp, fp = pcall(fingerprint_state, root, now, board_fp_probe, readiness_now)
     if not ok_fp then
         fp = nil
     end
@@ -5303,7 +5369,6 @@ function E.tick(g, now)
     local phase = nil
     local board_fp = nil
     local ui_fp = nil
-    local board_fp_probe = public_state_fingerprint(root)
     local ui_fp_probe = compute_ui_fingerprint(root)
     local highlight_only = E._last_delivered_board_fp ~= nil
         and board_fp_probe == E._last_delivered_board_fp
@@ -5323,7 +5388,7 @@ function E.tick(g, now)
         local ok_build
         local build_payload
         ok_build, build_payload, state_key, phase, board_fp, ui_fp =
-            pcall(export_document, root, now, candidate_frame_id)
+            pcall(export_document, root, now, candidate_frame_id, board_fp_probe, readiness_now)
         if not ok_build then
             E.stats.payload_errors = E.stats.payload_errors + 1
             E.last_error = "payload: " .. tostring(build_payload)
@@ -5453,6 +5518,10 @@ function E.reset()
     E._pending_urgent_edge = false
     E._last_hand_joker_triggers = {}
     E._scoring_capture_active = false
+    E._run_digest_cache_seed = nil
+    E._run_digest_cache_value = nil
+    E._readiness_probe = nil
+    E._readiness_probe_phase = nil
     E.last_error = nil
 end
 

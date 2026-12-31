@@ -73,6 +73,8 @@ param(
 
     [switch]$NoExporterFallbackBalatrobot,
 
+    [switch]$EnableLiveOverlapPimc,
+
     [switch]$NoLiveOverlapPimc,
 
     [string]$Python = ""
@@ -178,6 +180,16 @@ if ($LogJsonl) {
 }
 $AgentArgs += @("--state-source", $StateSource)
 $AgentArgs += @("--exporter-port", "$ExporterPort")
+$LiveOverlapPimcEnabled = $false
+if ($PSBoundParameters.ContainsKey("EnableLiveOverlapPimc") -and $EnableLiveOverlapPimc) {
+    $LiveOverlapPimcEnabled = $true
+}
+if ($NoLiveOverlapPimc) {
+    $LiveOverlapPimcEnabled = $false
+}
+if ($StateSource -ne "exporter") {
+    $LiveOverlapPimcEnabled = $false
+}
 if ($StateSource -eq "exporter") {
     if ($ExporterFallbackPath) {
         $AgentArgs += @("--exporter-fallback-path", $ExporterFallbackPath)
@@ -187,13 +199,14 @@ if ($StateSource -eq "exporter") {
     } else {
         $AgentArgs += "--exporter-fallback-balatrobot"
     }
-    # Exporter fsd_meta enables overlapped anytime PIMC by default on Win11;
-    # the agent degrades gracefully if the native AnytimePimcSession is absent.
-    if (-not $NoLiveOverlapPimc) {
+    # Default is OFF so Live matches Sim pure-policy 100%. Overlapped anytime
+    # PIMC is opt-in via -EnableLiveOverlapPimc; -NoLiveOverlapPimc remains
+    # accepted and wins for backward compatibility.
+    if ($LiveOverlapPimcEnabled) {
         $AgentArgs += "--live-overlap-pimc"
     }
 }
 
-Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled state_source=$StateSource live_overlap_pimc=$((($StateSource -eq 'exporter') -and (-not $NoLiveOverlapPimc))) checkpoint=$Checkpoint"
+Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled state_source=$StateSource live_overlap_pimc=$LiveOverlapPimcEnabled checkpoint=$Checkpoint"
 & $Python -u @AgentArgs
 exit $LASTEXITCODE
