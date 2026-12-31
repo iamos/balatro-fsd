@@ -19,7 +19,7 @@
 > 비공식 연구 프로젝트이며 Balatro 게임 에셋을 포함하지 않습니다.
 > 실전(Live) 실행을 위해서는 정품 Balatro가 필요합니다.
 
-<!-- TODO: Add gameplay demo video/GIF -->
+[<!-- TODO: Add gameplay demo video/GIF -->](https://github.com/user-attachments/assets/dd8d8f35-d6c4-415c-9c92-526f5dd707d5)
 
 클라우드 서비스, 숨겨진 RNG, 미래 덱 순서 유출 없이 로컬에서 완결되는 Balatro AI 연구 스택입니다.
 Pure-RL 엔티티-토큰 Transformer 정책, 결정론적 Rust 시뮬레이터/솔버(`jackdaw-balatro`), 실시간 인게임 Lua HUD 및 Windows 11 라이브 에이전트로 구성되어 있습니다.
