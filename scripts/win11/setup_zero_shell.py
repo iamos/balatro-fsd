@@ -37,7 +37,7 @@ def _detect_pythonw(repo_dir: Path) -> str:
 
 
 def _detect_checkpoint(repo_dir: Path) -> str:
-    default_ckpt = repo_dir / "artifacts" / "entity_token_v36a_seg6.pt"
+    default_ckpt = repo_dir / "artifacts" / "entity_token_v43_p3_psp_seg1.pt"
     if default_ckpt.exists():
         return str(default_ckpt)
     artifacts_dir = repo_dir / "artifacts"
@@ -369,7 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--checkpoint",
         default=None,
-        help="Checkpoint path (default: artifacts/entity_token_v36a_seg6.pt).",
+        help="Checkpoint path (default: artifacts/entity_token_v43_p3_psp_seg1.pt).",
     )
     parser.add_argument("--url", default="http://127.0.0.1:12346", help="BalatroBot RPC URL.")
     parser.add_argument(

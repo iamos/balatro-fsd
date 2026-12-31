@@ -47,17 +47,22 @@ PyTorch(CUDA/CPU 자동), `_native.pyd`, GitHub Release 체크포인트 SHA-256 
 Zero-Shell HUD까지 구성합니다.
 
 ```powershell
-# 비공개 저장소: 먼저 clone한 뒤 저장소 루트에서 실행
-git clone https://github.com/<owner>/balatro-fsd.git
+# 공개 저장소: clone 후 저장소 루트에서 실행
+git clone https://github.com/iamos/balatro-fsd.git
 cd balatro-fsd
-powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -Repo iamos/balatro-fsd -DryRun
+powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -Repo iamos/balatro-fsd
 
-# 공개 저장소 one-liner 템플릿 (<owner>를 실제 소유자로 교체)
-powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/<owner>/balatro-fsd/main/scripts/win11/install.ps1 | iex"
+# 공개 one-liner (기본 저장소 iamos/balatro-fsd)
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/iamos/balatro-fsd/main/scripts/win11/install.ps1 | iex"
 
 # 변경 없이 실행 계획만 확인 (-DryRun)
 powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 ```
+
+- `-Repo`는 `iamos/balatro-fsd` 축약형 또는 `https://github.com/iamos/balatro-fsd.git`를 모두 받습니다.
+- `-Profile dev`(기본)는 Lovely + Steamodded + BalatroBot + Exporter + HUD를 설치하고, `-Profile standalone`은 Lovely + Exporter + HUD만 설치합니다.
+- `BalatroFSD_ActionDispatcher`는 `install.ps1`이 설치하지 않습니다. S3 TCP Lua 백엔드를 쓸 때만 `mods/BalatroFSD_ActionDispatcher`를 수동으로 복사하세요.
 
 Windows 11 시작 순서(고정): **pinned 모드 설치(Lovely v0.10.0 → Steamodded 26.1223.0 →
 BalatroBot v1.5.2 → BalatroFSD_Exporter + BalatroFSD_HUD) → Balatro 실행 →
@@ -65,10 +70,11 @@ pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전�
 `sync_and_launch_live.ps1`도 에이전트 실행 전에 같은 healthcheck를 수행하고,
 서버가 없을 때만 pinned `balatrobot==1.5.2`를 시작합니다.
 
-- 옵션: `-Repo <git-url>`, `-InstallDir C:\dev\balatro-fsd`, `-ReleaseTag <tag>`,
+- 옵션: `-Repo iamos/balatro-fsd`, `-InstallDir C:\dev\balatro-fsd`, `-ReleaseTag <tag>`,
+  `-Profile dev|standalone`, `-LovelyLoaderDll`, `-LovelyZipPath`, `-ReplaceLovely`,
   `-SkipMods`, `-RebuildNative`.
-- 체크아웃 밖에서 실행할 때는 `-Repo https://github.com/<owner>/balatro-fsd.git`를
-  함께 전달하세요(기본 클론 경로 `C:\dev\balatro-fsd`).
+- 체크아웃 밖에서 실행할 때는 `-Repo iamos/balatro-fsd`를 함께 전달하세요
+  (기본 클론 경로 `C:\dev\balatro-fsd`; 공개 릴리스 체크포인트는 HTTPS로 다운로드).
 - 이미 유효한 설치가 존재하는 레이어는 `if` 가드로 건너뛰며, `git pull --ff-only`는
   작업 트리가 깨끗할 때만 수행합니다.
 
@@ -117,7 +123,7 @@ python scripts\win11\preflight_win11.py --allow-blocking-failures --json-out art
 - **체크포인트**: 최신 `artifacts\*.pt` 자동 탐지 또는 `--checkpoint`; companion
   `<ckpt>.pt.sha256`(또는 `--checkpoint-sha256`/`--manifest`) byte-strict SHA-256 →
   통과 후에만 PyTorch 로드 → `obs_version` 정렬(`--expected-obs-version`, 기본
-  `v9_all_deck`, 빈 문자열로 생략 가능).
+  `v11_zero_drop_p2`, 빈 문자열로 생략 가능).
 - **런타임**: Python/torch/numpy 버전 보고(pinned `2.16.0`/`2.5.4`와 다르면
   non-blocking warn), CUDA 가용 여부/버전 보고(`--require-cuda`면 CUDA 부재 시
   blocking fail), `balatrobot` 패키지가 현재 인터프리터에 설치된 경우 `1.5.2`
@@ -140,7 +146,7 @@ python scripts\win11\preflight_win11.py --allow-blocking-failures --json-out art
 {
   "native_sha256": "<64자리 lowercase sha256>",
   "checkpoint_sha256": "<64자리 lowercase sha256>",
-  "obs_version": "v9_all_deck"
+  "obs_version": "v11_zero_drop_p2"
 }
 ```
 
@@ -337,7 +343,7 @@ uvx --from balatrobot==1.5.2 balatrobot serve --fast
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
-  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
   -Url http://127.0.0.1:12346 `
   -Mode step
 ```
@@ -351,7 +357,7 @@ uvx --from balatrobot==1.5.2 balatrobot serve --fast
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
-  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
   -Url http://127.0.0.1:12346 `
   -Mode auto -DelayMs 300 -AutoRestart -Deck RED -Stake WHITE -LogJsonl logs\v36a_live.jsonl
 ```
@@ -384,7 +390,7 @@ receiver(`127.0.0.1:47830`)를 열어 `BalatroFSD_Exporter`가 보내는 공개
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
-  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
   -Url http://127.0.0.1:12346 `
   -Mode auto -StateSource exporter -ExporterPort 47830
 ```
@@ -410,7 +416,7 @@ Mac Studio(또는 GPU 머신)에서 저장소를 두고, BalatroBot URL만 Windo
 
 ```bash
 PYTHONPATH=src python scripts/run_balatrobot_agent.py \
-  --checkpoint artifacts/entity_token_v36a_seg6.pt \
+  --checkpoint artifacts/entity_token_v43_p3_psp_seg1.pt \
   --url http://<WIN11_HOST>:12346 \
   --device mps \
   --use-ema \
@@ -493,7 +499,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
-  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
   -Url http://127.0.0.1:12346 `
   -DumpGamestate logs\gamestate_first.json
 ```
@@ -502,7 +508,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 
 ```bash
 PYTHONPATH=src python scripts/run_balatrobot_agent.py \
-  --checkpoint artifacts/entity_token_v36a_seg6.pt \
+  --checkpoint artifacts/entity_token_v43_p3_psp_seg1.pt \
   --url http://127.0.0.1:12346 \
   --dump-gamestate logs/gamestate_first.json
 ```
@@ -517,7 +523,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
-  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
   -Url http://127.0.0.1:12346 `
   -DryRun -LogJsonl logs\dry_run.jsonl
 ```
@@ -530,7 +536,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
-  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
   -Url http://127.0.0.1:12346 `
   -Mode step -LogJsonl logs\step.jsonl
 ```
@@ -544,7 +550,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
-  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Checkpoint artifacts\entity_token_v43_p3_psp_seg1.pt `
   -Url http://127.0.0.1:12346 `
   -Mode auto -DelayMs 300 -MaxSteps 50 -LogJsonl logs\auto.jsonl
 ```
@@ -587,7 +593,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 
 ---
 
-## (d) balatrobot gamestate ↔ v9_all_deck 스키마 매핑표
+## (d) balatrobot gamestate ↔ v11_zero_drop_p2 스키마 매핑표
 
 기준: `coder/balatrobot` v1.5.2의 `src/lua/utils/gamestate.lua` 뷰(0-based 인덱스,
 카드 `index`는 배열 위치에서 생성). `StateTranslator`는 방어적 별칭과 명확한 검증을
@@ -777,7 +783,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 - [ ] **Illegal action fallback**: 로그 `fallback=true`, `fallback_note` 확인. 이 경우에도
       거부된 액션은 전송되지 않으며 proposals/결정론적 fallback 액션이 실행됩니다.
 - [ ] **체크포인트 로드 실패**: `--checkpoint` 경로, PyTorch 버전, 체크포인트의 `config`
-      (`obs_version=v9_all_deck`, `policy_head_mode=pointer_v1`, physics-skip/dual critic 플래그)
+      (`obs_version=v11_zero_drop_p2`, `policy_head_mode=pointer_v1`, physics-skip/dual critic 플래그)
       확인. EMA가 없는 체크포인트는 자동으로 `state_dict` 폴백(`weights=weights`).
 - [ ] **CUDA 자동 감지 실패**: `python -c "import torch; print(torch.cuda.is_available())"`로
       확인. CUDA가 없으면 래퍼가 CPU로 실행합니다. 강제 지정은 `-Device cpu`.

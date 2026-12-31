@@ -39,9 +39,15 @@ from balatro_fsd.bridge.action_barrier import (
     ActionBarrierFSM,
     BarrierState,
 )
+from balatro_fsd.bridge.action_dispatcher import (
+    DEFAULT_ACTION_DISPATCHER_HOST,
+    DEFAULT_ACTION_DISPATCHER_PORT,
+    ActionDispatcherError,
+)
 from balatro_fsd.bridge.balatrobot_adapter import (
     JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
     JOKER_ARITHMETIC_CATEGORY_RANK,
+    SHOP_REROLL_CAP,
     ActionTranslator,
     BalatroBotProtocolError,
     BalatroBotRPCClient,
@@ -50,11 +56,12 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     RPCCommand,
     StateTranslationError,
     StateTranslator,
+    apply_shop_reroll_guard,
     classify_rpc_error,
     classify_transient_ui_error,
     evaluate_joker_arithmetic,
-    is_blind_transition_error,
     is_active_run_raw_state,
+    is_blind_transition_error,
     normalize_deck_for_start,
     normalize_stake_for_start,
     raw_gamestate_state,
@@ -63,21 +70,12 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     snapshot_pack_cards,
     terminal_outcome_for_gamestate,
 )
-from balatro_fsd.bridge.balatrobot_adapter import (
-    SHOP_REROLL_CAP,
-    apply_shop_reroll_guard,
-)
 from balatro_fsd.bridge.connection_state_machine import (
     DEFAULT_RPC_DEAD_TIMEOUT_S,
     BridgeHealthMachine,
     BridgeHealthSnapshot,
     BridgeHealthState,
     HealthAction,
-)
-from balatro_fsd.bridge.action_dispatcher import (
-    DEFAULT_ACTION_DISPATCHER_HOST,
-    DEFAULT_ACTION_DISPATCHER_PORT,
-    ActionDispatcherError,
 )
 from balatro_fsd.bridge.live_runner import (
     BACKEND_BALATROBOT,
@@ -92,17 +90,17 @@ from balatro_fsd.bridge.live_state_source import (
     LiveStateUnavailableError,
     exporter_game_over_is_nonterminal,
 )
-from balatro_fsd.bridge.player_view_adapter import (
-    PlayerViewAdapter,
-    extract_fsd_meta,
-    sanitize_public_player_view,
-)
 from balatro_fsd.bridge.phase_state_machine import (
     InFlightStatus,
     InFlightTransition,
     SessionPhase,
     normalize_session_phase,
     validate_phase_transition,
+)
+from balatro_fsd.bridge.player_view_adapter import (
+    PlayerViewAdapter,
+    extract_fsd_meta,
+    sanitize_public_player_view,
 )
 from balatro_fsd.bridge.protocol import parse_json_strict, reject_json_constant
 from balatro_fsd.live.agent_fsm import (
@@ -119,7 +117,7 @@ from balatro_fsd.live.overlap_scheduler import (
     normalize_pacing_mode,
     resolve_pacing_mode,
 )
-from balatro_fsd.schema import ActionDecision, OperationMode
+from balatro_fsd.schema import ActionDecision
 from balatro_fsd.strategy.combat_physics import (
     compute_physics_probe_py,
     evaluate_hand_subset,
@@ -1940,13 +1938,9 @@ def _map_overlap_scheduler_decision(
             if isinstance(current_extra, dict):
                 current_extra.update(fields)
             elif isinstance(current_extra, Mapping):
-                setattr(
-                    scheduler_decision,
-                    "extra",
-                    {**dict(current_extra), **dict(fields)},
-                )
+                scheduler_decision.extra = {**dict(current_extra), **dict(fields)}
             else:
-                setattr(scheduler_decision, "extra", dict(fields))
+                scheduler_decision.extra = dict(fields)
         except Exception:  # noqa: BLE001 - telemetry must never break decision
             pass
 
@@ -1995,7 +1989,7 @@ def _map_overlap_scheduler_decision(
     def _same_action(left: Any, right: Any) -> bool:
         if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
             return len(left) == len(right) and all(
-                _same_action(a, b) for a, b in zip(left, right)
+                _same_action(a, b) for a, b in zip(left, right, strict=True)
             )
         return left == right
 
@@ -3699,7 +3693,7 @@ def build_hud_action_entry(
 def _actions_equal(left: Any, right: Any) -> bool:
     if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
         return len(left) == len(right) and all(
-            _actions_equal(a, b) for a, b in zip(left, right)
+            _actions_equal(a, b) for a, b in zip(left, right, strict=True)
         )
     return left == right
 
@@ -9335,7 +9329,7 @@ def _run_agent_locked(
                     pre_status = (
                         "PAUSED"
                         if paused
-                        else ("DWELL" if last_dwell_active else "RUNNING")
+                        else ("DWELL" if last_dwell_active else "THINKING")
                     )
                     _emit_hud(pre_status, force=True)
                 action_desc = _format_commands(display_commands)
@@ -9517,7 +9511,6 @@ def _run_agent_locked(
                 old_action_state_fp = str(state_fp)
                 action_transition_reconciled = False
                 action_transition_reconcile_polls = 0
-                action_transition_reconcile_error: str | None = None
                 reconciled_sample: Any = None
                 reconciled_snapshot: Mapping[str, Any] | None = None
                 reconciled_source = STATE_SOURCE_EXPORTER
@@ -9847,11 +9840,7 @@ def _run_agent_locked(
                                                     )
                                             else:
                                                 probe_sample = live_state_source.fetch()
-                                        except Exception as probe_exc:  # noqa: BLE001
-                                            action_transition_reconcile_error = (
-                                                f"{type(probe_exc).__name__}: "
-                                                f"{probe_exc}"
-                                            )
+                                        except Exception:  # noqa: BLE001
                                             probe_sample = None
                                         if probe_sample is not None:
                                             probe_snapshot = getattr(
@@ -9870,12 +9859,7 @@ def _run_agent_locked(
                                                                 probe_gs
                                                             )
                                                         )
-                                                    except Exception as probe_exc:  # noqa: BLE001
-                                                        action_transition_reconcile_error = (
-                                                            "translate: "
-                                                            f"{type(probe_exc).__name__}: "
-                                                            f"{probe_exc}"
-                                                        )
+                                                    except Exception:  # noqa: BLE001
                                                         probe_snapshot = None
                                             if isinstance(probe_snapshot, Mapping):
                                                 reconciled_phase = str(

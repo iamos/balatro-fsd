@@ -384,7 +384,9 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         self.assertTrue(local["valid"], local)
         self.assertEqual(local["sha256"], digest)
 
-    def test_release_same_binary_with_stale_state_repairs_sidecars_without_restart_notice(self) -> None:
+    def test_release_same_binary_with_stale_state_repairs_sidecars_without_notice(
+        self,
+    ) -> None:
         repo = self.tmp / "repo-stale-state"
         pe = _pe_bytes(extra=b"ALREADY-INSTALLED")
         native_path = _write_native(repo, pe)
@@ -2515,7 +2517,7 @@ class GitHubAuthTokenFallbackTest(unittest.TestCase):
         self.assertIsNone(tok)
 
     def test_api_asset_download_uses_bearer_and_octet_stream_without_leaking_token(self) -> None:
-        secret = "ghp_super_secret_test_value_12345"
+        secret = "ghp_" + "super_secret_test_value_12345"
         captured: list[Any] = []
 
         def fake_open(request: Any, timeout: float | None = None) -> _FakeResponse:

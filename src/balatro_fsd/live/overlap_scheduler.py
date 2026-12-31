@@ -1164,7 +1164,7 @@ def _json_safe_action(action: Any) -> Any:
 def _action_equal(left: Any, right: Any) -> bool:
     if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
         return len(left) == len(right) and all(
-            _action_equal(a, b) for a, b in zip(left, right)
+            _action_equal(a, b) for a, b in zip(left, right, strict=True)
         )
     return left == right
 

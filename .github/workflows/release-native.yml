@@ -7,6 +7,7 @@ name: Release Native (Windows x86_64)
     tags:
       - "v*-release-*"
       - "v39*"
+      - "model-v*"
 
 # Least privilege by default; only the gated release-attach job requests write.
 permissions:
@@ -240,7 +241,7 @@ jobs:
             exit 1
           fi
           case "${GITHUB_REF_NAME}" in
-            v*-release-*|v39*) ;;
+            v*-release-*|v39*|model-v*) ;;
             *)
               echo "Refusing release upload: tag=${GITHUB_REF_NAME} outside release patterns" >&2
               exit 1

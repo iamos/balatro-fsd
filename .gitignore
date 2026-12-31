@@ -25,6 +25,42 @@ reports/
 .env
 .env.*
 *.local
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.npmrc
+.pypirc
+.netrc
+
+# Release / model / native binaries (distributed via GitHub Releases only)
+*.pt
+*.pth
+*.ckpt
+*.bins
+*.bin
+*.safetensors
+*.pyd
+*.so
+*.dylib
+*.dll
+*.zip
+SHA256SUMS.txt
+*.pt.sha256
+*.sha256
+releases/
+
+# Local Windows generated files / telemetry
+logs/
+*.vbs
+.balatro_fsd_install_manifest.json
+fsd_hud_config.json
+fsd_agent.lock
+fsd_update_status.json
+fsd_hud_launch.log
+fsd_exporter_diag.log
 
 # Rust / Cargo
 /target/

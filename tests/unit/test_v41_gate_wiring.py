@@ -419,7 +419,8 @@ class TestV41AdapterDifferentialLR(unittest.TestCase):
         )
         base_lr = 1.5e-6
 
-        # Default 1.0 stays legacy-identical (single param group).
+        # Default LR multiplier stays at 1x; base weight decay now separates
+        # decay and no-decay (LayerNorm/bias) buckets.
         opt_legacy = build_ppo_optimizer(
             model,
             lr=base_lr,
@@ -427,10 +428,18 @@ class TestV41AdapterDifferentialLR(unittest.TestCase):
             v41_adapter_lr_mult=1.0,
             base_weight_decay=0.01,
         )
-        self.assertEqual(len(opt_legacy.param_groups), 1)
-        self.assertAlmostEqual(float(opt_legacy.param_groups[0]["lr"]), base_lr, places=12)
+        legacy_groups = list(opt_legacy.param_groups)
+        self.assertEqual(len(legacy_groups), 2)
+        for grp in legacy_groups:
+            self.assertAlmostEqual(float(grp["lr"]), base_lr, places=12)
+            self.assertAlmostEqual(float(grp["lr_mult"]), 1.0, places=12)
+        self.assertEqual(
+            {round(float(g["weight_decay"]), 12) for g in legacy_groups},
+            {0.0, 0.01},
+        )
 
-        # 5.0 splits all V41 adapter params into a dedicated 5x LR group.
+        # 5.0 splits all V41 adapter params into dedicated 5x LR groups
+        # (decay + no-decay), while base params remain at 1x.
         opt_split = build_ppo_optimizer(
             model,
             lr=base_lr,
@@ -438,21 +447,36 @@ class TestV41AdapterDifferentialLR(unittest.TestCase):
             v41_adapter_lr_mult=5.0,
             base_weight_decay=0.01,
         )
-        self.assertEqual(len(opt_split.param_groups), 2)
-        base_grp, adapter_grp = opt_split.param_groups
-        self.assertAlmostEqual(float(base_grp["lr"]), base_lr, places=12)
-        self.assertAlmostEqual(float(base_grp["lr_mult"]), 1.0, places=12)
-        self.assertAlmostEqual(float(adapter_grp["lr"]), base_lr * 5.0, places=12)
-        self.assertAlmostEqual(float(adapter_grp["lr_mult"]), 5.0, places=12)
-        self.assertAlmostEqual(float(adapter_grp["weight_decay"]), 0.01, places=12)
+        split_groups = list(opt_split.param_groups)
+        base_groups = [
+            g for g in split_groups if abs(float(g["lr_mult"]) - 1.0) <= 1e-12
+        ]
+        adapter_groups = [
+            g for g in split_groups if abs(float(g["lr_mult"]) - 5.0) <= 1e-12
+        ]
+        self.assertEqual(len(base_groups), 2)
+        self.assertEqual(len(adapter_groups), 2)
+        self.assertEqual(len(split_groups), 4)
+        for grp in base_groups:
+            self.assertAlmostEqual(float(grp["lr"]), base_lr, places=12)
+        for grp in adapter_groups:
+            self.assertAlmostEqual(float(grp["lr"]), base_lr * 5.0, places=12)
+        self.assertEqual(
+            {round(float(g["weight_decay"]), 12) for g in adapter_groups},
+            {0.0, 0.01},
+        )
 
         expected_adapter_ids = {
             id(param)
             for name, param in model.named_parameters()
             if param.requires_grad and name.startswith(V41_ADAPTER_PARAM_PREFIXES)
         }
-        actual_adapter_ids = {id(param) for param in adapter_grp["params"]}
-        actual_base_ids = {id(param) for param in base_grp["params"]}
+        actual_adapter_ids = {
+            id(param) for grp in adapter_groups for param in grp["params"]
+        }
+        actual_base_ids = {
+            id(param) for grp in base_groups for param in grp["params"]
+        }
         self.assertGreater(len(expected_adapter_ids), 0)
         self.assertEqual(actual_adapter_ids, expected_adapter_ids)
         self.assertEqual(actual_adapter_ids & actual_base_ids, set())

@@ -6,7 +6,7 @@
     Runs safely both from a clone:
         powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1
     and from a public one-liner (run inside a checkout or pass -Repo):
-        powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/<owner>/balatro-fsd/main/scripts/win11/install.ps1 | iex"
+        powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/iamos/balatro-fsd/main/scripts/win11/install.ps1 | iex"
 
     Layers (each guarded so an already-valid install is never clobbered):
       1. Core CLI tools: git, uv, cargo/rustc (winget when missing); gh optional
@@ -26,12 +26,12 @@
     .\scripts\win11\install.ps1 -Profile standalone -LovelyLoaderDll version.dll -ReplaceLovely
 
 .EXAMPLE
-    .\scripts\win11\install.ps1 -Repo https://github.com/<owner>/balatro-fsd.git -InstallDir C:\dev\balatro-fsd
+    .\scripts\win11\install.ps1 -Repo iamos/balatro-fsd -InstallDir C:\dev\balatro-fsd
 #>
 [CmdletBinding()]
 param(
     [switch]$DryRun,
-    [string]$Repo = "",
+    [string]$Repo = "iamos/balatro-fsd",
     [string]$InstallDir = "C:\dev\balatro-fsd",
     [string]$ReleaseTag = "",
     [switch]$SkipMods,
@@ -244,7 +244,11 @@ function Sync-Repository {
     }
 
     if (-not $RequestedRepo) {
-        throw "Not inside a balatro-fsd checkout and -Repo was not provided. Re-run with -Repo https://github.com/<owner>/balatro-fsd.git (use your private clone URL for private repos)."
+        throw "Not inside a balatro-fsd checkout and -Repo was not provided. Re-run with -Repo iamos/balatro-fsd or -Repo https://github.com/iamos/balatro-fsd.git"
+    }
+    $normalizedRepo = $RequestedRepo
+    if ($normalizedRepo -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+        $normalizedRepo = "https://github.com/$normalizedRepo.git"
     }
     if (Test-Path -LiteralPath $RequestedInstallDir) {
         $existing = Get-ChildItem -LiteralPath $RequestedInstallDir -Force -ErrorAction SilentlyContinue
@@ -253,9 +257,9 @@ function Sync-Repository {
         }
     }
     if (-not (Test-ToolAvailable "git")) {
-        throw "git is required to clone $RequestedRepo."
+        throw "git is required to clone $normalizedRepo."
     }
-    Invoke-External -FilePath "git" -Arguments @("clone", $RequestedRepo, $RequestedInstallDir) | Out-Null
+    Invoke-External -FilePath "git" -Arguments @("clone", $normalizedRepo, $RequestedInstallDir) | Out-Null
     if ($script:DryRun) {
         return $RequestedInstallDir
     }

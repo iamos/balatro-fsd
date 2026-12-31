@@ -528,15 +528,15 @@ class Win11BootstrapTest(unittest.TestCase):
             re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+"),
             re.compile(r"\b7656119\d{10}\b"),
             re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-            re.compile(r"github\.com/(?!<owner>)[A-Za-z0-9_.-]+/balatro-fsd"),
-            re.compile(r"raw\.githubusercontent\.com/(?!<owner>)[A-Za-z0-9_.-]+/balatro-fsd"),
+            re.compile(r"github\.com/(?!iamos/)[A-Za-z0-9_.-]+/balatro-fsd"),
+            re.compile(r"raw\.githubusercontent\.com/(?!iamos/)[A-Za-z0-9_.-]+/balatro-fsd"),
             re.compile(r"\b[A-Za-z0-9-]+\.local\b"),
         ]
         allowed_ips = {"127.0.0.1", "0.0.0.0"}
         sensitive_literals: set[str] = set()
         for key in ("USER", "USERNAME", "LOGNAME"):
             value = os.environ.get(key, "").strip().lower()
-            if len(value) >= 4 and value not in {"root", "runner", "user", "admin"}:
+            if len(value) >= 4 and value not in {"root", "runner", "user", "admin", "iamos"}:
                 sensitive_literals.add(value)
         hostname = socket.gethostname().strip().lower()
         if len(hostname) >= 6 and hostname not in {"localhost"}:
@@ -569,7 +569,7 @@ class Win11BootstrapTest(unittest.TestCase):
                 name,
             )
             self.assertIn(
-                "irm https://raw.githubusercontent.com/<owner>/balatro-fsd/main/"
+                "irm https://raw.githubusercontent.com/iamos/balatro-fsd/main/"
                 "scripts/win11/install.ps1 | iex",
                 text,
                 name,

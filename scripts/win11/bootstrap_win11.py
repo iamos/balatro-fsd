@@ -1365,7 +1365,7 @@ def _dry_run_plan(
     tag = args.release_tag or "<latest>"
     log(
         f"[dry-run] would query GitHub Release via HTTPS REST API: "
-        f"https://api.github.com/repos/<owner>/<repo>/releases/latest (or tags/{tag}; "
+        f"https://api.github.com/repos/iamos/balatro-fsd/releases/latest (or tags/{tag}; "
         "gh optional fallback only)"
     )
     asset_name = args.asset_name or "<checkpoint>.pt"

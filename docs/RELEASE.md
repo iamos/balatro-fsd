@@ -11,8 +11,8 @@ release-only native workflow (`.github/workflows/release-native.yml`).
   Release assets (`gh release create <tag> <checkpoint>.pt <checkpoint>.pt.sha256`).
 - **Checkpoints**: `.pt` milestone checkpoints are attached to the GitHub
   Release for the corresponding release tag together with a companion
-  `<checkpoint>.sha256` asset (for example `entity_token_v36a_seg6.pt` +
-  `entity_token_v36a_seg6.pt.sha256`). Release notes record the `main` commit
+  `<checkpoint>.pt.sha256` asset (for example `entity_token_v43_p3_psp_seg1.pt` +
+  `entity_token_v43_p3_psp_seg1.pt.sha256`). Release notes record the `main` commit
   hash, file SHA-256 and size (MB), `GOLD_BENCH_0..499`/`WHITE_100` metrics,
   key flags, and Public-State-Only/EMA inference compatibility (`privileged=None`).
   ### Required Release Note Fields
@@ -40,7 +40,8 @@ release-only native workflow (`.github/workflows/release-native.yml`).
   checkpoints without a verified sidecar are refused with a warning.
 - **Native extension asset alignment**: every Windows release that ships
   `_native.pyd` must also ship `SHA256SUMS.txt` (exactly one line for
-  `_native.pyd`, format below). Windows bootstrap/launcher prefer this verified
+  `_native.pyd`, format below; do not put checkpoint lines in this file—use the
+  companion `<checkpoint>.pt.sha256` for checkpoints). Windows bootstrap/launcher prefer this verified
   release prebuilt over a local Rust build. Local `cargo build` is used only
   when explicitly requested (`--rebuild-native` / `--native-source local`) or
   after a logged release-artifact validation failure/absence; it is never a
@@ -92,7 +93,8 @@ release-only native workflow (`.github/workflows/release-native.yml`).
 - **Triggers**:
   - `workflow_dispatch` — manual run; produces downloadable Actions artifacts
     only and **never** uploads to a GitHub Release.
-  - `push` tags matching `v*-release-*` or `v39*` only.
+  - `push` tags matching `v*-release-*`, `v39*`, or `model-v*` (for example
+    `model-v43-best-gold`) only.
   - No `pull_request`, branch `push`, or schedule triggers. Normal pushes and
     pull requests do not start Windows/macOS runners, never modify releases, and
     no auto-upload occurs on normal push/PR.
@@ -133,8 +135,8 @@ release-only native workflow (`.github/workflows/release-native.yml`).
 gh release create <tag> artifacts/<checkpoint>.pt artifacts/<checkpoint>.pt.sha256 \
   --title "<tag>" --notes "<release notes>"
 
-# 2. Push the release tag (matches v*-release-* or v39*), or trigger the
-#    workflow manually for artifact-only builds:
+# 2. Push the release tag (matches v*-release-*, v39*, or model-v*), or trigger
+#    the workflow manually for artifact-only builds:
 #    Actions -> "Release Native (Windows x86_64)" -> Run workflow
 ```
 
@@ -144,6 +146,26 @@ Release assets for a successfully completed tag run:
 - `SHA256SUMS.txt`
 - existing `.pt` checkpoint assets + companion `<checkpoint>.pt.sha256` files
 - release notes containing the required fields listed in Section 1
+
+### External download without `gh` login (macOS/Linux)
+
+Public release assets can be downloaded directly over HTTPS (no `gh` CLI/login
+required). Checkpoint files use their companion `.pt.sha256`; the native
+extension uses the single-line native-only `SHA256SUMS.txt`:
+
+```bash
+mkdir -p artifacts
+BASE="https://github.com/iamos/balatro-fsd/releases/download/model-v43-best-gold"
+curl -fL -o artifacts/entity_token_v43_p3_psp_seg1.pt \
+  "$BASE/entity_token_v43_p3_psp_seg1.pt"
+curl -fL -o artifacts/entity_token_v43_p3_psp_seg1.pt.sha256 \
+  "$BASE/entity_token_v43_p3_psp_seg1.pt.sha256"
+(cd artifacts && sha256sum -c entity_token_v43_p3_psp_seg1.pt.sha256)
+# Expected SHA-256: b5be173a192d83644fb9480d880663374d0e1d6b98a8e1edb603a111d44c7b7b
+```
+
+Windows assets (`_native.pyd`, `SHA256SUMS.txt`) are attached to the same
+release tag when the release tag matches the release-native workflow triggers.
 
 ### Verify checksum and install
 
