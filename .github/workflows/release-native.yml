@@ -3,6 +3,15 @@ name: Release Native (Windows x86_64)
 # Release-only workflow. Normal pushes and pull requests never trigger it.
 "on":
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: >-
+          Optional existing GitHub Release tag to attach assets to (manual runs).
+          Leave empty on tag pushes; manual dispatches must match a release tag
+          pattern (v*-release-*, v39*, model-v*).
+        required: false
+        default: ""
+        type: string
   push:
     tags:
       - "v*-release-*"
@@ -222,32 +231,52 @@ jobs:
   attach-release-assets:
     name: Attach Windows native assets to existing GitHub Release
     needs: build-windows-native
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Guard release-tag upload (tag push only)
+      - name: Resolve and guard release tag
+        id: release_tag
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
-            echo "Refusing release upload: event=${GITHUB_EVENT_NAME} (expected push)" >&2
+          TAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if [[ "${REF}" != refs/tags/* ]]; then
+              echo "Refusing release upload: ref=${REF} (expected refs/tags/*)" >&2
+              exit 1
+            fi
+            TAG="${REF_NAME}"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+            if [ -z "${TAG}" ]; then
+              echo "Refusing release upload: workflow_dispatch requires release_tag input" >&2
+              exit 1
+            fi
+            if [[ ! "${TAG}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "Refusing release upload: release_tag input has unsupported characters" >&2
+              exit 1
+            fi
+          else
+            echo "Refusing release upload: event=${EVENT_NAME} (expected push or workflow_dispatch)" >&2
             exit 1
           fi
-          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
-            echo "Refusing release upload: ref=${GITHUB_REF} (expected refs/tags/*)" >&2
-            exit 1
-          fi
-          case "${GITHUB_REF_NAME}" in
+          case "${TAG}" in
             v*-release-*|v39*|model-v*) ;;
             *)
-              echo "Refusing release upload: tag=${GITHUB_REF_NAME} outside release patterns" >&2
+              echo "Refusing release upload: tag=${TAG} outside release patterns" >&2
               exit 1
               ;;
           esac
-          echo "Release tag guard passed: ${GITHUB_REF_NAME}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Release tag guard passed (source=${EVENT_NAME}): ${TAG}"
 
       - name: Download built Windows native artifact
         uses: actions/download-artifact@v8
@@ -299,9 +328,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_tag.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "ERROR: resolved release tag is empty." >&2
+            exit 1
+          fi
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
             echo "ERROR: GitHub Release for tag '$TAG' does not exist." >&2
             echo "Create the release manually first, then re-run this workflow job." >&2

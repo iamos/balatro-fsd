@@ -322,6 +322,15 @@ class LuaExporterShopCombatParityTest(unittest.TestCase):
                 }
             ],
         }
+        # Match the exporter contract for a real pack-opening frame; raw-state
+        # gating compares fsd_meta.raw_state against the pack phase set.
+        pack_view["fsd_meta"].update(
+            {
+                "raw_state": "SMODS_BOOSTER_OPENED",
+                "pack_open": True,
+                "pack_cards_n": 1,
+            }
+        )
         pack_snap, pack_mask = PlayerViewAdapter(strict=True).translate(pack_view)
         self.assertEqual(pack_mask["phase"], "pack_opening")
         self.assertEqual(pack_mask["redeemable_voucher_indices"], [])

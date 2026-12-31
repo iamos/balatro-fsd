@@ -43,6 +43,10 @@ from balatro_fsd.bridge.action_dispatcher import (
     DEFAULT_ACTION_DISPATCHER_HOST,
     DEFAULT_ACTION_DISPATCHER_PORT,
     ActionDispatcherError,
+    ActionProtocolError,
+    ActionRefusalError,
+    ActionTransportError,
+    ActionValidationError,
 )
 from balatro_fsd.bridge.balatrobot_adapter import (
     JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
@@ -163,11 +167,20 @@ IDLE_BACKOFF_MIN_S = 0.05
 AUTO_MIN_POLL_INTERVAL_S = 0.15
 HUD_HEARTBEAT_INTERVAL_S = 1.0
 PACK_SKIP_CALL_TIMEOUT_S = 5.0
+# Retained for backward-compatible imports only; mutating `pack` RPCs are
+# never retried after a timeout/SLOW_RPC failure (read-only reconcile instead).
 PACK_TIMEOUT_MAX_RETRIES = 2
 PACK_TIMEOUT_PROBE_ATTEMPTS = 2
 PACK_TIMEOUT_RETRY_WAIT_S = 0.2
+PACK_TIMEOUT_RECONCILE_MAX_ATTEMPTS = 3
 ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS = 3
 ACTION_TRANSPORT_RECOVERY_INTERVAL_S = 0.5
+# Fail-safe bounds for metadata-less RPC-only mode (fsd_meta=None). The
+# BalatroBot v1.5.2 gamestate contract exposes no pause/overlay signal, so an
+# ESC pause could otherwise block a mutating RPC for the full --timeout-s;
+# cap the total action call budget and fail closed on timeout instead.
+NO_META_ACTION_RPC_TIMEOUT_S = 10.0
+NO_META_RECONCILE_MAX_S = 2.0
 # BalatroBot action endpoints (play/discard/cash_out) can withhold their HTTP
 # response while the game plays scoring/shop animations.  Wait only a short
 # bounded ack window on the RPC, then reconcile the public state transition
@@ -223,7 +236,10 @@ def _overlay_hold_reason(
 
     Terminal outcomes (GAME_OVER / VICTORY) take precedence: G.SETTINGS.paused
     is also true on the win/game-over screens and must not block terminal
-    handling. Missing metadata fails open (no hold) for RPC-only/legacy views.
+    handling. BalatroBot v1.5.2 ``gamestate`` has no pause/overlay contract
+    field, so metadata-less RPC-only views fail open here by design; safety
+    for ESC/overlay hangs relies solely on bounded action RPC waits and
+    fail-closed timeout handling in the live loop.
     """
     if terminal_outcome is not None:
         return None
@@ -2954,6 +2970,50 @@ def wait_for_server(
                 time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
 
 
+def _bounded_restart_rpc_timeout_s(client: Any) -> float | None:
+    """Return a bounded timeout for direct restart/state RPCs."""
+    cap = float(NO_META_ACTION_RPC_TIMEOUT_S)
+    existing = getattr(client, "timeout", None)
+    if (
+        not isinstance(existing, bool)
+        and isinstance(existing, (int, float))
+        and math.isfinite(float(existing))
+        and float(existing) > 0.0
+    ):
+        return min(float(existing), cap)
+    return cap
+
+
+def _restart_rpc_call(
+    client: Any,
+    method: str,
+    *,
+    timeout_s: float | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Call restart ``menu``/``start``/``gamestate`` with a bounded timeout."""
+    bounded_timeout_s = (
+        _bounded_restart_rpc_timeout_s(client)
+        if timeout_s is None
+        else timeout_s
+    )
+    call_fn = getattr(client, "call", None)
+    if callable(call_fn):
+        params = {key: value for key, value in kwargs.items() if value is not None}
+        try:
+            return call_fn(method, params, timeout=bounded_timeout_s)
+        except TypeError:
+            # Test/legacy fake clients exposing an incompatible call() shape.
+            pass
+    if method == "menu":
+        return client.menu()
+    if method == "gamestate":
+        return client.gamestate()
+    if method == "start":
+        return client.start(**kwargs)
+    raise ValueError(f"unsupported restart RPC method: {method!r}")
+
+
 def _restart_run(
     client: BalatroBotRPCClient,
     *,
@@ -3031,7 +3091,7 @@ def _restart_run(
         # an overlapping go_to_menu()/screenwipe transition right before start().
         if source_phase is not SessionPhase.MENU:
             try:
-                client.menu()
+                _restart_rpc_call(client, "menu")
             except BalatroBotRPCError as exc:
                 err_name = (exc.error_name or "").upper()
                 if "INVALID_STATE" not in err_name and exc.code != -32002:
@@ -3048,7 +3108,7 @@ def _restart_run(
                 reason = abort_check()
                 if reason:
                     return _cancelled(reason)
-            gs = client.gamestate()
+            gs = _restart_rpc_call(client, "gamestate")
             cur_state = raw_gamestate_state(gs)
             now = time.monotonic()
             observed_phase = normalize_session_phase(cur_state)
@@ -3153,7 +3213,13 @@ def _restart_run(
             return False
         if not validate_phase_transition(SessionPhase.MENU, SessionPhase.BLIND_SELECT):
             raise ValueError("SM-1 requires MENU -> BLIND_SELECT start transition")
-        client.start(deck=deck_norm, stake=stake_norm, seed=seed)
+        _restart_rpc_call(
+            client,
+            "start",
+            deck=deck_norm,
+            stake=stake_norm,
+            seed=seed,
+        )
         if state is not None:
             state.mark_started()
         return True
@@ -4081,11 +4147,68 @@ def _chosen_play_hand_estimate(
 
 
 def _is_pack_timeout_transport_error(exc: BaseException, method: str) -> bool:
-    """True for bounded-retryable BalatroBot ``pack`` timeout transport errors."""
-    if method != "pack" or not isinstance(exc, BalatroBotTransportError):
+    """True for ANY ambiguous ``pack`` transport/protocol failure.
+
+    A timed-out/EOF/closed-connection/protocol-failed ``pack`` RPC may already
+    have been executed by the game, so every such failure must take the
+    no-resend reconcile path. ``unsafe_to_retry`` is honored for any method.
+    """
+    if method != "pack" and not bool(
+        getattr(exc, "unsafe_to_retry", False)
+    ):
         return False
-    text = str(exc).lower()
-    return "timeout" in text or "timed out" in text
+    return isinstance(
+        exc,
+        (
+            BalatroBotTransportError,
+            BalatroBotProtocolError,
+            ActionTransportError,
+            ActionProtocolError,
+        ),
+    )
+
+
+def _is_dispatcher_refusal(exc: BaseException | None) -> bool:
+    return isinstance(exc, (ActionRefusalError, ActionValidationError))
+
+
+def _bounded_action_call_timeout_s(
+    client: Any,
+    method: str,
+    params: Any,
+    *,
+    default_timeout_s: float | None,
+    fsd_meta: Mapping[str, Any] | None,
+) -> float | None:
+    """Return the bounded per-call action timeout.
+
+    ``fsd_meta`` present keeps legacy full timeouts (pack skip 5s shortcut).
+    Metadata-less RPC-only mode caps mutating waits below ``--timeout-s`` so a
+    pause/overlay cannot cause a 30s+ blocking risk.
+    """
+    timeout_s = _pack_skip_call_timeout_s(
+        client, method, params, default_timeout_s=default_timeout_s
+    )
+    if timeout_s is None:
+        timeout_s = _action_transition_ack_timeout_s(
+            client, method, default_timeout_s=default_timeout_s
+        )
+    if isinstance(fsd_meta, Mapping):
+        return timeout_s
+    cap = float(NO_META_ACTION_RPC_TIMEOUT_S)
+    if timeout_s is None:
+        existing = getattr(client, "timeout", default_timeout_s)
+        if (
+            not isinstance(existing, bool)
+            and isinstance(existing, (int, float))
+            and math.isfinite(float(existing))
+            and float(existing) > 0.0
+        ):
+            return min(float(existing), cap)
+        return cap
+    if not math.isfinite(float(timeout_s)) or float(timeout_s) > cap:
+        return cap
+    return float(timeout_s)
 
 
 def _enumerate_mask_fallbacks(
@@ -4242,7 +4365,7 @@ def _action_transition_ack_timeout_s(
 
 def _is_action_ack_timeout_error(exc: BaseException) -> bool:
     """True for transport errors caused by an action ack timeout."""
-    if not isinstance(exc, BalatroBotTransportError):
+    if not isinstance(exc, (BalatroBotTransportError, ActionTransportError)):
         return False
     return "timeout" in str(exc).lower()
 
@@ -4516,10 +4639,21 @@ def _run_agent_locked(
     dispatcher_port = int(
         getattr(args, "action_dispatcher_port", DEFAULT_ACTION_DISPATCHER_PORT)
     )
+    effective_client_timeout_s = float(args.timeout_s)
+    if (
+        str(getattr(args, "state_source", STATE_SOURCE_BALATROBOT))
+        != STATE_SOURCE_EXPORTER
+    ):
+        # Metadata-less default mode: one bounded RPC budget for every direct
+        # backend call (health/gamestate/menu/start) as well as actions.
+        effective_client_timeout_s = min(
+            effective_client_timeout_s,
+            float(NO_META_ACTION_RPC_TIMEOUT_S),
+        )
     client = create_action_backend(
         action_backend,
         url=args.url,
-        timeout_s=args.timeout_s,
+        timeout_s=effective_client_timeout_s,
         dispatcher_host=dispatcher_host,
         dispatcher_port=dispatcher_port,
         client_factory=BalatroBotRPCClient,
@@ -5689,12 +5823,13 @@ def _run_agent_locked(
                 transition_state.last_cancel_reason = None
                 return "cancelled_control"
             try:
-                gs = client.gamestate()
+                gs = _restart_rpc_call(client, "gamestate")
                 _note_rpc_success()
             except (
                 BalatroBotRPCError,
                 BalatroBotTransportError,
                 BalatroBotProtocolError,
+                ActionDispatcherError,
             ) as exc:
                 restart_failure_count += 1
                 last_restart_error = f"{type(exc).__name__}: {exc}"
@@ -5772,6 +5907,7 @@ def _run_agent_locked(
             BalatroBotRPCError,
             BalatroBotTransportError,
             BalatroBotProtocolError,
+            ActionDispatcherError,
             ValueError,
         ) as exc:
             viewed_back_error = _is_start_viewed_back_error(exc)
@@ -6870,6 +7006,10 @@ def _run_agent_locked(
     overlap_pending_since = 0.0
     overlap_pending_polls = 0
     timed_out_mutation: dict[str, Any] | None = None
+    # state_fp -> metadata for unresolved mutating `pack` timeouts; blocks
+    # replaying any pack mutation while the public state is unchanged.
+    pack_timeout_uncertain: dict[str, dict[str, Any]] = {}
+    pack_timeout_reconcile_exhausted = False
     transition_wait_key: tuple[Any, ...] | None = None
     transition_wait_backoff_s = 0.0
     transition_wait_last_log_at = 0.0
@@ -6991,7 +7131,12 @@ def _run_agent_locked(
                     continue
                 exit_code = 1
                 break
-            except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
+            except (
+                BalatroBotRPCError,
+                BalatroBotTransportError,
+                BalatroBotProtocolError,
+                ActionDispatcherError,
+            ) as exc:
                 print(f"[balatrobot] gamestate failed: {exc}", file=sys.stderr)
                 _anomaly_call(
                     "observe_transport_error",
@@ -7541,6 +7686,7 @@ def _run_agent_locked(
                         BalatroBotRPCError,
                         BalatroBotTransportError,
                         BalatroBotProtocolError,
+                        ActionDispatcherError,
                     ) as exc:
                         pack_wait_error = f"{type(exc).__name__}: {exc}"
                         _anomaly_call(
@@ -8453,6 +8599,14 @@ def _run_agent_locked(
             active_op_mode = policy_operation_mode(agent_fsm.hud_mode)
             if state_fp != last_state_fp:
                 last_state_fp = state_fp
+                if pack_timeout_uncertain:
+                    pack_timeout_uncertain.clear()
+                    print(
+                        "[balatrobot] pack timeout uncertainty cleared after "
+                        "fresh public state transition",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 rejected_actions.clear()
                 denied_consumable_actions.clear()
                 reordered_this_state = False
@@ -10019,6 +10173,46 @@ def _run_agent_locked(
                     action_succeeded = True
                     break
 
+                pack_uncertain_info = pack_timeout_uncertain.get(str(state_fp))
+                if (
+                    pack_uncertain_info is not None
+                    and not args.dry_run
+                    and any(c.method == "pack" for c in exec_commands)
+                ):
+                    attempts = int(pack_uncertain_info.get("blocked_attempts", 0)) + 1
+                    pack_uncertain_info["blocked_attempts"] = attempts
+                    now_mono = time.monotonic()
+                    last_log = float(pack_uncertain_info.get("last_log_at", 0.0) or 0.0)
+                    if attempts == 1 or (now_mono - last_log) >= 1.0:
+                        pack_uncertain_info["last_log_at"] = now_mono
+                        print(
+                            "[balatrobot] pack timeout unresolved (state unchanged); "
+                            "refusing to resend mutating pack RPC, read-only reconciling "
+                            f"(attempt {attempts}/{PACK_TIMEOUT_RECONCILE_MAX_ATTEMPTS}, "
+                            f"action={json.dumps(chosen_action)})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    if attempts > PACK_TIMEOUT_RECONCILE_MAX_ATTEMPTS:
+                        print(
+                            "[balatrobot] pack timeout still unresolved after "
+                            f"{PACK_TIMEOUT_RECONCILE_MAX_ATTEMPTS} read-only reconcile "
+                            "re-checks; exiting safely without resending mutating pack RPC",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        exit_code = 1
+                        pack_timeout_reconcile_exhausted = True
+                        break
+                    inv_pack = getattr(
+                        live_state_source, "invalidate_cached_view", None
+                    )
+                    if callable(inv_pack):
+                        with contextlib.suppress(Exception):
+                            inv_pack()
+                    time.sleep(PACK_TIMEOUT_RETRY_WAIT_S)
+                    break
+
                 if args.mode == "step":
                     try:
                         answer = input("Press Enter to execute (q + Enter to quit): ")
@@ -10042,7 +10236,7 @@ def _run_agent_locked(
                 transport_error: str | None = None
                 transport_recoverable = False
                 transition_wait_error: str | None = None
-                pack_timeout_retries_used = 0
+                pack_timeout_reconcile_deferred = False
                 ui_retry_retries_used = 0
                 ui_retry_events: list[dict[str, Any]] = []
                 ui_retry_error_class: str | None = None
@@ -10089,38 +10283,39 @@ def _run_agent_locked(
                         try:
                             if cmd.method == "cash_out":
                                 cash_out_sent_keys.add((last_ante, last_round))
-                            pack_skip_timeout = _pack_skip_call_timeout_s(
+                            action_call_timeout = _bounded_action_call_timeout_s(
                                 client,
                                 cmd.method,
                                 cmd.params,
                                 default_timeout_s=float(args.timeout_s),
+                                fsd_meta=state_fsd_meta,
                             )
-                            action_call_timeout = pack_skip_timeout
-                            if action_call_timeout is None:
-                                action_call_timeout = (
-                                    _action_transition_ack_timeout_s(
-                                        client,
-                                        cmd.method,
-                                        default_timeout_s=float(args.timeout_s),
-                                    )
-                                )
                             dispatch_action_command(
                                 client,
                                 cmd.method,
                                 cmd.params,
                                 timeout=action_call_timeout,
                             )
-                        except BalatroBotRPCError as exc:
+                        except (
+                            BalatroBotRPCError,
+                            ActionRefusalError,
+                            ActionValidationError,
+                        ) as exc:
                             ui_class = classify_transient_ui_error(exc)
                             blind_transition_error = (
                                 ui_class is not None
                                 and is_blind_transition_error(exc)
                             )
+                            error_name = str(getattr(exc, "error_name", "") or "")
+                            error_code = getattr(exc, "code", None)
                             if cmd.method == "cash_out" and (
                                 ui_class is not None
-                                or (exc.error_name or "").strip().upper()
+                                or error_name.strip().upper()
                                 in {"BAD_REQUEST", "INVALID_STATE", "NOT_ALLOWED"}
-                                or exc.code in {-32001, -32002, -32003}
+                                or (
+                                    isinstance(error_code, int)
+                                    and error_code in {-32001, -32002, -32003}
+                                )
                             ):
                                 cash_out_sent_keys.discard((last_ante, last_round))
                             if ui_class is not None:
@@ -10235,7 +10430,12 @@ def _run_agent_locked(
                                 flush=True,
                             )
                             break
-                        except (BalatroBotTransportError, BalatroBotProtocolError) as exc:
+                        except (
+                            BalatroBotTransportError,
+                            BalatroBotProtocolError,
+                            ActionTransportError,
+                            ActionProtocolError,
+                        ) as exc:
                             transport_class = classify_rpc_error(exc)
                             if is_reorder_cmd:
                                 joker_reorder_stats["joker_reorders_failed"] += 1
@@ -10269,6 +10469,12 @@ def _run_agent_locked(
                                 )
                                 pack_recovered = False
                                 last_probe_phase = str(phase_now)
+                                inv_probe = getattr(
+                                    live_state_source, "invalidate_cached_view", None
+                                )
+                                if callable(inv_probe):
+                                    with contextlib.suppress(Exception):
+                                        inv_probe()
                                 for probe_idx in range(PACK_TIMEOUT_PROBE_ATTEMPTS):
                                     if PACK_TIMEOUT_RETRY_WAIT_S > 0.0:
                                         time.sleep(PACK_TIMEOUT_RETRY_WAIT_S)
@@ -10316,22 +10522,34 @@ def _run_agent_locked(
                                 if pack_recovered:
                                     transport_error = None
                                     break
-                                if (
-                                    pack_timeout_retries_used
-                                    < PACK_TIMEOUT_MAX_RETRIES
-                                    and last_probe_phase == "pack_opening"
-                                    and str(phase_now) == "pack_opening"
-                                ):
-                                    pack_timeout_retries_used += 1
-                                    print(
-                                        "[balatrobot] pack timeout grace unchanged "
-                                        f"(phase={last_probe_phase}); bounded retry "
-                                        f"{pack_timeout_retries_used}/{PACK_TIMEOUT_MAX_RETRIES} "
-                                        f"for method={cmd.method}",
-                                        file=sys.stderr,
-                                        flush=True,
-                                    )
-                                    continue
+                                # P0: NEVER resend a mutating `pack` RPC after a
+                                # timeout/SLOW_RPC. Read-only probes were
+                                # inconclusive -> defer to safe re-evaluation
+                                # loop with a same-state replay guard.
+                                pack_timeout_uncertain[str(state_fp)] = {
+                                    "method": cmd.method,
+                                    "phase": str(phase_now),
+                                    "last_probe_phase": last_probe_phase,
+                                    "blocked_attempts": 0,
+                                    "last_log_at": 0.0,
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                }
+                                pack_timeout_reconcile_deferred = True
+                                transport_recoverable = False
+                                transport_error = (
+                                    f"{type(exc).__name__}: {exc} "
+                                    "(pack timeout unresolved; mutating retry "
+                                    "suppressed, read-only reconcile)"
+                                )
+                                print(
+                                    "[balatrobot] pack timeout unresolved "
+                                    f"(phase={last_probe_phase}, method={cmd.method}); "
+                                    "refusing to resend mutating pack RPC; "
+                                    "switching to read-only reconcile re-evaluation",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
                             if (
                                 cmd.method in ACTION_TRANSITION_ACK_METHODS
                                 and _is_action_ack_timeout_error(exc)
@@ -10350,9 +10568,17 @@ def _run_agent_locked(
                                 # timeout; grant a bounded post-timeout
                                 # reconcile window for settled proof rather
                                 # than an already-expired absolute deadline.
+                                reconcile_cap_s = float(
+                                    ACTION_TRANSITION_RECONCILE_MAX_S
+                                )
+                                if not isinstance(state_fsd_meta, Mapping):
+                                    reconcile_cap_s = min(
+                                        reconcile_cap_s,
+                                        float(NO_META_RECONCILE_MAX_S),
+                                    )
                                 reconcile_deadline = time.perf_counter() + min(
                                     float(args.timeout_s),
-                                    float(ACTION_TRANSITION_RECONCILE_MAX_S),
+                                    reconcile_cap_s,
                                 )
                                 call_elapsed_s = time.perf_counter() - t_cmd0
                                 immediate_error = call_elapsed_s < max(
@@ -10609,7 +10835,8 @@ def _run_agent_locked(
                                     )
                                     break
                             transport_recoverable = isinstance(
-                                exc, BalatroBotTransportError
+                                exc,
+                                (BalatroBotTransportError, ActionTransportError),
                             )
                             transport_error = (
                                 f"{type(exc).__name__}: {exc} "
@@ -11140,6 +11367,18 @@ def _run_agent_locked(
                         and timed_out_mutation is None
                     ):
                         action_barrier.abort_dispatch(reason=transport_error)
+                    if pack_timeout_reconcile_deferred:
+                        # P0 safe re-evaluation loop: the timed-out mutating
+                        # pack RPC is never replayed for the same public state.
+                        action_succeeded = False
+                        inv_deferred = getattr(
+                            live_state_source, "invalidate_cached_view", None
+                        )
+                        if callable(inv_deferred):
+                            with contextlib.suppress(Exception):
+                                inv_deferred()
+                        time.sleep(PACK_TIMEOUT_RETRY_WAIT_S)
+                        continue
                     transport_failed = True
                     break
 
@@ -11271,6 +11510,7 @@ def _run_agent_locked(
                             BalatroBotRPCError,
                             BalatroBotTransportError,
                             BalatroBotProtocolError,
+                            ActionDispatcherError,
                         ) as recovery_exc:
                             _anomaly_call(
                                 "observe_transport_error",
@@ -11414,6 +11654,8 @@ def _run_agent_locked(
                         time.sleep(retry_s)
                     continue
                 exit_code = 1
+                break
+            if pack_timeout_reconcile_exhausted:
                 break
             if not action_succeeded:
                 # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.

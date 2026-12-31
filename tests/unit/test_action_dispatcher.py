@@ -564,8 +564,11 @@ class TestTcpActionDispatcherLoopback(unittest.TestCase):
             ) as disp:
                 with self.assertRaises(ActionTransportError):
                     disp.reroll()
-                self.assertEqual(disp.stats["retries"], 1)
-                self.assertGreaterEqual(disp.stats["transport_errors"], 2)
+                # One total deadline across retries: no retry once the
+                # timeout budget is exhausted.
+                self.assertEqual(disp.stats["retries"], 0)
+                self.assertEqual(disp.stats["commands_sent"], 1)
+                self.assertGreaterEqual(disp.stats["transport_errors"], 1)
 
     def test_state_epoch_and_fingerprint_refusal_no_retry(self) -> None:
         def handler(env: dict[str, Any], conn: socket.socket, _cid: int) -> None:

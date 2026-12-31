@@ -89,6 +89,9 @@ class BarrierAnchor:
     pre_consumable_n: int | None
     pre_pack_choices: int | None
     pre_state_fp: str | None = None
+    pre_pack_fp: str | None = None
+    pre_hand_cards_n: int | None = None
+    pre_deck_remaining: int | None = None
 
 
 def _opt_int(value: Any) -> int | None:
@@ -163,37 +166,156 @@ def _mapping_len(mapping: Mapping[str, Any], key: str) -> int | None:
     return None
 
 
+_ITEM_TOKEN_FIELDS = (
+    "set",
+    "edition",
+    "rank",
+    "suit",
+    "enhancement",
+    "seal",
+    "cost",
+    "perish_tally",
+    "is_playing_card",
+)
+
+
+def _item_token(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return str(item)
+    base = item.get("key") or item.get("id") or item.get("name")
+    extras: list[str] = []
+    for field in _ITEM_TOKEN_FIELDS:
+        val = item.get(field)
+        if val is not None:
+            extras.append(f"{field}={val}")
+    if base is None:
+        pairs = sorted((str(k), str(v)) for k, v in item.items())
+        base = "{" + ",".join(f"{k}={v}" for k, v in pairs) + "}"
+    if extras:
+        return f"{base}({','.join(extras)})"
+    return str(base)
+
+
+def _shop_area_tokens(mapping: Mapping[str, Any], key: str) -> str | None:
+    if key not in mapping:
+        return None
+    val = mapping.get(key)
+    if not isinstance(val, (list, tuple)):
+        return None
+    return ",".join(_item_token(item) for item in val)
+
+
 def _compute_shop_fp(obs: Mapping[str, Any]) -> str | None:
+    parts: list[str] = []
     shop = obs.get("shop")
     if isinstance(shop, Mapping):
-        parts: list[str] = []
-        for key in ("jokers", "vouchers", "boosters", "cards", "shop_jokers", "shop_vouchers", "shop_booster"):
-            val = shop.get(key)
-            if isinstance(val, (list, tuple)):
-                tokens = [
-                    str(item.get("key") or item.get("id") or item.get("name") or item)
-                    if isinstance(item, Mapping)
-                    else str(item)
-                    for item in val
-                ]
-                parts.append(f"{key}:{','.join(tokens)}")
-        if parts:
-            return "|".join(parts)
-    if "shop_jokers" in obs or "shop_vouchers" in obs or "shop_booster" in obs:
-        parts = []
-        for key in ("shop_jokers", "shop_vouchers", "shop_booster"):
-            val = obs.get(key)
-            if isinstance(val, (list, tuple)):
-                tokens = [
-                    str(item.get("key") or item.get("id") or item.get("name") or item)
-                    if isinstance(item, Mapping)
-                    else str(item)
-                    for item in val
-                ]
-                parts.append(f"{key}:{','.join(tokens)}")
-        if parts:
-            return "|".join(parts)
+        for key in (
+            "jokers",
+            "vouchers",
+            "boosters",
+            "cards",
+            "shop_items",
+            "shop_jokers",
+            "shop_vouchers",
+            "shop_boosters",
+            "shop_booster",
+        ):
+            tokens = _shop_area_tokens(shop, key)
+            if tokens is not None:
+                parts.append(f"{key}:{tokens}")
+    for logical_key, aliases in (
+        ("shop_items", ("shop_items", "shop_jokers")),
+        ("shop_vouchers", ("shop_vouchers",)),
+        ("shop_boosters", ("shop_boosters", "shop_booster")),
+    ):
+        for alias in aliases:
+            tokens = _shop_area_tokens(obs, alias)
+            if tokens is not None:
+                parts.append(f"{logical_key}:{tokens}")
+                break
+    used_vouchers = obs.get("used_vouchers")
+    if isinstance(used_vouchers, (list, tuple)) and used_vouchers:
+        parts.append(
+            "used_vouchers:" + ",".join(_item_token(item) for item in used_vouchers)
+        )
+    elif isinstance(used_vouchers, Mapping) and used_vouchers:
+        parts.append(
+            "used_vouchers:"
+            + ",".join(str(key) for key in sorted(used_vouchers, key=str))
+        )
+    free_rerolls = _opt_int(obs.get("free_rerolls"))
+    if free_rerolls is not None:
+        parts.append(f"free_rerolls:{free_rerolls}")
+    if parts:
+        return "|".join(parts)
     return None
+
+
+def _extract_pack_cards(obs: Mapping[str, Any], pack: Mapping[str, Any]) -> list[Any] | None:
+    raw = obs.get("pack_cards")
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if isinstance(raw, Mapping):
+        cards = raw.get("cards")
+        if isinstance(cards, (list, tuple)):
+            return list(cards)
+    if "pack_cards" in obs:
+        return []
+    raw_pack_cards = pack.get("cards")
+    if isinstance(raw_pack_cards, (list, tuple)):
+        return list(raw_pack_cards)
+    return None
+
+
+def _extract_pack_choices(
+    obs: Mapping[str, Any],
+    pack: Mapping[str, Any],
+    game: Mapping[str, Any],
+    current_round: Mapping[str, Any],
+) -> int | None:
+    for container, keys in (
+        (
+            obs,
+            (
+                "pack_choices_left",
+                "pack_choose",
+                "pack_choices",
+                "pack_choices_remaining",
+            ),
+        ),
+        (pack, ("choices_remaining", "choose", "choices_left", "choices")),
+        (game, ("pack_choices_left", "pack_choices", "pack_choices_remaining")),
+        (current_round, ("pack_choices_left", "pack_choices")),
+    ):
+        if not isinstance(container, Mapping):
+            continue
+        for key in keys:
+            choices = _opt_int(container.get(key))
+            if choices is not None:
+                return choices
+    return None
+
+
+def _compute_pack_fp(
+    obs: Mapping[str, Any],
+    pack: Mapping[str, Any],
+    pack_choices: int | None,
+) -> str | None:
+    cards = _extract_pack_cards(obs, pack)
+    pack_kind = _opt_str(pack.get("kind")) or _opt_str(
+        obs.get("pack_kind") or obs.get("current_pack_kind") or obs.get("booster_kind")
+    )
+    if cards is None:
+        if not pack and pack_kind is None and pack_choices is None:
+            return None
+        cards = []
+    tokens = ",".join(_item_token(card) for card in cards)
+    fingerprint = f"cards[{len(cards)}]:{tokens}"
+    if pack_choices is not None:
+        fingerprint += f"|choices:{pack_choices}"
+    if pack_kind:
+        fingerprint += f"|kind:{pack_kind}"
+    return fingerprint
 
 
 def _extract_observation(
@@ -277,17 +399,15 @@ def _extract_observation(
     if consumable_n is None:
         consumable_n = _mapping_len(obs_map, "consumeables")
 
-    pack_choices = _opt_int(obs_map.get("pack_choices_left"))
-    if pack_choices is None:
-        pack_choices = _opt_int(obs_map.get("pack_choose"))
-    if pack_choices is None:
-        pack_choices = _opt_int(pack.get("choose"))
-    if pack_choices is None:
-        pack_choices = _opt_int(pack.get("choices_left"))
+    pack_choices = _extract_pack_choices(obs_map, pack, game, cr)
 
     state_epoch = _opt_int(meta.get("state_epoch"))
     state_fp = _opt_str(meta.get("state_fingerprint") or meta.get("board_fingerprint"))
     shop_fp = _compute_shop_fp(obs_map)
+    pack_fp = _compute_pack_fp(obs_map, pack, pack_choices)
+    deck_remaining = _opt_int(obs_map.get("deck_remaining"))
+    if deck_remaining is None:
+        deck_remaining = _opt_int(game.get("deck_remaining"))
 
     qsum_raw = meta.get("queue_summary")
     queue_summary: dict[str, int] | None = None
@@ -320,8 +440,10 @@ def _extract_observation(
         "joker_n": joker_n,
         "consumable_n": consumable_n,
         "pack_choices": pack_choices,
+        "pack_fp": pack_fp,
         "shop_fp": shop_fp,
         "state_fp": state_fp,
+        "deck_remaining": deck_remaining,
         "controller_locked": _opt_bool(meta.get("controller_locked")),
         "state_complete": _opt_bool(meta.get("state_complete")),
         "phase_ready": _opt_bool(meta.get("phase_ready")),
@@ -361,9 +483,11 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
     joker_n = info["joker_n"]
     consumable_n = info["consumable_n"]
     pack_choices = info["pack_choices"]
+    pack_fp = info["pack_fp"]
     shop_fp = info["shop_fp"]
     state_fp = info["state_fp"]
     state_epoch = info["state_epoch"]
+    deck_remaining = info["deck_remaining"]
 
     if kind == "SkipBlind":
         if phase == "pack_opening" and (pack_cards_n or 0) > 0:
@@ -408,7 +532,7 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
     if kind == "NextRound":
         return phase == "blind_select"
 
-    if kind == "Buy":
+    if kind in ("Buy", "BuyCard", "BuyAndUse"):
         if phase == "pack_opening" and (pack_cards_n or 0) > 0:
             return True
         return (
@@ -416,6 +540,17 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
             or _value_changed(anchor.pre_joker_n, joker_n)
             or _value_changed(anchor.pre_consumable_n, consumable_n)
             or _value_changed(anchor.pre_shop_fp, shop_fp)
+            or _value_changed(anchor.pre_state_fp, state_fp)
+        )
+
+    if kind == "RedeemVoucher":
+        return (
+            _value_changed(anchor.pre_shop_fp, shop_fp)
+            or (
+                dollars is not None
+                and anchor.pre_dollars is not None
+                and dollars < anchor.pre_dollars
+            )
             or _value_changed(anchor.pre_state_fp, state_fp)
         )
 
@@ -471,6 +606,12 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
             and anchor.pre_pack_choices is not None
             and pack_choices < anchor.pre_pack_choices
         ):
+            return True
+        if _value_changed(anchor.pre_pack_fp, pack_fp):
+            return True
+        if _value_changed(anchor.pre_hand_cards_n, hand_cards_n):
+            return True
+        if _value_changed(anchor.pre_deck_remaining, deck_remaining):
             return True
         return (
             _value_changed(anchor.pre_joker_n, joker_n)
@@ -938,6 +1079,9 @@ class ActionBarrierFSM:
             pre_consumable_n=info["consumable_n"],
             pre_pack_choices=info["pack_choices"],
             pre_state_fp=info["state_fp"],
+            pre_pack_fp=info["pack_fp"],
+            pre_hand_cards_n=info["hand_cards_n"],
+            pre_deck_remaining=info["deck_remaining"],
         )
         self.anchor = anchor
         self.recovery_attempts = 0

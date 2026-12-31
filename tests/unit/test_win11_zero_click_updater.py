@@ -648,12 +648,15 @@ class InstallerOptionalGhTest(unittest.TestCase):
             install,
         )
         readme = (REPO / "README.md").read_text(encoding="utf-8")
+        readme_ko = (REPO / "README.ko.md").read_text(encoding="utf-8")
         adapter = (REPO / "docs" / "WINDOWS11_BALATROBOT_ADAPTER.md").read_text(
             encoding="utf-8"
         )
-        self.assertIn("gh`는 선택", readme)
+        self.assertIn("`gh` CLI is optional", readme)
+        self.assertIn("gh` CLI는 선택", readme_ko)
         self.assertIn("gh`는 선택", adapter)
         self.assertNotIn("`gh` 누락 시 `winget install`", readme)
+        self.assertNotIn("`gh` 누락 시 `winget install`", readme_ko)
         bootstrap = (REPO / "scripts" / "win11" / "bootstrap_win11.py").read_text(
             encoding="utf-8"
         )

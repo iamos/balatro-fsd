@@ -1244,14 +1244,18 @@ class Win11DocsTest(unittest.TestCase):
         self.assertIn("fallback", doc.lower())
         self.assertIn("--no-auto-sync-launch", doc)
         for name, text in (("README.md", readme), ("adapter doc", doc)):
-            self.assertIn("최대 30초", text, name)
             self.assertIn("restart_required", text, name)
-            self.assertIn("Balatro 재시작", text, name)
             self.assertIn("F10", text, name)
             self.assertIn("sync_and_launch_live.ps1", text, name)
             self.assertIn("cargo", text, name)
             self.assertIn("delay_ms", text, name)
             self.assertIn("auto_log_rotate", text, name)
+        # README.md is English while the adapter doc is Korean; match each
+        # document's wording for the auto-sync wait and restart guidance.
+        self.assertIn("waits up to 30 seconds", readme)
+        self.assertIn("Native binary updated - applies on next restart", readme)
+        self.assertIn("최대 30초", doc)
+        self.assertIn("Balatro 재시작", doc)
         self.assertIn("Native binary updated - applies on next restart", doc)
 
 

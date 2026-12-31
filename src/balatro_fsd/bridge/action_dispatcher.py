@@ -2,8 +2,9 @@
 
 Implements the S3 action transport contract (``action_command`` ->
 ``action_ack`` / ``action_refusal`` / ``action_result``) covering all 16
-minimal RPC actions while keeping strict pre-network validation, bounded
-idempotent retries, and state-epoch / fingerprint safety guards.
+minimal RPC actions while keeping strict pre-network validation, single-total-
+deadline idempotent retries (mutating ``pack`` never retried), and state-epoch
+/ fingerprint safety guards.
 
 This module intentionally uses Python stdlib + pure-stdlib sibling modules
 (``companion_stream``, ``protocol``) only — zero torch/numpy/native imports.
@@ -60,6 +61,9 @@ _NO_PARAM_ACTIONS: frozenset[str] = frozenset(
 )
 ALLOWED_REARRANGE_KINDS: frozenset[str] = frozenset({"hand", "jokers", "consumables"})
 FORBIDDEN_DISPATCHER_ACTIONS: frozenset[str] = frozenset({"RerollBoss", "reroll_boss"})
+# A timed-out mutating pack command may already have been executed by the game
+# (unsent/sent state is ambiguous); never replay it through the retry loop.
+NON_RETRYABLE_DISPATCH_ACTIONS: frozenset[str] = frozenset({"pack"})
 
 
 class ActionDispatcherError(RuntimeError):
@@ -72,6 +76,8 @@ class ActionValidationError(ActionDispatcherError, ValueError):
 
 class ActionTransportError(ActionDispatcherError):
     """Raised when TCP transport fails after exhausting configured retries."""
+
+    unsafe_to_retry: bool = False
 
 
 class ActionProtocolError(ActionDispatcherError):
@@ -631,14 +637,26 @@ class TcpActionDispatcher:
         wire = encode_action_envelope(command)
 
         last_transport_err: ActionTransportError | None = None
-        total_attempts = self.max_retries + 1
+        non_retryable = clean_action in NON_RETRYABLE_DISPATCH_ACTIONS
+        total_attempts = 1 if non_retryable else self.max_retries + 1
+        # One total deadline across all attempts/backoff: retries must never
+        # multiply the caller's timeout budget (e.g. 3 x 10s -> ~30s).
+        overall_deadline = time.monotonic() + call_timeout
         for attempt in range(total_attempts):
             if attempt > 0:
-                self._stats["retries"] += 1
-                backoff = self.reconnect_backoff_s * float(attempt)
+                remaining_before_retry = overall_deadline - time.monotonic()
+                if remaining_before_retry <= 0.0:
+                    break
+                backoff = min(
+                    self.reconnect_backoff_s * float(attempt),
+                    remaining_before_retry,
+                )
                 if backoff > 0.0:
                     time.sleep(backoff)
-            deadline = time.monotonic() + call_timeout
+                if overall_deadline - time.monotonic() <= 0.0:
+                    break
+                self._stats["retries"] += 1
+            deadline = overall_deadline
             reconnecting = attempt > 0
             try:
                 sock = self._ensure_connected(deadline, reconnecting=reconnecting)
@@ -721,6 +739,11 @@ class TcpActionDispatcher:
                     last_transport_err = ActionTransportError(
                         f"TCP transport error during {clean_action}: {exc}"
                     )
+                if non_retryable:
+                    last_transport_err.unsafe_to_retry = True
+                    break
+                if time.monotonic() >= overall_deadline:
+                    break
                 continue
 
         assert last_transport_err is not None

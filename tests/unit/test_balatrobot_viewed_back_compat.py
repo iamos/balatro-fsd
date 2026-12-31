@@ -550,7 +550,9 @@ class AgentViewedBackCompatRecoveryTest(unittest.TestCase):
             [{"deck": "BLUE", "stake": "GREEN"}, {"deck": "BLUE", "stake": "GREEN"}],
             combined,
         )
-        self.assertEqual(state["menu_calls"], 2, combined)
+        # The retry starts from raw_state=MENU, so the redundant menu() RPC is
+        # skipped; the bounded start-attempt count is still asserted above.
+        self.assertEqual(state["menu_calls"], 1, combined)
         self.assertIn("auto-restart suspended", combined)
         self.assertIn("BalatroFSD_HUD", combined)
         self.assertNotIn("auto-restarted run", combined)

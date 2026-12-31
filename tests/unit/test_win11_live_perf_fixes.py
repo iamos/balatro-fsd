@@ -1468,10 +1468,10 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
         self.assertIn("auto-recovered", combined)
         self.assertGreaterEqual(calls["gamestate"], 3)
 
-    def test_normal_pack_pick_keeps_normal_timeout(self) -> None:
+    def test_normal_pack_pick_uses_bounded_metadata_less_timeout(self) -> None:
         from tests.unit.test_balatrobot_adapter import _pack_case
 
-        _load_cli_module()
+        cli = _load_cli_module()
         pack_gs = _pack_case()[0]
 
         def handler(method: str, _params: dict[str, Any]) -> Any:
@@ -1529,7 +1529,10 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
                 patch_cli=patch_call,
             )
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(observed, [None])
+        # Metadata-less (fsd_meta=None) mode caps action RPC waits safely
+        # below the configured --timeout-s.
+        self.assertEqual(observed, [cli.NO_META_ACTION_RPC_TIMEOUT_S])
+        self.assertLess(observed[0], 30.0)
 
     def test_play_transport_timeout_recovers_advanced_state(self) -> None:
         from tests.unit.test_balatrobot_adapter import (
@@ -1901,10 +1904,9 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
             self.assertEqual(err_code, 1)
             self.assertFalse(lock_path.exists())
 
-    def test_skip_pack_timeout_retries_bounded_when_state_unchanged(self) -> None:
+    def test_skip_pack_timeout_never_resends_when_state_unchanged(self) -> None:
         from tests.unit.test_balatrobot_adapter import _pack_case
 
-        cli = _load_cli_module()
         pack_gs = _pack_case()[0]
 
         def handler(method: str, _params: dict[str, Any]) -> Any:
@@ -1976,16 +1978,16 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
             )
         combined = out + err
         self.assertEqual(code, 0, combined)
-        self.assertEqual(observed["pack_calls"], 2)
-        self.assertEqual(observed["pack_timeouts"], [5.0, 5.0])
-        self.assertIn("bounded retry 1/2", combined)
+        self.assertEqual(observed["pack_calls"], 1)
+        self.assertEqual(observed["pack_timeouts"], [5.0])
+        self.assertIn("refusing to resend mutating pack RPC", combined)
+        self.assertIn("read-only", combined)
+        self.assertNotIn("bounded retry", combined)
         self.assertNotIn("exiting safely", combined)
-        self.assertEqual(cli.PACK_TIMEOUT_MAX_RETRIES, 2)
 
-    def test_skip_pack_timeout_retry_exhaustion_is_bounded(self) -> None:
+    def test_skip_pack_timeout_reconcile_exhaustion_is_bounded(self) -> None:
         from tests.unit.test_balatrobot_adapter import _pack_case
 
-        cli = _load_cli_module()
         pack_gs = _pack_case()[0]
 
         def handler(method: str, _params: dict[str, Any]) -> Any:
@@ -2046,19 +2048,20 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
                 self,
                 handler,
                 ["--hud-dir", str(Path(tmp) / "hud")],
-                max_steps=1,
+                max_steps=0,
                 timeout_s="30.0",
                 policy_cls=_PackPolicy,
                 patch_cli=patch_cli,
             )
         combined = out + err
         self.assertEqual(code, 1, combined)
-        self.assertEqual(observed["pack_calls"], 1 + cli.PACK_TIMEOUT_MAX_RETRIES)
-        self.assertEqual(observed["pack_timeouts"], [5.0] * 3)
-        self.assertIn("bounded retry 1/2", combined)
-        self.assertIn("bounded retry 2/2", combined)
-        self.assertIn("action transport recovery failed", combined)
-        self.assertNotIn("bounded retry 3/2", combined)
+        self.assertEqual(observed["pack_calls"], 1)
+        self.assertEqual(observed["pack_timeouts"], [5.0])
+        self.assertIn("refusing to resend mutating pack RPC", combined)
+        self.assertIn(
+            "exiting safely without resending mutating pack RPC", combined
+        )
+        self.assertNotIn("bounded retry", combined)
 
 
 class LauncherConsistencyFixTest(unittest.TestCase):
