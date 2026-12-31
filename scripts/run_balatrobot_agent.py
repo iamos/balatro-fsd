@@ -11112,11 +11112,17 @@ def _run_agent_locked(
                             and recovery_phase != "pack_opening"
                         )
                         if timed_out_mutation is not None:
-                            # RPC gamestate recovery carries no exporter
-                            # readiness metadata; require at least a public
-                            # phase transition (or pack leave) as settled
-                            # proof rather than trusting fingerprint drift.
-                            recovery_advanced = phase_changed or pack_left
+                            settled_recovery = _action_transition_observed(
+                                str(timed_out_mutation.get("old_phase") or ""),
+                                str(timed_out_mutation.get("old_fp") or ""),
+                                None,
+                                method=str(
+                                    timed_out_mutation.get("method") or ""
+                                ),
+                                snapshot=recovery_snapshot,
+                                fsd_meta=None,
+                            )
+                            recovery_advanced = settled_recovery
                         else:
                             recovery_advanced = (
                                 state_advanced or phase_changed or pack_left

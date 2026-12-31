@@ -1626,10 +1626,12 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
                 patch_cli=patch_call,
             )
         combined = out + err
-        self.assertEqual(code, 0, combined)
-        self.assertIn("auto-recovered", combined)
+        self.assertEqual(code, 1, combined)
+        self.assertNotIn("auto-recovered", combined)
+        self.assertIn("action transport failed", combined)
+        self.assertIn("action transport recovery failed", combined)
         self.assertEqual(calls["play_attempts"], 1)
-        self.assertEqual(calls["cash_out"], 1)
+        self.assertEqual(calls["cash_out"], 0)
         self.assertGreaterEqual(calls["gamestate"], 3)
 
     def test_action_transport_consecutive_recovery_failure_exits_safely(self) -> None:
