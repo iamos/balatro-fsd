@@ -22,6 +22,7 @@ from balatro_fsd.eval.promotion_stats import (
     compute_promotion_statistics,
     wilson_confidence_interval,
 )
+from balatro_fsd.training.obs_versions import OBS_VERSION_CHOICES, OBS_VERSION_V11
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -42,7 +43,7 @@ ARM_BALANCE_GATE = "balance_gate"
 ARMS = (ARM_DIRECT_POOL_REPLACE, ARM_BALANCE_GATE)
 
 DEFAULT_PRESET = "v39c-mps"
-DEFAULT_OBS_VERSION = "v11_zero_drop_p2"
+DEFAULT_OBS_VERSION = OBS_VERSION_V11
 DEFAULT_PHYSICS_SUMMARY_VERSION = 2
 DEFAULT_BASE_LR = 1.5e-6
 DEFAULT_LR_MIN_FRAC = 1.0
@@ -1165,7 +1166,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--segments", type=int, default=2)
     p.add_argument("--cycles-per-segment", type=int, default=100)
     p.add_argument("--out-dir", default=None)
-    p.add_argument("--obs-version", default=DEFAULT_OBS_VERSION)
+    p.add_argument(
+        "--obs-version", choices=OBS_VERSION_CHOICES, default=DEFAULT_OBS_VERSION
+    )
     p.add_argument(
         "--physics-summary-version",
         type=int,

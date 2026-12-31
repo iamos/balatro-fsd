@@ -192,8 +192,10 @@ class TestCollectorValuePubCapture(unittest.TestCase):
         self.assertTrue(all(not c["privileged_none"] for c in action_calls))
         self.assertTrue(all(c["has_value_pub"] for c in action_calls))
         public_calls = [c for c in calls if c["privileged_none"]]
-        self.assertEqual(len(public_calls), 1)
-        self.assertTrue(public_calls[0]["has_value_pub"])
+        # One public forward evaluates truncated-tail values and one evaluates
+        # the rollout-tail public bootstrap; both must use the public value path.
+        self.assertEqual(len(public_calls), 2)
+        self.assertTrue(all(c["has_value_pub"] for c in public_calls))
         # Captured rows are the public action-forward value_pub values, not the
         # private value returned by the same forward.
         expected_action_vp = np.concatenate(
@@ -295,6 +297,8 @@ class TestCollectorValuePubCapture(unittest.TestCase):
             values_baseline=public_rows,
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=np.asarray(buffer.truncated[:n], dtype=bool),
+            truncated_values=np.asarray(buffer.truncated_values[:n], dtype=np.float32),
+            truncated_values_valid=np.asarray(buffer.truncated_values_valid[:n], dtype=bool),
             phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
             actions=np.asarray(buffer.actions[:n], dtype=np.int64),
             n_envs=2,
@@ -747,6 +751,8 @@ class TestLearnerValuePubReuse(unittest.TestCase):
             values_baseline=np.asarray(buffer.value_pub[:n], dtype=np.float32),
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=np.asarray(buffer.truncated[:n], dtype=bool),
+            truncated_values=np.asarray(buffer.truncated_values[:n], dtype=np.float32),
+            truncated_values_valid=np.asarray(buffer.truncated_values_valid[:n], dtype=bool),
             phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
             actions=np.asarray(buffer.actions[:n], dtype=np.int64),
             n_envs=1,
@@ -769,6 +775,8 @@ class TestLearnerValuePubReuse(unittest.TestCase):
             values_baseline=np.asarray(buffer.value_pub[:n], dtype=np.float32),
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=np.asarray(buffer.truncated[:n], dtype=bool),
+            truncated_values=np.asarray(buffer.truncated_values[:n], dtype=np.float32),
+            truncated_values_valid=np.asarray(buffer.truncated_values_valid[:n], dtype=bool),
             phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
             actions=np.asarray(buffer.actions[:n], dtype=np.int64),
             n_envs=1,
@@ -939,6 +947,8 @@ class TestLearnerValuePubReuse(unittest.TestCase):
             values_baseline=np.asarray(buffer.values[:n], dtype=np.float32),
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=np.asarray(buffer.truncated[:n], dtype=bool),
+            truncated_values=np.asarray(buffer.truncated_values[:n], dtype=np.float32),
+            truncated_values_valid=np.asarray(buffer.truncated_values_valid[:n], dtype=bool),
             phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
             actions=np.asarray(buffer.actions[:n], dtype=np.int64),
             n_envs=1,
@@ -1017,6 +1027,8 @@ class TestLearnerValuePubReuse(unittest.TestCase):
             values_baseline=np.asarray(buffer.value_pub[:n], dtype=np.float32),
             dones=np.asarray(buffer.dones[:n], dtype=bool),
             truncated=np.asarray(buffer.truncated[:n], dtype=bool),
+            truncated_values=np.asarray(buffer.truncated_values[:n], dtype=np.float32),
+            truncated_values_valid=np.asarray(buffer.truncated_values_valid[:n], dtype=bool),
             phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
             actions=np.asarray(buffer.actions[:n], dtype=np.int64),
             n_envs=1,
