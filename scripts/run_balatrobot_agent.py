@@ -1757,6 +1757,11 @@ def _map_overlap_scheduler_decision(
     policy: Any,
 ) -> ActionDecision:
     """Map a scheduler decision back to a validated-later ActionDecision."""
+    from balatro_fsd.live.overlap_scheduler import (
+        evaluate_overlap_override_guard,
+        policy_top_probability,
+    )
+
     status = str(getattr(scheduler_decision, "status", ""))
     extra = getattr(scheduler_decision, "extra", None)
     fallback_ran = bool(isinstance(extra, Mapping) and extra.get("fallback_ran"))
@@ -1779,6 +1784,46 @@ def _map_overlap_scheduler_decision(
         )
         if guarded is not None:
             mapped_action = list(guarded)
+    baseline_action = getattr(baseline, "action", None)
+
+    def _same_action(left: Any, right: Any) -> bool:
+        if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+            return len(left) == len(right) and all(
+                _same_action(a, b) for a, b in zip(left, right)
+            )
+        return left == right
+
+    if not _same_action(mapped_action, baseline_action):
+        policy_prob = policy_top_probability(
+            baseline_action, getattr(baseline, "proposals", None)
+        )
+        guard = evaluate_overlap_override_guard(
+            scheduler_decision,
+            baseline_action=baseline_action,
+            mapped_action=mapped_action,
+            candidates=candidates,
+            snapshot=snapshot,
+            baseline_expected_score=getattr(baseline, "expected_score", None),
+            policy_prob=policy_prob,
+        )
+        fields = guard.telemetry_fields()
+        try:
+            current_extra = getattr(scheduler_decision, "extra", None)
+            if isinstance(current_extra, dict):
+                current_extra.update(fields)
+            elif isinstance(current_extra, Mapping):
+                setattr(scheduler_decision, "extra", {**dict(current_extra), **fields})
+            else:
+                setattr(scheduler_decision, "extra", dict(fields))
+        except Exception:  # noqa: BLE001 - telemetry must never break decision
+            pass
+        try:
+            scheduler_decision.search_delta = guard.search_delta
+            scheduler_decision.valid_worlds = guard.valid_worlds
+        except Exception:  # noqa: BLE001 - optional attributes for duck-typed mocks
+            pass
+        if not guard.accepted:
+            return baseline
     source = str(getattr(baseline, "source", "") or "")
     overlap_source = f"{source}:overlap_pimc" if source else "overlap_pimc"
     return ActionDecision(
@@ -1868,6 +1913,43 @@ def _overlap_decision_telemetry(
             _safe_nonneg_ms(getattr(scheduler_decision, "pending_elapsed_ms", 0.0)), 3
         ),
     }
+    extra_map = extra if isinstance(extra, Mapping) else {}
+    data["overlap_pimc_valid_worlds"] = int(
+        extra_map.get(
+            "valid_worlds", getattr(scheduler_decision, "valid_worlds", 0) or 0
+        )
+        or 0
+    )
+    search_delta_raw = extra_map.get(
+        "search_delta", getattr(scheduler_decision, "search_delta", None)
+    )
+    if isinstance(search_delta_raw, (int, float)) and not isinstance(
+        search_delta_raw, bool
+    ):
+        if math.isfinite(float(search_delta_raw)):
+            data["overlap_pimc_search_delta"] = float(search_delta_raw)
+    for guard_key in (
+        "override_accepted",
+        "override_rejected_reason",
+        "override_guard_reason",
+        "policy_prob",
+        "policy_action",
+        "policy_action_type",
+        "search_action",
+        "search_action_type",
+        "search_delta",
+        "search_required_margin",
+        "valid_worlds",
+        "rollouts",
+        "search_lethal",
+        "search_cancelled",
+        "search_early_stopped",
+        "search_finished",
+    ):
+        if guard_key in extra_map:
+            value = extra_map[guard_key]
+            data[guard_key] = value
+            data[f"overlap_pimc_{guard_key}"] = value
     fingerprint = getattr(scheduler_decision, "fingerprint", None)
     if isinstance(fingerprint, str) and fingerprint:
         data["overlap_pimc_fingerprint"] = fingerprint[:128]
@@ -7372,6 +7454,42 @@ def _run_agent_locked(
                                     snapshot=snapshot,
                                     policy=policy,
                                 )
+                                mapped_extra = getattr(
+                                    scheduler_decision, "extra", None
+                                )
+                                if isinstance(mapped_extra, Mapping):
+                                    guard_fields = {
+                                        key: mapped_extra[key]
+                                        for key in (
+                                            "override_accepted",
+                                            "override_rejected_reason",
+                                            "override_guard_reason",
+                                            "policy_prob",
+                                            "policy_action",
+                                            "policy_action_type",
+                                            "search_action",
+                                            "search_action_type",
+                                            "search_delta",
+                                            "search_required_margin",
+                                            "valid_worlds",
+                                            "rollouts",
+                                            "search_lethal",
+                                            "search_cancelled",
+                                            "search_early_stopped",
+                                            "search_finished",
+                                        )
+                                        if key in mapped_extra
+                                    }
+                                    if guard_fields:
+                                        overlap_telemetry.update(guard_fields)
+                                        last_overlap_extra.update(guard_fields)
+                                        for key, value in guard_fields.items():
+                                            overlap_telemetry[
+                                                f"overlap_pimc_{key}"
+                                            ] = value
+                                            last_overlap_extra[
+                                                f"overlap_pimc_{key}"
+                                            ] = value
                 elif live_pimc_controller is not None:
                     explicit_player_view_path = getattr(
                         args, "live_pimc_player_view_path", None
