@@ -122,6 +122,12 @@
   - [~] [Rust-rebuild | core-infer] Painted `hand > 16`, Black+Neg `jokers > 10`, Magic/Perkeo `consumables > 4`, `shop > 8` overflow: F5 `token_truncation` 텔레메트리 배선 완료 (`3c9dbd9`); 실측 eval 164,200판 `shop=0` / 학습 78.64M스텝 `shop=22`(`<=0.00342%` 에피소드)로 하드 assert·슬롯 확장은 `v12` 스펙으로 보류
   - [ ] [Python-only | live] (선택) Erratic fallback deck summary (`balatrobot_adapter.py:3021-3043`) 및 라이브 `joker_limit`/`hand_size` sanity 테스트
 - [ ] [Full-stack] 15 Decks x 8 Stakes 전체 확장 — 차기 실행 큐 4순위
+- [ ] [Full-stack | live] **[P3 / Live POMDP | LIVE-POMDP-01]** **보스 진입 직전 스냅샷 + 슬롯별 득점 델타 기반 뒤집힌 조커/카드 추론 (Belief Tracking)** (2026-12-31 RED-PURPLE 라이브 감사):
+  - **실측 시나리오**: Windows 11 RED-PURPLE 라이브 런(`20261231_083944-RED-PURPLE.jsonl`, Ante 8 Round 23 **Amber Acorn**)에서 진입 직전 보유 조커 5장(`Blue Joker`, `Green Joker`, `Burglar`, `Constellation`, `Card Sharp`)이 모두 `{"name": "Hidden Joker", "key": "hidden"}`로 마스킹됨 → ① `est_score`가 실제 득점(`~62k–82k`) 대비 `3,255–7,593`으로 급락, ② `--auto-joker-reorder`가 `×배수` 위치를 몰라 스왑 불가, ③ `hl=1, p_win=0.925` 승리 확정 구간에서 4연속 조커 매각(`step 465~468`) 발생.
+  - **우선순위 근거**: Ante 8 파이널 보스 5종 중 1종(20%)에서만 발생해 Gold-500 전체 승률 영향은 `~1pp` 미만. 현재 핵심 병목(PPG/Plasticity/`MACRO_MISS`/15-Deck) 우선 처리 후 중장기 구현.
+  - **2단계 구현 계획 (No-Cheating 원칙 준수)**:
+    - **Phase A (경량)**: 보스 진입 직전 보유 조커 집합·스택·에디션/스티커·핸드 레벨 스냅샷을 메모리에 보관해, `hidden` 마스킹으로 인한 OOD 패닉 매각 및 점수 추정 붕괴 완화 (sim/live 관측 정합성 유지 조건).
+    - **Phase B (완전 추론)**: `BalatroFSD_Exporter.lua`가 조커 ID를 노출하지 않고 **화면에 표시되는 슬롯별 득점 델타(`+칩`, `+배수`, `×배수`, 무발동)**만 전송 → 진입 직전 스냅샷 집합과 소거법(이분 매칭)으로 1~2핸드 내 슬롯별 정체를 복원 → `--auto-joker-reorder` 스왑 및 원래 토큰 슬롯 복원 (Amber Acorn 및 The House/The Wheel/The Fish 등 숨겨진 카드 보스 전반으로 확장).
 
 ## Wave 4.5 — Cyber Aquarium & Endless Ante 12+ Showcase (after: Wave 4)
 
@@ -164,6 +170,9 @@
 - [x] [Rust-rebuild | core-infer] **Latency 4-Tier Phase B (`R1`–`R3`)** 완료 (feature: `4d82a0e`; merge: `c8bbdf7`; `R1` `eval_arena` `encode_ms`/`step_physics_ms`/`mean_batch_latency_ms`, `R2` `anytime_pimc` `world_init_ms`/`eval_ms`/`early_stop_check_ms`, `R3` `closed_loop_pool` `init_ms`/`step_ms` + PyO3 노출; `bitexact_cycle1.json` 20/20 exact)
 - [ ] [Rust-rebuild | core-infer] 소규모 Rust 감사 정리: optional PyO3 input-action borrow, `crates/balatro-infer/src/discard_subsets.rs:281-300` `if n > 8` `high_lut` (`live_order.rs:633` `.unwrap_or(cur)`는 이미 panic-safe로 유지)
 - [ ] [Rust-rebuild | core-infer] `v12` 관측 스펙(`docs/plans/V42_V12_SPEC.md`) + F5 상점 `>8` 바우처/부스터 예약·확장 + Painted `hand > 16` u32/u64 subset bitmask (v42 라인 종료 후 착수)
+- [ ] [Rust-rebuild | core-infer] **[P3 / v12 Observation Schema | OBS-V12-01]** **조커별 한계 점수 기여도 (Per-Joker Marginal Contribution) 사전 계산 피처** (2026-12-31 RED-PURPLE 라이브 감사):
+  - **설계 경계 (중복·불일치 금지)**: 정상(앞면) 상태에서 "직전 핸드의 과거 득점 로그"를 그대로 모델 입력에 추가하는 것은 기존 `physics_summary`와 중복되며 sim2live 불일치 위험이 크므로 **도입하지 않음**.
+  - **구현 계획**: 차기 `v12` 관측 스키마 설계 시, Rust 시뮬레이터와 라이브 공통으로 **"각 보유 조커를 제외했을 때 현재 기대 점수가 얼마나 감소하는지(한계 기여도)"**를 사전 계산해 조커 토큰 피처에 포함하는 방안을 A/B 검토 (상점 매매·조커 교체 판단력 강화 목적).
 
 ## Python P2-LibOpt (Low Priority)
 
@@ -192,6 +201,9 @@
 - [x] [Python-only | train-review] Wire `repr_health.v42_readout_branch_norms` (`eval_token_transformer.py:1222,1593`), serialize `value_loss_priv`/`value_loss_pub`, `ppo_update_s`, `async_ring_wait_ratio`, `critic_warmup_updates_done`, and fix `ppo.pwin_calib_ece` gate (`p_win_active or use_mc_pwin_adv`, FDR mask) (feature: `06d73ca`; merge: `c0cbbc0`).
 - [x] [Rust-rebuild | core-infer] Investigate `j_blackboard` `picks > offers` (7 White-100 evals) alongside `c_base` telemetry cleanup (`0966ff4`, merge: `ab7daa0`).
 - [x] [Python-only | test] Add lightweight `<1s` `telemetry_sanity_check` validator (`77ecefe`, `c09dc2c`; merges: `0c25a76`, `45a507f`; `src/balatro_fsd/diagnostics/telemetry_sanity.py:341`).
+- [ ] [Full-stack | live] **[P2 / Live Diagnostics | LIVE-DIAG-01]** **`SIM2LIVE_SCORE_DRIFT` 원인 자동 특정용 슬롯별 득점 분해 로깅** (2026-12-31 RED-PURPLE 라이브 감사):
+  - **실측 시나리오**: 동일 런(`20261231_083944-RED-PURPLE.jsonl`)에서 `SIM2LIVE_SCORE_DRIFT` 경고 2건(`step 241`: 실제 `1,413` vs `est_score 471` = `3.00×`, `step 299`: 실제 `11,514` vs `est_score 2,424` = `4.75×`)이 발생했으나, 총점만 기록되어 어떤 조커·카드 계산이 Rust 시뮬레이터와 어긋났는지 즉시 특정할 수 없었음.
+  - **구현 계획**: `LIVE-POMDP-01` Phase B의 슬롯별 득점 델타(`+칩`/`+배수`/`×배수`)를 `SIM2LIVE_SCORE_DRIFT` 발생 시 진단 컨텍스트에 함께 기록하고, Rust 시뮬레이터의 조커별 예상 기여치와 1:1 대조해 불일치 유발 조커/규칙을 자동 특정.
 
 ## 기술부채 & 테스트 위생 (2026-12-30 감사)
 
