@@ -996,6 +996,71 @@ class ActionBarrierFSMTest(unittest.TestCase):
             )
         )
 
+    def test_mark_dispatched_refreshes_started_at_after_blocking_rpc(self) -> None:
+        clock = _FakeClock(0.0)
+        fsm = ActionBarrierFSM(commit_timeout_s=3.0, settle_timeout_s=5.0, clock=clock)
+        pre_obs = {"phase": "selecting_hand", "hands_left": 4}
+        pre_meta = {"state_epoch": 1, "phase_ready": True}
+        fsm.begin_dispatch("PlayHand", pre_obs, pre_meta)
+        self.assertEqual(fsm.state, BarrierState.DISPATCHING)
+        assert fsm.anchor is not None
+        self.assertEqual(fsm.anchor.started_at, 0.0)
+
+        # Simulate a >= 3.0s (4.0s) blocking PlayHand RPC animation.
+        clock.advance(4.0)
+        fsm.mark_dispatched()
+        self.assertEqual(fsm.state, BarrierState.AWAITING_COMMIT)
+        assert fsm.anchor is not None
+        self.assertAlmostEqual(fsm.anchor.started_at, 4.0)
+
+        # 50ms post-dispatch poll must stay AWAITING_COMMIT (no immediate timeout).
+        clock.advance(0.05)
+        self.assertEqual(fsm.observe(None, None), BarrierState.AWAITING_COMMIT)
+        self.assertTrue(fsm.is_blocking)
+
+        # Just under commit_timeout_s post-dispatch stays AWAITING_COMMIT.
+        clock.advance(2.94)
+        self.assertEqual(fsm.observe(None, None), BarrierState.AWAITING_COMMIT)
+
+        # Crossing 3.0s post-dispatch transitions cleanly to RECOVERING.
+        clock.advance(0.02)
+        self.assertEqual(fsm.observe(None, None), BarrierState.RECOVERING)
+
+    def test_absent_observation_never_satisfies_commit_or_settle(self) -> None:
+        clock = _FakeClock(10.0)
+        fsm = ActionBarrierFSM(commit_timeout_s=2.0, settle_timeout_s=3.0, clock=clock)
+        # SwapJokers with obs=None, fsd_meta=None must NOT treat absent meta as committed.
+        fsm.begin_dispatch(
+            "SwapJokers",
+            {"phase": "selecting_hand", "jokers": [{"key": "j_a"}, {"key": "j_b"}]},
+            {"state_epoch": 5, "state_fingerprint": "fp1"},
+        )
+        fsm.mark_dispatched()
+        clock.advance(0.1)
+        self.assertEqual(fsm.observe(None, None), BarrierState.AWAITING_COMMIT)
+        clock.advance(2.0)
+        self.assertEqual(fsm.observe(None, None), BarrierState.RECOVERING)
+
+        # AWAITING_SETTLE with obs=None, fsd_meta=None must wait for settle_timeout_s.
+        fsm.force_reset()
+        fsm.begin_dispatch(
+            "PlayHand",
+            {"phase": "selecting_hand", "hands_left": 4},
+            {"state_epoch": 1, "phase_ready": True},
+        )
+        fsm.mark_dispatched()
+        self.assertEqual(
+            fsm.observe(
+                {"phase": "selecting_hand", "hands_left": 3},
+                {"state_epoch": 2, "phase_ready": False},
+            ),
+            BarrierState.AWAITING_SETTLE,
+        )
+        clock.advance(0.5)
+        self.assertEqual(fsm.observe(None, None), BarrierState.AWAITING_SETTLE)
+        clock.advance(2.6)
+        self.assertEqual(fsm.observe(None, None), BarrierState.RECOVERING)
+
 
 if __name__ == "__main__":
     unittest.main()

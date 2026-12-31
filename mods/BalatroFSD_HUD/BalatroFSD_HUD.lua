@@ -6875,6 +6875,111 @@ local function install_balatrobot_viewed_back_compat()
 end
 HUD.install_balatrobot_viewed_back_compat = install_balatrobot_viewed_back_compat
 
+-- Unattended auto-restart seed entropy compatibility shim.
+--
+-- Vanilla Balatro's generate_starting_seed() relies on math.random() and
+-- G.CONTROLLER.cursor_hover, which can degenerate into a short period-2 cycle
+-- under unattended auto-restart because pseudorandom() resets math.randomseed
+-- deterministically while the cursor stays static. Wrap generate_starting_seed
+-- with a self-contained pure-Lua entropy mixer over wall time, high-res timer,
+-- process clock, monotonic counter, heap address, and prior state. Stored on
+-- HUD (no new top-level locals) to stay comfortably under Lua's 200-local cap.
+HUD._seed_alphabet = "123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+HUD._seed_gen_seq = HUD._seed_gen_seq or 0
+HUD._seed_entropy_state = HUD._seed_entropy_state or ""
+HUD._balatrobot_wrapped_seed_functions = (
+    HUD._balatrobot_wrapped_seed_functions or setmetatable({}, { __mode = "k" })
+)
+
+HUD.generate_entropy_seed = function(extra_entropy)
+    local seq = (tonumber(HUD._seed_gen_seq) or 0) + 1
+    HUD._seed_gen_seq = seq
+
+    local t_os = 0
+    if type(os) == "table" and type(os.time) == "function" then
+        local ok_t, val_t = pcall(os.time)
+        if ok_t and val_t ~= nil then
+            t_os = val_t
+        end
+    end
+
+    local t_love = 0
+    local love_tbl = rawget(_G, "love")
+    if type(love_tbl) == "table"
+        and type(love_tbl.timer) == "table"
+        and type(love_tbl.timer.getTime) == "function"
+    then
+        local ok_l, val_l = pcall(love_tbl.timer.getTime)
+        if ok_l and type(val_l) == "number" then
+            t_love = val_l
+        end
+    end
+
+    local t_clk = 0
+    if type(os) == "table" and type(os.clock) == "function" then
+        local ok_c, val_c = pcall(os.clock)
+        if ok_c and type(val_c) == "number" then
+            t_clk = val_c
+        end
+    end
+
+    local heap_tok = tostring({})
+    local prev_state = tostring(HUD._seed_entropy_state or "")
+    local entropy = string.format(
+        "%d|%s|%.9f|%.9f|%s|%s|%s",
+        seq,
+        tostring(t_os),
+        t_love,
+        t_clk,
+        heap_tok,
+        prev_state,
+        extra_entropy ~= nil and tostring(extra_entropy) or ""
+    )
+
+    -- Dual prime-modulus Lehmer mixer (max intermediate < 1.1e14 << 2^53),
+    -- 100% exact in IEEE-754 doubles across Lua 5.1-5.4 and LuaJIT.
+    local s1 = 135791357
+    local s2 = 975313579
+    for i = 1, #entropy do
+        local b = string.byte(entropy, i) or 0
+        s1 = (s1 * 48271 + b + i * 31) % 2147483647
+        s2 = (s2 * 40692 + b * 17 + i * 13) % 2147483399
+    end
+    for i = 1, 12 do
+        s1 = (s1 * 48271 + (s2 % 104729) + i * 7919) % 2147483647
+        s2 = (s2 * 40692 + (s1 % 104723) + i * 6271) % 2147483399
+    end
+
+    local alpha = HUD._seed_alphabet
+    local alpha_len = #alpha
+    local chars = {}
+    for i = 1, 8 do
+        s1 = (s1 * 48271 + i * 17 + (s2 % 97)) % 2147483647
+        s2 = (s2 * 40692 + i * 31 + (s1 % 89)) % 2147483399
+        local idx = ((s1 + s2) % alpha_len) + 1
+        chars[i] = string.sub(alpha, idx, idx)
+    end
+    local seed = table.concat(chars)
+    HUD._seed_entropy_state = string.format("%d:%d:%s", s1, s2, seed)
+    return seed
+end
+
+HUD.install_balatrobot_seed_entropy_compat = function()
+    local orig = rawget(_G, "generate_starting_seed")
+    if type(orig) ~= "function" then
+        return false
+    end
+    if HUD._balatrobot_wrapped_seed_functions[orig] == true then
+        return true
+    end
+    local wrapper = function(...)
+        return HUD.generate_entropy_seed()
+    end
+    HUD._balatrobot_wrapped_seed_functions[wrapper] = true
+    rawset(_G, "generate_starting_seed", wrapper)
+    return true
+end
+
 -- Chain love callbacks safely without clobbering balatrobot or SMODS.
 local function install_hooks()
     if HUD._hooks_installed then
@@ -6888,6 +6993,7 @@ local function install_hooks()
         local prev_update = love.update
         love.update = function(dt, ...)
             pcall(install_balatrobot_viewed_back_compat)
+            pcall(HUD.install_balatrobot_seed_entropy_compat)
             local now_upd = get_time_s()
             local bus_conn = bus_is_connected()
             if bus_conn or bus_has_pending_inbound() then
@@ -6958,6 +7064,7 @@ end
 pcall(resolve_mod_dir)
 install_hooks()
 pcall(install_balatrobot_viewed_back_compat)
+pcall(HUD.install_balatrobot_seed_entropy_compat)
 pcall(maybe_launch_auto_sync)
 
 return HUD

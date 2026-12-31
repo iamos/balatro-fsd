@@ -1666,5 +1666,106 @@ class LiveStateInFlightHookTest(unittest.TestCase):
         self.assertFalse(source.in_flight_active)
 
 
+class LiveStateActionBarrierPollTest(unittest.TestCase):
+    def test_barrier_poll_uses_full_tick_timeout_and_avoids_premature_rpc(self) -> None:
+        from balatro_fsd.bridge.action_barrier import ActionBarrierFSM, BarrierState
+
+        class _Clock:
+            def __init__(self) -> None:
+                self.t = 100.0
+
+            def __call__(self) -> float:
+                return self.t
+
+        clock = _Clock()
+        barrier = ActionBarrierFSM(
+            commit_timeout_s=3.0, settle_timeout_s=5.0, clock=clock
+        )
+        pre_view = _make_selecting_hand_view(hands_left=4)
+        post_view = _make_selecting_hand_view(hands_left=3)
+        post_view["fsd_meta"] = {"state_epoch": 2, "phase_ready": True}
+        receiver = _FakeLiveReceiver([None, None, copy.deepcopy(post_view)], alive=True)
+        client = _FakeClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            validate_exporter_freshness=False,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        source._action_barrier = barrier
+        self.addCleanup(source.close)
+        barrier.begin_dispatch(
+            "PlayHand",
+            {"phase": "selecting_hand", "hands_left": 4},
+            {"state_epoch": 1, "phase_ready": True},
+        )
+        clock.t = 104.0  # Simulate 4.0s blocking RPC animation.
+        barrier.mark_dispatched()
+        self.assertEqual(barrier.state, BarrierState.AWAITING_COMMIT)
+
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(sample.fallback_used)
+        self.assertEqual(sample.snapshot["hands_left"], 3)
+        self.assertEqual(barrier.state, BarrierState.IDLE_READY)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(len(receiver.timeouts), 3)
+        self.assertTrue(all(t >= 0.20 for t in receiver.timeouts), receiver.timeouts)
+        self.assertEqual(receiver.timeouts[0], 0.25)
+
+    def test_barrier_poll_falls_back_to_rpc_only_after_commit_timeout(self) -> None:
+        from balatro_fsd.bridge.action_barrier import ActionBarrierFSM, BarrierState
+
+        class _StepClock:
+            def __init__(self) -> None:
+                self.t = 0.0
+
+            def __call__(self) -> float:
+                return self.t
+
+        clock = _StepClock()
+        barrier = ActionBarrierFSM(
+            commit_timeout_s=0.10, settle_timeout_s=0.20, clock=clock
+        )
+        calls = {"n": 0}
+
+        class _AdvancingEmptyReceiver(_FakeLiveReceiver):
+            def receive(self, timeout: float = 0.0) -> dict[str, Any] | None:
+                self.timeouts.append(timeout)
+                calls["n"] += 1
+                clock.t += 0.04
+                return None
+
+        receiver = _AdvancingEmptyReceiver([], alive=True)
+        client = _FakeClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            validate_exporter_freshness=False,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        source._action_barrier = barrier
+        self.addCleanup(source.close)
+        barrier.begin_dispatch(
+            "PlayHand",
+            {"phase": "selecting_hand", "hands_left": 4},
+            {"state_epoch": 1, "phase_ready": True},
+        )
+        barrier.mark_dispatched()
+
+        sample = source.fetch()
+        # t=0.04 (<0.10), t=0.08 (<0.10), t=0.12 (>=0.10) -> RECOVERING -> RPC.
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(barrier.state, BarrierState.RECOVERING)
+        self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(sample.fallback_used)
+        self.assertEqual(client.calls, [("gamestate", None)])
+        self.assertTrue(all(t >= 0.20 for t in receiver.timeouts), receiver.timeouts)
+
+
 if __name__ == "__main__":
     unittest.main()

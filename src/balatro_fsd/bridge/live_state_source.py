@@ -88,6 +88,11 @@ _RPC_RUN_PHASES = frozenset(
 IN_FLIGHT_RETRY_SLEEP_S = 0.01
 IN_FLIGHT_HARD_BOUND_MARGIN_S = 0.10
 IN_FLIGHT_HARD_RECEIVE_CAP_S = 0.25
+# Barrier-blocking exporter polls wait up to one full exporter push tick
+# (0.10s urgent / 0.25s normal) and retry boundedly until either a frame
+# arrives or the barrier transitions to RECOVERING.
+BARRIER_POLL_RECEIVE_TIMEOUT_S = 0.25
+BARRIER_POLL_MAX_ITERATIONS = 640
 
 
 class LiveStateError(RuntimeError):
@@ -1538,27 +1543,84 @@ class LiveStateSource:
         if self._in_flight.active:
             return self._fetch_while_in_flight()
         if self._action_barrier.is_blocking and self.state_source == STATE_SOURCE_EXPORTER:
-            # While the action barrier is awaiting commit/settle, use a short
-            # event-driven receive timeout and never replay the stale pre-action view.
-            sample, reason, source_kind = self._exporter_sample(
-                receive_timeout_s=min(max(self.exporter_receive_timeout_s, 0.0), 0.05),
-                allow_cached_replay=False,
+            # While the action barrier is awaiting commit/settle, wait up to one
+            # full exporter push tick per poll and never replay the stale
+            # pre-action view or fall back to RPC before commit/settle timeout
+            # transitions the barrier to RECOVERING.
+            poll_timeout_s = min(
+                max(self.exporter_receive_timeout_s, 0.0),
+                BARRIER_POLL_RECEIVE_TIMEOUT_S,
             )
-            if sample is not None:
-                kind = source_kind or "unknown"
-                obs = sample.snapshot if isinstance(sample.snapshot, Mapping) else sample.gamestate
-                self._action_barrier.observe(obs, sample.fsd_meta, source=kind)
-                if self._action_barrier.state is not BarrierState.RECOVERING:
-                    return self._commit_exporter_sample(sample, kind)
-                return sample
-            if self._action_barrier.state is BarrierState.AWAITING_COMMIT:
-                self._action_barrier.observe(None, None, source=STATE_SOURCE_EXPORTER)
-            if self.fallback_to_balatrobot and self._action_barrier.state is BarrierState.RECOVERING:
+            max_wait_s = (
+                float(getattr(self._action_barrier, "settle_timeout_s", 5.0))
+                if self._action_barrier.state is BarrierState.AWAITING_SETTLE
+                else float(getattr(self._action_barrier, "commit_timeout_s", 3.0))
+            )
+            max_wait_s = max(max_wait_s, 0.0)
+            deadline = time.monotonic() + max_wait_s + IN_FLIGHT_HARD_BOUND_MARGIN_S
+            reason: str | None = None
+            for _ in range(BARRIER_POLL_MAX_ITERATIONS):
+                sample, reason, source_kind = self._exporter_sample(
+                    receive_timeout_s=poll_timeout_s,
+                    allow_cached_replay=False,
+                )
+                if sample is not None:
+                    kind = source_kind or "unknown"
+                    obs = (
+                        sample.snapshot
+                        if isinstance(sample.snapshot, Mapping)
+                        else sample.gamestate
+                    )
+                    self._action_barrier.observe(obs, sample.fsd_meta, source=kind)
+                    if self._action_barrier.state is not BarrierState.RECOVERING:
+                        return self._commit_exporter_sample(sample, kind)
+                    return sample
+                if self._action_barrier.state in (
+                    BarrierState.AWAITING_COMMIT,
+                    BarrierState.AWAITING_SETTLE,
+                ):
+                    self._action_barrier.observe(
+                        None, None, source=STATE_SOURCE_EXPORTER
+                    )
+                if self._action_barrier.state is BarrierState.RECOVERING:
+                    if self.fallback_to_balatrobot:
+                        return self._rpc_sample(
+                            fallback_used=True,
+                            fallback_reason=reason or "action barrier recovering",
+                        )
+                    raise LiveStateUnavailableError(
+                        "exporter state source unavailable: "
+                        f"{reason or 'action barrier recovering'}"
+                    )
+                if not self._action_barrier.is_blocking:
+                    return self._fetch_once()
+                remaining_s = deadline - time.monotonic()
+                if remaining_s <= 0.0:
+                    break
+                # Avoid busy-spinning when a mock receiver or closed socket
+                # returns None immediately without blocking for poll_timeout_s.
+                time.sleep(min(IN_FLIGHT_RETRY_SLEEP_S, remaining_s))
+            if self._action_barrier.state is BarrierState.RECOVERING:
+                if self.fallback_to_balatrobot:
+                    return self._rpc_sample(
+                        fallback_used=True,
+                        fallback_reason=reason or "action barrier recovering",
+                    )
+                raise LiveStateUnavailableError(
+                    "exporter state source unavailable: "
+                    f"{reason or 'action barrier recovering'}"
+                )
+            if not self._action_barrier.is_blocking:
+                return self._fetch_once()
+            if self.fallback_to_balatrobot:
                 return self._rpc_sample(
                     fallback_used=True,
-                    fallback_reason=reason or "action barrier recovering",
+                    fallback_reason=reason or "action barrier poll deadline exhausted",
                 )
-            return self._fetch_once()
+            raise LiveStateUnavailableError(
+                "exporter state source unavailable: "
+                f"{reason or 'action barrier poll deadline exhausted'}"
+            )
         return self._fetch_once()
 
     def close(self) -> None:

@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
@@ -869,10 +869,9 @@ class ActionBarrierFSM:
             raise RuntimeError(
                 f"mark_dispatched called from invalid state {self.state.value}"
             )
-        if self.anchor is not None and now is not None:
-            self.anchor = BarrierAnchor(
-                **{**self.anchor.__dict__, "started_at": float(now)}
-            )
+        t_now = float(self._clock() if now is None else now)
+        if self.anchor is not None:
+            self.anchor = replace(self.anchor, started_at=t_now)
         self.reset_readiness()
         self.reset_refusals()
         self.state = BarrierState.AWAITING_COMMIT
@@ -1127,6 +1126,11 @@ class ActionBarrierFSM:
                 )
                 return self.state
 
+            # An absent observation (missed poll) only advances the timeout
+            # watchdog; it must never satisfy commit or settle.
+            if obs is None and fsd_meta is None:
+                return self.state
+
             # Stale snapshot rejection: same or older state_epoch with no
             # structural phase/blind/skips change cannot satisfy commit.
             if (
@@ -1165,6 +1169,18 @@ class ActionBarrierFSM:
                 if self._settle_started_at is not None
                 else anchor.started_at
             )
+            if obs is None and fsd_meta is None:
+                if (t_now - settle_start) >= self.settle_timeout_s:
+                    if self.last_timing:
+                        settle_ms = max(0.0, (t_now - settle_start) * 1000.0)
+                        total_tempo_ms = max(0.0, (t_now - anchor.started_at) * 1000.0)
+                        self.last_timing["settle_ms"] = round(settle_ms, 3)
+                        self.last_timing["total_tempo_ms"] = round(total_tempo_ms, 3)
+                    self.state = BarrierState.RECOVERING
+                    self._emit_diagnostic(
+                        obs, fsd_meta, source=source, now=t_now, reason="settle_timeout"
+                    )
+                return self.state
             if _settle_satisfied(anchor, info):
                 settle_ms = max(0.0, (t_now - settle_start) * 1000.0)
                 total_tempo_ms = max(0.0, (t_now - anchor.started_at) * 1000.0)
