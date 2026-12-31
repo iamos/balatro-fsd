@@ -210,22 +210,56 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
         from balatro_fsd import _native
 
         obs_version = "v11_zero_drop_p2"
+        g_dim = global_token_dim_for_version(obs_version)
+        grp_dim = group_flat_offsets_for_version(obs_version)[-1]
+        n_entity_slots = sum(GROUP_MAX_SLOTS[name] for name in TOKEN_GROUPS)
+        seq_len = 1 + n_entity_slots
+        cat_stride = n_entity_slots * 7
+        ps_dim = int(getattr(_native, "PHYSICS_SUMMARY_DIM", 64))
+        max_slots = 32
         arena = _native.NativeEvalArena(
             n_games=64,
             seed_prefix="PARITY_LIVE_",
             stake=8,
-            n_slots=32,
+            n_slots=max_slots,
             n_threads=4,
             obs_version=obs_version,
         )
+        global_f = np.empty((max_slots, g_dim), dtype=np.float32)
+        group_f = np.empty((max_slots, grp_dim), dtype=np.float32)
+        cat_f = np.empty((max_slots, cat_stride), dtype=np.int64)
+        pad_f = np.empty((max_slots, seq_len), dtype=np.uint8)
+        ps_f = np.empty((max_slots, ps_dim), dtype=np.float32)
+        at_mask_f = np.empty((max_slots,), dtype=np.uint32)
+        ent_mask_f = np.empty((max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64)
+        card_active_f = np.empty((max_slots, 9), dtype=np.uint8)
+        card_min_f = np.empty((max_slots, 9), dtype=np.uint8)
+        card_max_f = np.empty((max_slots, 9), dtype=np.uint8)
+        card_allowed_f = np.empty((max_slots, 9), dtype=np.uint32)
+        card_forced_f = np.empty((max_slots, 9), dtype=np.uint32)
         checked = 0
         max_global_diff = 0.0
         max_group_diff = 0.0
         max_ps_diff = 0.0
+        max_cat_diff = 0
         try:
-            for _step in range(8):
-                batch = arena.step_batch_view()
+            for _step in range(16):
+                if arena.is_done:
+                    break
                 n_active = int(arena.active_count)
+                if n_active <= 0:
+                    break
+                arena.write_token_batch_into(global_f, group_f, cat_f, pad_f)
+                arena.write_physics_summary_into(ps_f)
+                arena.write_pointer_mask_batch_into(
+                    at_mask_f,
+                    ent_mask_f,
+                    card_active_f,
+                    card_min_f,
+                    card_max_f,
+                    card_allowed_f,
+                    card_forced_f,
+                )
                 for row in range(n_active):
                     if checked >= 120:
                         break
@@ -238,44 +272,62 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
                             include_physics_probe=True,
                         )
                     )
-                    g_ref = np.asarray(batch["global"][row], dtype=np.float32)
+                    g_ref = global_f[row]
                     g_got = np.asarray(got["global"], dtype=np.float32)
                     self.assertEqual(g_ref.shape, g_got.shape)
                     max_global_diff = max(
                         max_global_diff, float(np.max(np.abs(g_ref - g_got)))
                     )
-                    grp_ref = np.asarray(batch["group"][row], dtype=np.float32)
+                    grp_ref = group_f[row]
                     grp_got = np.asarray(got["group_feats"], dtype=np.float32)
                     self.assertEqual(grp_ref.shape, grp_got.shape)
                     max_group_diff = max(
                         max_group_diff, float(np.max(np.abs(grp_ref - grp_got)))
                     )
-                    ps_ref = np.asarray(batch["physics"][row], dtype=np.float32)
+                    ps_ref = ps_f[row]
                     ps_got = np.asarray(got["physics_summary"], dtype=np.float32)
                     self.assertEqual(ps_ref.shape, ps_got.shape)
                     max_ps_diff = max(
                         max_ps_diff, float(np.max(np.abs(ps_ref - ps_got)))
                     )
+                    cat_ref = cat_f[row]
+                    cat_got = np.asarray(got["cat_ids"], dtype=np.int64)
+                    self.assertEqual(cat_ref.shape, cat_got.shape)
+                    max_cat_diff = max(
+                        max_cat_diff, int(np.max(np.abs(cat_ref - cat_got)))
+                    )
                     np.testing.assert_array_equal(
-                        np.asarray(batch["pad"][row], dtype=bool),
+                        pad_f[row].astype(bool),
                         np.asarray(got["pad_mask"], dtype=bool),
                     )
                     checked += 1
                 if checked >= 120:
                     break
-                at_mask = np.asarray(batch["at_mask"], dtype=bool)
-                acts = np.zeros((n_active,), dtype=np.int64)
+                act_types = np.zeros((n_active,), dtype=np.uint8)
+                ent_slots = np.zeros((n_active,), dtype=np.uint8)
+                card_masks = np.zeros((n_active,), dtype=np.uint32)
+                tgt_masks = np.zeros((n_active,), dtype=np.uint32)
                 for row in range(n_active):
-                    legal = np.flatnonzero(at_mask[row])
-                    acts[row] = int(legal[0]) if legal.size else 0
-                arena.submit_actions(acts)
+                    m = int(at_mask_f[row])
+                    at = (m & -m).bit_length() - 1 if m else 0
+                    act_types[row] = at
+                    em = int(ent_mask_f[row, at]) if 0 <= at < POINTER_NUM_ACTION_TYPES else 0
+                    es = (em & -em).bit_length() - 1 if em else 0
+                    ent_slots[row] = es
+                arena.step_batch_pointer(act_types, ent_slots, card_masks, tgt_masks)
         finally:
             del arena
+        print(
+            f"[live_physics_parity] checked={checked} "
+            f"max_global_diff={max_global_diff} max_group_diff={max_group_diff} "
+            f"max_ps_diff={max_ps_diff} max_cat_diff={max_cat_diff}"
+        )
         self.assertGreaterEqual(checked, 100)
         # Note: JSON float round-trip in serde_json is shortest-exact; expect 0.0.
         self.assertEqual(max_global_diff, 0.0)
         self.assertEqual(max_group_diff, 0.0)
         self.assertEqual(max_ps_diff, 0.0)
+        self.assertEqual(max_cat_diff, 0)
 
     @unittest.skipUnless(
         _has_native_live_pv(),
@@ -285,26 +337,58 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
         from balatro_fsd import _native
 
         obs_version = "v11_zero_drop_p2"
+        max_slots = 4
         arena = _native.NativeEvalArena(
             n_games=8,
             seed_prefix="LAT_LIVE_",
             stake=8,
-            n_slots=4,
+            n_slots=max_slots,
             n_threads=2,
             obs_version=obs_version,
         )
+        at_mask_f = np.empty((max_slots,), dtype=np.uint32)
+        ent_mask_f = np.empty((max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64)
+        card_active_f = np.empty((max_slots, 9), dtype=np.uint8)
+        card_min_f = np.empty((max_slots, 9), dtype=np.uint8)
+        card_max_f = np.empty((max_slots, 9), dtype=np.uint8)
+        card_allowed_f = np.empty((max_slots, 9), dtype=np.uint32)
+        card_forced_f = np.empty((max_slots, 9), dtype=np.uint32)
         # Advance to SelectingHand.
-        for _ in range(3):
-            batch = arena.step_batch_view()
-            at_mask = np.asarray(batch["at_mask"], dtype=bool)
-            acts = np.array([int(np.flatnonzero(r)[0]) for r in at_mask], dtype=np.int64)
-            arena.submit_actions(acts)
-        pv_json = arena.capture_public_snapshot_json(0)
-        sample = json.loads(
-            _native.encode_live_frame_from_player_view_json(
-                pv_json, obs_version=obs_version
+        pv_json = ""
+        sample: dict = {}
+        for _ in range(12):
+            if arena.is_done:
+                break
+            n_active = int(arena.active_count)
+            pv_json = arena.capture_public_snapshot_json(0)
+            sample = json.loads(
+                _native.encode_live_frame_from_player_view_json(
+                    pv_json, obs_version=obs_version
+                )
             )
-        )
+            if sample.get("snapshot", {}).get("phase") == "selecting_hand":
+                break
+            arena.write_pointer_mask_batch_into(
+                at_mask_f,
+                ent_mask_f,
+                card_active_f,
+                card_min_f,
+                card_max_f,
+                card_allowed_f,
+                card_forced_f,
+            )
+            act_types = np.zeros((n_active,), dtype=np.uint8)
+            ent_slots = np.zeros((n_active,), dtype=np.uint8)
+            card_masks = np.zeros((n_active,), dtype=np.uint32)
+            tgt_masks = np.zeros((n_active,), dtype=np.uint32)
+            for row in range(n_active):
+                m = int(at_mask_f[row])
+                at = (m & -m).bit_length() - 1 if m else 0
+                act_types[row] = at
+                em = int(ent_mask_f[row, at]) if 0 <= at < POINTER_NUM_ACTION_TYPES else 0
+                es = (em & -em).bit_length() - 1 if em else 0
+                ent_slots[row] = es
+            arena.step_batch_pointer(act_types, ent_slots, card_masks, tgt_masks)
         snap = sample["snapshot"]
         mask = sample["mask"]
 
@@ -470,7 +554,12 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
                 }
             ),
         )
-        with mock.patch.dict(sys.modules, {"balatro_fsd._native": fake_native}):
+        import balatro_fsd
+
+        with (
+            mock.patch.dict(sys.modules, {"balatro_fsd._native": fake_native}),
+            mock.patch.object(balatro_fsd, "_native", fake_native, create=True),
+        ):
             self.assertTrue(agent_mod._has_native_player_view_live_frame(policy))
             with mock.patch(
                 "balatro_fsd.strategy.combat_physics.build_play_subsets_py"

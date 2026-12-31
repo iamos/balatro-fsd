@@ -29,6 +29,7 @@ use jackdaw_core::area::AreaId;
 use jackdaw_core::game::Game;
 use serde_json::{Value, json};
 
+use crate::action_helpers::enrich_combat_features;
 use crate::discard_subsets::{DiscardScratch, DiscardSubset, extract_discard_subsets_with_scratch};
 use crate::hybrid_env::build_physics_summary;
 use crate::live_order::{JokerReorderPlan, joker_reorder_from_game};
@@ -198,7 +199,10 @@ pub fn encode_live_frame_from_player_view_value(
         play_subsets.clear();
         disc_subsets.clear();
         let auto_combat = if snap.phase == PhaseKind::SelectingHand && !snap.hand.is_empty() {
-            let sol = solve_combat_with_subsets_opt(&game, false, false, scratch, play_subsets);
+            let mut sol = solve_combat_with_subsets_opt(&game, false, false, scratch, play_subsets);
+            if let Some(ref mut s) = sol {
+                enrich_combat_features(&snap, action_mask, s);
+            }
             extract_discard_subsets_with_scratch(&snap, action_mask, disc_scratch, disc_subsets);
             sol
         } else {
