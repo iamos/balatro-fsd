@@ -2,7 +2,7 @@
 
 > **문서 목적**: Balatro FSD의 v43 이후 자율학습/재시도 에이전트가 (1) 현재 기준선과 스케일링 게이트를 확인하고, (2) 아키텍처/Readout(축 A)과 학습 전략/가소성/커리큘럼(축 B)을 분리해 단일 가설을 선택하며, (3) 증상→처방 매트릭스와 검증된 CLI 플래그로 즉시 실험을 등록·감사할 수 있도록 하는 실행형 레퍼런스.
 > **기준 커밋**: `main @ affc762` (`feat(v43): isolate L3 from critic gradients, add phase-routed PMA & combat macro gate, and wire truncated_values end-to-end`).
-> **관련 문서(교차 참조)**: [`AGENTS.md`](../AGENTS.md) · [`docs/BACKLOG.md`](BACKLOG.md) · [`docs/plans/V42_READOUT_AB_PILOT_PLAN.md`](plans/V42_READOUT_AB_PILOT_PLAN.md) · [`docs/plans/V41_TRAINING_PLAN.md`](plans/V41_TRAINING_PLAN.md) · [`docs/plans/V42_MULTIDECK_AUDIT.md`](plans/V42_MULTIDECK_AUDIT.md) · [`docs/architecture/MODEL_AND_TRAINING_DEEP_DIVE.md`](architecture/MODEL_AND_TRAINING_DEEP_DIVE.md) · [`artifacts/v43_fundamental/wave1_audit.md`](../artifacts/v43_fundamental/wave1_audit.md) (로컬 감사 산출물, untracked)
+> **관련 문서(교차 참조)**: [`AGENTS.md`](../AGENTS.md) · [`docs/BACKLOG.md`](BACKLOG.md) · [`docs/archive/plans/V42_READOUT_AB_PILOT_PLAN.md`](archive/plans/V42_READOUT_AB_PILOT_PLAN.md) · [`docs/archive/plans/V41_TRAINING_PLAN.md`](archive/plans/V41_TRAINING_PLAN.md) · [`docs/archive/plans/V42_MULTIDECK_AUDIT.md`](archive/plans/V42_MULTIDECK_AUDIT.md) · [`docs/architecture/MODEL_AND_TRAINING_DEEP_DIVE.md`](architecture/MODEL_AND_TRAINING_DEEP_DIVE.md) · [`artifacts/v43_fundamental/wave1_audit.md`](../artifacts/v43_fundamental/wave1_audit.md) (로컬 감사 산출물, untracked)
 > **표기**: `[검증됨]` = 현재 코드/산출물에서 확인, `[검증됨-브랜치]` = main 미병합 브랜치 존재, `[미구현 / v44+ 후보]` = 코드/플래그 미존재.
 
 **목차**
@@ -116,7 +116,7 @@
 
 - **원리**: 기존 readout의 `L3[0]` CLS 토큰 직접 의존을 제거하고, `L0..L3` masked Mean+Max 풀링 projection을 head 입력으로 직접 사용한다. `L3[0]` 병목(rank collapse)을 구조적으로 차단한다.
 - **원논문**: 고유 논문 없음(프로젝트 아키텍처 실험). 관련 이론적 배경은 A1/A3 참조.
-- **Balatro FSD 적용 상태**: **v42/v43 구현·활성** `[검증됨]`. 플래그 `--v42-readout-mode replace`(alias `direct_pool_replace`, `token_model.py:140-150`), `scripts/train_token_ppo.py:335`, `scripts/run_v32a_converge.py:2921`. Wave 1 A1/A2 및 Option B가 `replace` 사용. warm-start 안전 가드(`--v42-backbone-lr-mult`, `--v42-head-lr-mult`, `--v41-adapter-lr-mult`, non-zero init)는 `docs/plans/V42_READOUT_AB_PILOT_PLAN.md` §2.4 참조.
+- **Balatro FSD 적용 상태**: **v42/v43 구현·활성** `[검증됨]`. 플래그 `--v42-readout-mode replace`(alias `direct_pool_replace`, `token_model.py:140-150`), `scripts/train_token_ppo.py:335`, `scripts/run_v32a_converge.py:2921`. Wave 1 A1/A2 및 Option B가 `replace` 사용. warm-start 안전 가드(`--v42-backbone-lr-mult`, `--v42-head-lr-mult`, `--v41-adapter-lr-mult`, non-zero init)는 `docs/archive/plans/V42_READOUT_AB_PILOT_PLAN.md` §2.4 참조.
 - **조합/충돌 규칙**: **A3(Multi-Query PMA)와 경쟁/확장 관계** — `replace`는 단순 Mean+Max 집계, PMA는 learnable query 기반 집계다. Layer-Fused PMA(`--use-v42-layer-fused-pma`)와 함께 쓰면 PMA 경로가 readout을 대체/확장한다(`token_model.py:1404-1405` 결합 제약 확인). `balance_gate`는 폐기(§1.3).
 
 ### A3. Multi-Query Attention Pooling (PMA) — Layer-Fused / Phase-Routed

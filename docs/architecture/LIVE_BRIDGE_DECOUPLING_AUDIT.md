@@ -337,7 +337,7 @@
 | 항목 | 판정 | 근거 |
 |---|---|---|
 | Exporter overhead `0.38ms` | **NOT FOUND** | 저장소 전체 검색 0건(`docs`, `scripts`, `src`, `mods`, `tests`, artifacts 등). 관련 문서는 `min_push_interval_s=0.25`, urgent 0.1s, 256KB cap만 기술 (`docs/PHASE4_LUA_COMPANION_EXPORTER.md:86-94`). 릴리스 전 실측 필요 |
-| `0ms casino tempo` | **설계/코드 상수, end-to-end 실측 아님** | `action_barrier.py:39-53,703-713` (normal debounce 0.0, blind 60–80ms). 관련 테스트 `tests/unit/test_action_barrier_fsm.py:641-769`; 문서 `docs/plans/LIVE_RUN_SIGNALS_DESIGN.md:14,328`. Exporter push throttle 0.25s/urgent 0.1s와 구분 |
+| `0ms casino tempo` | **설계/코드 상수, end-to-end 실측 아님** | `action_barrier.py:39-53,703-713` (normal debounce 0.0, blind 60–80ms). 관련 테스트 `tests/unit/test_action_barrier_fsm.py:641-769`; 문서 `docs/archive/plans/LIVE_RUN_SIGNALS_DESIGN.md:14,328`. Exporter push throttle 0.25s/urgent 0.1s와 구분 |
 | `refused_actions == 0` | **SLA 목표/테스트 지표** | Eval SLA `scripts/eval_token_transformer.py:229-267`; `promotion_gate.py:570-635`; 런타임 거부는 barrier circuit breaker(`action_barrier.py:953-991`)와 로그로 처리. 정적으로 0 보장되지 않음 |
 | `softlocks == 0` | **eval/promotion gate 목표** | `eval_token_transformer.py:229-267,633-636`; `promotion_gate.py:580-581`; `MASTER_PLAN.md:35,140` |
 | Action-Barrier | **구현/배선 확인** | `action_barrier.py:1-18,57-65,616-651,799-991,1046-1165`; `live_state_source.py:686,753-790,1458-1475`; `run_balatrobot_agent.py:4625-4631,7301-7311`; `tests/unit/test_action_barrier_fsm.py:104-991` |
