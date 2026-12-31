@@ -305,6 +305,268 @@ G.hand.cards = saved_cards
 """
         )
 
+    def test_play_animation_blind_beaten_locks_and_stale_hand_count_guards(self) -> None:
+        lua = _load_hud_lua()
+        # 1. Direct 4-arg gate matrix (including backward-compatible nil g_tbl)
+        lua.execute(
+            """
+local gate = BalatroFSD_HUD._ov.should_render_overlay_highlight
+local S = G.STATES
+local function make_cards(n)
+  local cards = {}
+  for i = 1, n do
+    cards[i] = {
+      T = { x = i * 1.2, y = 5, w = 1.1, h = 1.7 },
+      VT = { x = i * 1.2, y = 5, w = 1.1, h = 1.7 },
+    }
+  end
+  return cards
+end
+local function make_g(opts)
+  opts = opts or {}
+  return {
+    TILESIZE = 20,
+    TILESCALE = 4,
+    ROOM = { T = { x = 0.5, y = 0.5 } },
+    STATES = S,
+    STATE = opts.state or S.SELECTING_HAND,
+    STATE_COMPLETE = opts.state_complete,
+    CONTROLLER = opts.controller,
+    SETTINGS = opts.settings,
+    GAME = opts.game,
+    play = opts.play,
+    hand = { cards = make_cards(opts.hand_n or 5) },
+  }
+end
+local function hs(phase, status, paused, extra)
+  local t = {
+    phase = phase or "selecting_hand",
+    status = status or "RUNNING",
+    paused = paused == true,
+    selected_action = { action_type = "PlayHand", targets = { hand = { 0, 2, 4 } } },
+  }
+  if extra then
+    for k, v in pairs(extra) do t[k] = v end
+  end
+  return t
+end
+
+-- Normal input wait (both PAUSED=false and PAUSED=true) -> ON
+local normal_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = 100, blind = { chips = 3200 } },
+  state_complete = true,
+  controller = { locked = false },
+  settings = { paused = false },
+})
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, normal_g) == true)
+assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, normal_g) == true)
+
+-- (a) #G.play.cards == 3 with G.hand shrunk to 5 -> OFF (PAUSED=false & PAUSED=true)
+local anim_g = make_g({
+  hand_n = 5,
+  play = { cards = make_cards(3) },
+  game = { chips = 100, blind = { chips = 3200 } },
+  state_complete = true,
+  controller = { locked = false },
+})
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, anim_g) == false)
+assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, anim_g) == false)
+
+-- (b) chips >= blind.chips (5120 >= 3200) -> OFF (numeric and BigNumber via to_number)
+local won_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = 5120, blind = { chips = 3200 } },
+  state_complete = true,
+  controller = { locked = false },
+})
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, won_g) == false)
+assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, won_g) == false)
+
+-- Uninitialized 0 / 0 must NOT block
+local zero_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = 0, blind = { chips = 0 } },
+})
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, zero_g) == true)
+
+-- Post-blind SHOP still renders when chips >= blind.chips
+local shop_after_win = make_g({
+  state = S.SHOP,
+  hand_n = 0,
+  play = { cards = {} },
+  game = { chips = 5120, blind = { chips = 3200 } },
+})
+assert(gate({ phase = "shop", selected_action = { action_type = "Reroll" } }, S.SHOP, S, shop_after_win) == true)
+
+-- Talisman/BigNumber-like table converted via global to_number
+local orig_tn = _G.to_number
+_G.to_number = function(v)
+  if type(v) == "table" and type(v.val) == "number" then return v.val end
+  return tonumber(v)
+end
+local bignum_won_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = { val = 5120 }, blind = { chips = { val = 3200 } } },
+})
+local bignum_ok_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = { val = 100 }, blind = { chips = { val = 3200 } } },
+})
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, bignum_won_g) == false)
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, bignum_ok_g) == true)
+_G.to_number = orig_tn
+
+-- (c) STATE_COMPLETE == false -> OFF
+local incomplete_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = 100, blind = { chips = 3200 } },
+  state_complete = false,
+})
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, incomplete_g) == false)
+assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, incomplete_g) == false)
+
+-- (c) CONTROLLER.locked == true (paused=false or SETTINGS=nil) -> OFF; SETTINGS.paused=true -> ON
+local locked_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = 100, blind = { chips = 3200 } },
+  state_complete = true,
+  controller = { locked = true },
+  settings = { paused = false },
+})
+local locked_nil_settings = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = 100, blind = { chips = 3200 } },
+  state_complete = true,
+  controller = { locked = true },
+})
+local locked_paused_g = make_g({
+  hand_n = 5,
+  play = { cards = {} },
+  game = { chips = 100, blind = { chips = 3200 } },
+  state_complete = true,
+  controller = { locked = true },
+  settings = { paused = true },
+})
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, locked_g) == false)
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, locked_nil_settings) == false)
+assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, locked_paused_g) == true)
+
+-- Stale hand count mismatch (latched=8 vs #G.hand.cards=5) -> OFF
+BalatroFSD_HUD._last_hand_count = 8
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, normal_g) == false)
+assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, normal_g) == false)
+-- Explicit payload hand_count / hand_size overrides latched; non-number ignored
+assert(gate(hs("selecting_hand", "RUNNING", false, { hand_count = 5 }), S.SELECTING_HAND, S, normal_g) == true)
+assert(gate(hs("selecting_hand", "RUNNING", false, { hand_size = 8 }), S.SELECTING_HAND, S, normal_g) == false)
+assert(gate(hs("selecting_hand", "RUNNING", false, { hand_count = "5" }), S.SELECTING_HAND, S, normal_g) == false)
+
+-- status="THINKING" with #G.play.cards > 0 or changed #G.hand.cards -> OFF
+assert(gate(hs("selecting_hand", "THINKING", false, { hand_count = 5 }), S.SELECTING_HAND, S, anim_g) == false)
+assert(gate(hs("selecting_hand", "thinking", false), S.SELECTING_HAND, S, normal_g) == false)
+BalatroFSD_HUD._last_hand_count = nil
+"""
+        )
+
+        # 2. End-to-end latch via _poll_state_file -> hand shrinks 8 -> 5 -> cleared on shop
+        lua.execute(
+            """
+local function mk(n)
+  local t = {}
+  for i = 1, n do
+    t[i] = { T = { x = i * 1.1, y = 5, w = 1.0, h = 1.6 }, VT = { x = i * 1.1, y = 5, w = 1.0, h = 1.6 } }
+  end
+  return t
+end
+G.STATE = G.STATES.SELECTING_HAND
+G.STATE_COMPLETE = true
+G.CONTROLLER = { locked = false }
+G.SETTINGS = { paused = false }
+G.GAME = { chips = 100, blind = { chips = 3200 } }
+G.play = { cards = {} }
+G.hand = { cards = mk(8) }
+"""
+        )
+        play_8 = {
+            "status": "RUNNING",
+            "phase": "selecting_hand",
+            "step": 42,
+            "p_win": 0.62,
+            "action_label": "Play Three of a Kind",
+            "action_kind": "play",
+            "selected_action": {
+                "rank": 1,
+                "label": "Play Three of a Kind",
+                "action_type": "PlayHand",
+                "prob": 0.55,
+                "source": "policy",
+                "targets": {"hand": [0, 3, 4]},
+            },
+            "updated_at": WALL_NOW,
+        }
+        _push_and_poll(lua, play_8)
+        self.assertEqual(lua.eval("BalatroFSD_HUD._last_hand_count"), 8)
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 3)
+
+        # Normal PAUSED input wait -> last highlight stays ON
+        lua.execute("BalatroFSD_HUD.control.paused = true")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 3)
+        lua.execute("BalatroFSD_HUD.control.paused = false")
+
+        # Hand shrinks 8 -> 5 while THINKING arrives -> latched stays 8, highlight suppressed
+        lua.execute(
+            """
+local shrunk = {}
+for i = 1, 5 do shrunk[i] = G.hand.cards[i] end
+G.hand.cards = shrunk
+"""
+        )
+        thinking_payload = {**play_8, "status": "THINKING", "action_label": "Thinking..."}
+        _push_and_poll(lua, thinking_payload)
+        self.assertEqual(lua.eval("BalatroFSD_HUD._last_hand_count"), 8)
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+
+        # Live screenshot scenario: G.play has 3 cards and chips 5120 >= 3200
+        lua.execute(
+            """
+G.play = { cards = { {}, {}, {} } }
+G.GAME = { chips = 5120, blind = { chips = 3200 } }
+"""
+        )
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+
+        # Leaving selecting_hand clears latched hand count cleanly
+        _push_and_poll(
+            lua,
+            {
+                "status": "RUNNING",
+                "phase": "shop",
+                "step": 43,
+                "selected_action": {
+                    "rank": 1,
+                    "label": "Reroll",
+                    "action_type": "Reroll",
+                    "prob": 0.5,
+                    "source": "policy",
+                    "targets": {"button": "reroll"},
+                },
+                "updated_at": WALL_NOW,
+            },
+        )
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._last_hand_count"))
+
     def test_paused_preserves_highlight_and_clears_on_animation_or_phase_mismatch(self) -> None:
         lua = _load_hud_lua()
         payload = {

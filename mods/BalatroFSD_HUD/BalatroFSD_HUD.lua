@@ -80,6 +80,10 @@ HUD.state = HUD.state or {
     review_status = "idle",
     inference_ms = 0,
     updated_at = 0,
+    hands_left = nil,
+    discards_left = nil,
+    hand_count = nil,
+    hand_size = nil,
     board_fingerprint = nil,
     ui_fingerprint = nil,
     frame_id = 0,
@@ -185,6 +189,7 @@ HUD._last_action_t = 0
 HUD._idle_since_t = nil
 HUD._action_target = nil
 HUD._last_action_sig = nil
+HUD._last_hand_count = nil
 HUD._bus_ctrl_seq = HUD._bus_ctrl_seq or 0
 HUD._last_bus_inbound_t = HUD._last_bus_inbound_t or 0
 HUD._last_bus_state_t = HUD._last_bus_state_t or 0
@@ -336,6 +341,7 @@ local function reset_sticky_and_anim()
     end
     HUD._active_overlay_highlights = {}
     HUD._last_highlight_phase = nil
+    HUD._last_hand_count = nil
     local a = HUD._anim
     if type(a) == "table" then
         a.pwin_disp = nil
@@ -3778,6 +3784,8 @@ local function poll_state_file()
         -- Optional nil-safe UX v2 fields (absent fields reset to nil).
         HUD.state.hands_left = finite_number(parsed.hands_left, nil, 0, 1000000)
         HUD.state.discards_left = finite_number(parsed.discards_left, nil, 0, 1000000)
+        HUD.state.hand_count = _ov.explicit_payload_hand_count({ hand_count = parsed.hand_count })
+        HUD.state.hand_size = _ov.explicit_payload_hand_count({ hand_size = parsed.hand_size })
         HUD.state.hand_cards = nil
         if type(parsed.hand_cards) == "table" then
             HUD.state.hand_cards = parsed.hand_cards
@@ -3858,15 +3866,9 @@ local function poll_state_file()
         end
         apply_lifecycle_fields(parsed, previous_run_generation)
 
-        local action_sig = table.concat({
-            tostring(HUD.state.step),
-            tostring(HUD.state.phase),
-            tostring(HUD.state.last_action),
-            tostring(HUD.state.action_label),
-            tostring(HUD.state.target_area),
-            tostring(#(HUD.state.target_indices or {})),
-        }, "|")
-        if HUD._last_action_sig == nil or action_sig ~= HUD._last_action_sig then
+        local action_sig = _ov.action_sig_from_state(HUD.state)
+        local action_sig_changed = (HUD._last_action_sig == nil or action_sig ~= HUD._last_action_sig)
+        if action_sig_changed then
             HUD._last_action_sig = action_sig
             HUD._action_target = {
                 phase = HUD.state.phase,
@@ -3886,6 +3888,7 @@ local function poll_state_file()
         then
             HUD._action_target.action_state_key = HUD.state.action_state_key
         end
+        _ov.latch_hand_count(HUD.state, (type(G) == "table") and G or nil, action_sig_changed)
         if HUD.state.status == "IDLE" then
             if HUD._idle_since_t == nil then
                 HUD._idle_since_t = now
@@ -4121,6 +4124,8 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     HUD.state.review_status = normalize_review_status(parsed.review_status)
     HUD.state.hands_left = finite_number(parsed.hands_left, nil, 0, 1000000)
     HUD.state.discards_left = finite_number(parsed.discards_left, nil, 0, 1000000)
+    HUD.state.hand_count = _ov.explicit_payload_hand_count({ hand_count = parsed.hand_count })
+    HUD.state.hand_size = _ov.explicit_payload_hand_count({ hand_size = parsed.hand_size })
     if type(parsed.hand_cards) == "table" then
         HUD.state.hand_cards = parsed.hand_cards
     else
@@ -4168,6 +4173,13 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     HUD.state.dwell_active = normalize_bool_value(parsed.dwell_active)
     HUD.state.dwell_pad_ms = finite_number(parsed.dwell_pad_ms, nil, 0, 1000000)
     apply_lifecycle_fields(parsed, previous_run_generation)
+
+    local bus_action_sig = _ov.action_sig_from_state(HUD.state)
+    local bus_sig_changed = (HUD._last_action_sig == nil or bus_action_sig ~= HUD._last_action_sig)
+    if bus_sig_changed then
+        HUD._last_action_sig = bus_action_sig
+    end
+    _ov.latch_hand_count(HUD.state, (type(G) == "table") and G or nil, bus_sig_changed)
 
     if HUD._last_seen_step < 0 then
         HUD._last_seen_step = new_step
@@ -5429,19 +5441,233 @@ function _ov.action_token_from_hud_state(hud_state)
     return ""
 end
 
+function _ov.to_numeric(val)
+    if val == nil then
+        return nil
+    end
+    if type(val) == "number" then
+        if _ov.is_finite_num(val) then
+            return val
+        end
+        return nil
+    end
+    local tn = rawget(_G, "to_number")
+    local tn_callable = (type(tn) == "function")
+    if (not tn_callable) and type(tn) == "table" then
+        local mt = getmetatable(tn)
+        if type(mt) == "table" and type(mt.__call) == "function" then
+            tn_callable = true
+        end
+    end
+    if tn_callable then
+        local ok, converted = pcall(tn, val)
+        if ok and _ov.is_finite_num(converted) then
+            return converted
+        end
+    end
+    local n = tonumber(val)
+    if _ov.is_finite_num(n) then
+        return n
+    end
+    return nil
+end
+
+function _ov.has_play_cards(g_tbl)
+    return type(g_tbl) == "table"
+        and type(g_tbl.play) == "table"
+        and type(g_tbl.play.cards) == "table"
+        and #g_tbl.play.cards > 0
+end
+
+function _ov.is_blind_beaten(g_tbl)
+    if type(g_tbl) ~= "table"
+        or type(g_tbl.GAME) ~= "table"
+        or type(g_tbl.GAME.blind) ~= "table"
+    then
+        return false
+    end
+    local blind_chips = _ov.to_numeric(g_tbl.GAME.blind.chips)
+    if blind_chips == nil or blind_chips <= 0 then
+        return false
+    end
+    local cur_chips = _ov.to_numeric(g_tbl.GAME.chips)
+    if cur_chips == nil then
+        return false
+    end
+    return cur_chips >= blind_chips
+end
+
+function _ov.is_transition_locked(g_tbl)
+    if type(g_tbl) ~= "table" then
+        return false
+    end
+    if g_tbl.STATE_COMPLETE == false then
+        return true
+    end
+    if type(g_tbl.CONTROLLER) == "table" and g_tbl.CONTROLLER.locked == true then
+        local is_game_paused = (type(g_tbl.SETTINGS) == "table" and g_tbl.SETTINGS.paused == true)
+        if not is_game_paused then
+            return true
+        end
+    end
+    return false
+end
+
+function _ov.current_hand_count(g_tbl)
+    if type(g_tbl) == "table"
+        and type(g_tbl.hand) == "table"
+        and type(g_tbl.hand.cards) == "table"
+    then
+        return #g_tbl.hand.cards
+    end
+    return nil
+end
+
+function _ov.explicit_payload_hand_count(hud_state)
+    if type(hud_state) ~= "table" then
+        return nil
+    end
+    if type(hud_state.hand_count) == "number"
+        and _ov.is_finite_num(hud_state.hand_count)
+        and hud_state.hand_count >= 0
+    then
+        return math.floor(hud_state.hand_count)
+    end
+    if type(hud_state.hand_size) == "number"
+        and _ov.is_finite_num(hud_state.hand_size)
+        and hud_state.hand_size >= 0
+    then
+        return math.floor(hud_state.hand_size)
+    end
+    return nil
+end
+
+function _ov.expected_hand_count(hud_state)
+    local explicit_hc = _ov.explicit_payload_hand_count(hud_state)
+    if explicit_hc ~= nil then
+        return explicit_hc
+    end
+    if type(HUD._last_hand_count) == "number"
+        and _ov.is_finite_num(HUD._last_hand_count)
+        and HUD._last_hand_count >= 0
+    then
+        return math.floor(HUD._last_hand_count)
+    end
+    return nil
+end
+
+function _ov.is_stale_hand_mismatch(hud_state, g_tbl)
+    local expected_hc = _ov.expected_hand_count(hud_state)
+    if expected_hc == nil then
+        return false
+    end
+    local cur_hc = _ov.current_hand_count(g_tbl)
+    if cur_hc == nil then
+        return false
+    end
+    return expected_hc ~= cur_hc
+end
+
+function _ov.action_sig_from_state(st)
+    if type(st) ~= "table" then
+        return ""
+    end
+    return table.concat({
+        tostring(st.step),
+        tostring(st.phase),
+        tostring(st.last_action),
+        tostring(st.action_label),
+        tostring(st.target_area),
+        tostring(#(st.target_indices or {})),
+    }, "|")
+end
+
+function _ov.latch_hand_count(hud_state, g_tbl, action_sig_changed)
+    if type(hud_state) ~= "table" then
+        HUD._last_hand_count = nil
+        return
+    end
+    local ph = trim_str(hud_state.phase or ""):lower()
+    if ph ~= "selecting_hand" then
+        HUD._last_hand_count = nil
+        return
+    end
+    local g = g_tbl
+    if g == nil then
+        g = (type(G) == "table") and G or nil
+    end
+    if type(g) ~= "table" then
+        g = nil
+    end
+    local explicit_hc = _ov.explicit_payload_hand_count(hud_state)
+    local raw_status = normalize_status_raw(hud_state.status)
+    local play_busy = _ov.has_play_cards(g)
+    if action_sig_changed then
+        if explicit_hc ~= nil then
+            HUD._last_hand_count = explicit_hc
+        elseif (not play_busy)
+            and (not _ov.is_blind_beaten(g))
+            and raw_status ~= "THINKING"
+            and raw_status ~= "PAUSED"
+            and raw_status ~= "DISCONNECTED"
+            and raw_status ~= "WAITING"
+            and raw_status ~= "WAIT"
+            and raw_status ~= "LAUNCHING..."
+            and raw_status ~= "LAUNCHING"
+        then
+            local cur_hc = _ov.current_hand_count(g)
+            if cur_hc ~= nil and cur_hc > 0 then
+                HUD._last_hand_count = cur_hc
+            end
+        end
+    elseif explicit_hc ~= nil and not play_busy then
+        HUD._last_hand_count = explicit_hc
+    end
+end
+
 -- Pure nil-safe G.STATE phase gate for in-game overlay highlights.
 -- Enforces:
 --   1. Non-input / animation / transition states -> false (even when PAUSED=true)
 --   2. nil g_state or nil/non-table g_states -> false
---   3. 1:1 input phase <-> hud_state.phase / action_type match
---   4. Non-empty G.hand.cards for PlayHand/Discard when G.hand table exists
-function _ov.should_render_overlay_highlight(hud_state, g_state, g_states)
+--   3. Play-animation, blind-beaten, STATE_COMPLETE/CONTROLLER.locked, and
+--      stale hand-count guards (even when PAUSED=true)
+--   4. THINKING + (active G.play.cards or stale hand count) -> false
+--   5. 1:1 input phase <-> hud_state.phase / action_type match
+--   6. Non-empty G.hand.cards for PlayHand/Discard when G.hand table exists
+function _ov.should_render_overlay_highlight(hud_state, g_state, g_states, g_tbl)
     local bucket = _ov.phase_bucket_for_g_state(g_state, g_states)
     if bucket == nil then
         return false
     end
     if type(hud_state) ~= "table" then
         return false
+    end
+    local g = g_tbl
+    if g == nil then
+        g = (type(G) == "table") and G or nil
+    end
+    if type(g) ~= "table" then
+        g = nil
+    end
+    if _ov.is_transition_locked(g) then
+        return false
+    end
+    local status_up = trim_str(hud_state.status or ""):upper()
+    if status_up == "THINKING" then
+        if _ov.has_play_cards(g) or _ov.is_stale_hand_mismatch(hud_state, g) then
+            return false
+        end
+    end
+    if bucket == "selecting_hand" then
+        if _ov.has_play_cards(g) then
+            return false
+        end
+        if _ov.is_blind_beaten(g) then
+            return false
+        end
+        if _ov.is_stale_hand_mismatch(hud_state, g) then
+            return false
+        end
     end
     local hud_phase = trim_str(hud_state.phase or ""):lower()
     if hud_phase == "" or hud_phase == "-" or hud_phase ~= bucket then
@@ -5455,9 +5681,8 @@ function _ov.should_render_overlay_highlight(hud_state, g_state, g_states)
         end
     end
     if bucket == "selecting_hand" and (at == "playhand" or at == "play" or at == "discard") then
-        local g_tbl = (type(G) == "table") and G or nil
-        if g_tbl ~= nil and type(g_tbl.hand) == "table" then
-            if type(g_tbl.hand.cards) ~= "table" or #g_tbl.hand.cards == 0 then
+        if g ~= nil and type(g.hand) == "table" then
+            if type(g.hand.cards) ~= "table" or #g.hand.cards == 0 then
                 return false
             end
         end
@@ -5523,13 +5748,16 @@ function _ov.suppressed_reason(state, control, live, eval_res)
         and type(HUD._sticky.selected_action) == "table"
     then
         gate_state = {
+            status = st.status,
             phase = HUD._sticky.phase or st.phase,
+            hand_count = st.hand_count,
+            hand_size = st.hand_size,
             selected_action = HUD._sticky.selected_action,
             top_actions = HUD._sticky.top_actions,
             action_kind = HUD._sticky.action_kind or st.action_kind,
         }
     end
-    if not _ov.should_render_overlay_highlight(gate_state, g_tbl.STATE, g_tbl.STATES) then
+    if not _ov.should_render_overlay_highlight(gate_state, g_tbl.STATE, g_tbl.STATES, g_tbl) then
         return "g_state_blocked"
     end
     return nil
@@ -5575,6 +5803,9 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
     end
     if cur_phase ~= "" and cur_phase ~= "-" then
         HUD._last_highlight_phase = cur_phase
+        if cur_phase ~= "selecting_hand" then
+            HUD._last_hand_count = nil
+        end
     end
 
     local is_paused = (type(HUD.control) == "table" and HUD.control.paused == true)
@@ -5586,6 +5817,7 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
         return {}, "no_action"
     end
 
+    local g_tbl = (type(G) == "table") and G or nil
     local items = {}
     local targets = act.targets
     local at_low = tostring(act.action_type or ""):lower()
@@ -5596,6 +5828,18 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
         if type(indices) ~= "table" or #indices == 0 then
             return
         end
+        if type(area_obj) ~= "table" or type(area_obj.cards) ~= "table" then
+            return
+        end
+        local area_len = #area_obj.cards
+        if area_len == 0 then
+            return
+        end
+        if area_name == "hand" and cur_phase == "selecting_hand" then
+            if _ov.is_stale_hand_mismatch(st, g_tbl) then
+                return
+            end
+        end
         local col = _ov.highlight_color(act.action_type, act.kind, role)
         local badge_txt = _ov.badge_text(act, role)
         local seen = {}
@@ -5603,7 +5847,8 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
             local idx0 = tonumber(indices[i])
             if _ov.is_finite_num(idx0) and idx0 >= 0 then
                 local k = math.floor(idx0)
-                if not seen[k] then
+                local idx1 = k + 1
+                if idx1 >= 1 and idx1 <= area_len and not seen[k] then
                     seen[k] = true
                     local card = _ov.safe_area_card_at(area_obj, k)
                     if card then
@@ -5629,7 +5874,6 @@ function _ov.build_items(state, live, eval_res, sw, sh, use_sticky)
         end
     end
 
-    local g_tbl = (type(G) == "table") and G or nil
     if g_tbl then
         -- Dual-highlight support: pack_cards + target hand simultaneously,
         -- or consumeables + target hand simultaneously.

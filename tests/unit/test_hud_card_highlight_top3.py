@@ -656,6 +656,145 @@ G = {
             areas, ["button", "consumeables", "shop_booster", "shop_jokers", "shop_vouchers"]
         )
 
+    def test_play_anim_blind_beaten_and_stale_hand_index_suppress_highlight(self) -> None:
+        lua = _load_hud_lua()
+        lua.execute(
+            """
+local function mk(n)
+  local cards = {}
+  for i = 1, n do
+    cards[i] = {
+      VT = { x = 0.5 + i * 1.1, y = 5.5, w = 1.0, h = 1.6 },
+      T = { x = 0.5 + i * 1.1, y = 5.5, w = 1.0, h = 1.6 },
+    }
+  end
+  return cards
+end
+G = {
+  TILESIZE = 20,
+  TILESCALE = 4,
+  ROOM = { T = { x = 0.5, y = 0.25 } },
+  STATE = 1,
+  STATES = {
+    SELECTING_HAND = 1,
+    HAND_PLAYED = 2,
+    DRAW_TO_HAND = 3,
+    SHOP = 5,
+  },
+  STATE_COMPLETE = true,
+  CONTROLLER = { locked = false },
+  SETTINGS = { paused = false },
+  GAME = { chips = 100, blind = { chips = 3200 } },
+  play = { cards = {} },
+  hand = { cards = mk(8) },
+}
+"""
+        )
+        payload = {
+            "status": "RUNNING",
+            "phase": "selecting_hand",
+            "step": 100,
+            "p_win": 0.55,
+            "action_kind": "play",
+            "action_label": "Play 3 Cards",
+            "selected_action": {
+                "rank": 1,
+                "label": "Play 3 Cards",
+                "action_type": "PlayHand",
+                "prob": 0.55,
+                "source": "policy",
+                "targets": {"hand": [0, 3, 4]},
+            },
+            "updated_at": WALL_NOW,
+        }
+        lua.globals().MOCK_FILES["M:/hud/fsd_hud_state.json"] = json.dumps(payload)
+        lua.execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 3)
+
+        # Normal wait with PAUSED=true keeps last highlight ON
+        lua.execute("BalatroFSD_HUD.control.paused = true")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 3)
+
+        # Play animation active (#G.play.cards == 3) -> OFF (PAUSED=true and false)
+        lua.execute("G.play.cards = { {}, {}, {} }")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+        lua.execute("BalatroFSD_HUD.control.paused = false")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+
+        # chips >= blind.chips (5120 >= 3200) with empty G.play -> OFF (both numeric & BigNumber)
+        lua.execute("G.play.cards = {}; G.GAME = { chips = 5120, blind = { chips = 3200 } }")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+
+        lua.execute(
+            """
+_G.to_number = function(v)
+  if type(v) == "table" and v.n ~= nil then return v.n end
+  return tonumber(v)
+end
+G.GAME = { chips = { n = 5120 }, blind = { chips = { n = 3200 } } }
+"""
+        )
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+        lua.execute("_G.to_number = nil; G.GAME = { chips = 100, blind = { chips = 3200 } }")
+
+        # STATE_COMPLETE == false -> OFF
+        lua.execute("G.STATE_COMPLETE = false")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+        lua.execute("G.STATE_COMPLETE = true")
+
+        # CONTROLLER.locked == true (paused=false -> OFF; SETTINGS.paused=true -> ON)
+        lua.execute("G.CONTROLLER.locked = true; G.SETTINGS.paused = false")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+        lua.execute("G.SETTINGS.paused = true")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 3)
+        lua.execute("G.CONTROLLER.locked = false; G.SETTINGS.paused = false")
+
+        # Stale hand count mismatch (latched=8, hand shrunk to 5) -> NO remapping, 0 highlights
+        lua.execute("local s = {}; for i = 1, 5 do s[i] = G.hand.cards[i] end; G.hand.cards = s")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+
+        # THINKING with shrunk hand or active play cards -> 0 highlights
+        thinking = {**payload, "status": "THINKING"}
+        lua.globals().MOCK_FILES["M:/hud/fsd_hud_state.json"] = json.dumps(thinking)
+        lua.execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+        lua.execute("G.play.cards = { {}, {}, {} }")
+        _draw_reset(lua)
+        self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
+
+        # Restore valid 5-card state with matching explicit hand_count -> ON
+        # and out-of-bounds index 7 is strictly excluded (no remapping/crash)
+        fresh5 = {
+            **payload,
+            "step": 101,
+            "hand_count": 5,
+            "selected_action": {
+                "rank": 1,
+                "label": "Play 2 Cards",
+                "action_type": "PlayHand",
+                "prob": 0.61,
+                "source": "policy",
+                "targets": {"hand": [0, 4, 7]},
+            },
+        }
+        lua.execute("G.play.cards = {}")
+        lua.globals().MOCK_FILES["M:/hud/fsd_hud_state.json"] = json.dumps(fresh5)
+        lua.execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()")
+        _draw_reset(lua)
+        hl = lua.globals().BalatroFSD_HUD._active_overlay_highlights
+        self.assertEqual([int(hl[i]["index0"]) for i in range(1, len(hl) + 1)], [0, 4])
+
 
 if __name__ == "__main__":
     unittest.main()
