@@ -60,6 +60,7 @@ from balatro_fsd.training.encoder import (
 )
 from balatro_fsd.training.obs_versions import (
     GROUP_MAX_SLOTS,
+    OBS_VERSION_V11,
     TOKEN_GROUPS,
     global_token_dim_for_version,
     group_dims_for_version,
@@ -266,7 +267,7 @@ def _unpack_native_pointer_masks(
 def encode_live_frame_from_player_view_native(
     player_view: Mapping[str, Any] | str | None,
     *,
-    obs_version: str = "v11_zero_drop_p2",
+    obs_version: str = OBS_VERSION_V11,
     include_joker_reorder: bool = False,
     include_physics_probe: bool = True,
     enabled: bool = True,
@@ -382,7 +383,7 @@ def validate_live_frame_json_payload(
 def encode_live_frame_json_native(
     snapshot: dict[str, Any],
     *,
-    obs_version: str = "v9_all_deck",
+    obs_version: str = OBS_VERSION_V11,
     combat: dict[str, Any] | None = None,
     boss_impact: dict[str, Any] | None = None,
     physics_hint: dict[str, Any] | None = None,

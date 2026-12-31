@@ -390,6 +390,7 @@ def _canonical_defaults_snapshot() -> dict[str, Any]:
         "usage_planet": 0,
         "usage_spectral": 0,
         "usage_all": 0,
+        "probabilities_normal": 1.0,
     }
 
 

@@ -1285,6 +1285,10 @@ class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
             # VSR replay parity: PhysicsPlanKey now includes ante/round/aux_hash so
             # cached probe plans cannot leak across public states; records/arrays
             # hashes are refreshed (report summary hash unchanged).
+            print(
+                f"GOLDEN_HASHES report={report_sha} records={records_sha} arrays={arrays_sha}",
+                flush=True,
+            )
             self.assertEqual(
                 report_sha,
                 "4ceefb186d27fea79140b0ad43cf920900c596718958fd10c24b6c73cf872d0a",

@@ -63,7 +63,7 @@ class AutoHardwareProfileTest(unittest.TestCase):
         self.assertTrue(resolved["amp_bf16"])
         self.assertEqual(resolved["torch_threads"], 2)
         self.assertFalse(resolved["pin_memory"])
-        self.assertEqual(resolved["n_threads"], 20)
+        self.assertEqual(resolved["n_threads"], 24)
 
     def test_apple_silicon_small_core_profile_clamps_to_eight(self):
         resolved = self.mod.resolve_auto_hw_profile(

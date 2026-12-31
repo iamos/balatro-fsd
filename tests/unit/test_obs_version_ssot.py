@@ -410,8 +410,10 @@ class TestObsVersionsSSOT(unittest.TestCase):
         expected_files = {
             "scripts/audit_gold_losses.py": "OBS_VERSION_AUTO_CHOICES",
             "scripts/audit_resolver_ceiling_pointer.py": "OBS_VERSION_AUTO_CHOICES",
+            "scripts/collect_filtered_winner_bc.py": "OBS_VERSION_CHOICES",
             "scripts/eval_closed_loop_search.py": "OBS_VERSION_AUTO_CHOICES",
             "scripts/eval_shop_search.py": "OBS_VERSION_CHOICES",
+            "scripts/run_v42.py": "OBS_VERSION_CHOICES",
             "scripts/eval_token_transformer.py": "OBS_VERSION_CHOICES",
             "scripts/run_v31c_converge.py": "OBS_VERSION_CHOICES",
             "scripts/run_v32a_converge.py": "OBS_VERSION_CHOICES",

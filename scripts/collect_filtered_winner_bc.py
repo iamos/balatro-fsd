@@ -58,6 +58,7 @@ from balatro_fsd.review.postgame_review import (  # noqa: E402
     validate_exit_train_seed_range,
 )
 from balatro_fsd.training.obs_versions import (  # noqa: E402
+    OBS_VERSION_CHOICES,
     OBS_VERSION_V11,
     group_flat_offsets_for_version,
     normalize_obs_version,
@@ -841,7 +842,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
     p.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--device", default="cpu")
-    p.add_argument("--obs-version", default=DEFAULT_OBS_VERSION)
+    p.add_argument(
+        "--obs-version", choices=OBS_VERSION_CHOICES, default=DEFAULT_OBS_VERSION
+    )
     p.add_argument("--deck", default="b_red")
     p.add_argument("--stake", type=int, default=8)
     p.add_argument("--seeds-start", type=int, default=0)

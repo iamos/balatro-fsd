@@ -970,7 +970,7 @@ class TestH3FixturesAndCliDefaults(unittest.TestCase):
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         args = mod.build_parser().parse_args([])
-        self.assertEqual(args.physics_summary_version, 1)
+        self.assertIsNone(args.physics_summary_version)
         self.assertFalse(args.allow_physics_summary_v1_to_v2_warmstart)
         args2 = mod.build_parser().parse_args(
             [

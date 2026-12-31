@@ -38,11 +38,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+_SRC_DIR = Path(__file__).resolve().parents[2] / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+from balatro_fsd.training.obs_versions import OBS_VERSION_V11  # noqa: E402
+
 PREFLIGHT_SCHEMA = "balatro_fsd.win11_preflight/1"
 PREFLIGHT_PROFILES = ("dev", "standalone")
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_ASSET_NAME = "_native.pyd"
-DEFAULT_EXPECTED_OBS_VERSION = "v11_zero_drop_p2"
+DEFAULT_EXPECTED_OBS_VERSION = OBS_VERSION_V11
 DEFAULT_BALATROBOT_URL = "http://127.0.0.1:12346"
 DEFAULT_EXPORTER_HOST = "127.0.0.1"
 DEFAULT_EXPORTER_PORT = 47830

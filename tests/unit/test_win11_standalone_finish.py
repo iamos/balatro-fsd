@@ -379,7 +379,7 @@ class Win11StandaloneFinishPreflightTest(unittest.TestCase):
         return self.mod.run_preflight(
             cfg,
             native_importer=lambda _p: {"module": "balatro_fsd._native", "file": "_native.pyd"},
-            checkpoint_loader=lambda _p: {"obs_version": "v9_all_deck", "weights": "ema"},
+            checkpoint_loader=lambda _p: {"obs_version": "v11_zero_drop_p2", "weights": "ema"},
             runtime_probe=lambda: FAKE_RUNTIME_NO_BOT,
         )
 

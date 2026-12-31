@@ -38,6 +38,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+from balatro_fsd.training.obs_versions import OBS_VERSION_V11  # noqa: E402
 
 V40_CANDIDATE_PATH = "artifacts/v40_true_win/phase3_vsr_exit/V40_CANDIDATE.pt"
 V40_CANDIDATE_SHA256 = (
@@ -53,7 +56,7 @@ DEFAULT_PRESET = "v39c-mps"
 DEFAULT_DECK = "b_red"
 DEFAULT_STAKE = 8
 DEFAULT_SEED_PREFIX = "TOKEN_TRAIN_V41_"
-DEFAULT_OBS_VERSION = "v11_zero_drop_p2"
+DEFAULT_OBS_VERSION = OBS_VERSION_V11
 DEFAULT_PHYSICS_SUMMARY_VERSION = 2
 DEFAULT_V41_CLS_READOUT_INIT_STD = 0.0
 DEFAULT_V41_NEW_FEATURE_INIT_STD = 0.01

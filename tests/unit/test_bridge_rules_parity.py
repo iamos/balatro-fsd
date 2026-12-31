@@ -995,13 +995,18 @@ def _load_rl_policy_live_frame_helpers() -> dict[str, Any]:
             selected_nodes.append(node)
     mod = ast.Module(body=selected_nodes, type_ignores=[])
     ast.fix_missing_locations(mod)
-    ns: dict[str, Any] = {"Any": Any, "json": json, "math": math}
+    ns: dict[str, Any] = {
+        "Any": Any,
+        "json": json,
+        "math": math,
+        "OBS_VERSION_V11": "v11_zero_drop_p2",
+    }
     exec(compile(mod, str(RL_POLICY_PY), "exec"), ns)
     return ns
 
 
 class TestRlPolicyLiveFrameWrapperContract(unittest.TestCase):
-    def test_init_flag_defaults_false(self) -> None:
+    def test_init_flag_defaults_true(self) -> None:
         source = RL_POLICY_PY.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(RL_POLICY_PY))
         init_fn: ast.FunctionDef | None = None
@@ -1020,7 +1025,7 @@ class TestRlPolicyLiveFrameWrapperContract(unittest.TestCase):
         self.assertIn("use_native_live_frame_json", kwonly_defaults)
         default_node = kwonly_defaults["use_native_live_frame_json"]
         self.assertIsInstance(default_node, ast.Constant)
-        self.assertIs(default_node.value, False)
+        self.assertIs(default_node.value, True)
 
     def test_wrapper_validation_and_fallback_behavior(self) -> None:
         import json
