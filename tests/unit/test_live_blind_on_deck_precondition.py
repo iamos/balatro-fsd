@@ -214,6 +214,7 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
         unprepared = _blind_select_sample(
             blind_on_deck=None,
             blind_select_ready=False,
+            phase_ready=True,
             fingerprint="fp-unprepared",
         )
         ready = _blind_select_sample(
@@ -254,6 +255,7 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
         stuck = _blind_select_sample(
             blind_on_deck=None,
             blind_select_ready=False,
+            phase_ready=True,
             fingerprint="fp-stuck",
         )
         source = _SeqStateSource([stuck])

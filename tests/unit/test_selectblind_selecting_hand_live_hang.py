@@ -480,11 +480,12 @@ class SelectBlindToSelectingHandHangRegressionTest(unittest.TestCase):
         hand = _add_hand_cards(
             _make_selecting_hand_view(ante=1, round_num=1, hands_left=4)
         )
-        # Exporter readiness stays false (idle scheduler result) forever.
+        # Phase is ready for decision but animation never idles, so the
+        # background overlap scheduler stays pending forever.
         pending_sample = _exporter_sample(
             hand,
             fsd_meta={
-                "phase_ready": False,
+                "phase_ready": True,
                 "anim_idle": False,
                 "state_fingerprint": "fp-hand-pending",
                 "terminal_state": False,

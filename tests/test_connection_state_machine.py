@@ -775,7 +775,7 @@ class AgentConnectionMachineIntegrationTest(unittest.TestCase):
                 if method == "play":
                     state["play_calls"] += 1
                     if state["play_calls"] <= 2:
-                        raise cli.BalatroBotTransportError("action timeout")
+                        raise cli.BalatroBotTransportError("connection reset")
                 return {"ok": True}
 
         def patch_cli(stack: contextlib.ExitStack, mod: Any) -> None:
