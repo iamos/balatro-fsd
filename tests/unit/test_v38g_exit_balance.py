@@ -1260,7 +1260,7 @@ class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
             )
             self.assertEqual(
                 records_sha,
-                "e2621ce526e3fed21d4a8e875f377bac466ce3432e80ff5553332372bf0fc387",
+                "c24c689010f12503880e7b30a80224e5574e12d615195cc744133f8a19bcebd5",
             )
             self.assertEqual(
                 arrays_sha,

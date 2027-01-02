@@ -30,7 +30,11 @@ from balatro_fsd.search.belief_macro_teacher import (
     save_belief_macro_records_jsonl,
     save_belief_macro_records_npz,
 )
-from balatro_fsd.training.obs_versions import OBS_VERSION_CHOICES
+from balatro_fsd.training.obs_versions import (
+    OBS_VERSION_AUTO_CHOICES,
+    OBS_VERSION_V11,
+    normalize_obs_version,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -55,8 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.05)
     parser.add_argument(
         "--obs-version",
-        default="v11_zero_drop_p2",
-        choices=OBS_VERSION_CHOICES,
+        default="auto",
+        choices=OBS_VERSION_AUTO_CHOICES,
     )
     parser.add_argument("--rayon-threads", type=int, default=2)
     parser.add_argument("--teacher-id", default="belief_macro_teacher_v1")
@@ -139,6 +143,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    requested_obs = str(args.obs_version).strip().lower()
+    resolved_obs = (
+        OBS_VERSION_V11 if requested_obs == "auto" else normalize_obs_version(requested_obs)
+    )
     cfg = BeliefMacroTeacherConfig(
         horizon_antes=int(args.horizon_antes),
         belief_k=int(args.belief_k),
@@ -147,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         max_steps=int(args.max_steps),
         budget_ms=float(args.budget_ms),
         temperature=float(args.temperature),
-        obs_version=str(args.obs_version),
+        obs_version=resolved_obs,
         rayon_threads=int(args.rayon_threads),
         teacher_id=str(args.teacher_id),
         platt_a=cal.get("platt_a"),

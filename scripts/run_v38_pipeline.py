@@ -1283,7 +1283,9 @@ def main(argv: list[str] | None = None) -> int:
             positive_mining=args.positive_mining,
             reset_exit_schedule=args.reset_exit_schedule,
             obs_version=args.obs_version,
-            allow_v9_to_v10_warmstart=bool(args.allow_v9_to_v10_warmstart),
+            allow_v9_to_v10_warmstart=bool(
+                getattr(args, "allow_v9_to_v10_warmstart", False)
+            ),
             allow_v9_to_v11_warmstart=bool(getattr(args, "allow_v9_to_v11_warmstart", False)),
             allow_v10_to_v11_warmstart=bool(getattr(args, "allow_v10_to_v11_warmstart", False)),
             loss_terminal_score_coef=args.loss_terminal_score_coef,

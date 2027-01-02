@@ -38,6 +38,7 @@ from balatro_fsd.strategy.native_pool import (
     NUM_POINTER_ACTION_TYPES,
     NativeClosedLoopPoolAdapter,
 )
+from balatro_fsd.training.obs_versions import OBS_VERSION_V11
 
 # Status values emitted by closed_loop_pool completed tuples (mirrors Rust).
 _STATUS_OK_TERMINAL = 1
@@ -61,7 +62,7 @@ class BeliefMacroTeacherConfig:
     max_steps: int = 256
     budget_ms: float = 15000.0
     temperature: float = 0.05
-    obs_version: str = "v11_zero_drop_p2"
+    obs_version: str = OBS_VERSION_V11
     rayon_threads: int = 2
     seed_max_index: int = 1999
     teacher_id: str = "belief_macro_teacher_v1"

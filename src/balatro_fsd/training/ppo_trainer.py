@@ -1,12 +1,15 @@
 """Online PPO update loop, staleness KL, dryrun, critic warmup, and run_ppo driver."""
 
 import argparse
+import collections  # noqa: F401
 import json
 import logging
 import math
 import multiprocessing
 import os
+import platform  # noqa: F401
 import subprocess
+import sys  # noqa: F401
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +22,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402,F401
 import torch.nn.functional as F  # noqa: E402
 
 from balatro_fsd.diagnostics.repr_health import (  # noqa: E402
@@ -36,33 +40,63 @@ from balatro_fsd.training.exit_distill import (  # noqa: E402
     compute_exit_beta,
     compute_exit_ce_loss_and_acc,
 )
-from balatro_fsd.training.hardware import (  # noqa: E402
+from balatro_fsd.training.hardware import (  # noqa: E402,F401
+    _probe_cuda_microbatch,
+    apply_auto_hw_profile,
+    detect_hardware_profile,
+    finalize_hardware_args,
+    resolve_auto_hw_profile,
     resolve_runtime_microbatch,
 )
-from balatro_fsd.training.native_collector import (  # noqa: E402
+from balatro_fsd.training.native_collector import (  # noqa: E402,F401
+    _STAKE_BUCKET_KEYS,
     NativeTokenRolloutState,
     _empty_stake_bucket_totals,
     _stake_bucket_totals,
     _stake_cycle_telemetry,
     collect_rollout_native,
+    load_config_file,
     load_hard_seeds,
     make_teacher,
+    native_outcome_seed,
     parse_stake_mixture,
     rotate_hard_seeds,
 )
-from balatro_fsd.training.obs_versions import (  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402,F401
+    CONTEXT_GROUPS,
     DEFAULT_OBS_VERSION,
+    GROUP_MAX_SLOTS,
+    OBS_VERSION,
+    OBS_VERSION_V7,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
     normalize_obs_version,
+    obs_layout_for_version,
 )
-from balatro_fsd.training.policy_math import (  # noqa: E402
+from balatro_fsd.training.policy_math import (  # noqa: E402,F401
     PwinEpisodeTracker,
     PwinReplayCache,
+    _score_and_select_active_subsets,
+    _uniform_subsample_indices,
     compute_aux_econ_targets_2d,
     compute_aux_survival_targets_2d,
+    compute_gae,
     compute_undiscounted_win_targets_2d,
+    finalize_rollout_gae_arrays,
+    macro_teacher_to_pointer_log_probs,
+    masked_entropy,
+    masked_teacher_kl,
+    masked_type_teacher_kl,
+    phase_index_from_global,
     physical_return_value_support,
     public_private_consistency_loss,
+    safe_masked_teacher_kl,
+    sample_pointer_policy,
+    sample_subset_selection,
+    slice_token_inputs_for_model,
+    subset_select_log_prob,
     update_adaptive_sub_ent_coef,
+    update_running_std,
     value_support_covers_physical_returns,
 )
 from balatro_fsd.training.pwin_calibrator import compute_game_weighted_ece  # noqa: E402
@@ -78,19 +112,23 @@ from balatro_fsd.training.run_foresight import (  # noqa: E402
     compute_run_foresight_targets,
 )
 from balatro_fsd.training.segment_runner import atomic_write_json  # noqa: E402
-from balatro_fsd.training.shared_ring import (  # noqa: E402
+from balatro_fsd.training.shared_ring import (  # noqa: E402,F401
     AsyncRingSession,
     RolloutRingStorage,
     async_producer_process,
     build_weight_layout,
+    model_weight_hashes_from_shared,
     recv_async_message,
     write_state_dict_to_shared,
 )
-from balatro_fsd.training.token_encoder import (  # noqa: E402
+from balatro_fsd.training.token_encoder import (  # noqa: E402,F401
+    CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_VERSION_LEGACY,
 )
-from balatro_fsd.training.token_model import (  # noqa: E402
+from balatro_fsd.training.token_model import (  # noqa: E402,F401
+    PHYSICS_SKIP_PARAM_PREFIXES,
+    POINTER_CARD_ENTITY_SLOTS,
     POINTER_ENTITY_SEQ_LEN,
     PRIV_DIM,
     V42_DEFAULT_READOUT_GATE_INIT,
@@ -102,11 +140,29 @@ from balatro_fsd.training.token_model import (  # noqa: E402
     model_uses_privileged_inputs,
     normalize_v42_readout_mode,
 )
-from balatro_fsd.training.token_online import (  # noqa: E402
+from balatro_fsd.training.token_online import (  # noqa: E402,F401
+    CRITIC_PARAM_PREFIXES,
+    GROUP_FLAT_DIM,
+    NUM_MACRO_ACTIONS,
+    PHASE_NAMES,
+    POINTER_CARD_MAX_STEPS,
+    POINTER_ENTITY_ACTION_TYPES,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    SOLVER_START,
+    SUBSET_FEAT_DIM,
+    SUBSET_MAX,
+    V41_DEFAULT_CLS_READOUT_INIT_STD,
+    V41_DEFAULT_NEW_FEATURE_INIT_STD,
     AsyncCheckpointSaver,
+    PhaseMetrics,
     TeacherKlSchedule,
     TokenRolloutBuffer,
+    ValueBucketMetrics,
+    actor_hash,
+    capture_rng_state,
     clipped_value_loss,
+    critic_hash,
     ensure_obs_version_match,
     entropy_phase_weights,
     evaluate_buffer,
@@ -117,11 +173,16 @@ from balatro_fsd.training.token_online import (  # noqa: E402
     load_token_checkpoint,
     load_training_resume_state,
     masked_distribution,
+    milestone_checkpoint_path,
     model_weight_hashes,
+    native_token_tensors,
     phase_macro_mean,
     pointer_entity_log_prob_and_entropy,
+    prune_milestone_checkpoints,
     restore_rng_state,
+    save_token_checkpoint,
     update_adaptive_shop_ent_mult,
+    weights_hash,
 )
 
 CRITIC_HEAD_PREFIXES: tuple[str, ...] = (

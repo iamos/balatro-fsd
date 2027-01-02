@@ -34,7 +34,6 @@ class TestCliArgBugsAndV43Preset(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.train_mod = _load_script("_test_train_token_ppo", "train_token_ppo.py")
         cls.conv_mod = _load_script("_test_run_v32a_converge", "run_v32a_converge.py")
-        cls.v31c_mod = _load_script("_test_run_v31c_converge", "run_v31c_converge.py")
         cls.v42_mod = _load_script("_test_run_v42", "run_v42.py")
 
     def test_removed_dead_flags_absent(self) -> None:
@@ -51,13 +50,7 @@ class TestCliArgBugsAndV43Preset(unittest.TestCase):
         ):
             self.assertNotIn(dead, train_opts)
 
-        v31c_opts = {
-            opt
-            for action in self.v31c_mod._build_parser()._actions
-            for opt in action.option_strings
-        }
-        self.assertNotIn("--resume", v31c_opts)
-        self.assertNotIn("--plan-only", v31c_opts)
+        self.assertFalse((REPO_ROOT / "scripts" / "run_v31c_converge.py").exists())
 
     def test_v43_presets_validate_and_resolve_in_converge(self) -> None:
         train_parser = self.train_mod.build_parser()

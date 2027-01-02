@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F  # noqa: F401
 
 from balatro_fsd.review.postgame_review import (
     EXIT_TRAIN_MAX_INDEX,
@@ -29,11 +30,16 @@ from balatro_fsd.training.obs_versions import (
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
 )
+from balatro_fsd.training.policy_math import (  # noqa: F401
+    masked_distribution,
+    pointer_entity_log_prob_and_entropy,
+)
 from balatro_fsd.training.token_encoder import (
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
 )
-from balatro_fsd.training.token_model import (
+from balatro_fsd.training.token_model import (  # noqa: F401
+    POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
     POINTER_NUM_CARD_ENTITIES,
     SUBSET_FEAT_DIM,

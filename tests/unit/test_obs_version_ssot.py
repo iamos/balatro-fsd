@@ -415,10 +415,9 @@ class TestObsVersionsSSOT(unittest.TestCase):
             "scripts/eval_shop_search.py": "OBS_VERSION_CHOICES",
             "scripts/run_v42.py": "OBS_VERSION_CHOICES",
             "scripts/eval_token_transformer.py": "OBS_VERSION_CHOICES",
-            "scripts/run_v31c_converge.py": "OBS_VERSION_CHOICES",
             "scripts/run_v32a_converge.py": "OBS_VERSION_CHOICES",
+            "scripts/run_belief_macro_teacher.py": "OBS_VERSION_AUTO_CHOICES",
             "scripts/run_v38_pipeline.py": "OBS_VERSION_CHOICES",
-            "scripts/train_token_ppo.py": "OBS_VERSION_CHOICES",
         }
         found: dict[str, str] = {}
         for path in sorted((REPO / "scripts").glob("*.py")):
@@ -531,10 +530,10 @@ class TestObsVersionsSSOT(unittest.TestCase):
                 ov.OBS_VERSION_CHOICES,
                 "v9_all_deck",
             ),
-            "run_v31c_converge": (
-                "_build_parser",
-                ov.OBS_VERSION_CHOICES,
-                "v8_physics",
+            "run_belief_macro_teacher": (
+                "build_parser",
+                ov.OBS_VERSION_AUTO_CHOICES,
+                "auto",
             ),
         }
         for name, (parser_fn, choices, default) in expected.items():

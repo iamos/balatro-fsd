@@ -229,7 +229,18 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
             eval_cmd = self.converge.build_eval_cmd(spec1, which="white", root=REPO)
             self.assertIn("--use-ema-eval", eval_cmd)
 
-    def test_pipeline_v10_obs_version_and_warmstart_propagation(self) -> None:
+    def test_pipeline_v10_obs_version_propagation_and_removed_warmstart_flags(self) -> None:
+        train_flags = {
+            opt
+            for action in self.train.build_parser()._actions
+            for opt in action.option_strings
+        }
+        for dead in (
+            "--allow-v9-to-v10-warmstart",
+            "--allow-v9-to-v11-warmstart",
+            "--allow-v10-to-v11-warmstart",
+        ):
+            self.assertNotIn(dead, train_flags)
         for end_segment in (None, 2):
             plan = self.pipeline.build_pipeline_plan(
                 parent_ckpt="artifacts/parent.pt",
@@ -237,25 +248,24 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
                 preset="v38c-cpu",
                 end_segment=end_segment,
                 obs_version="v10_zero_drop",
-                allow_v9_to_v10_warmstart=True,
             )
             self.assertEqual(plan["obs_version"], "v10_zero_drop")
-            self.assertTrue(plan["allow_v9_to_v10_warmstart"])
+            self.assertFalse(plan["allow_v9_to_v10_warmstart"])
             self.assertEqual(plan["resolved_config"]["obs_version"], "v10_zero_drop")
             train_cmd = plan["stages"][-1]["commands"][0]["command"]
             self.assertEqual(_flag_value(train_cmd, "--obs-version"), "v10_zero_drop")
-            self.assertIn("--allow-v9-to-v10-warmstart", train_cmd)
+            self.assertNotIn("--allow-v9-to-v10-warmstart", train_cmd)
             if end_segment is None:
                 tokens = train_cmd[train_cmd.index("scripts/train_token_ppo.py") + 1 :]
                 parsed = self.train.build_parser().parse_args(tokens)
                 self.assertEqual(parsed.obs_version, "v10_zero_drop")
-                self.assertTrue(parsed.allow_v9_to_v10_warmstart)
+                self.assertFalse(hasattr(parsed, "allow_v9_to_v10_warmstart"))
             else:
                 self.assertEqual(train_cmd[1], "scripts/run_v32a_converge.py")
                 converge_argv = train_cmd[train_cmd.index("scripts/run_v32a_converge.py") + 1 :]
                 args = self.converge.parse_converge_args(converge_argv, physical_cores=8)
                 self.assertEqual(args.obs_version, "v10_zero_drop")
-                self.assertTrue(args.allow_v9_to_v10_warmstart)
+                self.assertFalse(hasattr(args, "allow_v9_to_v10_warmstart"))
                 lr, min_frac = self.converge.compute_segment_lr_params(
                     args.base_lr, args.lr_min_frac, args.lr_floor, 0
                 )
@@ -267,12 +277,12 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
                     segments_dir=Path("artifacts/v39e"),
                 )
                 self.assertEqual(spec.obs_version, "v10_zero_drop")
-                self.assertTrue(spec.allow_v9_to_v10_warmstart)
+                self.assertFalse(spec.allow_v9_to_v10_warmstart)
                 cmd = self.converge.build_train_cmd(spec, root=REPO)
                 self.assertEqual(_flag_value(cmd, "--obs-version"), "v10_zero_drop")
-                self.assertIn("--allow-v9-to-v10-warmstart", cmd)
+                self.assertNotIn("--allow-v9-to-v10-warmstart", cmd)
 
-    def test_pipeline_v11_obs_version_and_warmstart_propagation(self) -> None:
+    def test_pipeline_v11_obs_version_propagation_and_removed_warmstart_flags(self) -> None:
         for end_segment in (None, 2):
             plan = self.pipeline.build_pipeline_plan(
                 parent_ckpt="artifacts/parent.pt",
@@ -280,30 +290,28 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
                 preset="v38c-cpu",
                 end_segment=end_segment,
                 obs_version="v11_zero_drop_p2",
-                allow_v9_to_v11_warmstart=True,
-                allow_v10_to_v11_warmstart=True,
             )
             self.assertEqual(plan["obs_version"], "v11_zero_drop_p2")
-            self.assertTrue(plan["allow_v9_to_v11_warmstart"])
-            self.assertTrue(plan["allow_v10_to_v11_warmstart"])
+            self.assertFalse(plan["allow_v9_to_v11_warmstart"])
+            self.assertFalse(plan["allow_v10_to_v11_warmstart"])
             self.assertEqual(plan["resolved_config"]["obs_version"], "v11_zero_drop_p2")
             train_cmd = plan["stages"][-1]["commands"][0]["command"]
             self.assertEqual(_flag_value(train_cmd, "--obs-version"), "v11_zero_drop_p2")
-            self.assertIn("--allow-v9-to-v11-warmstart", train_cmd)
-            self.assertIn("--allow-v10-to-v11-warmstart", train_cmd)
+            self.assertNotIn("--allow-v9-to-v11-warmstart", train_cmd)
+            self.assertNotIn("--allow-v10-to-v11-warmstart", train_cmd)
             if end_segment is None:
                 tokens = train_cmd[train_cmd.index("scripts/train_token_ppo.py") + 1 :]
                 parsed = self.train.build_parser().parse_args(tokens)
                 self.assertEqual(parsed.obs_version, "v11_zero_drop_p2")
-                self.assertTrue(parsed.allow_v9_to_v11_warmstart)
-                self.assertTrue(parsed.allow_v10_to_v11_warmstart)
+                self.assertFalse(hasattr(parsed, "allow_v9_to_v11_warmstart"))
+                self.assertFalse(hasattr(parsed, "allow_v10_to_v11_warmstart"))
             else:
                 self.assertEqual(train_cmd[1], "scripts/run_v32a_converge.py")
                 converge_argv = train_cmd[train_cmd.index("scripts/run_v32a_converge.py") + 1 :]
                 args = self.converge.parse_converge_args(converge_argv, physical_cores=8)
                 self.assertEqual(args.obs_version, "v11_zero_drop_p2")
-                self.assertTrue(args.allow_v9_to_v11_warmstart)
-                self.assertTrue(args.allow_v10_to_v11_warmstart)
+                self.assertFalse(hasattr(args, "allow_v9_to_v11_warmstart"))
+                self.assertFalse(hasattr(args, "allow_v10_to_v11_warmstart"))
                 lr, min_frac = self.converge.compute_segment_lr_params(
                     args.base_lr, args.lr_min_frac, args.lr_floor, 0
                 )
@@ -315,12 +323,12 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
                     segments_dir=Path("artifacts/v39f"),
                 )
                 self.assertEqual(spec.obs_version, "v11_zero_drop_p2")
-                self.assertTrue(spec.allow_v9_to_v11_warmstart)
-                self.assertTrue(spec.allow_v10_to_v11_warmstart)
+                self.assertFalse(spec.allow_v9_to_v11_warmstart)
+                self.assertFalse(spec.allow_v10_to_v11_warmstart)
                 cmd = self.converge.build_train_cmd(spec, root=REPO)
                 self.assertEqual(_flag_value(cmd, "--obs-version"), "v11_zero_drop_p2")
-                self.assertIn("--allow-v9-to-v11-warmstart", cmd)
-                self.assertIn("--allow-v10-to-v11-warmstart", cmd)
+                self.assertNotIn("--allow-v9-to-v11-warmstart", cmd)
+                self.assertNotIn("--allow-v10-to-v11-warmstart", cmd)
 
     def test_audit_scripts_decode_v10_layout_and_accept_v10_choice(self) -> None:
         from balatro_fsd.training.token_encoder import (
