@@ -241,8 +241,8 @@ def parse_stake_mixture(spec: str | None) -> list[tuple[int, float]] | None:
                 raise ValueError(f"stake out of bounds in {item!r} (must be within 1..8)")
             stakes = [lo]
         share = weight / float(len(stakes))
-        for stake in stakes:
-            entries.append((int(stake), float(share)))
+        share_f = float(share)
+        entries.extend((int(stake), share_f) for stake in stakes)
     if not entries:
         return None
     total = sum(w for _, w in entries)
@@ -1401,7 +1401,7 @@ def collect_rollout_native(
             card_targets_np = int_np[card_row]
             if subset_row is not None:
                 subset_idx_np = int_np[subset_row]
-            logp_np = flt_np[0].astype(np.float32, copy=True)
+            logp_np = flt_np[0].astype(np.float32, copy=False)
             values_np = flt_np[1].astype(np.float32, copy=False)
             if value_pub_fused:
                 value_pub_np = flt_np[2].astype(np.float32, copy=False)
@@ -1417,13 +1417,13 @@ def collect_rollout_native(
                     pointer_sample["type_logp"]
                     + pointer_sample["entity_logp"]
                     + pointer_sample["card_logp"]
-                ).detach().cpu().float().numpy().astype(np.float32, copy=True)
+                ).detach().cpu().float().numpy().astype(np.float32, copy=False)
             else:
                 entity_slots_np = np.zeros(n_envs, dtype=np.int64)
                 card_targets_np = np.zeros(n_envs, dtype=np.int64)
                 assert logp_act is not None
                 logp_np = (
-                    logp_act.detach().cpu().float().numpy().astype(np.float32, copy=True)
+                    logp_act.detach().cpu().float().numpy().astype(np.float32, copy=False)
                 )
             if use_subset:
                 assert subset_idx_dev is not None and subset_logp_dev is not None
@@ -1878,12 +1878,12 @@ def collect_rollout_native(
             )
             buffer.truncated_values_valid[:n] = tv_valid
         else:
-            setattr(buffer, "truncated_values", trunc_values_arr)
+            buffer.truncated_values = trunc_values_arr
     elif has_shm_trunc_vals:
         buffer.truncated_values[:n] = 0.0
         buffer.truncated_values_valid[:n] = False
     elif hasattr(buffer, "truncated_values"):
-        setattr(buffer, "truncated_values", None)
+        buffer.truncated_values = None
     dones_bool = buffer.dones[:n].astype(bool, copy=False)
     if defer_gae:
         advantages = np.zeros(0, dtype=np.float32)

@@ -1383,9 +1383,21 @@ class LiveAnomalyDetector:
         if round is not None:
             fields["round"] = round
         if extra:
-            for key, value in extra.items():
-                if key not in ("event", "severity", "code", "message", "context", "timestamp"):
-                    fields[key] = value
+            reserved_keys = (
+                "event",
+                "severity",
+                "code",
+                "message",
+                "context",
+                "timestamp",
+            )
+            fields.update(
+                {
+                    key: value
+                    for key, value in extra.items()
+                    if key not in reserved_keys
+                }
+            )
         writer = getattr(self.logger, "write_anomaly", None)
         try:
             if callable(writer):
@@ -1835,20 +1847,22 @@ class LiveAnomalyDetector:
         if not isinstance(snapshot, Mapping):
             return None
         hand = snapshot.get("hand")
-        hand_sig: list[Any] = []
-        if isinstance(hand, (list, tuple)):
-            for card in hand:
-                if isinstance(card, Mapping):
-                    hand_sig.append(
-                        [
-                            card.get("index"),
-                            card.get("sort_id"),
-                            card.get("key"),
-                            card.get("rank"),
-                            card.get("suit"),
-                            card.get("enhancement"),
-                        ]
-                    )
+        hand_sig: list[Any] = (
+            [
+                [
+                    card.get("index"),
+                    card.get("sort_id"),
+                    card.get("key"),
+                    card.get("rank"),
+                    card.get("suit"),
+                    card.get("enhancement"),
+                ]
+                for card in hand
+                if isinstance(card, Mapping)
+            ]
+            if isinstance(hand, (list, tuple))
+            else []
+        )
         blind = snapshot.get("blind")
         blind_key = blind.get("key") if isinstance(blind, Mapping) else None
         payload = {
@@ -2284,10 +2298,11 @@ class LiveAnomalyDetector:
     def _looks_like_timeout(
         error: Any, error_class: Any = None, message: Any = None
     ) -> bool:
-        parts: list[str] = []
-        for item in (error_class, message, error):
-            if item is not None:
-                parts.append(str(item).lower())
+        parts = [
+            str(item).lower()
+            for item in (error_class, message, error)
+            if item is not None
+        ]
         if error is not None:
             parts.append(type(error).__name__.lower())
         text = " ".join(parts)
