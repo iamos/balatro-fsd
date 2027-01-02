@@ -191,6 +191,7 @@
 - [x] [Python-only | train] `hardware.py:87-102`: M5 Ultra `--auto-hw` Rayon thread cap `20 -> 24` + `BFSD_APPLE_MAX_THREADS` override 반영 완료 (commit: `77ecefe`; merge: `0c25a76`; `24–28` 실측 sweep 선택).
 - [~] [Python-only | train] `native_collector.py`: 포인터/마스크 버퍼 사전 할당 완료 (`8746186`, merge: `758ddfb`); `priv_buf`/`phys_summary_buf` `np.ascontiguousarray` 및 D2H 융합 잔여.
 - [~] [Python-only | train] `ppo_trainer.py` / `shared_ring.py`: `write_state_dict_to_shared` 복사 축소 + MPS memory JSON 직렬화 + `critic_warmup_updates_done` 보존 완료 (`f52c5b1`, merge: `04366a2`); 1-cycle `--profile-collector` sub-timer breakdown 잔여.
+- [~] [Python-only | pipeline] **경량 리소스 모니터** (사이클별 CPU/RSS/SWAP/MPS 메모리 로깅 + RAM 85%/SWAP +2GB 자동 가드 + 세그먼트 경계 고아 `spawn_main` 정리 및 캐시 회수) — 상태: In-Progress (`feat/resource-monitor`), 선행 조건: 40h 자율 루프 종료 후 `main` 머지
 
 ## Telemetry Integrity Hardening
 

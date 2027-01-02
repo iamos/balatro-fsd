@@ -25,6 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from balatro_fsd.training.obs_versions import OBS_VERSION_V8
+from balatro_fsd.training.resource_monitor import (
+    cleanup_segment_boundary,
+    format_resource_progress_entry,
+)
 
 # ---------------------------------------------------------------------------
 # Atomic JSON / process supervision
@@ -1245,6 +1249,83 @@ def _log_has_nonfinite(path: Path) -> bool:
     )
 
 
+def extract_segment_resource_summary(
+    summary_path: Path | str | None,
+    steering_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Extract latest normalized resource metrics from steering JSONL / summary JSON."""
+    entry: dict[str, Any] | None = None
+    if steering_path is not None:
+        sp = Path(steering_path)
+        if sp.exists():
+            try:
+                lines = [
+                    ln.strip()
+                    for ln in sp.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if ln.strip()
+                ]
+            except Exception:
+                lines = []
+            for line in reversed(lines):
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(row, Mapping):
+                    res = row.get("resource")
+                    if isinstance(res, Mapping):
+                        entry = format_resource_progress_entry(
+                            collect_s=res.get("collect_s", row.get("collect_elapsed_s")),
+                            update_s=res.get("update_s", row.get("ppo_update_s")),
+                            metrics=res,
+                        )
+                        break
+    if entry is None and summary_path is not None:
+        mp = Path(summary_path)
+        if mp.exists():
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                raw = None
+            if isinstance(raw, Mapping):
+                cycles = raw.get("cycles")
+                if isinstance(cycles, list) and cycles:
+                    last = cycles[-1]
+                    if isinstance(last, Mapping):
+                        res = last.get("resource")
+                        if isinstance(res, Mapping):
+                            entry = format_resource_progress_entry(
+                                collect_s=res.get("collect_s"),
+                                update_s=res.get("update_s", last.get("ppo_update_s")),
+                                metrics=res,
+                            )
+    return entry
+
+
+def record_segment_resource_progress(
+    progress: dict[str, Any],
+    *,
+    segment_key: str,
+    resource: Mapping[str, Any] | None = None,
+    cleanup: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Record normalized resource telemetry for a segment into ``progress`` dict."""
+    if resource is None and cleanup is None:
+        return None
+    normalized = format_resource_progress_entry(
+        collect_s=resource.get("collect_s") if isinstance(resource, Mapping) else None,
+        update_s=resource.get("update_s") if isinstance(resource, Mapping) else None,
+        metrics=resource if isinstance(resource, Mapping) else None,
+        cleanup=cleanup if isinstance(cleanup, Mapping) else None,
+    )
+    segs = progress.setdefault("segments", {})
+    seg_entry = segs.get(segment_key)
+    if isinstance(seg_entry, dict):
+        seg_entry["resource"] = normalized
+    progress["last_resource"] = normalized
+    return normalized
+
+
 def run_train_segment(
     spec: SegmentSpec,
     *,
@@ -1354,25 +1435,36 @@ def run_train_segment(
             spec.summary_out.unlink()
     cmd = build_train_cmd(spec, root=root_p, python=python)
     log(f"start {spec.segment_index} train: {' '.join(cmd)}")
+    boundary_cleanup: dict[str, Any] | None = None
     try:
-        result = run_cmd(
-            cmd,
-            log_path=spec.train_log,
-            what=f"v31c seg{spec.segment_index} train",
-            cwd=root_p,
-            env=env_with_pythonpath(root_p),
-            timeout=timeout,
-            heartbeat_cb=heartbeat_cb,
-            check=True,
+        try:
+            result = run_cmd(
+                cmd,
+                log_path=spec.train_log,
+                what=f"v31c seg{spec.segment_index} train",
+                cwd=root_p,
+                env=env_with_pythonpath(root_p),
+                timeout=timeout,
+                heartbeat_cb=heartbeat_cb,
+                check=True,
+            )
+        except CommandFailedError as exc:
+            if _log_has_nonfinite(spec.train_log):
+                raise RuntimeError(f"non-finite training failure: {exc}") from exc
+            raise
+    finally:
+        boundary_cleanup = cleanup_segment_boundary(
+            os.getpid(),
+            tracked_child_pids=[],
+            device="cpu",
         )
-    except CommandFailedError as exc:
-        if _log_has_nonfinite(spec.train_log):
-            raise RuntimeError(f"non-finite training failure: {exc}") from exc
-        raise
     if not spec.checkpoint_out.exists():
         raise RuntimeError(f"training did not produce {rel_path(spec.checkpoint_out, root_p)}")
     if not spec.summary_out.exists():
         raise RuntimeError(f"training did not produce {rel_path(spec.summary_out, root_p)}")
+    resource_summary = extract_segment_resource_summary(
+        spec.summary_out, spec.steering_out
+    )
     return {
         "reused": False,
         "partial_resume": partial_resume,
@@ -1380,6 +1472,8 @@ def run_train_segment(
         "summary_json": rel_path(spec.summary_out, root_p),
         "checkpoint": rel_path(spec.checkpoint_out, root_p),
         "nan_found": _log_has_nonfinite(spec.train_log),
+        "resource": resource_summary,
+        "boundary_cleanup": boundary_cleanup,
     }
 
 

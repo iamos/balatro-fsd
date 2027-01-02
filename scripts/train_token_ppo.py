@@ -1511,6 +1511,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Temporary LR multiplier applied to optimizer param groups during PPG aux phase.",
     )
     parser.add_argument(
+        "--resource-guard-mode",
+        choices=("off", "warn", "stop"),
+        default="off",
+        help="Opt-in RAM/SWAP memory guard mode per cycle (default off = 0-ULP logging only).",
+    )
+    parser.add_argument(
+        "--resource-guard-max-ram-pct",
+        type=float,
+        default=85.0,
+        help="Host RAM percent threshold for --resource-guard-mode (AGENTS.md §4: 85.0).",
+    )
+    parser.add_argument(
+        "--resource-guard-max-swap-delta-gb",
+        type=float,
+        default=2.0,
+        help="Swap growth threshold in GB from run start for --resource-guard-mode (AGENTS.md §4: 2.0).",
+    )
+    parser.add_argument(
         "--preset",
         choices=TRAIN_PRESET_NAMES,
         default=None,
@@ -1541,6 +1559,16 @@ def main(argv: list[str] | None = None) -> int:
         validate_macro_gate_lr_mult_arg(args)
         validate_query_readout_cov_coef_arg(args)
         validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
+        rg_ram = float(getattr(args, "resource_guard_max_ram_pct", 85.0))
+        rg_swap = float(getattr(args, "resource_guard_max_swap_delta_gb", 2.0))
+        if not math.isfinite(rg_ram) or rg_ram <= 0.0 or rg_ram > 100.0:
+            raise ValueError(
+                f"--resource-guard-max-ram-pct must be finite in (0, 100], got {rg_ram}"
+            )
+        if not math.isfinite(rg_swap) or rg_swap <= 0.0:
+            raise ValueError(
+                f"--resource-guard-max-swap-delta-gb must be finite and > 0, got {rg_swap}"
+            )
         if bool(getattr(args, "enable_ppg_aux", False)):
             if int(args.ppg_n_pi) < 1:
                 raise ValueError(f"--ppg-n-pi must be >= 1, got {args.ppg_n_pi}")

@@ -70,6 +70,11 @@ from balatro_fsd.training.exit_distill import (
     compute_exit_beta,
     compute_exit_ce_loss_and_acc,
 )
+from balatro_fsd.training.resource_monitor import (
+    ResourceMonitor,
+    cleanup_segment_boundary,
+    format_resource_progress_entry,
+)
 from balatro_fsd.training.policy_math import (
     PwinEpisodeTracker,
     PwinReplayCache,
@@ -8024,6 +8029,18 @@ def run_ppo(
         flush=True,
     )
 
+    resource_monitor = ResourceMonitor(device=device)
+    resource_guard_mode = str(
+        getattr(args, "resource_guard_mode", "off") or "off"
+    ).lower()
+    resource_guard_max_ram_pct = float(
+        getattr(args, "resource_guard_max_ram_pct", 85.0)
+    )
+    resource_guard_max_swap_delta_gb = float(
+        getattr(args, "resource_guard_max_swap_delta_gb", 2.0)
+    )
+    resource_guard_stopped = False
+
     def collect_cycle_rollout(
         *,
         cycle_idx: int,
@@ -9287,6 +9304,20 @@ def run_ppo(
                     )
                     async_ring_info_w["async_ring_wait_ratio"] = async_ring_wait_ratio
             mps_mem_stats = _mps_memory_stats_mb(device)
+            res_metrics = resource_monitor.sample(device=device)
+            res_guard: dict[str, Any] | None = None
+            if resource_guard_mode != "off":
+                res_guard = resource_monitor.check_guard(
+                    res_metrics,
+                    max_ram_pct=resource_guard_max_ram_pct,
+                    max_swap_delta_gb=resource_guard_max_swap_delta_gb,
+                )
+            res_entry = format_resource_progress_entry(
+                collect_s=rollout_info.get("collect_elapsed_s"),
+                update_s=ppo_update_s,
+                metrics=res_metrics,
+                guard=res_guard,
+            )
             record = {
                 "stage": "ppo",
                 "cycle": cycle_global + 1,
@@ -9294,6 +9325,7 @@ def run_ppo(
                 "beta": round(float(beta), 8),
                 "lr": round(lr_now, 10),
                 "ppo_update_s": ppo_update_s,
+                "resource": res_entry,
                 "critic_warmup_updates_done": int(critic_warmup_done_now),
                 "critic_warmup_updates_remaining": int(critic_warmup_remaining),
                 "asymmetric_macro_kl_only": bool(asymmetric_macro_kl_only),
@@ -9450,12 +9482,34 @@ def run_ppo(
                     f"producer_mps_drv_mb={float(p_drv):.1f}",
                     flush=True,
                 )
+            if res_guard is not None:
+                record["resource_guard"] = res_guard
+            print(
+                f"[resmon] cycle={cycle_global + 1} "
+                f"cpu={res_entry['cpu_pct']:.1f}% "
+                f"rss={res_entry['rss_gb']:.3f}GB "
+                f"ram={res_entry['host_ram_pct']:.1f}% "
+                f"swap={res_entry['swap_gb']:.3f}GB "
+                f"(d={res_entry['swap_delta_gb']:+.3f}GB) "
+                f"dev={res_entry['device_mem_gb']:.3f}GB "
+                f"collect_s={res_entry['collect_s']} "
+                f"update_s={res_entry['update_s']}",
+                flush=True,
+            )
+            if res_guard is not None and res_guard.get("triggered"):
+                print(
+                    f"[resmon-guard] mode={resource_guard_mode} "
+                    f"cycle={cycle_global + 1} "
+                    f"reasons={';'.join(res_guard.get('reasons') or [])}",
+                    flush=True,
+                )
             steering_line = {
                 "cycle": cycle_global + 1,
                 "progress": round(progress, 6),
                 "elapsed_s": round(time.monotonic() - t0, 2),
                 "collect_elapsed_s": rollout_info.get("collect_elapsed_s"),
                 "ppo_update_s": ppo_update_s,
+                "resource": res_entry,
                 "macro_entropy": float(ppo_stats.get("macro_entropy", 0.0)),
                 "subset_entropy": float(ppo_stats.get("subset_entropy", 0.0)),
                 "stake_telemetry": stake_telemetry,
@@ -9776,7 +9830,14 @@ def run_ppo(
                 force=(local_cycle == int(effective_cycles) - 1),
             )
             hashes_prev = hashes_after_cycle
-        completed_all_cycles = True
+            if (
+                resource_guard_mode == "stop"
+                and res_guard is not None
+                and res_guard.get("triggered")
+            ):
+                resource_guard_stopped = True
+                break
+        completed_all_cycles = not resource_guard_stopped
     finally:
         ckpt_saver.close()
         if pipeline_executor is not None:
@@ -9815,6 +9876,17 @@ def run_ppo(
                     f"shm_cleaned={async_cleanup.get('shm_cleaned')}",
                     flush=True,
                 )
+        tracked_pids = (
+            [int(async_producer_pid)]
+            if async_producer_pid is not None
+            else []
+        )
+        boundary_cleanup = cleanup_segment_boundary(
+            os.getpid(),
+            tracked_child_pids=tracked_pids,
+            device=device,
+        )
+        runtime_cfg["boundary_cleanup"] = boundary_cleanup
 
     if async_active:
         runtime_cfg["async_policy_lag_cycles"] = (

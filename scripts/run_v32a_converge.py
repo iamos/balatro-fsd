@@ -24,6 +24,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 import re
 import statistics
 import sys
@@ -42,6 +43,7 @@ from balatro_fsd.training.obs_versions import (  # noqa: E402
     OBS_VERSION_CHOICES,
     OBS_VERSION_V9,
 )
+from balatro_fsd.training.resource_monitor import cleanup_segment_boundary  # noqa: E402
 from balatro_fsd.training.segment_runner import (  # noqa: E402
     V42_SP_MODES,
     CommandTimeoutError,
@@ -50,6 +52,7 @@ from balatro_fsd.training.segment_runner import (  # noqa: E402
     build_eval_cmd,
     build_train_cmd,
     ensure_eval,
+    record_segment_resource_progress,
     rel_path,
     run_train_segment,
     should_trigger_v42_asymmetric_sp,
@@ -2872,7 +2875,7 @@ def run_driver(
         )
         remaining = None if deadline is None else max(1.0, deadline - time.time())
         try:
-            train_fn(seg_spec, root=ROOT, log=log, timeout=remaining)
+            train_res = train_fn(seg_spec, root=ROOT, log=log, timeout=remaining)
         except CommandTimeoutError as exc:
             progress["status"] = "stopped_cutoff"
             progress["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -2951,6 +2954,16 @@ def run_driver(
             **diag,
             "complete": True,
         }
+        eval_cleanup = cleanup_segment_boundary(
+            os.getpid(), tracked_child_pids=[], device="cpu"
+        )
+        res_info = train_res.get("resource") if isinstance(train_res, dict) else None
+        record_segment_resource_progress(
+            progress,
+            segment_key=f"seg{seg_num}",
+            resource=res_info,
+            cleanup=eval_cleanup,
+        )
         if trigger_sp:
             sp_lambdas = resolve_v42_sp_lambdas(args)
             sp_entry = {
