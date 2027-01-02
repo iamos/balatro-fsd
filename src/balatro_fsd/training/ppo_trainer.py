@@ -3755,8 +3755,8 @@ def ppo_update(
                 pwin_calib_ece_g = compute_game_weighted_ece(
                     pw_probs_np[pw_valid_tel_np],
                     pw_targets_np[pw_valid_tel_np],
-                    weights=pwin_game_weights_np[pw_valid_tel_np],
-                    num_bins=10,
+                    sample_weights=pwin_game_weights_np[pw_valid_tel_np],
+                    n_bins=10,
                 )
             if use_mc_pwin_adv:
                 # Preserve exact pre-existing MC advantage gate mask (zero RL-math change).
