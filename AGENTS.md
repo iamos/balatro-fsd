@@ -51,6 +51,10 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
   4. **Promote Validated Flags to Default**: new experimental flags stay opt-in only until one-generation live validation; once an advantage is proven, immediately promote them to standard defaults (single source of truth: `STANDARD_DEFAULTS`) and aggressively remove retired legacy flags.
 - **Observation Versions**:
   - `v7 (186/666)`, `v8_physics (190/825)`, `v9_all_deck (211/825)`, `v10_zero_drop (211/1497)`, `v11_zero_drop_p2 (252/1497)` — all kept 1:1 Rust↔Python bit-exact (`max_abs_diff == 0.0`).
+- **Python Module Map (Phase 1–3 decomposition)**:
+  - `src/balatro_fsd/training/ppo_trainer.py`: thin orchestration facade (`ppo_update`/`run_ppo`) re-exporting `ppo_ckpt_ops.py`, `ppo_eval_telemetry.py`, `ppo_gae.py`, `ppo_heads.py`, `ppo_optim.py`, and `ppo_pwin.py`; training CLI parser lives in `training/cli_parser.py` (`scripts/train_token_ppo.py` entrypoint).
+  - `src/balatro_fsd/training/exit_distill.py`: public facade (`ExitDistillationDataset`, `compute_gise_soft_target`, `compute_exit_ce_loss_and_acc`) re-exporting `exit_distill_guards.py` and `exit_distill_losses.py`.
+  - Shared SSOT helpers: `training/schemas.py` (typed update/eval/steering payloads), `eval/deck_spec.py` (15-deck × 8-stake mixture spec), `eval/reporting.py` (JSONL I/O, multi-deck summaries, CPU eval thread pinning).
 - **Sealed Holdout Hygiene**:
   - `GOLD_HOLDOUT1_0..999` and `SEALED_HOLDOUT2` are strictly reserved for final Stage D / sealed evaluation only.
   - `SEALED_HOLDOUT*` / `GOLD_HOLDOUT*` seed prefixes are blocked in `postmortem.py` (`build_postmortem_record` / `write_postmortem_record`) and `eval_token_transformer.py --save-postmortem`; `FSD_BENCH_`, `GOLD_BENCH_`, `EXIT_TRAIN_`, `TEST_*` flows remain allowed.
