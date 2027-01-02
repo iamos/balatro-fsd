@@ -94,6 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--max-samples-per-seed", type=int, default=64)
     collect.add_argument("--sample-every", type=int, default=1)
     collect.add_argument("--deck", default="b_red")
+    collect.add_argument(
+        "--decks",
+        default=None,
+        help="Optional multi-deck spec: 'all15' or comma-separated deck IDs (overrides --deck).",
+    )
     collect.add_argument("--exit-seed-max-index", type=int, default=EXIT_TRAIN_MAX_INDEX)
 
     train = sub.add_parser("train", help="fine-tune only p_win_calib_head on GRVC NPZ")
@@ -108,6 +113,29 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--batch-size", type=int, default=512)
     train.add_argument("--weight-decay", type=float, default=0.0)
     train.add_argument("--seed", type=int, default=0)
+    train.add_argument(
+        "--game-weighted",
+        action="store_true",
+        default=False,
+        help="Weight BCE and calibration metrics by 1/episode_length.",
+    )
+    train.add_argument(
+        "--fit-platt",
+        action="store_true",
+        default=False,
+        help="Fit 0-key per-deck Platt calibrator on post-head p_win logits.",
+    )
+    train.add_argument(
+        "--out-platt-json",
+        default=None,
+        help="Optional path to save 0-key per-deck Platt calibrator JSON artifact.",
+    )
+    train.add_argument(
+        "--attach-platt-meta",
+        action="store_true",
+        default=False,
+        help="Attach 0-key per-deck Platt calibrator metadata to output checkpoint.",
+    )
     return parser
 
 
@@ -170,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_samples_per_seed=int(args.max_samples_per_seed),
                 sample_every=int(args.sample_every),
                 deck=str(args.deck),
+                decks=args.decks,
                 exit_seed_max_index=int(args.exit_seed_max_index),
                 v39c_guard=v39c_guard,
             )
@@ -190,6 +219,10 @@ def main(argv: list[str] | None = None) -> int:
                 torch_threads=int(args.torch_threads),
                 exit_seed_max_index=int(args.exit_seed_max_index),
                 v39c_guard=v39c_guard,
+                game_weighted=bool(args.game_weighted),
+                fit_platt=bool(args.fit_platt),
+                out_platt_json=args.out_platt_json,
+                attach_platt_meta=bool(args.attach_platt_meta),
             )
     except Exception as exc:
         print(f"[grvc] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
