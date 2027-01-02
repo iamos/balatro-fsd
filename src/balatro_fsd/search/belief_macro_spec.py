@@ -673,8 +673,9 @@ def belief_macro_kl_loss(
     log_t = torch.where(pos_t, torch.log(p_t.clamp_min(eps)), zeros)
     kl_terms = torch.where(pos_t, p_t * (log_t - log_s), zeros)
     kl = kl_terms.sum(dim=-1) * (temp * temp)
-    # Keep zero gradient path attached when all entries are masked out.
-    zero_anchor = (s_raw * 0.0).sum(dim=-1)
+    # Keep zero gradient path attached when all entries are masked out,
+    # without letting NaN/Inf in illegal logits poison zero_anchor.
+    zero_anchor = torch.where(valid, s_raw, zeros).mul(0.0).sum(dim=-1)
     kl = torch.where(
         has_support & torch.isfinite(kl),
         kl.clamp_min(0.0),

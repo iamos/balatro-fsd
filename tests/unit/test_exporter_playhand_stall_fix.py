@@ -308,7 +308,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                     exporter_receive_timeout_s=1.0,
                     fallback_to_balatrobot=True,
                     validate_exporter_freshness=False,
-                    receiver_factory=lambda _cfg: receiver,
+                    receiver_factory=lambda _cfg, _receiver=receiver: _receiver,
                 )
                 self.addCleanup(source.close)
                 source.action_barrier.begin_dispatch(
@@ -399,7 +399,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                     exporter_receive_timeout_s=1.0,
                     fallback_to_balatrobot=True,
                     validate_exporter_freshness=False,
-                    receiver_factory=lambda _cfg: receiver,
+                    receiver_factory=lambda _cfg, _receiver=receiver: _receiver,
                 )
                 self.addCleanup(source.close)
                 self.assertEqual(source.action_barrier.commit_timeout_s, 3.0)

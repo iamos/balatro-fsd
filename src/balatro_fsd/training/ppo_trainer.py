@@ -151,7 +151,6 @@ from balatro_fsd.training.token_online import (
     sample_pointer_policy,
     sample_subset_selection,
     save_token_checkpoint,
-    subset_entropy,
     subset_select_log_prob,
     update_adaptive_shop_ent_mult,
     update_running_std,

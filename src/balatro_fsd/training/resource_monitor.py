@@ -11,6 +11,7 @@ import ctypes
 import gc
 import math
 import os
+from pathlib import Path
 import resource
 import signal
 import sys
@@ -613,7 +614,6 @@ class LightweightTBLogger:
         self._jsonl_fh: Any = None
         if not log_dir:
             return
-        from pathlib import Path
 
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)

@@ -640,7 +640,7 @@ class KataGoAuxHead(nn.Module):
         for name in ALL_TARGET_NAMES:
             pred = preds[name].float()
             w = w_dict.get(name, 0.0)
-            if name not in t_dict or w <= 0.0 or batch_size == 0:
+            if name not in t_dict or not np.isfinite(w) or w <= 0.0 or batch_size == 0:
                 metrics[f"aux_{name}_loss"] = 0.0
                 metrics[f"aux_{name}_valid_frac"] = 0.0
                 continue

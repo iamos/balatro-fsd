@@ -1816,7 +1816,13 @@ def _gise_candidate_total_logprobs(
             feats_rep = batch[feats_key].repeat_interleave(m, dim=0)
             counts_rep = batch[counts_key].repeat_interleave(m, dim=0)
             slots_flat = batch[slot_key].reshape(-1)
-            act_mask = (flat_at == at_const) & (slots_flat >= 0) & (counts_rep > 0)
+            act_mask = (
+                (flat_at == at_const)
+                & (slots_flat >= 0)
+                & (counts_rep > 0)
+                & (slots_flat < counts_rep)
+                & (slots_flat < int(masks_rep.shape[1]))
+            )
             idx_a = torch.nonzero(act_mask, as_tuple=False).squeeze(1)
             if idx_a.numel() == 0:
                 continue
@@ -2378,8 +2384,20 @@ def compute_exit_ce_loss_and_acc(
         play_counts = batch["play_counts"].to(device=device, dtype=torch.long)
         disc_counts = batch["disc_counts"].to(device=device, dtype=torch.long)
 
-        play_active = (safe_at == _PTR_PLAY) & (best_play_slot >= 0) & (play_counts > 0)
-        disc_active = (safe_at == _PTR_DISCARD) & (best_disc_slot >= 0) & (disc_counts > 0)
+        play_active = (
+            (safe_at == _PTR_PLAY)
+            & (best_play_slot >= 0)
+            & (play_counts > 0)
+            & (best_play_slot < play_counts)
+            & (best_play_slot < int(batch["play_masks"].shape[1]))
+        )
+        disc_active = (
+            (safe_at == _PTR_DISCARD)
+            & (best_disc_slot >= 0)
+            & (disc_counts > 0)
+            & (best_disc_slot < disc_counts)
+            & (best_disc_slot < int(batch["disc_masks"].shape[1]))
+        )
         for act_mask, scorer, masks_all, feats_all, counts_all, tgt_slot_all in (
             (
                 play_active,
