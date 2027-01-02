@@ -219,9 +219,6 @@ V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
 from balatro_fsd.training.checkpoint import (  # noqa: E402,F401
     model_kwargs_from_config,
 )
-from balatro_fsd.training.token_model import (  # noqa: E402,F401
-    BalatroEntityTokenTransformer,
-)
 
 # Extracted cohesive PPO helper modules (full facade re-export).
 from balatro_fsd.training.ppo_ckpt_ops import (  # noqa: E402,F401
@@ -332,6 +329,9 @@ from balatro_fsd.training.ppo_pwin import (  # noqa: E402,F401
     derive_pwin_fdr_replay_mask_from_outcomes,
     pwin_calib_fdr_replay_weights,
     pwin_replay_emitted_weights,
+)
+from balatro_fsd.training.token_model import (  # noqa: E402,F401
+    BalatroEntityTokenTransformer,
 )
 
 
