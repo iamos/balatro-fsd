@@ -194,7 +194,6 @@ class NativeTokenCollectorTest(unittest.TestCase):
             CAT_FIELDS,
             ENTITY_TOKEN_GROUPS,
             GLOBAL_TOKEN_DIM,
-            GROUP_DIMS,
             GROUP_MAX_SLOTS,
             NUM_CAT_FIELDS,
             TOKEN_SEQ_LEN,
@@ -470,7 +469,6 @@ class NativeTokenCollectorTest(unittest.TestCase):
         self.assertEqual(info["refused_actions"], 0)
 
     def test_native_card_select_batch_pure_win_and_solver_masks(self) -> None:
-        import json
 
         import numpy as np
 

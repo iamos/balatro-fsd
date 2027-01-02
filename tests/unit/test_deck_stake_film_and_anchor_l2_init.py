@@ -9,7 +9,6 @@ import unittest
 from pathlib import Path
 
 import torch
-import torch.nn as nn
 
 from balatro_fsd.training.checkpoint import load_token_checkpoint
 from balatro_fsd.training.obs_versions import (
@@ -25,8 +24,6 @@ from balatro_fsd.training.ppo_trainer import (
     snapshot_l2_init_params,
 )
 from balatro_fsd.training.token_model import (
-    POINTER_ENTITY_SEQ_LEN,
-    POINTER_NUM_ACTION_TYPES,
     PHYSICS_SKIP_PARAM_PREFIXES,
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,

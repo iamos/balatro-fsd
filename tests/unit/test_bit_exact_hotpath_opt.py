@@ -906,13 +906,10 @@ class BitExactHotpathOptTest(unittest.TestCase):
             evaluate_buffer,
         )
         from balatro_fsd.training.token_encoder import (
-            ENTITY_SLOTS,
             GLOBAL_TOKEN_DIM_V8,
             GROUP_DIMS_V8,
             GROUP_MAX_SLOTS,
-            NUM_CAT_FIELDS,
             TOKEN_GROUPS,
-            TOKEN_SEQ_LEN,
         )
         from balatro_fsd.training.token_model import (
             POINTER_ENTITY_SEQ_LEN,
@@ -977,7 +974,6 @@ class BitExactHotpathOptTest(unittest.TestCase):
 
 
 def _load_train_module():
-    from pathlib import Path
 
     repo = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location(

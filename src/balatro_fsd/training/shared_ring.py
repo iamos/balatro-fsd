@@ -19,14 +19,12 @@ import sys
 import threading
 import traceback
 from multiprocessing import shared_memory
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from balatro_fsd.training.token_online import (
     compute_rollout_buffer_layout,
-    rollout_buffer_field_specs,
 )
 
 _WEIGHT_HEADER_BYTES = 64

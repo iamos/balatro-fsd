@@ -151,7 +151,7 @@ def mcnemar_exact_p_value(discordant_b: int, discordant_c: int) -> float:
     total = b + c
     if total == 0:
         return 1.0
-    tail = sum(math.comb(total, k) for k in range(0, min(b, c) + 1))
+    tail = sum(math.comb(total, k) for k in range(min(b, c) + 1))
     probability = Fraction(2 * tail, 1 << total)
     if probability >= 1:
         return 1.0

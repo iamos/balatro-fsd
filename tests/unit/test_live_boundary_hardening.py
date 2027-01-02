@@ -6,12 +6,8 @@ import copy
 import http.client
 import importlib.util
 import json
-import os
-import re
-import socket
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout

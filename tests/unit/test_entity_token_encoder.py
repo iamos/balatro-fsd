@@ -726,7 +726,6 @@ class EntityTokenModelUnitTest(unittest.TestCase):
         import torch
 
         from balatro_fsd.training.token_encoder import (
-            ENTITY_TOKEN_GROUPS,
             GROUP_DIMS,
             GROUP_MAX_SLOTS,
             encode_entity_tokens,
@@ -874,7 +873,7 @@ class EntityTokenModelUnitTest(unittest.TestCase):
     def test_phase_multi_head_routing_preserves_action_indices(self) -> None:
         import torch
 
-        from balatro_fsd.training.token_encoder import GLOBAL_TOKEN_DIM, encode_entity_tokens
+        from balatro_fsd.training.token_encoder import encode_entity_tokens
         from balatro_fsd.training.token_model import BalatroEntityTokenTransformer
 
         payload = encode_entity_tokens({"phase": "selecting_hand"})

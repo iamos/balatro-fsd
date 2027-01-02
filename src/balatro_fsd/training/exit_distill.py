@@ -11,7 +11,6 @@ import torch
 import torch.nn.functional as F
 
 from balatro_fsd.review.postgame_review import (
-    COMBAT_CATEGORIES,
     EXIT_TRAIN_MAX_INDEX,
     EXIT_TRAIN_PREFIX,
     FORBIDDEN_SEED_MARKERS,

@@ -12,9 +12,7 @@ CPU-only. Does not modify R1/R2 source files. Runs six gates:
 
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 import os
 import subprocess
 import sys
@@ -180,9 +178,7 @@ def physics_parts(group_row: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nda
     pack = _slots_of(group_row, "pack")
     # v8 append-only physics deltas: [score, chips, mult, ...]
     jdrop = jokers[:, 11:14].reshape(-1)
-    jsdrop = jokers[:, 11].reshape(-1)
     shopd = shop[:, 12:15].reshape(-1)
-    shopsdrop = shop[:, 12].reshape(-1)
     packd = pack[:, 11:14].reshape(-1)
     return jdrop, shopd, packd  # caller concatenates
 
@@ -574,8 +570,6 @@ def gate2() -> tuple[bool, str]:
                             )
                         base = r * k
                         parent_grp = bufs.grp[r].copy()
-                        parent_pad = bufs.pad[r].copy()
-                        parent_cat = bufs.cat[r].copy()
                         parent_sig = physics_sig(parent_grp)
                         if bool(bufs.la_valid[base]):
                             succ_grp = bufs.la_grp[base].copy()

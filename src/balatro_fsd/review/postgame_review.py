@@ -5916,7 +5916,7 @@ def compute_seed_oof_eb_shrinkage(
                 by_seed.setdefault(r["seed_id"], []).append(r)
             seed_means: list[float] = []
             seed_vars: list[float] = []
-            for _sid, grp in by_seed.items():
+            for grp in by_seed.values():
                 ys = [float(g["delta"]) for g in grp]
                 vs = [float(g["se"]) ** 2 for g in grp]
                 if not ys:

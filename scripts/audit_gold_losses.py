@@ -571,8 +571,8 @@ def _decode_boss(group_row: np.ndarray) -> dict[str, Any]:
     feats = _group_slots(group_row, "boss")[0]
     active = np.flatnonzero(feats[:28] > 0.5)
     upcoming = np.flatnonzero(feats[28:56] > 0.5)
-    active_key = ID_TO_BOSS.get(int(active[0]), None) if active.size else None
-    upcoming_key = ID_TO_BOSS.get(int(upcoming[0]), None) if upcoming.size else None
+    active_key = ID_TO_BOSS.get(int(active[0])) if active.size else None
+    upcoming_key = ID_TO_BOSS.get(int(upcoming[0])) if upcoming.size else None
     return {
         "active_key": active_key,
         "upcoming_key": upcoming_key,
