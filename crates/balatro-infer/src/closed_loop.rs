@@ -93,6 +93,7 @@ pub const CL_STATUS_INVALID: u8 = 4;
 pub enum ClosedLoopMode {
     Combat,
     CombatMulti(u32),
+    MacroAntes(u32),
     Shop,
     Pack,
     Blind,
@@ -107,11 +108,19 @@ impl ClosedLoopMode {
             "pack" => Some(Self::Pack),
             "blind" => Some(Self::Blind),
             "combat_multi" => Some(Self::CombatMulti(2)),
+            "macro_antes" => Some(Self::MacroAntes(1)),
             _ => normalized
                 .strip_prefix("combat_multi:")
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|n| (1..=8).contains(n))
-                .map(Self::CombatMulti),
+                .map(Self::CombatMulti)
+                .or_else(|| {
+                    normalized
+                        .strip_prefix("macro_antes:")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|n| (1..=3).contains(n))
+                        .map(Self::MacroAntes)
+                }),
         }
     }
 }
@@ -138,6 +147,7 @@ pub(crate) struct RolloutWorld {
     pub(crate) steps_done: u32,
     pub(crate) plays_done: u32,
     pub(crate) blinds_cleared: u32,
+    pub(crate) start_ante: u32,
     /// True only when the most recent step actually cleared a blind (left
     /// `SelectingHand` with the round won, or for CombatMulti advanced past a
     /// blind). Phase-boundary episode transitions in Shop/Pack/Blind never set
@@ -171,6 +181,7 @@ impl RolloutWorld {
             steps_done: 0,
             plays_done: 0,
             blinds_cleared: 0,
+            start_ante: 0,
             blind_cleared: false,
             rerolls_this_shop: 0,
             entered_target_blind: false,
@@ -590,6 +601,16 @@ pub(crate) fn update_world_status(
                 }
             }
         }
+        ClosedLoopMode::MacroAntes(target_antes) => {
+            if prev_phase == Phase::SelectingHand && phase != Phase::SelectingHand {
+                world.blinds_cleared = world.blinds_cleared.saturating_add(1);
+                world.blind_cleared = true;
+            }
+            if (game.gs.round_resets.ante as u32) >= world.start_ante.saturating_add(target_antes) {
+                world.status = CL_STATUS_CLEARED;
+                return;
+            }
+        }
     }
     if world.steps_done >= max_steps
         || (mode == ClosedLoopMode::Combat && world.plays_done >= max_play_actions)
@@ -910,6 +931,7 @@ pub(crate) fn init_rollout_world_into(
     world.steps_done = 0;
     world.plays_done = 0;
     world.blinds_cleared = 0;
+    world.start_ante = 0;
     world.blind_cleared = false;
     world.rerolls_this_shop = 0;
     world.entered_target_blind = false;
@@ -964,6 +986,7 @@ pub(crate) fn init_rollout_world_into(
     };
     let guard_overridden = resolution.guard_overridden;
     let prev_phase = game.gs.phase;
+    world.start_ante = game.gs.round_resets.ante as u32;
     let action = resolution.action;
     let is_play = matches!(action, Action::PlayHand(_));
     if game.step_in_place(&action).is_err() {
@@ -1843,7 +1866,56 @@ mod tests {
         assert_eq!(ClosedLoopMode::parse("combat_multi:0"), None);
         assert_eq!(ClosedLoopMode::parse("combat_multi:9"), None);
         assert_eq!(ClosedLoopMode::parse("combat_multi:abc"), None);
+        assert_eq!(
+            ClosedLoopMode::parse("macro_antes"),
+            Some(ClosedLoopMode::MacroAntes(1))
+        );
+        assert_eq!(
+            ClosedLoopMode::parse("macro_antes:2"),
+            Some(ClosedLoopMode::MacroAntes(2))
+        );
+        assert_eq!(
+            ClosedLoopMode::parse("MACRO_ANTES:3"),
+            Some(ClosedLoopMode::MacroAntes(3))
+        );
+        assert_eq!(ClosedLoopMode::parse("macro_antes:0"), None);
+        assert_eq!(ClosedLoopMode::parse("macro_antes:4"), None);
         assert_eq!(ClosedLoopMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn closed_loop_macro_antes_stops_at_target_ante() {
+        let mut game = Game::new_run(&jackdaw_core::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "CL_MACRO_ANTES".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+        game.gs.phase = Phase::Shop;
+        game.gs.round_resets.ante = 2.0;
+
+        let mut world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        world.start_ante = 1;
+        world.game = Some(game);
+        update_world_status(
+            &mut world,
+            ClosedLoopMode::MacroAntes(2),
+            Phase::Shop,
+            4,
+            128,
+        );
+        assert_eq!(world.status, CL_STATUS_RUNNING);
+
+        world.game.as_mut().expect("game").gs.round_resets.ante = 3.0;
+        update_world_status(
+            &mut world,
+            ClosedLoopMode::MacroAntes(2),
+            Phase::Shop,
+            4,
+            128,
+        );
+        assert_eq!(world.status, CL_STATUS_CLEARED);
     }
 
     #[test]

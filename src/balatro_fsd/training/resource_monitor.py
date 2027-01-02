@@ -600,3 +600,80 @@ def format_resource_progress_entry(
     if cleanup is not None:
         entry["boundary_cleanup"] = dict(cleanup)
     return entry
+
+
+class LightweightTBLogger:
+    """Opt-in TensorBoard scalar logger with JSONL fallback (0-ULP no-op when disabled)."""
+
+    def __init__(self, log_dir: str | Path | None) -> None:
+        self.enabled = False
+        self.log_dir: Path | None = None
+        self._writer: Any = None
+        self._jsonl_path: Path | None = None
+        self._jsonl_fh: Any = None
+        if not log_dir:
+            return
+        from pathlib import Path
+
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = True
+        try:
+            from torch.utils.tensorboard import SummaryWriter  # type: ignore[import-not-found]
+
+            self._writer = SummaryWriter(log_dir=str(self.log_dir))
+        except Exception as exc:
+            self._jsonl_path = self.log_dir / "metrics.jsonl"
+            print(
+                f"[tb] tensorboard unavailable ({type(exc).__name__}); "
+                f"falling back to {self._jsonl_path}",
+                flush=True,
+            )
+            self._jsonl_fh = self._jsonl_path.open("a", encoding="utf-8")
+
+    def log_scalars(
+        self, scalars: Mapping[str, float | int | None], step: int
+    ) -> None:
+        if not self.enabled:
+            return
+        clean: dict[str, float] = {}
+        for key, raw in scalars.items():
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                clean[str(key)] = val
+        if not clean:
+            return
+        try:
+            if self._writer is not None:
+                for key, val in clean.items():
+                    self._writer.add_scalar(key, val, int(step))
+            elif self._jsonl_fh is not None:
+                import json as _json
+
+                self._jsonl_fh.write(
+                    _json.dumps({"step": int(step), "scalars": clean}) + "\n"
+                )
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not self.enabled:
+            return
+        for obj in (self._writer, self._jsonl_fh):
+            if obj is not None:
+                try:
+                    obj.flush()
+                except Exception:
+                    pass
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self._writer = None
+        self._jsonl_fh = None
+        self.enabled = False

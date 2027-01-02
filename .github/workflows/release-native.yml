@@ -8,7 +8,7 @@ name: Release Native (Windows x86_64)
         description: >-
           Optional existing GitHub Release tag to attach assets to (manual runs).
           Leave empty on tag pushes; manual dispatches must match a release tag
-          pattern (v*-release-*, v39*, model-v*).
+          pattern (v*-release-*, v39*, model-v*, model-auto*).
         required: false
         default: ""
         type: string
@@ -17,6 +17,7 @@ name: Release Native (Windows x86_64)
       - "v*-release-*"
       - "v39*"
       - "model-v*"
+      - "model-auto*"
 
 # Least privilege by default; only the gated release-attach job requests write.
 permissions:
@@ -269,7 +270,7 @@ jobs:
             exit 1
           fi
           case "${TAG}" in
-            v*-release-*|v39*|model-v*) ;;
+            v*-release-*|v39*|model-v*|model-auto*) ;;
             *)
               echo "Refusing release upload: tag=${TAG} outside release patterns" >&2
               exit 1

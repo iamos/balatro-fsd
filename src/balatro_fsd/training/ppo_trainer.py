@@ -70,7 +70,14 @@ from balatro_fsd.training.exit_distill import (
     compute_exit_beta,
     compute_exit_ce_loss_and_acc,
 )
+from balatro_fsd.training.katago_aux import (
+    KataGoAuxHead,
+    KataGoAuxLossWeights,
+    compute_katago_aux_targets,
+)
+from balatro_fsd.training.pwin_calibrator import compute_game_weighted_ece
 from balatro_fsd.training.resource_monitor import (
+    LightweightTBLogger,
     ResourceMonitor,
     cleanup_segment_boundary,
     format_resource_progress_entry,
@@ -705,6 +712,60 @@ def _resolve_critic_warmup_updates_done(
     if total > 0:
         done = max(done, total - int(critic_warmup_remaining))
     return max(0, done)
+
+
+def validate_katago_aux_args(args: argparse.Namespace) -> tuple[float, float]:
+    """Fail fast on invalid ``--katago-aux-coef`` or ``--katago-aux-trunk-grad-scale``."""
+    raw_coef = getattr(args, "katago_aux_coef", 0.0)
+    if raw_coef is None:
+        coef = 0.0
+    elif isinstance(raw_coef, bool) or not math.isfinite(float(raw_coef)) or float(raw_coef) < 0.0:
+        raise ValueError(f"--katago-aux-coef must be finite and >= 0, got {raw_coef!r}")
+    else:
+        coef = float(raw_coef)
+    raw_scale = getattr(args, "katago_aux_trunk_grad_scale", 0.15)
+    if raw_scale is None:
+        scale = 0.15
+    elif isinstance(raw_scale, bool) or not math.isfinite(float(raw_scale)) or float(raw_scale) < 0.0:
+        raise ValueError(
+            f"--katago-aux-trunk-grad-scale must be finite and >= 0, got {raw_scale!r}"
+        )
+    else:
+        scale = float(raw_scale)
+    return coef, scale
+
+
+def compute_episode_length_weights_2d(
+    dones_2d: np.ndarray,
+    truncated_2d: np.ndarray | None = None,
+) -> np.ndarray:
+    """Per-step ``1.0 / ep_len`` weights over ``[n_envs, steps]`` completed episodes.
+
+    Unresolved rollout tails and truncated episodes receive ``0.0`` so every
+    complete non-truncated episode contributes equal total weight ``1.0``.
+    """
+    dones = np.asarray(dones_2d, dtype=bool)
+    if dones.ndim != 2:
+        raise ValueError(f"dones_2d must be 2D [n_envs, steps], got {dones.shape}")
+    truncated = (
+        np.asarray(truncated_2d, dtype=bool) if truncated_2d is not None else None
+    )
+    if truncated is not None and truncated.shape != dones.shape:
+        raise ValueError(
+            f"truncated_2d shape {truncated.shape} != dones_2d shape {dones.shape}"
+        )
+    n_envs, steps = dones.shape
+    weights = np.zeros((n_envs, steps), dtype=np.float32)
+    for e in range(n_envs):
+        start = 0
+        for t in range(steps):
+            if dones[e, t]:
+                is_trunc = bool(truncated[e, t]) if truncated is not None else False
+                if not is_trunc:
+                    ep_len = t - start + 1
+                    weights[e, start : t + 1] = np.float32(1.0 / float(ep_len))
+                start = t + 1
+    return weights
 
 
 def compute_fresh_episode_stats(
@@ -3280,6 +3341,9 @@ def ppo_update(
     l2_init_base_lr: float | None = None,
     readout_cov_coef: float = 0.0,
     query_readout_cov_coef: float = 0.0,
+    katago_aux_head: KataGoAuxHead | None = None,
+    katago_aux_optimizer: torch.optim.Optimizer | None = None,
+    katago_aux_coef: float = 0.0,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -3466,6 +3530,46 @@ def ppo_update(
             aux_surv_active = False
             ae_act = False
 
+    katago_aux_coef_f = float(katago_aux_coef or 0.0)
+    katago_aux_active = bool(
+        katago_aux_coef_f > 0.0 and katago_aux_head is not None
+    )
+    katago_t_flat: dict[str, torch.Tensor] | None = None
+    katago_v_flat: dict[str, torch.Tensor] | None = None
+    katago_weights: KataGoAuxLossWeights | None = None
+    katago_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+    katago_loss_steps = 0
+    if katago_aux_active:
+        n_envs_k = int(getattr(args, "n_envs", 0) or 0)
+        if n_envs_k > 0 and n % n_envs_k == 0:
+            steps_k = n // n_envs_k
+            gf_k = buffer.global_feats[:n].reshape(n_envs_k, steps_k, -1)
+            trunc_k_raw = getattr(buffer, "truncated", None)
+            trunc_k_t = (
+                np.asarray(trunc_k_raw[:n], dtype=bool).reshape(n_envs_k, steps_k).T
+                if trunc_k_raw is not None
+                else None
+            )
+            k_targets = compute_katago_aux_targets(
+                antes=np.rint(gf_k[:, :, 6] * 8.0).astype(np.int32).T,
+                rounds=np.rint(gf_k[:, :, 7] * 24.0).astype(np.int32).T,
+                dones=buffer.dones[:n].reshape(n_envs_k, steps_k).T,
+                rewards=buffer.rewards[:n].reshape(n_envs_k, steps_k).T,
+                truncated=trunc_k_t,
+                money=(gf_k[:, :, 9] * 25.0).T,
+                is_boss=(gf_k[:, :, 78] > 0.5).T,
+                hands_left=np.rint(gf_k[:, :, 10] * 6.0).astype(np.int32).T,
+                in_combat=(gf_k[:, :, 1] > 0.5).T,
+                required_chips=np.expm1(np.clip(gf_k[:, :, 13], 0.0, 3.0) * 16.0).T,
+            )
+            katago_t_flat, katago_v_flat = k_targets.to_torch_flat(device=device)
+            katago_weights = KataGoAuxLossWeights(
+                surv_ante_1=0.0 if aux_surv_active else 1.0,
+                boss_clear=0.0 if aux_surv_active else 1.0,
+            )
+        else:
+            katago_aux_active = False
+
     p_win_coef = float(getattr(args, "p_win_coef", 0.0) or 0.0)
     p_win_head_present = getattr(model, "p_win_calib_head", None) is not None
     p_win_active = bool(p_win_coef > 0.0 and p_win_head_present)
@@ -3543,9 +3647,31 @@ def ppo_update(
             device=device, dtype=torch.float32
         )
 
+    pwin_game_weighted = bool(getattr(args, "pwin_game_weighted", False))
+    pwin_game_weights_t: torch.Tensor | None = None
+    pwin_game_weights_np: np.ndarray | None = None
+    if pwin_game_weighted and (p_win_active or use_mc_pwin_adv):
+        n_envs_gw = int(getattr(args, "n_envs", 0) or 0)
+        if n_envs_gw > 0 and n % n_envs_gw == 0:
+            steps_gw = n // n_envs_gw
+            trunc_gw_raw = getattr(buffer, "truncated", None)
+            trunc_gw_2d = (
+                np.asarray(trunc_gw_raw[:n], dtype=bool).reshape(n_envs_gw, steps_gw)
+                if trunc_gw_raw is not None
+                else None
+            )
+            pwin_game_weights_np = compute_episode_length_weights_2d(
+                buffer.dones[:n].reshape(n_envs_gw, steps_gw),
+                truncated_2d=trunc_gw_2d,
+            ).reshape(n)
+            pwin_game_weights_t = torch.from_numpy(pwin_game_weights_np).to(
+                device=device, dtype=torch.float32
+            )
+
     mc_adv_valid_t: torch.Tensor | None = None
     mc_pwin_adv_enabled = False
     pwin_calib_ece: float | None = None
+    pwin_calib_ece_g: float | None = None
     pwin_calib_valid = 0
     if (
         (p_win_active or use_mc_pwin_adv)
@@ -3625,6 +3751,13 @@ def ppo_update(
             )
             pwin_calib_ece = calib_tel["ece"]
             pwin_calib_valid = int(calib_tel["n_valid"])
+            if pwin_game_weights_np is not None and pw_valid_tel_np.any():
+                pwin_calib_ece_g = compute_game_weighted_ece(
+                    pw_probs_np[pw_valid_tel_np],
+                    pw_targets_np[pw_valid_tel_np],
+                    weights=pwin_game_weights_np[pw_valid_tel_np],
+                    num_bins=10,
+                )
             if use_mc_pwin_adv:
                 # Preserve exact pre-existing MC advantage gate mask (zero RL-math change).
                 calib_gate = (
@@ -3765,6 +3898,8 @@ def ppo_update(
                 adv_mb = (adv_mb - adv_mb.mean()) / (adv_mb.std() + 1e-8)
 
             optimizer.zero_grad(set_to_none=True)
+            if katago_aux_active and katago_aux_optimizer is not None:
+                katago_aux_optimizer.zero_grad(set_to_none=True)
             stat_sums: dict[str, torch.Tensor] = {}
             kl_temp_parts: list[torch.Tensor] = []
             phase_parts: list[torch.Tensor] = []
@@ -4262,6 +4397,22 @@ def ppo_update(
                     ae_loss = ((ae_bce * ae_m).sum(dim=0) / ae_m.sum(dim=0).clamp(min=1.0)).mean()
                     loss_raw = loss_raw + aux_econ_coef * ae_loss
                     ae_sum = ae_sum + ae_loss.detach()
+                if (
+                    katago_aux_active
+                    and not warmup_active
+                    and katago_aux_head is not None
+                    and katago_t_flat is not None
+                    and katago_v_flat is not None
+                ):
+                    k_loss, _ = katago_aux_head.compute_loss(
+                        out["features"],
+                        {k: v[sub_idx] for k, v in katago_t_flat.items()},
+                        {k: v[sub_idx] for k, v in katago_v_flat.items()},
+                        weights=katago_weights,
+                    )
+                    loss_raw = loss_raw + katago_aux_coef_f * k_loss
+                    katago_loss_sum = katago_loss_sum + k_loss.detach()
+                    katago_loss_steps += 1
                 p_win_loss = logits.new_zeros(())
                 if (
                     p_win_active
@@ -4279,6 +4430,8 @@ def ppo_update(
                     pw_mask = p_win_valid_t[sub_idx]
                     if pwin_fdr_weights_t is not None:
                         pw_mask = pw_mask * pwin_fdr_weights_t[sub_idx]
+                    if pwin_game_weights_t is not None:
+                        pw_mask = pw_mask * pwin_game_weights_t[sub_idx]
                     pw_loss_sum = (pw_bce * pw_mask).sum()
                     pw_loss_weight = pw_mask.sum()
                     replay_total_n = (
@@ -4497,6 +4650,11 @@ def ppo_update(
                             )
                             _binfo["grad_sq_sum"] = _binfo["grad_sq_sum"] + _mb_grad_sq
             optimizer.step()
+            if katago_aux_active and katago_aux_optimizer is not None:
+                torch.nn.utils.clip_grad_norm_(
+                    katago_aux_head.parameters(), float(args.max_grad_norm)
+                )
+                katago_aux_optimizer.step()
             if l2_init_coef > 0.0 and l2_init_params:
                 _l2_step_lr = (
                     float(l2_init_base_lr)
@@ -4808,6 +4966,11 @@ def ppo_update(
         "val_calib_loss": _mean(val_calib_losses),
         "aux_survival_loss": _mean(aux_surv_losses),
         "aux_econ_loss": float(ae_sum.item()) if ae_act else 0.0,
+        "katago_aux_loss": (
+            float(katago_loss_sum.item()) / float(katago_loss_steps)
+            if katago_aux_active and katago_loss_steps > 0
+            else 0.0
+        ),
         "p_win_loss": _mean(p_win_losses),
         "exit_ce": _mean(exit_ce_losses) if exit_ce_losses else 0.0,
         "exit_acc": _mean(exit_accs) if exit_accs else 0.0,
@@ -4840,6 +5003,8 @@ def ppo_update(
         "ema_warmup_step": int(cur_ema_warmup_step),
         "mc_pwin_adv_enabled": bool(mc_pwin_adv_enabled),
         "pwin_calib_ece": pwin_calib_ece,
+        "pwin_calib_ece_g": pwin_calib_ece_g,
+        "pwin_game_weighted": bool(pwin_game_weighted),
         "pwin_calib_valid": int(pwin_calib_valid),
         "p_win_replay_rows": (
             int(p_win_replay_batch["targets"].shape[0])
@@ -7402,6 +7567,24 @@ def run_ppo(
     if aux_econ_coef > 0.0:
         attach_training_aux_econ_head(model, device)
         print(f"[aux-econ] coef={aux_econ_coef:g} head=d->64->3 training-only stripped", flush=True)
+    katago_aux_coef, katago_aux_trunk_grad_scale = validate_katago_aux_args(args)
+    katago_aux_head: KataGoAuxHead | None = None
+    katago_aux_optimizer: torch.optim.Optimizer | None = None
+    if katago_aux_coef > 0.0:
+        katago_aux_head = KataGoAuxHead(
+            d_model=int(getattr(model, "d_model", 256)),
+            detach_input=(katago_aux_trunk_grad_scale == 0.0),
+            trunk_grad_scale=katago_aux_trunk_grad_scale,
+        ).to(device)
+        katago_aux_optimizer = torch.optim.AdamW(
+            katago_aux_head.parameters(), lr=3.0e-4
+        )
+        print(
+            f"[katago-aux] coef={katago_aux_coef:g} "
+            f"trunk_grad_scale={katago_aux_trunk_grad_scale:g} "
+            "standalone_sidecar=True model_keys_added=0",
+            flush=True,
+        )
     optimizer = build_ppo_optimizer(
         model,
         lr=float(args.lr),
@@ -8030,6 +8213,7 @@ def run_ppo(
     )
 
     resource_monitor = ResourceMonitor(device=device)
+    tb_logger = LightweightTBLogger(getattr(args, "tb_log_dir", None))
     resource_guard_mode = str(
         getattr(args, "resource_guard_mode", "off") or "off"
     ).lower()
@@ -9053,6 +9237,9 @@ def run_ppo(
                 l2_init_base_lr=lr_now,
                 readout_cov_coef=readout_cov_coef,
                 query_readout_cov_coef=query_readout_cov_coef,
+                katago_aux_head=katago_aux_head,
+                katago_aux_optimizer=katago_aux_optimizer,
+                katago_aux_coef=katago_aux_coef,
             )
             ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
             if ppg_enabled:
@@ -9503,6 +9690,32 @@ def run_ppo(
                     f"reasons={';'.join(res_guard.get('reasons') or [])}",
                     flush=True,
                 )
+            if tb_logger.enabled:
+                tb_scalars: dict[str, float | int | None] = {
+                    "train/pre_ev": metrics_pre["overall"].get("value_ev"),
+                    "train/staleness_kl": (
+                        float(staleness_stats["staleness_kl"])
+                        if staleness_stats is not None
+                        else 0.0
+                    ),
+                    "train/macro_ent": ppo_stats.get("macro_entropy"),
+                    "train/sub_ent": ppo_stats.get("subset_entropy"),
+                    "train/lr": lr_now,
+                    "perf/s_per_cyc": cycle_elapsed_s,
+                    "perf/collect_s": res_entry.get("collect_s"),
+                    "perf/update_s": res_entry.get("update_s"),
+                    "resmon/cpu_pct": res_entry.get("cpu_pct"),
+                    "resmon/rss_gb": res_entry.get("rss_gb"),
+                    "resmon/host_ram_pct": res_entry.get("host_ram_pct"),
+                    "resmon/swap_used_gb": res_entry.get("swap_gb"),
+                    "resmon/swap_delta_gb": res_entry.get("swap_delta_gb"),
+                    "resmon/device_mem_gb": res_entry.get("device_mem_gb"),
+                }
+                if katago_aux_coef > 0.0:
+                    tb_scalars["train/katago_aux_loss"] = ppo_stats.get(
+                        "katago_aux_loss"
+                    )
+                tb_logger.log_scalars(tb_scalars, step=cycle_global + 1)
             steering_line = {
                 "cycle": cycle_global + 1,
                 "progress": round(progress, 6),
@@ -9887,6 +10100,7 @@ def run_ppo(
             device=device,
         )
         runtime_cfg["boundary_cleanup"] = boundary_cleanup
+        tb_logger.close()
 
     if async_active:
         runtime_cfg["async_policy_lag_cycles"] = (

@@ -43,7 +43,10 @@ from balatro_fsd.training.obs_versions import (  # noqa: E402
     OBS_VERSION_CHOICES,
     OBS_VERSION_V9,
 )
-from balatro_fsd.training.resource_monitor import cleanup_segment_boundary  # noqa: E402
+from balatro_fsd.training.resource_monitor import (  # noqa: E402
+    LightweightTBLogger,
+    cleanup_segment_boundary,
+)
 from balatro_fsd.training.segment_runner import (  # noqa: E402
     V42_SP_MODES,
     CommandTimeoutError,
@@ -2491,6 +2494,17 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     readout_cov_coef = validate_readout_cov_coef_arg(args)
     if readout_cov_coef is not None and readout_cov_coef > 0.0:
         flags.extend(["--readout-cov-coef", repr(float(readout_cov_coef))])
+    katago_aux_coef = getattr(args, "katago_aux_coef", None)
+    if katago_aux_coef is not None and float(katago_aux_coef) > 0.0:
+        flags.extend(["--katago-aux-coef", repr(float(katago_aux_coef))])
+    katago_aux_grad = getattr(args, "katago_aux_trunk_grad_scale", None)
+    if katago_aux_grad is not None:
+        flags.extend(["--katago-aux-trunk-grad-scale", repr(float(katago_aux_grad))])
+    if bool(getattr(args, "pwin_game_weighted", False)):
+        flags.append("--pwin-game-weighted")
+    tb_log_dir = getattr(args, "tb_log_dir", None)
+    if tb_log_dir not in (None, ""):
+        flags.extend(["--tb-log-dir", str(tb_log_dir)])
     anchor_ckpt = getattr(args, "l2_init_anchor_checkpoint", None)
     if anchor_ckpt not in (None, ""):
         flags.extend(["--l2-init-anchor-checkpoint", str(anchor_ckpt)])
@@ -2964,6 +2978,23 @@ def run_driver(
             resource=res_info,
             cleanup=eval_cleanup,
         )
+        tb_dir_eval = getattr(args, "tb_log_dir", None)
+        if tb_dir_eval not in (None, ""):
+            eval_tb = LightweightTBLogger(tb_dir_eval)
+            try:
+                eval_tb.log_scalars(
+                    {
+                        "eval/gold_500_wr": gold_pct,
+                        "eval/white_100_wr": white_pct,
+                        "eval/cls_e90": diag.get("cls_e90"),
+                        "eval/pol_e90": diag.get("pol_e90"),
+                        "eval/query_readout_e90": diag.get("query_readout_e90"),
+                        "eval/val_ece_pwin_g": diag.get("val_ece_pwin_g"),
+                    },
+                    step=seg_num,
+                )
+            finally:
+                eval_tb.close()
         if trigger_sp:
             sp_lambdas = resolve_v42_sp_lambdas(args)
             sp_entry = {
@@ -3115,6 +3146,10 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--readout-cov-coef", type=float, default=None, help="Opt-in VICReg readout covariance penalty coef (default unset = 0.0 OFF).")
+    p.add_argument("--katago-aux-coef", type=float, default=None, help="Opt-in standalone KataGoAuxHead loss coef forwarded to train_token_ppo (default unset = 0.0 OFF).")
+    p.add_argument("--katago-aux-trunk-grad-scale", type=float, default=None, help="Gradient scale into trunk from KataGoAuxHead forwarded to train_token_ppo.")
+    p.add_argument("--pwin-game-weighted", action="store_true", help="Forward --pwin-game-weighted to train_token_ppo.")
+    p.add_argument("--tb-log-dir", type=str, default=None, help="Opt-in TensorBoard/JSONL log dir forwarded to train_token_ppo.")
     p.add_argument(
         "--l2-init-anchor-checkpoint",
         type=str,

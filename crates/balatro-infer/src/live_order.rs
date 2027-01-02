@@ -597,7 +597,7 @@ fn joker_reorder_from_owned_game(game: &mut Game, n: usize) -> Result<JokerReord
         let base_sol = solve_combat_with_subsets_opt(game, false, false, scratch, subsets)
             .ok_or_else(|| "solver returned no combat solution".to_string())?;
         let before_score = base_sol.expected_score;
-        let initial_hand_type = base_sol.hand_type.clone();
+        let initial_hand_type = base_sol.hand_type;
         let initial = solve_combat_with_subsets_opt(game, true, false, scratch, subsets)
             .ok_or_else(|| "solver returned no combat solution".to_string())?;
         if initial.joker_swaps.is_empty() {

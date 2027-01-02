@@ -878,7 +878,10 @@ fn evaluate_leaf(world: &RolloutWorld, status: u8, mode: ClosedLoopMode) -> Leaf
             }
             LeafValue::nonterminal(combat_continuation_score(world, game, mode))
         }
-        ClosedLoopMode::Shop | ClosedLoopMode::Pack | ClosedLoopMode::Blind => {
+        ClosedLoopMode::Shop
+        | ClosedLoopMode::Pack
+        | ClosedLoopMode::Blind
+        | ClosedLoopMode::MacroAntes(_) => {
             // Episode-boundary `CL_STATUS_CLEARED` is deliberately ignored here:
             // the successor public state (not the status code) determines value.
             LeafValue::nonterminal(public_state_score(game))

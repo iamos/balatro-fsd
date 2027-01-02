@@ -358,6 +358,23 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
         }
         if let Some(card) = consumables.get(index) {
             fill_card_meta(&mut *mask, index, card, &hand_ctx);
+            if mask.card_active[index] != 0
+                && mask.card_min[index] >= 1
+                && mask.card_allowed_mask[index] == 0
+            {
+                let slot = POINTER_CONSUMABLE_TOKEN_START + index;
+                if slot < POINTER_ENTITY_SEQ_LEN {
+                    mask.entity_mask[POINTER_ACT_USE_CONSUMABLE] &= !(1u64 << slot);
+                }
+                mask.card_active[index] = 0;
+                mask.card_min[index] = 0;
+                mask.card_max[index] = 0;
+                mask.card_allowed_mask[index] = 0;
+                mask.card_forced_mask[index] = 0;
+                if mask.entity_mask[POINTER_ACT_USE_CONSUMABLE] == 0 {
+                    mask.action_type_mask &= !(1u32 << POINTER_ACT_USE_CONSUMABLE);
+                }
+            }
         }
     }
     let pack_cards = game.gs.areas.pack_cards();
@@ -366,12 +383,25 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
             continue;
         }
         if let Some(card) = pack_cards.get(index) {
-            fill_card_meta(
-                &mut *mask,
-                POINTER_CONSUMABLE_MAX_SLOTS + index,
-                card,
-                &hand_ctx,
-            );
+            let meta_idx = POINTER_CONSUMABLE_MAX_SLOTS + index;
+            fill_card_meta(&mut *mask, meta_idx, card, &hand_ctx);
+            if mask.card_active[meta_idx] != 0
+                && mask.card_min[meta_idx] >= 1
+                && mask.card_allowed_mask[meta_idx] == 0
+            {
+                let slot = POINTER_PACK_TOKEN_START + index;
+                if slot < POINTER_ENTITY_SEQ_LEN {
+                    mask.entity_mask[POINTER_ACT_PICK_PACK_ITEM] &= !(1u64 << slot);
+                }
+                mask.card_active[meta_idx] = 0;
+                mask.card_min[meta_idx] = 0;
+                mask.card_max[meta_idx] = 0;
+                mask.card_allowed_mask[meta_idx] = 0;
+                mask.card_forced_mask[meta_idx] = 0;
+                if mask.entity_mask[POINTER_ACT_PICK_PACK_ITEM] == 0 {
+                    mask.action_type_mask &= !(1u32 << POINTER_ACT_PICK_PACK_ITEM);
+                }
+            }
         }
     }
 
@@ -733,6 +763,25 @@ mod tests {
         assert_eq!(mask.card_active[0], 1);
         assert_eq!((mask.card_min[0], mask.card_max[0]), (1, 1));
         assert_eq!(mask.card_allowed_mask[0], expected);
+        assert_eq!(mask.card_forced_mask[0], 0);
+    }
+
+    #[test]
+    fn pointer_mask_drops_unsatisfiable_aura_target() {
+        // Forced hand card already has an edition -> Aura has card_min=1, allowed_mask=0.
+        let mut game = in_round("PTR_AURA_UNSAT");
+        game.gs.areas.hand_mut()[0].ability.forced_selection = true;
+        game.gs.areas.hand_mut()[0].edition = Some(Edition::new(EditionKind::Foil));
+        game.gs
+            .areas
+            .push(AreaId::Consumables, card(9501, centers::C_AURA));
+        let mask = extract_pointer_mask(&game);
+        assert!(!mask.allows_entity(POINTER_ACT_USE_CONSUMABLE, POINTER_CONSUMABLE_TOKEN_START));
+        assert!(!mask.allows_action_type(POINTER_ACT_USE_CONSUMABLE));
+        assert_eq!(mask.card_active[0], 0);
+        assert_eq!(mask.card_min[0], 0);
+        assert_eq!(mask.card_max[0], 0);
+        assert_eq!(mask.card_allowed_mask[0], 0);
         assert_eq!(mask.card_forced_mask[0], 0);
     }
 }
