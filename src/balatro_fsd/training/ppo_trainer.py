@@ -74,6 +74,7 @@ from balatro_fsd.training.policy_math import (
     PwinEpisodeTracker,
     PwinReplayCache,
     _uniform_subsample_indices,
+    compute_aux_econ_targets_2d,
     compute_aux_survival_targets_2d,
     compute_undiscounted_win_targets_2d,
     finalize_rollout_gae_arrays,
@@ -233,6 +234,9 @@ V42_GATE_PARAM_NAMES: tuple[str, ...] = (
     "v42_readout_gate",
     "v42_pol_readout_gate",
     "v42_val_readout_gate",
+)
+MACRO_GATE_LR_PREFIXES: tuple[str, ...] = (
+    "v43_combat_macro_gate.", "v43_combat_macro_gate_scale", "pointer_type_skip_mlp_combat."
 )
 V42_BACKBONE_PARAM_PREFIXES: tuple[str, ...] = (
     "encoder.",
@@ -443,6 +447,47 @@ def _validate_l2_init_coef(value: Any) -> float:
 def validate_l2_init_coef_arg(args: Any) -> float:
     """Validate CLI ``--l2-init-coef`` (default 0.0 = exact 0-ULP no-op)."""
     return _validate_l2_init_coef(getattr(args, "l2_init_coef", 0.0))
+
+
+def validate_readout_cov_coef_arg(args: Any) -> float:
+    """Validate CLI ``--readout-cov-coef`` (default 0.0 = exact 0-ULP no-op)."""
+    value = getattr(args, "readout_cov_coef", 0.0)
+    if isinstance(value, bool):
+        raise ValueError(f"--readout-cov-coef must be finite and >= 0, got {value!r}")
+    try:
+        coef = float(0.0 if value is None else value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"--readout-cov-coef must be finite and >= 0, got {value!r}") from exc
+    if not math.isfinite(coef) or coef < 0.0:
+        raise ValueError(f"--readout-cov-coef must be finite and >= 0, got {value!r}")
+    return coef
+
+
+def validate_macro_gate_lr_mult_arg(args: Any) -> float:
+    raw = getattr(args, "macro_gate_lr_mult", 1.0)
+    return _validate_lr_mult(
+        1.0 if raw is None else raw, "--macro-gate-lr-mult", allow_zero=False
+    )
+
+
+def validate_query_readout_cov_coef_arg(args: Any) -> float:
+    raw = getattr(args, "query_readout_cov_coef", 0.0)
+    return _validate_lr_mult(
+        0.0 if raw is None else raw, "--query-readout-cov-coef", allow_zero=True
+    )
+
+
+def compute_readout_cov_loss(readout: torch.Tensor) -> torch.Tensor:
+    """VICReg variance + off-diagonal covariance penalty in fp32 (no-op if B < 8)."""
+    if readout.ndim != 2 or readout.shape[0] < 8 or readout.shape[1] < 2:
+        return readout.new_zeros((), dtype=torch.float32)
+    with torch.amp.autocast(device_type=readout.device.type, enabled=False):
+        h = readout.float()
+        h_c = h - h.mean(dim=0, keepdim=True)
+        var_loss = F.relu(1.0 - torch.sqrt(h_c.var(dim=0, unbiased=False) + 1e-4)).mean()
+        cov = (h_c.T @ h_c) / float(h.shape[0] - 1)
+        off_diag = cov - torch.diag(torch.diag(cov))
+        return var_loss + 0.04 * (off_diag.pow(2).sum() / float(h.shape[1]))
 
 
 def load_l2_init_anchor_state_dict(
@@ -772,6 +817,7 @@ def build_ppo_optimizer(
     lr: float,
     device: torch.device,
     skip_lr_mult: float = 1.0,
+    macro_gate_lr_mult: float = 1.0,
     skip_weight_decay: float | None = None,
     p_win_lr_mult: float = 1.0,
     v41_adapter_lr_mult: float = 1.0,
@@ -789,6 +835,10 @@ def build_ppo_optimizer(
         v42_head_lr_mult, "--v42-head-lr-mult", allow_zero=False
     )
     v42_gate_lr = _validate_v42_gate_lr(v42_gate_lr)
+    macro_gate_lr_mult = _validate_lr_mult(
+        macro_gate_lr_mult, "--macro-gate-lr-mult", allow_zero=False
+    )
+    split_macro_gate = abs(macro_gate_lr_mult - 1.0) > 1e-12
     split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
     split_v41_adapter = abs(float(v41_adapter_lr_mult) - 1.0) > 1e-12
     split_v42_backbone = abs(v42_backbone_lr_mult - 1.0) > 1e-12
@@ -803,6 +853,7 @@ def build_ppo_optimizer(
         or split_v42_head
         or split_v42_gate
         or base_weight_decay > 0.0
+        or split_macro_gate
     )
     trainable_params = [param for param in model.parameters() if param.requires_grad]
     fused = _adamw_fused_enabled(device, trainable_params)
@@ -822,12 +873,15 @@ def build_ppo_optimizer(
         "v42_backbone": [],
         "v42_head": [],
         "v42_gate": [],
+        "macro_gate": [],
     }
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if split_pwin and name.startswith("p_win_calib_head."):
+        if split_pwin and name.startswith(("p_win_calib_head.", "aux_econ_head.")):
             buckets["pwin"].append((name, param))
+        elif split_macro_gate and name.startswith(MACRO_GATE_LR_PREFIXES):
+            buckets["macro_gate"].append((name, param))
         elif name.startswith(PHYSICS_SKIP_PARAM_PREFIXES) and (
             abs(float(skip_lr_mult) - 1.0) > 1e-12 or skip_weight_decay is not None
         ):
@@ -894,7 +948,9 @@ def build_ppo_optimizer(
     _append_bucket(buckets["base"], lr_mult=1.0, weight_decay=float(base_weight_decay))
     if not groups and not any(
         buckets[k]
-        for k in ("skip", "pwin", "v41_adapter", "v42_backbone", "v42_head", "v42_gate")
+        for k in (
+            "skip", "macro_gate", "pwin", "v41_adapter", "v42_backbone", "v42_head", "v42_gate"
+        )
     ):
         groups.append(
             {
@@ -903,6 +959,12 @@ def build_ppo_optimizer(
                 "weight_decay": float(base_weight_decay),
                 "lr_mult": 1.0,
             }
+        )
+    if buckets["macro_gate"]:
+        _append_bucket(
+            buckets["macro_gate"],
+            lr_mult=float(macro_gate_lr_mult),
+            weight_decay=0.0,
         )
     if buckets["skip"]:
         eff_skip_wd = (
@@ -3211,6 +3273,8 @@ def ppo_update(
     l2_init_params: Mapping[int, torch.Tensor] | None = None,
     l2_init_coef: float = 0.0,
     l2_init_base_lr: float | None = None,
+    readout_cov_coef: float = 0.0,
+    query_readout_cov_coef: float = 0.0,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -3357,7 +3421,11 @@ def ppo_update(
     )
     aux_surv_targets_t: torch.Tensor | None = None
     aux_surv_valid_t: torch.Tensor | None = None
-    if aux_surv_active:
+    aux_econ_coef = float(getattr(args, "aux_econ_coef", 0.0) or 0.0)
+    ae_act = bool(aux_econ_coef > 0.0 and getattr(model, "aux_econ_head", None) is not None)
+    ae_tgt = ae_msk = None
+    ae_sum = torch.zeros((), dtype=torch.float32, device=device)
+    if aux_surv_active or ae_act:
         n_envs_aux = int(getattr(args, "n_envs", 0) or 0)
         if n_envs_aux > 0 and n % n_envs_aux == 0:
             steps_aux = n // n_envs_aux
@@ -3369,20 +3437,29 @@ def ppo_update(
                 if trunc_aux_raw is not None
                 else None
             )
-            t_np, v_np = compute_aux_survival_targets_2d(
-                buffer.global_feats[:n].reshape(n_envs_aux, steps_aux, -1),
-                buffer.dones[:n].reshape(n_envs_aux, steps_aux),
-                buffer.rewards[:n].reshape(n_envs_aux, steps_aux),
-                truncated_2d=trunc_aux_2d,
-            )
-            aux_surv_targets_t = torch.from_numpy(
-                t_np.reshape(n, 2)
-            ).to(device=device, dtype=torch.float32)
-            aux_surv_valid_t = torch.from_numpy(
-                v_np.reshape(n, 2)
-            ).to(device=device, dtype=torch.float32)
+            if aux_surv_active:
+                t_np, v_np = compute_aux_survival_targets_2d(
+                    buffer.global_feats[:n].reshape(n_envs_aux, steps_aux, -1),
+                    buffer.dones[:n].reshape(n_envs_aux, steps_aux),
+                    buffer.rewards[:n].reshape(n_envs_aux, steps_aux),
+                    truncated_2d=trunc_aux_2d,
+                )
+                aux_surv_targets_t = torch.from_numpy(
+                    t_np.reshape(n, 2)
+                ).to(device=device, dtype=torch.float32)
+                aux_surv_valid_t = torch.from_numpy(
+                    v_np.reshape(n, 2)
+                ).to(device=device, dtype=torch.float32)
+            if ae_act:
+                et, ev = compute_aux_econ_targets_2d(
+                    buffer.global_feats[:n].reshape(n_envs_aux, steps_aux, -1),
+                    buffer.dones[:n].reshape(n_envs_aux, steps_aux),
+                    buffer.rewards[:n].reshape(n_envs_aux, steps_aux), truncated=trunc_aux_2d)
+                ae_tgt = torch.from_numpy(et.reshape(n, 3)).to(device)
+                ae_msk = torch.from_numpy(ev.reshape(n, 3)).to(device)
         else:
             aux_surv_active = False
+            ae_act = False
 
     p_win_coef = float(getattr(args, "p_win_coef", 0.0) or 0.0)
     p_win_head_present = getattr(model, "p_win_calib_head", None) is not None
@@ -3745,7 +3822,7 @@ def ppo_update(
                 # Omit subset tensors from model(...) so SubsetScorerHead runs only on
                 # active Play (3) / Discard (4) rows below.
                 ent_active_idx: torch.Tensor | None = None
-                model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": aux_surv_active}
+                model_forward_kwargs: dict = {"compute_aux_heads": aux_surv_active or ae_act}
                 if bool(getattr(model, "use_physics_skip", False)):
                     model_forward_kwargs["physics_summary"] = batch["physics_summary"]
                 if pointer_mode:
@@ -4146,6 +4223,14 @@ def ppo_update(
                     )
                     if use_subset:
                         loss_raw = loss_raw + eff_sub_ent_coef * subset_entropy_loss
+                    if readout_cov_coef > 0.0 and "features" in out:
+                        loss_raw = loss_raw + float(readout_cov_coef) * compute_readout_cov_loss(
+                            out["features"]
+                        )
+                    if query_readout_cov_coef > 0.0 and out.get("query_readout") is not None:
+                        loss_raw = loss_raw + float(query_readout_cov_coef) * (
+                            compute_readout_cov_loss(out["query_readout"])
+                        )
                 aux_surv_loss = logits.new_zeros(())
                 if (
                     aux_surv_active
@@ -4163,6 +4248,15 @@ def ppo_update(
                     v_mask = aux_surv_valid_t[sub_idx]
                     aux_surv_loss = (bce_raw * v_mask).sum() / v_mask.sum().clamp(min=1.0)
                     loss_raw = loss_raw + aux_surv_coef * aux_surv_loss
+                ae_loss = logits.new_zeros(())
+                if (ae_act and not warmup_active and ae_tgt is not None
+                        and ae_msk is not None and "aux_econ_logits" in out):
+                    ae_bce = F.binary_cross_entropy_with_logits(
+                        out["aux_econ_logits"].float(), ae_tgt[sub_idx], reduction="none")
+                    ae_m = ae_msk[sub_idx]
+                    ae_loss = ((ae_bce * ae_m).sum(dim=0) / ae_m.sum(dim=0).clamp(min=1.0)).mean()
+                    loss_raw = loss_raw + aux_econ_coef * ae_loss
+                    ae_sum = ae_sum + ae_loss.detach()
                 p_win_loss = logits.new_zeros(())
                 if (
                     p_win_active
@@ -4708,6 +4802,7 @@ def ppo_update(
         ),
         "val_calib_loss": _mean(val_calib_losses),
         "aux_survival_loss": _mean(aux_surv_losses),
+        "aux_econ_loss": float(ae_sum.item()) if ae_act else 0.0,
         "p_win_loss": _mean(p_win_losses),
         "exit_ce": _mean(exit_ce_losses) if exit_ce_losses else 0.0,
         "exit_acc": _mean(exit_accs) if exit_accs else 0.0,
@@ -5330,6 +5425,30 @@ def compute_policy_staleness_kl(
     }
 
 
+def attach_training_aux_econ_head(model, device):
+    head = nn.Sequential(nn.Linear(int(model.d_model), 64), nn.GELU(), nn.Linear(64, 3))
+    for lin in (head[0], head[2]):
+        nn.init.normal_(lin.weight, 0.0, 0.01)
+        nn.init.zeros_(lin.bias)
+    model.aux_econ_head = head.to(device)
+
+    def _drop(_m, sd, _p, _meta):
+        [sd.pop(k, None) for k in list(sd) if k.startswith("aux_econ_head.")]
+
+    model.register_state_dict_post_hook(_drop)
+
+
+def optimizer_state_dict_without_prefix(optimizer, model, prefix="aux_econ_head."):
+    sd = optimizer.state_dict()
+    aux = {id(p) for n, p in model.named_parameters() if n.startswith(prefix)}
+    flat = [p for g in optimizer.param_groups for p in g["params"]]
+    mp = {old: new for new, old in enumerate(i for i, p in enumerate(flat) if id(p) not in aux)}
+    for g in sd["param_groups"]:
+        g["params"] = [mp[i] for i in g["params"] if i in mp]
+    sd["state"] = {mp[k]: v for k, v in sd["state"].items() if k in mp}
+    return sd
+
+
 def _checkpoint_stats_scale_bits(stats: dict[str, Any]) -> tuple[str, str]:
     """Return IEEE-754 hex bits of the distilled value scale metadata."""
     distill = dict(stats.get("distill") or {})
@@ -5375,7 +5494,7 @@ def _save_cycle_checkpoint(
     if not should_save_latest:
         return None
     save_kwargs = {
-        "optimizer_state_dict": optimizer.state_dict(),
+        "optimizer_state_dict": optimizer_state_dict_without_prefix(optimizer, model),
         "rng_state": capture_rng_state(),
         "cycle": int(cycle),
         "global_cycle": int(global_cycle),
@@ -6675,6 +6794,12 @@ def run_ppo(
     requested_version = normalize_obs_version(getattr(args, "obs_version", DEFAULT_OBS_VERSION))
     base_weight_decay = validate_weight_decay_arg(args)
     l2_init_coef = validate_l2_init_coef_arg(args)
+    readout_cov_coef = validate_readout_cov_coef_arg(args)
+    if readout_cov_coef > 0.0:
+        print(f"[readout-cov] coef={readout_cov_coef:g}", flush=True)
+    macro_gate_lr_mult = validate_macro_gate_lr_mult_arg(args)
+    query_readout_cov_coef = validate_query_readout_cov_coef_arg(args)
+    print(f"[w10] gate_mult={macro_gate_lr_mult:g} qcov={query_readout_cov_coef:g}", flush=True)
     requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
     if requested_head_mode not in ("phase_multi", "pointer_v1"):
         raise ValueError(
@@ -7268,11 +7393,16 @@ def run_ppo(
     else:
         for p in model.parameters():
             p.requires_grad_(True)
+    aux_econ_coef = float(getattr(args, "aux_econ_coef", 0.0) or 0.0)
+    if aux_econ_coef > 0.0:
+        attach_training_aux_econ_head(model, device)
+        print(f"[aux-econ] coef={aux_econ_coef:g} head=d->64->3 training-only stripped", flush=True)
     optimizer = build_ppo_optimizer(
         model,
         lr=float(args.lr),
         device=device,
         skip_lr_mult=skip_lr_mult,
+        macro_gate_lr_mult=macro_gate_lr_mult,
         skip_weight_decay=skip_weight_decay_arg,
         p_win_lr_mult=p_win_lr_mult,
         v41_adapter_lr_mult=v41_adapter_lr_mult,
@@ -8904,6 +9034,8 @@ def run_ppo(
                 l2_init_params=l2_init_params,
                 l2_init_coef=l2_init_coef,
                 l2_init_base_lr=lr_now,
+                readout_cov_coef=readout_cov_coef,
+                query_readout_cov_coef=query_readout_cov_coef,
             )
             ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
             if ppg_enabled:
@@ -9539,6 +9671,7 @@ def run_ppo(
                 "l2_skip_l2_ratios": l2_skip_l2_now or None,
                 "val_calib_loss": ppo_stats.get("val_calib_loss", 0.0),
                 "aux_survival_loss": ppo_stats.get("aux_survival_loss", 0.0),
+                "aux_econ_loss": ppo_stats.get("aux_econ_loss", 0.0),
                 "p_win_loss": ppo_stats.get("p_win_loss", 0.0),
                 "exit_ce": ppo_stats.get("exit_ce", 0.0),
                 "exit_acc": ppo_stats.get("exit_acc", 0.0),

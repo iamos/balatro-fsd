@@ -2345,6 +2345,16 @@ def validate_l2_init_coef_arg(args: argparse.Namespace) -> float | None:
     return coef
 
 
+def validate_readout_cov_coef_arg(args: argparse.Namespace) -> float | None:
+    """Fail fast on invalid opt-in ``--readout-cov-coef`` values."""
+    raw = getattr(args, "readout_cov_coef", None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not math.isfinite(float(raw)) or float(raw) < 0.0:
+        raise ValueError(f"--readout-cov-coef must be finite and >= 0, got {raw!r}")
+    return float(raw)
+
+
 def parse_converge_args(
     argv: list[str] | None = None,
     *,
@@ -2360,6 +2370,7 @@ def parse_converge_args(
         finalize_dignity_guard_args(actual_parser, args)
     validate_weight_decay_arg(args)
     validate_l2_init_coef_arg(args)
+    validate_readout_cov_coef_arg(args)
     resolved = resolve_converge_preset_args(
         actual_parser,
         args,
@@ -2369,6 +2380,7 @@ def parse_converge_args(
     )
     validate_weight_decay_arg(resolved)
     validate_l2_init_coef_arg(resolved)
+    validate_readout_cov_coef_arg(resolved)
     return resolved
 
 
@@ -2473,6 +2485,9 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     l2_init_coef = validate_l2_init_coef_arg(args)
     if l2_init_coef is not None and l2_init_coef > 0.0:
         flags.extend(["--l2-init-coef", repr(float(l2_init_coef))])
+    readout_cov_coef = validate_readout_cov_coef_arg(args)
+    if readout_cov_coef is not None and readout_cov_coef > 0.0:
+        flags.extend(["--readout-cov-coef", repr(float(readout_cov_coef))])
     anchor_ckpt = getattr(args, "l2_init_anchor_checkpoint", None)
     if anchor_ckpt not in (None, ""):
         flags.extend(["--l2-init-anchor-checkpoint", str(anchor_ckpt)])
@@ -3086,6 +3101,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(default unset = 0.0 OFF)."
         ),
     )
+    p.add_argument("--readout-cov-coef", type=float, default=None, help="Opt-in VICReg readout covariance penalty coef (default unset = 0.0 OFF).")
     p.add_argument(
         "--l2-init-anchor-checkpoint",
         type=str,

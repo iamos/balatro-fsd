@@ -3663,6 +3663,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             out["ante_pred"] = self.ante_head(aux_in).squeeze(-1)
             if self.aux_survival_head is not None:
                 out["aux_survival_logits"] = self.aux_survival_head(val_cls_out)
+            if getattr(self, "aux_econ_head", None) is not None:
+                out["aux_econ_logits"] = self.aux_econ_head(pol_cls_out)
         if value_logits_out is not None:
             out["value_logits"] = value_logits_out
         if self.policy_head_mode == "pointer_v1":

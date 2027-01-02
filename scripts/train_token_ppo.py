@@ -59,7 +59,10 @@ from balatro_fsd.training.ppo_trainer import (
     _sparse_subset_log_prob_and_entropy,
     validate_async_prefetch_args,
     validate_l2_init_coef_arg,
+    validate_macro_gate_lr_mult_arg,
     validate_public_baseline_source_args,
+    validate_query_readout_cov_coef_arg,
+    validate_readout_cov_coef_arg,
     validate_v42_gate_lr_arg,
     validate_weight_decay_arg,
     validate_wth_cli_args,
@@ -247,6 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
             "(default 0.0 = OFF; v36b uses 0.08)."
         ),
     )
+    parser.add_argument("--aux-econ-coef", type=float, default=0.0,
+                        help="Training-only aux econ head coef (0=OFF).")
     parser.add_argument(
         "--use-p-win-head",
         action="store_true",
@@ -937,6 +942,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--readout-cov-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Opt-in VICReg variance+covariance readout regularizer coefficient "
+            "(default 0.0 = exact 0-ULP no-op; 0 new state_dict keys)."
+        ),
+    )
+    parser.add_argument("--macro-gate-lr-mult", type=float, default=1.0,
+                        help="LR mult for macro gate/combat skip MLP params (1.0=OFF).")
+    parser.add_argument("--query-readout-cov-coef", type=float, default=0.0,
+                        help="VICReg coef on query_readout (0.0=OFF).")
+    parser.add_argument(
         "--l2-init-anchor-checkpoint",
         type=str,
         default=None,
@@ -1519,6 +1537,9 @@ def main(argv: list[str] | None = None) -> int:
         validate_v42_gate_lr_arg(args)
         validate_weight_decay_arg(args)
         validate_l2_init_coef_arg(args)
+        validate_readout_cov_coef_arg(args)
+        validate_macro_gate_lr_mult_arg(args)
+        validate_query_readout_cov_coef_arg(args)
         validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
         if bool(getattr(args, "enable_ppg_aux", False)):
             if int(args.ppg_n_pi) < 1:

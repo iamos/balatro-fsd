@@ -1592,6 +1592,28 @@ def compute_aux_survival_targets_2d(
     return targets, valid
 
 
+def compute_aux_econ_targets_2d(gf, dones, rewards, truncated=None, horizon=8):
+    gf, dones = np.asarray(gf, np.float32), np.asarray(dones, bool)
+    trunc = np.asarray(truncated, bool) if truncated is not None else np.zeros_like(dones)
+    e, t, _ = gf.shape
+    ts, vs = compute_aux_survival_targets_2d(gf, dones, rewards, truncated_2d=trunc)
+    usd, ratio = gf[:, :, 9] * 25.0, gf[:, :, 12]
+    rnd = np.rint(gf[:, :, 7] * 24.0).astype(np.int32)
+    pref = np.pad(np.cumsum((dones | trunc).astype(np.int32), axis=1), ((0, 0), (1, 0)))
+    dmax, rmax, ev, sv = usd.copy(), ratio.copy(), np.zeros((e, t), bool), np.zeros((e, t), bool)
+    for h in range(1, min(int(horizon), t) + 1):
+        same = (pref[:, h:t] - pref[:, :(k := t - h)]) == 0
+        dmax[:, :k] = np.where(same, np.maximum(dmax[:, :k], usd[:, h:]), dmax[:, :k])
+        ev[:, :k] |= same
+        sb = same & (rnd[:, h:] == rnd[:, :k])
+        rmax[:, :k] = np.where(sb, np.maximum(rmax[:, :k], ratio[:, h:]), rmax[:, :k])
+        sv[:, :k] |= sb
+    boss, sh = gf[:, :, 78] > 0.5, gf[:, :, 1] > 0.5
+    tg = [ts[:, :, 0] * boss, ((dmax - usd) >= 2.0) * ev, (rmax >= 1.0) * sv]
+    vl = [vs[:, :, 0] * boss, ev, sv * sh]
+    return np.stack(tg, -1).astype(np.float32), np.stack(vl, -1).astype(np.float32)
+
+
 def compute_undiscounted_win_targets_2d(
     dones_2d: np.ndarray,
     rewards_2d: np.ndarray,
