@@ -42,6 +42,8 @@ from balatro_fsd.training.token_encoder import (
     PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (
+    POINTER_ACT_PICK_PACK_ITEM,
+    POINTER_ACT_USE_CONSUMABLE,
     POINTER_CARD_ENTITY_SLOTS,
     POINTER_CARD_MAX_STEPS,
     POINTER_ENTITY_SEQ_LEN,
@@ -57,6 +59,91 @@ from balatro_fsd.training.token_model import (
 
 # Pointer action types that select an entity slot (used for O(1) count rollup).
 _POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
+_CARD_HAND_BIT_WEIGHTS: np.ndarray = (
+    np.uint32(1) << np.arange(16, dtype=np.uint32)
+)
+_CARD_ENTITY_ACTION_TYPES: tuple[int, ...] = tuple(
+    POINTER_ACT_USE_CONSUMABLE if idx < 4 else POINTER_ACT_PICK_PACK_ITEM
+    for idx in range(POINTER_NUM_CARD_ENTITIES)
+)
+
+
+def _sanitize_unsatisfiable_card_entity_masks(
+    action_type_mask_buf: np.ndarray,
+    entity_mask_buf: np.ndarray,
+    card_active_buf: np.ndarray,
+    card_min_buf: np.ndarray,
+    card_max_buf: np.ndarray,
+    card_allowed_buf: np.ndarray,
+    card_forced_buf: np.ndarray,
+    *,
+    pad_buf: np.ndarray | None = None,
+) -> int:
+    """Mask out pointer card-target entities whose target constraints are unsatisfiable.
+
+    In Rust (`crates/balatro-core/src/pointer.rs::fill_card_meta`), cards such as Aura
+    under Cerulean Bell (when the forced card already has an edition) or when no valid
+    editionless targets remain can emit ``card_active=1``, ``card_min=1``, ``card_max=1``,
+    and ``card_allowed_mask=0``. Rust's ``validated_pointer_card_targets`` unconditionally
+    rejects every target mask for such an entity (including ``0``), crashing the batch
+    step with ``ValueError: pointer card target count 0 outside 1..=1``.
+
+    This helper preserves exact Pure-RL semantics: valid choices are never altered; only
+    mathematically unsatisfiable ``(action_type, entity_slot)`` bits are cleared from
+    ``entity_mask_buf`` (and from ``action_type_mask_buf`` if no entity remains for that
+    action type), guarded so a row's overall action mask is never emptied. Because the
+    sanitized masks are passed to both sampling and ``buffer.write_native_pointer_at``,
+    collector and learner evaluate the identical masked distribution.
+    """
+    n_envs = int(card_active_buf.shape[0])
+    if n_envs == 0:
+        return 0
+    active_bool = card_active_buf != 0
+    if not active_bool.any():
+        return 0
+
+    if pad_buf is not None and pad_buf.ndim == 2 and pad_buf.shape[1] >= 17:
+        hv_bool = pad_buf[:, 1:17] == 0
+        hand_valid = (
+            hv_bool.astype(np.uint32) * _CARD_HAND_BIT_WEIGHTS[None, :]
+        ).sum(axis=1, dtype=np.uint32)
+    else:
+        hand_valid = np.full(n_envs, 0xFFFF, dtype=np.uint32)
+
+    allowed = (card_allowed_buf & np.uint32(0xFFFF)) & hand_valid[:, None]
+    forced = card_forced_buf & np.uint32(0xFFFF)
+    min_k = card_min_buf
+    max_k = card_max_buf
+    selectable_cnt = np.bitwise_count(allowed)
+    forced_cnt = np.bitwise_count(forced)
+    unsat = active_bool & (
+        (min_k > max_k)
+        | (selectable_cnt < min_k)
+        | ((forced & (~allowed)) != 0)
+        | (forced_cnt > max_k)
+    )
+    if not unsat.any():
+        return 0
+
+    bad_rows, bad_meta = np.nonzero(unsat)
+    masked_count = 0
+    for row_i, meta_i in zip(bad_rows.tolist(), bad_meta.tolist(), strict=True):
+        at = _CARD_ENTITY_ACTION_TYPES[meta_i]
+        slot = POINTER_CARD_ENTITY_SLOTS[meta_i]
+        ent_bit = np.uint64(1) << np.uint64(slot)
+        cur_ent = np.uint64(entity_mask_buf[row_i, at])
+        if (cur_ent & ent_bit) == 0:
+            continue
+        new_ent = cur_ent & (~ent_bit)
+        cur_at = np.uint32(action_type_mask_buf[row_i])
+        new_at = cur_at & (~(np.uint32(1) << np.uint32(at))) if new_ent == 0 else cur_at
+        if new_at == 0:
+            continue
+        entity_mask_buf[row_i, at] = new_ent
+        if new_at != cur_at:
+            action_type_mask_buf[row_i] = new_at
+        masked_count += 1
+    return masked_count
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
     RolloutRingStorage,
@@ -1154,9 +1241,20 @@ def collect_rollout_native(
                 if prof_on:
                     prof_rust += time.perf_counter() - _t_init1
             assert at_bits is not None and ent_shifts is not None
+            any_card_active = bool(state.card_active_buf.any())
+            if any_card_active:
+                _sanitize_unsatisfiable_card_entity_masks(
+                    state.action_type_mask_buf,
+                    state.entity_mask_buf,
+                    state.card_active_buf,
+                    state.card_min_buf,
+                    state.card_max_buf,
+                    state.card_allowed_buf,
+                    state.card_forced_buf,
+                    pad_buf=pad_buf,
+                )
             at_u32 = state.action_type_mask_buf
             at_bool = ((at_u32[:, None] >> at_bits[None, :]) & np.uint32(1)).astype(bool)
-            any_card_active = bool(state.card_active_buf.any())
             pointer_tensors = {
                 "action_type_mask": torch.from_numpy(at_bool).to(device),
                 # Keep card buffers on CPU until sample_pointer_policy checks whether
