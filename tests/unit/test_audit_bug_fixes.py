@@ -77,9 +77,17 @@ class TestAuditBugFixes(unittest.TestCase):
                         "subset_entropy",
                         "ppo_trainer must not import unused subset_entropy (F811)",
                     )
+        optim_path = (
+            Path(__file__).resolve().parents[2]
+            / "src"
+            / "balatro_fsd"
+            / "training"
+            / "ppo_optim.py"
+        )
+        optim_tree = ast.parse(optim_path.read_text(encoding="utf-8"))
         fn_node = next(
             node
-            for node in tree.body
+            for node in optim_tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "apply_subset_ent_floor_boost"
         )
         arg_names = [a.arg for a in fn_node.args.args]

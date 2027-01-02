@@ -6,6 +6,13 @@ import math
 import os
 from typing import Any
 
+
+def _resolve_facade(name: str, fallback: Any) -> Any:
+    import sys
+
+    facade = sys.modules.get("balatro_fsd.training.ppo_trainer")
+    return getattr(facade, name, fallback) if facade is not None else fallback
+
 _LOG = logging.getLogger(__name__)
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -626,7 +633,9 @@ def finalize_rollout_gae_public(
     if public_baseline:
         collector_values: np.ndarray | None = None
         if requested_public_source == "collector":
-            collector_values = _collector_value_pub_baseline(buffer, n)
+            collector_values = _resolve_facade(
+                "_collector_value_pub_baseline", _collector_value_pub_baseline
+            )(buffer, n)
         if collector_values is not None:
             # Zero-extra-forward reuse: row V_pub was captured from the existing
             # collector action forward (same behavior weights generation as the
@@ -635,12 +644,16 @@ def finalize_rollout_gae_public(
             public_baseline_source = "collector_reused"
             public_baseline_skipped_forward = True
         else:
-            baseline_values = collect_public_value_baseline(
+            baseline_values = _resolve_facade(
+                "collect_public_value_baseline", collect_public_value_baseline
+            )(
                 model, buffer, device=device, batch_size=batch_size
             )
             public_baseline_source = "learner_forward"
             public_baseline_skipped_forward = False
-        bootstrap_public = _collect_public_bootstrap_value(model, rollout_state, device=device)
+        bootstrap_public = _resolve_facade(
+            "_collect_public_bootstrap_value", _collect_public_bootstrap_value
+        )(model, rollout_state, device=device)
         if bootstrap_public is not None:
             bootstrap_public_source = "rollout_state"
         elif public_bootstrap_payload is not None:

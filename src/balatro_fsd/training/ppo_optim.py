@@ -8,6 +8,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+
+def _resolve_facade(name: str, fallback: Any) -> Any:
+    import sys
+
+    facade = sys.modules.get("balatro_fsd.training.ppo_trainer")
+    return getattr(facade, name, fallback) if facade is not None else fallback
+
 _LOG = logging.getLogger(__name__)
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -1017,7 +1024,7 @@ def _build_ema_update_plan(
         if not groups:
             continue
         device = next(iter(groups))[0]
-        if not _ema_foreach_supported(device):
+        if not _resolve_facade("_ema_foreach_supported", _ema_foreach_supported)(device):
             for emas, srcs in groups.values():
                 fallback.extend((ema, src, is_warm) for ema, src in zip(emas, srcs, strict=False))
             groups.clear()

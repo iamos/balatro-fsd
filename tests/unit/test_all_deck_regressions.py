@@ -199,6 +199,10 @@ class AllDeckPythonRegressionTest(unittest.TestCase):
             "scripts/audit_resolver_ceiling_pointer.py",
         ):
             source = (REPO / rel).read_text(encoding="utf-8")
+            if rel == "scripts/train_token_ppo.py":
+                source += "\n" + (REPO / "src/balatro_fsd/training/cli_parser.py").read_text(
+                    encoding="utf-8"
+                )
             self.assertIn("from balatro_fsd.training.obs_versions import", source, rel)
             self.assertIn("choices=OBS_VERSION_", source, rel)
             self.assertNotRegex(

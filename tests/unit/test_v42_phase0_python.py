@@ -554,7 +554,9 @@ class TestDeckPropagationAndWeightDecay(unittest.TestCase):
         )
 
     def test_train_parser_exposes_weight_decay_default_zero_ast(self) -> None:
-        source = (ROOT / "scripts/train_token_ppo.py").read_text(encoding="utf-8")
+        source = (ROOT / "scripts/train_token_ppo.py").read_text(encoding="utf-8") + (
+            "\n" + (ROOT / "src/balatro_fsd/training/cli_parser.py").read_text(encoding="utf-8")
+        )
         tree = ast.parse(source)
         found = False
         for node in ast.walk(tree):

@@ -284,8 +284,14 @@ class TestIntegrityHardening(unittest.TestCase):
         self.assertEqual(reset_critic_head(empty), [])
 
     def test_fix5_exit_distill_defensive_float_before_log_softmax(self) -> None:
-        src = (REPO / "src" / "balatro_fsd" / "training" / "exit_distill.py").read_text(
-            encoding="utf-8"
+        src = (
+            (REPO / "src" / "balatro_fsd" / "training" / "exit_distill.py").read_text(
+                encoding="utf-8"
+            )
+            + "\n"
+            + (REPO / "src" / "balatro_fsd" / "training" / "exit_distill_losses.py").read_text(
+                encoding="utf-8"
+            )
         )
         self.assertEqual(
             src.count("F.log_softmax(s_logits.float().masked_fill("),

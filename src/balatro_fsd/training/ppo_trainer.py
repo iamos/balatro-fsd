@@ -217,7 +217,12 @@ V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
 
 
 from balatro_fsd.training.checkpoint import (  # noqa: E402,F401
+    clone_model_with_value_support,
     model_kwargs_from_config,
+    reproject_hl_gauss_value_head,
+)
+from balatro_fsd.training.native_collector import (  # noqa: E402,F401
+    finalize_rollout_gae,
 )
 
 # Extracted cohesive PPO helper modules (full facade re-export).

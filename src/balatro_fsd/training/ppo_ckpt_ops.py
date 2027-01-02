@@ -1,6 +1,5 @@
 """Extracted PPO helper module: ``ppo_ckpt_ops`` (re-exported by ``ppo_trainer``)."""
 
-
 import argparse
 import logging
 import os
@@ -8,7 +7,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared
+
+def _resolve_facade(name: str, fallback: Any) -> Any:
+    import sys
+
+    facade = sys.modules.get("balatro_fsd.training.ppo_trainer")
+    return getattr(facade, name, fallback) if facade is not None else fallback
+
+
+from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared  # noqa: E402
 
 _LOG = logging.getLogger(__name__)
 
@@ -155,7 +162,6 @@ V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
 )
 
 
-
 MODULE_DIAG_GROUPS: tuple[str, ...] = (
     "encoder",
     "readout",
@@ -224,7 +230,6 @@ DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES = 2
 ASYNC_PREFETCH_MODES = ("lag0", "lag1")
 
 DEFAULT_ASYNC_PREFETCH_MODE = "lag0"
-
 
 
 def optimizer_state_dict_without_prefix(optimizer, model, prefix="aux_econ_head."):
@@ -451,12 +456,14 @@ def _reproject_pending_value_support(
         return False, transition_meta
     if not isinstance(probe_batch, dict) or not probe_batch:
         raise RuntimeError("HL-Gauss value support transition pending but probe batch is empty")
-    old_ref_model = clone_model_with_value_support(
+    old_ref_model = _resolve_facade(
+        "clone_model_with_value_support", clone_model_with_value_support
+    )(
         model,
         float(transition_meta.get("old_v_min", 0.0)),
         float(transition_meta.get("old_v_max", 1.0)),
     )
-    reproj = reproject_hl_gauss_value_head(
+    reproj = _resolve_facade("reproject_hl_gauss_value_head", reproject_hl_gauss_value_head)(
         old_ref_model,
         model,
         probe_batch,
@@ -921,7 +928,7 @@ def consume_async_weights_applied_ack(
     learner never overwrites shared weights with N+1 while the producer is still
     reading generation N.
     """
-    ack_msg = recv_async_message(
+    ack_msg = _resolve_facade("recv_async_message", recv_async_message)(
         session, expected_type="weights_applied", timeout_s=float(timeout_s)
     )
     ack_generation = int(ack_msg[1])
@@ -953,7 +960,7 @@ def publish_weights_and_prefetch_async(
     ``None`` (final cycle) only the weight publish occurs.
     """
     new_generation = int(latest_published_generation) + 1
-    cpu_sd = write_state_dict_to_shared(
+    cpu_sd = _resolve_facade("write_state_dict_to_shared", write_state_dict_to_shared)(
         storage.weights,
         weight_layout,
         state_dict,
@@ -978,7 +985,7 @@ def publish_weights_and_prefetch_async(
                 int(next_cycle_seed),
             )
         )
-    hashes = model_weight_hashes_from_shared(
+    hashes = _resolve_facade("model_weight_hashes_from_shared", model_weight_hashes_from_shared)(
         storage.weights,
         weight_layout,
         key_order=list(state_dict.keys()),
@@ -990,4 +997,3 @@ def publish_weights_and_prefetch_async(
         prefetch_slot,
         prefetch_generation,
     )
-
