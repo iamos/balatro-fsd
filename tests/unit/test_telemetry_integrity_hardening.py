@@ -31,6 +31,14 @@ def _find_func(tree: ast.Module, name: str) -> ast.FunctionDef:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return node
+    # Functions decomposed out of ppo_trainer.py into cohesive sibling modules.
+    for sibling in ("ppo_eval_telemetry.py", "ppo_optim.py", "ppo_gae.py", "ppo_pwin.py"):
+        sib_path = Path(__file__).resolve().parents[2] / "src/balatro_fsd/training" / sibling
+        if sib_path.exists():
+            sib_tree = ast.parse(sib_path.read_text(encoding="utf-8"))
+            for node in sib_tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name == name:
+                    return node
     raise AssertionError(f"Function {name!r} not found in ppo_trainer.py")
 
 

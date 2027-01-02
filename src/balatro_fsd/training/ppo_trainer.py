@@ -19,7 +19,6 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-import torch.nn as nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
 from balatro_fsd.diagnostics.repr_health import (  # noqa: E402
@@ -32,14 +31,6 @@ from balatro_fsd.diagnostics.repr_health import (  # noqa: E402
 )
 from balatro_fsd.diagnostics.telemetry_sanity import telemetry_sanity_check  # noqa: E402
 from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX  # noqa: E402
-from balatro_fsd.training.checkpoint import (  # noqa: E402
-    CRITIC_PARAM_PREFIXES,
-    clone_model_with_value_support,
-    reproject_hl_gauss_value_head,
-)
-from balatro_fsd.training.encoder import (  # noqa: E402
-    NUM_MACRO_ACTIONS,
-)
 from balatro_fsd.training.exit_distill import (  # noqa: E402
     ExitDistillationDataset,
     compute_exit_beta,
@@ -54,35 +45,23 @@ from balatro_fsd.training.native_collector import (  # noqa: E402
     _stake_bucket_totals,
     _stake_cycle_telemetry,
     collect_rollout_native,
-    finalize_rollout_gae,
     load_hard_seeds,
     make_teacher,
     parse_stake_mixture,
     rotate_hard_seeds,
 )
 from balatro_fsd.training.obs_versions import (  # noqa: E402
-    CONTEXT_GROUPS,
     DEFAULT_OBS_VERSION,
-    GROUP_MAX_SLOTS,
-    OBS_VERSION,
-    OBS_VERSION_V7,
-    TOKEN_GROUPS,
-    TOKEN_SEQ_LEN,
     normalize_obs_version,
-    obs_layout_for_version,
 )
 from balatro_fsd.training.policy_math import (  # noqa: E402
     PwinEpisodeTracker,
     PwinReplayCache,
-    _uniform_subsample_indices,
     compute_aux_econ_targets_2d,
     compute_aux_survival_targets_2d,
     compute_undiscounted_win_targets_2d,
-    finalize_rollout_gae_arrays,
     physical_return_value_support,
     public_private_consistency_loss,
-    safe_masked_teacher_kl,
-    slice_token_inputs_for_model,
     update_adaptive_sub_ent_coef,
     value_support_covers_physical_returns,
 )
@@ -108,34 +87,25 @@ from balatro_fsd.training.shared_ring import (  # noqa: E402
     write_state_dict_to_shared,
 )
 from balatro_fsd.training.token_encoder import (  # noqa: E402
-    CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_VERSION_LEGACY,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
-    PHYSICS_SKIP_PARAM_PREFIXES,
     POINTER_ENTITY_SEQ_LEN,
-    POINTER_NUM_CARD_ENTITIES,
     PRIV_DIM,
-    V41_DEFAULT_CLS_READOUT_INIT_STD,
-    V41_DEFAULT_NEW_FEATURE_INIT_STD,
     V42_DEFAULT_READOUT_GATE_INIT,
     V42_DEFAULT_READOUT_MODE,
-    BalatroEntityTokenTransformer,
     compute_l2_readout_skip_l2_ratios,
     compute_mlp_l2_ratios,
     compute_readout_skip_l2_ratios,
     compute_skip_l2_ratios,
-    model_kwargs_from_config,
     model_uses_privileged_inputs,
     normalize_v42_readout_mode,
 )
 from balatro_fsd.training.token_online import (  # noqa: E402
     AsyncCheckpointSaver,
-    PhaseMetrics,
     TeacherKlSchedule,
     TokenRolloutBuffer,
-    capture_rng_state,
     clipped_value_loss,
     ensure_obs_version_match,
     entropy_phase_weights,
@@ -147,17 +117,10 @@ from balatro_fsd.training.token_online import (  # noqa: E402
     load_token_checkpoint,
     load_training_resume_state,
     masked_distribution,
-    masked_entropy,
-    masked_teacher_kl,
-    milestone_checkpoint_path,
     model_weight_hashes,
-    native_token_tensors,
     phase_macro_mean,
     pointer_entity_log_prob_and_entropy,
-    prune_milestone_checkpoints,
     restore_rng_state,
-    save_token_checkpoint,
-    subset_select_log_prob,
     update_adaptive_shop_ent_mult,
 )
 
@@ -252,6 +215,126 @@ V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
 )
 
 
+
+from balatro_fsd.training.checkpoint import (  # noqa: E402,F401
+    model_kwargs_from_config,
+)
+from balatro_fsd.training.token_model import (  # noqa: E402,F401
+    BalatroEntityTokenTransformer,
+)
+
+# Extracted cohesive PPO helper modules (full facade re-export).
+from balatro_fsd.training.ppo_ckpt_ops import (  # noqa: E402,F401
+    _checkpoint_stats_scale_bits,
+    _collect_value_support_probe_batch,
+    _reproject_pending_value_support,
+    _save_cycle_checkpoint,
+    build_infer_snapshot_model,
+    compute_async_lag1_overlap_saved_s,
+    compute_policy_lag_cycles,
+    consume_async_weights_applied_ack,
+    enforce_async_policy_lag_bound,
+    fresh_token_config,
+    init_fresh_token_model,
+    optimizer_state_dict_without_prefix,
+    publish_weights_and_prefetch_async,
+    resolve_input_checkpoint,
+    sync_infer_snapshot,
+    validate_async_prefetch_args,
+)
+from balatro_fsd.training.ppo_eval_telemetry import (  # noqa: E402,F401
+    _classify_param_module,
+    _module_grad_sq_stats,
+    _module_update_sq_stats,
+    _mps_memory_stats_mb,
+    _precompute_pointer_active_masks,
+    _safe_approx_kl_and_ratio_m1,
+    _safe_masked_teacher_kl,
+    _snapshot_trainable_params,
+    compute_policy_staleness_kl,
+    eval_pre_and_staleness,
+    run_ppg_aux_phase,
+    snapshot_ppg_cycle_slice,
+)
+from balatro_fsd.training.ppo_gae import (  # noqa: E402,F401
+    _collect_public_bootstrap_value,
+    _collector_value_pub_baseline,
+    _public_value_baseline_enabled,
+    accumulate_fdr_cumulative_totals,
+    apply_async_public_baseline_telemetry,
+    apply_fdr_final_summary_fields,
+    build_fdr_steering_cycle_fields,
+    collect_public_value_baseline,
+    compute_episode_length_weights_2d,
+    compute_fdr_deck_priorities,
+    compute_fresh_episode_stats,
+    finalize_rollout_gae_public,
+    validate_public_baseline_source_args,
+    validate_wth_cli_args,
+)
+from balatro_fsd.training.ppo_heads import (  # noqa: E402,F401
+    _deterministic_sample_tensor,
+    _init_value_linear,
+    _reset_aux_survival_head_deterministic,
+    _reset_p_win_calib_head_deterministic,
+    _reset_physics_skip_mlp,
+    apply_head_reset_flags,
+    attach_training_aux_econ_head,
+    record_trainer_reset_metadata,
+    reset_calibration_heads,
+    reset_critic_head,
+    set_critic_only_trainable,
+    set_policy_encoder_frozen,
+    set_update_trainable,
+)
+from balatro_fsd.training.ppo_optim import (  # noqa: E402,F401
+    _adamw_fused_enabled,
+    _apply_ema_update_plan,
+    _build_ema_update_plan,
+    _chunked_grad_norm,
+    _ema_foreach_supported,
+    _fast_clip_grad_norm_,
+    _is_weight_decay_excluded,
+    _no_weight_decay_param_ids,
+    _update_ema_state_dict_legacy,
+    _validate_base_weight_decay,
+    _validate_gate_lr,
+    _validate_l2_init_coef,
+    _validate_lr_mult,
+    _validate_sp_lambda,
+    apply_asymmetric_shrink_perturb,
+    apply_decoupled_l2_init_step,
+    apply_subset_ent_floor_boost,
+    apply_warmstart_shrink_perturb,
+    asymmetric_sp_layer_prefixes,
+    build_ppo_optimizer,
+    compute_l2_init_effective_shrink,
+    compute_readout_cov_loss,
+    load_l2_init_anchor_state_dict,
+    lr_warmup_factor,
+    snapshot_l2_init_params,
+    update_ema_state_dict,
+    validate_gate_lr_arg,
+    validate_l2_init_coef_arg,
+    validate_macro_gate_lr_mult_arg,
+    validate_query_readout_cov_coef_arg,
+    validate_readout_cov_coef_arg,
+    validate_weight_decay_arg,
+)
+from balatro_fsd.training.ppo_pwin import (  # noqa: E402,F401
+    _extract_pwin_pending_blocks,
+    _prepare_pwin_replay_batch_cpu,
+    _pwin_fdr_done_flags_2d,
+    _pwin_replay_logits,
+    _slice_pwin_replay_batch,
+    _stage_pwin_replay_batch_to_device,
+    derive_pwin_fdr_first_done_by_env,
+    derive_pwin_fdr_replay_mask_from_outcomes,
+    pwin_calib_fdr_replay_weights,
+    pwin_replay_emitted_weights,
+)
+
+
 def parse_deck_mixture(spec: str | None) -> list[tuple[str, float]] | None:
     """SSOT wrapper delegating to ``balatro_fsd.eval.deck_spec.parse_deck_mixture``."""
     from balatro_fsd.eval.deck_spec import parse_deck_mixture as _parse_deck_mixture
@@ -259,62 +342,8 @@ def parse_deck_mixture(spec: str | None) -> list[tuple[str, float]] | None:
     return _parse_deck_mixture(spec)
 
 
-def compute_fdr_deck_priorities(
-    by_deck_stake: dict[str, Any] | None,
-) -> dict[str, float]:
-    """Compute per-deck PLR/FDR priorities from steering ``by_deck_stake`` metrics.
-
-    Aggregates completed episodes and wins across stakes per deck (key prefix
-    before ``:s``) and maps lower win rates to higher priorities in ``[1.0, 2.0]``:
-    ``priority = 1.0 + (1.0 - win_rate)``.
-    """
-    if not isinstance(by_deck_stake, dict) or not by_deck_stake:
-        return {}
-    totals: dict[str, list[float]] = {}
-    for key, metric in by_deck_stake.items():
-        if not isinstance(key, str) or not isinstance(metric, dict):
-            continue
-        deck = key.split(":s", 1)[0].strip()
-        if not deck:
-            continue
-        ep_raw = metric.get("episodes", 0)
-        wins_raw = metric.get("wins", 0)
-        if isinstance(ep_raw, bool) or isinstance(wins_raw, bool):
-            continue
-        try:
-            episodes = float(ep_raw or 0.0)
-            wins = float(wins_raw or 0.0)
-        except TypeError, ValueError:
-            continue
-        if not math.isfinite(episodes) or not math.isfinite(wins) or episodes <= 0.0:
-            continue
-        acc = totals.setdefault(deck, [0.0, 0.0])
-        acc[0] += episodes
-        acc[1] += max(0.0, min(wins, episodes))
-    priorities: dict[str, float] = {}
-    for deck, (episodes, wins) in sorted(totals.items()):
-        if episodes <= 0.0:
-            continue
-        win_rate = max(0.0, min(1.0, wins / episodes))
-        priorities[deck] = round(1.0 + (1.0 - win_rate), 6)
-    return priorities
 
 
-def _validate_lr_mult(value: Any, name: str, *, allow_zero: bool) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")
-    try:
-        mult = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
-    if not math.isfinite(mult):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    if allow_zero:
-        if mult < 0.0:
-            raise ValueError(f"{name} must be >= 0.0, got {mult!r}")
-    elif mult <= 0.0:
-        raise ValueError(f"{name} must be > 0.0, got {mult!r}")
-    return mult
 
 
 MODULE_DIAG_GROUPS: tuple[str, ...] = (
@@ -326,277 +355,46 @@ MODULE_DIAG_GROUPS: tuple[str, ...] = (
 )
 
 
-def _validate_gate_lr(value: Any, *, name: str = "--v42-gate-lr") -> float | None:
-    """Validate opt-in absolute LR for readout gate parameters (None = disabled)."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
-    try:
-        gate_lr = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}") from exc
-    if not math.isfinite(gate_lr) or gate_lr < 0.0:
-        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
-    return gate_lr
 
 
-def validate_gate_lr_arg(args: Any) -> float | None:
-    """Validate CLI ``--v42-gate-lr`` (default None preserves legacy grouping)."""
-    return _validate_gate_lr(getattr(args, "v42_gate_lr", None))
 
 
 _validate_v42_gate_lr = _validate_gate_lr
 validate_v42_gate_lr_arg = validate_gate_lr_arg
 
 
-def _validate_base_weight_decay(value: Any) -> float:
-    """Validate opt-in AdamW base weight decay (default 0.0 legacy)."""
-    if isinstance(value, bool):
-        raise ValueError(f"--weight-decay must be finite and >= 0, got {value!r}")
-    try:
-        wd = float(0.0 if value is None else value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"--weight-decay must be finite and >= 0, got {value!r}") from exc
-    if not math.isfinite(wd) or wd < 0.0:
-        raise ValueError(f"--weight-decay must be finite and >= 0, got {value!r}")
-    return wd
 
 
-def validate_weight_decay_arg(args: Any) -> float:
-    """Validate CLI ``--weight-decay`` (default 0.0 preserves legacy AdamW)."""
-    return _validate_base_weight_decay(getattr(args, "weight_decay", 0.0))
 
 
-def _validate_l2_init_coef(value: Any) -> float:
-    """Validate opt-in decoupled L2-Init coefficient (default 0.0 = OFF)."""
-    if isinstance(value, bool):
-        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {value!r}")
-    try:
-        coef = float(0.0 if value is None else value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {value!r}") from exc
-    if not math.isfinite(coef) or coef < 0.0:
-        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {value!r}")
-    return coef
 
 
-def validate_l2_init_coef_arg(args: Any) -> float:
-    """Validate CLI ``--l2-init-coef`` (default 0.0 = exact 0-ULP no-op)."""
-    return _validate_l2_init_coef(getattr(args, "l2_init_coef", 0.0))
 
 
-def validate_readout_cov_coef_arg(args: Any) -> float:
-    """Validate CLI ``--readout-cov-coef`` (default 0.0 = exact 0-ULP no-op)."""
-    value = getattr(args, "readout_cov_coef", 0.0)
-    if isinstance(value, bool):
-        raise ValueError(f"--readout-cov-coef must be finite and >= 0, got {value!r}")
-    try:
-        coef = float(0.0 if value is None else value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"--readout-cov-coef must be finite and >= 0, got {value!r}") from exc
-    if not math.isfinite(coef) or coef < 0.0:
-        raise ValueError(f"--readout-cov-coef must be finite and >= 0, got {value!r}")
-    return coef
 
 
-def validate_macro_gate_lr_mult_arg(args: Any) -> float:
-    raw = getattr(args, "macro_gate_lr_mult", 1.0)
-    return _validate_lr_mult(1.0 if raw is None else raw, "--macro-gate-lr-mult", allow_zero=False)
 
 
-def validate_query_readout_cov_coef_arg(args: Any) -> float:
-    raw = getattr(args, "query_readout_cov_coef", 0.0)
-    return _validate_lr_mult(
-        0.0 if raw is None else raw, "--query-readout-cov-coef", allow_zero=True
-    )
 
 
-def compute_readout_cov_loss(readout: torch.Tensor) -> torch.Tensor:
-    """VICReg variance + off-diagonal covariance penalty in fp32 (no-op if B < 8)."""
-    if readout.ndim != 2 or readout.shape[0] < 8 or readout.shape[1] < 2:
-        return readout.new_zeros((), dtype=torch.float32)
-    with torch.amp.autocast(device_type=readout.device.type, enabled=False):
-        h = readout.float()
-        h_c = h - h.mean(dim=0, keepdim=True)
-        var_loss = F.relu(1.0 - torch.sqrt(h_c.var(dim=0, unbiased=False) + 1e-4)).mean()
-        cov = (h_c.T @ h_c) / float(h.shape[0] - 1)
-        off_diag = cov - torch.diag(torch.diag(cov))
-        return var_loss + 0.04 * (off_diag.pow(2).sum() / float(h.shape[1]))
 
 
-def load_l2_init_anchor_state_dict(
-    anchor_path: str | Path,
-) -> dict[str, torch.Tensor]:
-    """Safely load a fixed-origin L2-Init anchor checkpoint state dict on CPU.
-
-    Prefers ``ema_state_dict`` when present and shape-compatible with
-    ``model_state_dict``; falls back to ``model_state_dict``.
-    """
-    path = Path(anchor_path)
-    payload = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"L2-Init anchor checkpoint {path} is not a mapping")
-    model_sd = payload.get("state_dict")
-    if not isinstance(model_sd, Mapping):
-        model_sd = payload.get("model_state_dict")
-    if not isinstance(model_sd, Mapping):
-        if all(isinstance(v, torch.Tensor) for v in payload.values()):
-            return {str(k): v.detach() for k, v in payload.items()}
-        raise ValueError(
-            f"L2-Init anchor checkpoint {path} missing 'state_dict' / 'model_state_dict'"
-        )
-    ema_sd = payload.get("ema_state_dict")
-    out: dict[str, torch.Tensor] = {str(k): v.detach() for k, v in model_sd.items()}
-    if isinstance(ema_sd, Mapping):
-        for k, v in ema_sd.items():
-            sk = str(k)
-            if sk in out and isinstance(v, torch.Tensor) and tuple(v.shape) == tuple(out[sk].shape):
-                out[sk] = v.detach()
-    return out
 
 
-def snapshot_l2_init_params(
-    model: torch.nn.Module,
-    anchor_state_dict: Mapping[str, torch.Tensor] | None = None,
-) -> dict[int, torch.Tensor]:
-    """Snapshot trainable non-excluded weights for decoupled L2-Init.
-
-    When ``anchor_state_dict`` is supplied, each tracked weight anchors to the
-    fixed origin tensor from that checkpoint (falling back to the current param
-    only if absent). Kept strictly outside ``nn.Module`` buffers so
-    ``state_dict`` keys are 100% unchanged. Excludes LayerNorm, Embedding, bias,
-    <2D, gate, ``p_win_calib_head``, and ``deck_stake_film``.
-    """
-    no_wd_ids = _no_weight_decay_param_ids(model)
-    snap: dict[int, torch.Tensor] = {}
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if "p_win_calib_head" in name or "deck_stake_film" in name:
-            continue
-        if _is_weight_decay_excluded(name, param, no_wd_ids):
-            continue
-        anchor_t = anchor_state_dict.get(name) if anchor_state_dict is not None else None
-        if isinstance(anchor_t, torch.Tensor) and tuple(anchor_t.shape) == tuple(param.shape):
-            snap[id(param)] = anchor_t.detach().to(device=param.device, dtype=param.dtype).clone()
-        else:
-            snap[id(param)] = param.detach().clone()
-    return snap
 
 
-def compute_l2_init_effective_shrink(
-    base_lr: float, l2_init_coef: float, steps_per_seg: int
-) -> float:
-    """Return cumulative 1-segment contraction toward ``theta_init``."""
-    coef = float(l2_init_coef)
-    lr = float(base_lr)
-    steps = max(0, int(steps_per_seg))
-    if coef <= 0.0 or lr <= 0.0 or steps <= 0:
-        return 0.0
-    alpha = min(0.5, lr * coef)
-    return float(1.0 - (1.0 - alpha) ** steps)
 
 
-def apply_decoupled_l2_init_step(
-    optimizer: torch.optim.Optimizer,
-    l2_init_params: Mapping[int, torch.Tensor] | None,
-    l2_init_coef: float,
-    base_lr: float,
-) -> int:
-    """Apply ``p <- p + alpha * (theta_init - p)`` to tracked trainable weights.
-
-    Returns the number of parameters updated. Exact 0-ULP no-op when
-    ``l2_init_coef <= 0.0`` or ``l2_init_params`` is empty.
-    """
-    coef = float(l2_init_coef)
-    lr = float(base_lr)
-    if coef <= 0.0 or lr <= 0.0 or not l2_init_params:
-        return 0
-    alpha = min(0.5, lr * coef)
-    updated = 0
-    with torch.no_grad():
-        for group in optimizer.param_groups:
-            for p in group["params"]:
-                if not p.requires_grad:
-                    continue
-                theta0 = l2_init_params.get(id(p))
-                if theta0 is None:
-                    continue
-                p.add_(theta0 - p, alpha=alpha)
-                updated += 1
-    return updated
 
 
-def _no_weight_decay_param_ids(model: torch.nn.Module) -> set[int]:
-    """Return ids of parameters owned directly by LayerNorm or Embedding modules."""
-    ids: set[int] = set()
-    for module in model.modules():
-        if isinstance(module, (torch.nn.LayerNorm, torch.nn.Embedding)):
-            for p in module.parameters(recurse=False):
-                ids.add(id(p))
-    return ids
 
 
-def _is_weight_decay_excluded(
-    name: str,
-    param: torch.nn.Parameter,
-    no_wd_module_param_ids: set[int],
-) -> bool:
-    """True for LayerNorm, Embedding, bias, and <2D params (always wd=0.0)."""
-    if id(param) in no_wd_module_param_ids:
-        return True
-    if param.ndim < 2:
-        return True
-    lower = name.lower()
-    if lower.endswith(".bias") or lower == "bias":
-        return True
-    tokens = [tok for part in lower.split(".") for tok in part.split("_")]
-    return any(tok in ("norm", "ln", "emb", "embed", "embedding", "gate") for tok in tokens)
 
 
-def _adamw_fused_enabled(device: torch.device, params: list[torch.nn.Parameter]) -> bool:
-    """Enable fused AdamW on CUDA or on MPS when all trainable params are fp32/fp16."""
-    if device.type == "cuda":
-        return True
-    if device.type == "mps":
-        return all(p.dtype in (torch.float32, torch.float16) for p in params)
-    return False
 
 
-def _safe_approx_kl_and_ratio_m1(
-    log_ratio: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute overflow-safe ``(approx_kl, expm1(safe_log_ratio))`` for telemetry."""
-    safe_lr = log_ratio.clamp(-20.0, 20.0)
-    ratio_m1 = torch.expm1(safe_lr)
-    approx_kl = (ratio_m1 - safe_lr).mean()
-    return approx_kl, ratio_m1
 
 
-def _mps_memory_stats_mb(device: torch.device) -> dict[str, float | None]:
-    """Return MPS allocated/driver memory in MB, or None values on non-MPS devices."""
-    if (
-        device.type != "mps"
-        or not hasattr(torch, "mps")
-        or not hasattr(torch, "backends")
-        or not hasattr(torch.backends, "mps")
-        or not torch.backends.mps.is_available()
-    ):
-        return {
-            "mps_allocated_mb": None,
-            "mps_driver_allocated_mb": None,
-        }
-    cur_fn = getattr(torch.mps, "current_allocated_memory", None)
-    drv_fn = getattr(torch.mps, "driver_allocated_memory", None)
-    return {
-        "mps_allocated_mb": (
-            round(float(cur_fn()) / (1024.0 * 1024.0), 1) if callable(cur_fn) else None
-        ),
-        "mps_driver_allocated_mb": (
-            round(float(drv_fn()) / (1024.0 * 1024.0), 1) if callable(drv_fn) else None
-        ),
-    }
 
 
 def _resolve_critic_warmup_updates_done(
@@ -642,394 +440,20 @@ def validate_run_foresight_args(args: argparse.Namespace) -> tuple[float, float]
     return coef, scale
 
 
-def compute_episode_length_weights_2d(
-    dones_2d: np.ndarray,
-    truncated_2d: np.ndarray | None = None,
-) -> np.ndarray:
-    """Per-step ``1.0 / ep_len`` weights over ``[n_envs, steps]`` completed episodes.
-
-    Unresolved rollout tails and truncated episodes receive ``0.0`` so every
-    complete non-truncated episode contributes equal total weight ``1.0``.
-    """
-    dones = np.asarray(dones_2d, dtype=bool)
-    if dones.ndim != 2:
-        raise ValueError(f"dones_2d must be 2D [n_envs, steps], got {dones.shape}")
-    truncated = np.asarray(truncated_2d, dtype=bool) if truncated_2d is not None else None
-    if truncated is not None and truncated.shape != dones.shape:
-        raise ValueError(f"truncated_2d shape {truncated.shape} != dones_2d shape {dones.shape}")
-    n_envs, steps = dones.shape
-    weights = np.zeros((n_envs, steps), dtype=np.float32)
-    for e in range(n_envs):
-        start = 0
-        for t in range(steps):
-            if dones[e, t]:
-                is_trunc = bool(truncated[e, t]) if truncated is not None else False
-                if not is_trunc:
-                    ep_len = t - start + 1
-                    weights[e, start : t + 1] = np.float32(1.0 / float(ep_len))
-                start = t + 1
-    return weights
 
 
-def compute_fresh_episode_stats(
-    episodes_finished: int,
-    wins: int,
-    fdr_episodes_completed: int,
-    fdr_wins: int,
-) -> dict[str, int | float]:
-    """Additive split of fresh (non-FDR) completed episodes and wins."""
-    total_ep = max(0, int(episodes_finished or 0))
-    total_w = max(0, int(wins or 0))
-    fdr_ep = max(0, int(fdr_episodes_completed or 0))
-    fdr_w = max(0, int(fdr_wins or 0))
-    fresh_ep = max(0, total_ep - fdr_ep)
-    fresh_w = max(0, min(fresh_ep, total_w - fdr_w))
-    fresh_wr_pct = round(100.0 * fresh_w / fresh_ep, 2) if fresh_ep > 0 else 0.0
-    return {
-        "fresh_episodes": int(fresh_ep),
-        "fresh_wins": int(fresh_w),
-        "fresh_win_rate_pct": float(fresh_wr_pct),
-    }
 
 
-def accumulate_fdr_cumulative_totals(
-    cumulative_episodes_completed: int,
-    cumulative_wins: int,
-    cycle_episodes_completed: int,
-    cycle_wins: int,
-) -> tuple[int, int]:
-    """Add one cycle's per-cycle FDR counts to segment cumulative totals."""
-    return (
-        max(0, int(cumulative_episodes_completed or 0))
-        + max(0, int(cycle_episodes_completed or 0)),
-        max(0, int(cumulative_wins or 0)) + max(0, int(cycle_wins or 0)),
-    )
 
 
-def build_fdr_steering_cycle_fields(
-    *,
-    cumulative_episodes_completed: int,
-    cumulative_wins: int,
-    cycle_episodes_completed: int,
-    cycle_wins: int,
-    episodes_finished: int,
-    wins: int,
-    cycle_win_rate: float,
-) -> tuple[dict[str, int | float], int, int]:
-    """Build per-cycle steering FDR/fresh fields and updated cumulative totals.
-
-    Per-cycle ``fdr_episodes_completed``/``fdr_wins`` stay per-cycle for
-    backward compatibility with cumulative JSONL parsers; the fresh split uses
-    cumulative FDR totals against cumulative segment episodes/wins.
-    """
-    cum_ep, cum_w = accumulate_fdr_cumulative_totals(
-        cumulative_episodes_completed,
-        cumulative_wins,
-        cycle_episodes_completed,
-        cycle_wins,
-    )
-    fields: dict[str, int | float] = {
-        "fdr_episodes_completed": int(max(0, int(cycle_episodes_completed or 0))),
-        "fdr_wins": int(max(0, int(cycle_wins or 0))),
-        "fdr_win_rate": float(cycle_win_rate),
-    }
-    fields.update(compute_fresh_episode_stats(episodes_finished, wins, cum_ep, cum_w))
-    return fields, cum_ep, cum_w
 
 
-def apply_fdr_final_summary_fields(
-    steering_final: dict[str, Any],
-    *,
-    fdr_episodes_completed: int,
-    fdr_wins: int,
-) -> dict[str, Any]:
-    """Write cumulative FDR totals + fresh split into final steering summary."""
-    ep_final = int(steering_final.get("episodes_finished", 0) or 0)
-    if "wins" in steering_final and steering_final.get("wins") is not None:
-        wins_final = int(steering_final["wins"])
-    else:
-        losses_final = int(steering_final.get("losses", 0) or 0)
-        wins_final = max(0, ep_final - losses_final)
-    fdr_ep = max(0, int(fdr_episodes_completed or 0))
-    fdr_w = max(0, int(fdr_wins or 0))
-    steering_final["fdr_episodes_completed"] = fdr_ep
-    steering_final["fdr_wins"] = fdr_w
-    steering_final.update(compute_fresh_episode_stats(ep_final, wins_final, fdr_ep, fdr_w))
-    return steering_final
 
 
-def _safe_masked_teacher_kl(
-    student_logits: torch.Tensor,
-    teacher_logits: torch.Tensor,
-    action_mask: torch.Tensor,
-    *,
-    temperature: float = 1.0,
-    is_log_probs: bool = False,
-) -> torch.Tensor:
-    """Delegate to unified ``policy_math.safe_masked_teacher_kl``."""
-    return safe_masked_teacher_kl(
-        student_logits,
-        teacher_logits,
-        action_mask,
-        temperature=temperature,
-        is_log_probs=is_log_probs,
-    )
 
 
-def build_ppo_optimizer(
-    model: torch.nn.Module,
-    *,
-    lr: float,
-    device: torch.device,
-    skip_lr_mult: float = 1.0,
-    macro_gate_lr_mult: float = 1.0,
-    skip_weight_decay: float | None = None,
-    p_win_lr_mult: float = 1.0,
-    v41_adapter_lr_mult: float = 1.0,
-    v42_backbone_lr_mult: float = 1.0,
-    v42_head_lr_mult: float = 1.0,
-    v42_gate_lr: float | None = None,
-    base_weight_decay: float = 0.0,
-) -> torch.optim.AdamW:
-    """Create AdamW with optional physics-skip, p_win_calib_head, V41 adapter, and V42 differential LR/WD groups."""  # noqa: E501
-    base_weight_decay = _validate_base_weight_decay(base_weight_decay)
-    v42_backbone_lr_mult = _validate_lr_mult(
-        v42_backbone_lr_mult, "--v42-backbone-lr-mult", allow_zero=True
-    )
-    v42_head_lr_mult = _validate_lr_mult(v42_head_lr_mult, "--v42-head-lr-mult", allow_zero=False)
-    v42_gate_lr = _validate_v42_gate_lr(v42_gate_lr)
-    macro_gate_lr_mult = _validate_lr_mult(
-        macro_gate_lr_mult, "--macro-gate-lr-mult", allow_zero=False
-    )
-    split_macro_gate = abs(macro_gate_lr_mult - 1.0) > 1e-12
-    split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
-    split_v41_adapter = abs(float(v41_adapter_lr_mult) - 1.0) > 1e-12
-    split_v42_backbone = abs(v42_backbone_lr_mult - 1.0) > 1e-12
-    split_v42_head = abs(v42_head_lr_mult - 1.0) > 1e-12
-    split_v42_gate = v42_gate_lr is not None
-    use_split = (
-        abs(float(skip_lr_mult) - 1.0) > 1e-12
-        or skip_weight_decay is not None
-        or split_pwin
-        or split_v41_adapter
-        or split_v42_backbone
-        or split_v42_head
-        or split_v42_gate
-        or base_weight_decay > 0.0
-        or split_macro_gate
-    )
-    trainable_params = [param for param in model.parameters() if param.requires_grad]
-    fused = _adamw_fused_enabled(device, trainable_params)
-    if not use_split:
-        return torch.optim.AdamW(
-            trainable_params,
-            lr=float(lr),
-            weight_decay=float(base_weight_decay),
-            fused=fused,
-        )
-    no_wd_ids = _no_weight_decay_param_ids(model)
-    buckets: dict[str, list[tuple[str, torch.nn.Parameter]]] = {
-        "base": [],
-        "skip": [],
-        "pwin": [],
-        "v41_adapter": [],
-        "v42_backbone": [],
-        "v42_head": [],
-        "v42_gate": [],
-        "macro_gate": [],
-    }
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if split_pwin and name.startswith(("p_win_calib_head.", "aux_econ_head.")):
-            buckets["pwin"].append((name, param))
-        elif split_macro_gate and name.startswith(MACRO_GATE_LR_PREFIXES):
-            buckets["macro_gate"].append((name, param))
-        elif name.startswith(PHYSICS_SKIP_PARAM_PREFIXES) and (
-            abs(float(skip_lr_mult) - 1.0) > 1e-12 or skip_weight_decay is not None
-        ):
-            buckets["skip"].append((name, param))
-        elif split_v42_gate and name.startswith(V42_GATE_PARAM_NAMES):
-            buckets["v42_gate"].append((name, param))
-        elif split_v41_adapter and name.startswith(V41_ADAPTER_PARAM_PREFIXES):
-            buckets["v41_adapter"].append((name, param))
-        elif split_v42_backbone and name.startswith(V42_BACKBONE_PARAM_PREFIXES):
-            buckets["v42_backbone"].append((name, param))
-        elif split_v42_head and name.startswith(V42_HEAD_PARAM_PREFIXES):
-            buckets["v42_head"].append((name, param))
-        else:
-            buckets["base"].append((name, param))
-
-    groups: list[dict[str, Any]] = []
-
-    def _append_bucket(
-        items: list[tuple[str, torch.nn.Parameter]],
-        *,
-        lr_mult: float,
-        weight_decay: float,
-    ) -> None:
-        if not items:
-            return
-        eff_lr = float(lr) * float(lr_mult)
-        eff_wd = float(weight_decay)
-        if eff_wd <= 0.0:
-            groups.append(
-                {
-                    "params": [p for _, p in items],
-                    "lr": eff_lr,
-                    "weight_decay": 0.0,
-                    "lr_mult": float(lr_mult),
-                }
-            )
-            return
-        decay_params: list[torch.nn.Parameter] = []
-        nodecay_params: list[torch.nn.Parameter] = []
-        for pname, p in items:
-            if _is_weight_decay_excluded(pname, p, no_wd_ids):
-                nodecay_params.append(p)
-            else:
-                decay_params.append(p)
-        if decay_params:
-            groups.append(
-                {
-                    "params": decay_params,
-                    "lr": eff_lr,
-                    "weight_decay": eff_wd,
-                    "lr_mult": float(lr_mult),
-                }
-            )
-        if nodecay_params:
-            groups.append(
-                {
-                    "params": nodecay_params,
-                    "lr": eff_lr,
-                    "weight_decay": 0.0,
-                    "lr_mult": float(lr_mult),
-                }
-            )
-
-    _append_bucket(buckets["base"], lr_mult=1.0, weight_decay=float(base_weight_decay))
-    if not groups and not any(
-        buckets[k]
-        for k in (
-            "skip",
-            "macro_gate",
-            "pwin",
-            "v41_adapter",
-            "v42_backbone",
-            "v42_head",
-            "v42_gate",
-        )
-    ):
-        groups.append(
-            {
-                "params": [],
-                "lr": float(lr),
-                "weight_decay": float(base_weight_decay),
-                "lr_mult": 1.0,
-            }
-        )
-    if buckets["macro_gate"]:
-        _append_bucket(
-            buckets["macro_gate"],
-            lr_mult=float(macro_gate_lr_mult),
-            weight_decay=0.0,
-        )
-    if buckets["skip"]:
-        eff_skip_wd = (
-            float(skip_weight_decay) if skip_weight_decay is not None else float(base_weight_decay)
-        )
-        _append_bucket(buckets["skip"], lr_mult=float(skip_lr_mult), weight_decay=eff_skip_wd)
-    if buckets["pwin"]:
-        _append_bucket(buckets["pwin"], lr_mult=float(p_win_lr_mult), weight_decay=0.0)
-    if buckets["v41_adapter"]:
-        _append_bucket(
-            buckets["v41_adapter"],
-            lr_mult=float(v41_adapter_lr_mult),
-            weight_decay=float(base_weight_decay),
-        )
-    if buckets["v42_backbone"]:
-        _append_bucket(
-            buckets["v42_backbone"],
-            lr_mult=float(v42_backbone_lr_mult),
-            weight_decay=(0.0 if v42_backbone_lr_mult == 0.0 else float(base_weight_decay)),
-        )
-    if buckets["v42_head"]:
-        _append_bucket(
-            buckets["v42_head"],
-            lr_mult=float(v42_head_lr_mult),
-            weight_decay=float(base_weight_decay),
-        )
-    if buckets["v42_gate"]:
-        assert v42_gate_lr is not None
-        base_lr_for_mult = float(lr)
-        gate_lr_mult = (
-            float(v42_gate_lr) / base_lr_for_mult
-            if math.isfinite(base_lr_for_mult) and base_lr_for_mult > 0.0
-            else 1.0
-        )
-        groups.append(
-            {
-                "params": [p for _, p in buckets["v42_gate"]],
-                "lr": float(v42_gate_lr),
-                "weight_decay": 0.0,
-                "lr_mult": float(gate_lr_mult),
-            }
-        )
-    return torch.optim.AdamW(groups, fused=fused)
 
 
-def apply_warmstart_shrink_perturb(
-    model: Any,
-    *,
-    alpha: float = 1.0,
-    perturb_std: float = 0.0,
-    seed: int = 0,
-) -> dict[str, int]:
-    """Opt-in generation-boundary Shrink-and-Perturb on transformer/policy/value linear weights.
-
-    Protected (never modified): embedding layers, p_win_calib_head, all biases,
-    LayerNorm weights, and scalar parameters. Defaults alpha=1.0, std=0.0 are an
-    exact no-op (0-ULP). Noise is generated on CPU with a deterministic seed and
-    moved to each parameter's device so MPS/CUDA/CPU are bit-compatible.
-    """
-    a = float(alpha)
-    s = float(perturb_std)
-    if not math.isfinite(a) or a < 0.0:
-        raise ValueError(f"warmstart_shrink_alpha must be finite and >= 0, got {alpha}")
-    if not math.isfinite(s) or s < 0.0:
-        raise ValueError(f"warmstart_perturb_std must be finite and >= 0, got {perturb_std}")
-    info = {
-        "modified_weights": 0,
-        "protected_weights": 0,
-        "skipped_weights": 0,
-    }
-    if abs(a - 1.0) <= 0.0 and s <= 0.0:
-        return info
-    with torch.no_grad():
-        for idx, (name, param) in enumerate(model.named_parameters()):
-            if not param.is_floating_point():
-                continue
-            if name.startswith("p_win_calib_head.") or ("embed" in name.lower()):
-                info["protected_weights"] += 1
-                continue
-            if param.ndim < 2 or not name.endswith(".weight"):
-                info["skipped_weights"] += 1
-                continue
-            if a != 1.0:
-                param.data.mul_(a)
-            if s > 0.0:
-                gen = torch.Generator(device="cpu")
-                gen.manual_seed(int(seed) + idx)
-                noise = torch.randn(
-                    tuple(param.shape),
-                    generator=gen,
-                    dtype=torch.float32,
-                    device="cpu",
-                ).to(device=param.device, dtype=param.dtype)
-                param.data.add_(noise, alpha=s)
-            info["modified_weights"] += 1
-    return info
 
 
 V42_SP_L0_2_PREFIXES: tuple[str, ...] = (
@@ -1056,22 +480,6 @@ V42_SP_L3_VAL_PREFIXES: tuple[str, ...] = (
 )
 
 
-def asymmetric_sp_layer_prefixes(num_layers: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return dynamic S&P ``(lower_and_input_prefixes, final_layer_and_val_prefixes)``.
-
-    For 4L models this matches ``V42_SP_L0_2_PREFIXES`` (L0..L2) and
-    ``V42_SP_L3_VAL_PREFIXES`` (L3). For 6L+ models it keeps L0..L{N-2} in the
-    lower/backbone tier and maps L{N-1} to the final/value tier so no layers are
-    dropped from Shrink-and-Perturb.
-    """
-    n_layers = max(1, int(num_layers))
-    lower_non_layer = tuple(p for p in V42_SP_L0_2_PREFIXES if not p.startswith("encoder.layers."))
-    final_non_layer = tuple(
-        p for p in V42_SP_L3_VAL_PREFIXES if not p.startswith("encoder.layers.")
-    )
-    lower_layers = tuple(f"encoder.layers.{i}." for i in range(max(1, n_layers - 1)))
-    final_layer = (f"encoder.layers.{n_layers - 1}.",) if n_layers >= 2 else ()
-    return (lower_layers + lower_non_layer, final_layer + final_non_layer)
 
 
 v42_sp_layer_prefixes = asymmetric_sp_layer_prefixes
@@ -1100,928 +508,61 @@ V42_SP_POL_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _validate_sp_lambda(value: Any, name: str) -> float:
-    lam = float(value)
-    if not math.isfinite(lam) or lam < 0.0 or lam > 1.0:
-        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
-    return lam
 
 
-def apply_asymmetric_shrink_perturb(
-    model: Any,
-    *,
-    optimizer: torch.optim.Optimizer | None = None,
-    ema_state_dict: dict[str, torch.Tensor] | None = None,
-    l0_2_lambda: float = 1.0,
-    l3_val_lambda: float = 0.75,
-    pol_lambda: float = 0.95,
-    seed: int = 0,
-) -> dict[str, Any]:
-    """V42-R2 3-tier asymmetric Shrink-and-Perturb with safety guards.
-
-    Formula: ``w <- lam * w + (1 - lam) * w_init``, where ``w_init`` is sampled
-    deterministically on CPU using standard module init distributions and cast to
-    ``(param.device, param.dtype)``.
-
-    Explicit blacklist (unconditionally ``lam=1.0``, 0 bits modified):
-      * ``nn.LayerNorm`` params & names containing ``norm`` / ``_ln`` / ``.ln``
-      * Positional/Token embeddings (``pos_embeddings``, ``type_embedding``,
-        ``cat_embeddings``, any ``nn.Embedding``, or ``"embed"`` in lowercase name)
-      * ``p_win_calib_head.``
-      * All ``.bias`` parameters
-      * All ``< 2D`` tensors (including scalar/1D gates)
-      * Non-floating-point tensors
-
-    Safety guards when any parameter is perturbed (``lam < 1.0``):
-      1. Partial Adam state reset (delete ``optimizer.state[p]`` ONLY for perturbed params)
-      2. EMA sync (re-clone all ``model.state_dict()`` tensors into ``ema_state_dict``)
-      3. Critic warmup minimum of 3 updates (returned as ``critic_warmup_min_updates``)
-    """
-    lam_l0_2 = _validate_sp_lambda(l0_2_lambda, "l0_2_lambda")
-    lam_l3_val = _validate_sp_lambda(l3_val_lambda, "l3_val_lambda")
-    lam_pol = _validate_sp_lambda(pol_lambda, "pol_lambda")
-
-    blacklist_param_ids: set[int] = set()
-    mha_in_proj_ids: set[int] = set()
-    linear_weight_ids: set[int] = set()
-    for mod in model.modules():
-        if isinstance(mod, (torch.nn.LayerNorm, torch.nn.Embedding)):
-            for p in mod.parameters(recurse=False):
-                blacklist_param_ids.add(id(p))
-        elif isinstance(mod, torch.nn.MultiheadAttention):
-            if mod.in_proj_weight is not None:
-                mha_in_proj_ids.add(id(mod.in_proj_weight))
-        elif isinstance(mod, torch.nn.Linear):
-            linear_weight_ids.add(id(mod.weight))
-
-    tier_lams: dict[str, float] = {
-        "l0_2": lam_l0_2,
-        "l3_val": lam_l3_val,
-        "pol": lam_pol,
-    }
-    tier_counts: dict[str, int] = {"l0_2": 0, "l3_val": 0, "pol": 0}
-    tier_sq_before: dict[str, float] = {"l0_2": 0.0, "l3_val": 0.0, "pol": 0.0}
-    tier_sq_after: dict[str, float] = {"l0_2": 0.0, "l3_val": 0.0, "pol": 0.0}
-
-    applied_count = 0
-    excluded_count = 0
-    blacklist_count = 0
-    preserved_count = 0
-    perturbed_params: list[torch.Tensor] = []
-
-    enc_mod = getattr(model, "encoder", None)
-    enc_layers = getattr(enc_mod, "layers", None) if enc_mod is not None else None
-    n_layers = len(enc_layers) if enc_layers is not None else int(getattr(model, "num_layers", 4))
-    sp_lower_prefixes, sp_final_val_prefixes = v42_sp_layer_prefixes(n_layers)
-
-    with torch.no_grad():
-        for idx, (name, param) in enumerate(model.named_parameters()):
-            if not param.is_floating_point():
-                excluded_count += 1
-                continue
-            lower = name.lower()
-            is_blacklisted = (
-                id(param) in blacklist_param_ids
-                or "norm" in lower
-                or "_ln" in lower
-                or ".ln" in lower
-                or "pos_embeddings" in name
-                or "type_embedding" in name
-                or "cat_embeddings" in name
-                or "embed" in lower
-                or name.startswith("p_win_calib_head.")
-                or name.endswith(".bias")
-                or param.ndim < 2
-            )
-            if is_blacklisted:
-                blacklist_count += 1
-                excluded_count += 1
-                continue
-
-            if name.startswith(sp_lower_prefixes):
-                tier = "l0_2"
-            elif name.startswith(sp_final_val_prefixes):
-                tier = "l3_val"
-            elif name.startswith(V42_SP_POL_PREFIXES):
-                tier = "pol"
-            else:
-                preserved_count += 1
-                excluded_count += 1
-                continue
-
-            lam = tier_lams[tier]
-            tier_counts[tier] += 1
-            before_f = param.detach().float()
-            sq_b = float(torch.sum(before_f * before_f).item())
-            tier_sq_before[tier] += sq_b
-
-            if lam >= 1.0:
-                tier_sq_after[tier] += sq_b
-                continue
-
-            gen = torch.Generator(device="cpu")
-            gen.manual_seed(int(seed) + int(idx))
-            w_init_cpu = torch.empty(
-                tuple(param.shape),
-                dtype=torch.float32,
-                device="cpu",
-            )
-            if id(param) in mha_in_proj_ids or name.endswith("in_proj_weight"):
-                torch.nn.init.xavier_uniform_(w_init_cpu, generator=gen)
-            elif id(param) in linear_weight_ids or param.ndim == 2:
-                torch.nn.init.kaiming_uniform_(w_init_cpu, a=math.sqrt(5), generator=gen)
-            else:
-                torch.nn.init.kaiming_uniform_(w_init_cpu, a=math.sqrt(5), generator=gen)
-            w_init = w_init_cpu.to(device=param.device, dtype=param.dtype)
-            param.data.mul_(lam).add_(w_init, alpha=1.0 - lam)
-            after_f = param.detach().float()
-            tier_sq_after[tier] += float(torch.sum(after_f * after_f).item())
-            perturbed_params.append(param)
-            applied_count += 1
-
-    triggered = bool(applied_count > 0)
-    adam_reset_count = 0
-    if triggered and optimizer is not None:
-        for p in perturbed_params:
-            if p in optimizer.state:
-                del optimizer.state[p]
-                adam_reset_count += 1
-
-    ema_synced = False
-    if triggered and ema_state_dict is not None:
-        for k, v in model.state_dict().items():
-            target_dev = ema_state_dict[k].device if k in ema_state_dict else v.device
-            ema_state_dict[k] = v.detach().to(device=target_dev, dtype=v.dtype).clone()
-        ema_synced = True
-
-    return {
-        "triggered": triggered,
-        "applied_count": int(applied_count),
-        "excluded_count": int(excluded_count),
-        "blacklist_count": int(blacklist_count),
-        "preserved_count": int(preserved_count),
-        "adam_reset_count": int(adam_reset_count),
-        "ema_synced": bool(ema_synced),
-        "critic_warmup_min_updates": 3 if triggered else 0,
-        "seed": int(seed),
-        "tiers": {
-            tier: {
-                "count": int(tier_counts[tier]),
-                "lambda": float(tier_lams[tier]),
-                "l2_norm_before": float(math.sqrt(max(0.0, tier_sq_before[tier]))),
-                "l2_norm_after": float(math.sqrt(max(0.0, tier_sq_after[tier]))),
-            }
-            for tier in ("l0_2", "l3_val", "pol")
-        },
-    }
 
 
-def _classify_param_module(name: str) -> str:
-    """Classify a parameter name into one of 5 lightweight diagnostic groups."""
-    if name.startswith(
-        (
-            *CRITIC_PARAM_PREFIXES,
-            *CRITIC_HEAD_PREFIXES,
-            *CALIBRATION_HEAD_PREFIXES,
-            "value_head_priv_",
-            "value_skip_",
-            "value_priv_",
-        )
-    ):
-        return "value_head"
-    if name.startswith(SUBSET_HEAD_PREFIXES):
-        return "subset_head"
-    if name.startswith(
-        (
-            "readout_queries",
-            "readout_attn.",
-            "readout_norm.",
-            "readout_proj.",
-            "context_fuse.",
-            "mean_pool_",
-            "l2_pool_",
-            "phase_readout_",
-            "v41_cls_readout_ln.",
-            "v41_cls_readout_proj.",
-            "pol_readout_proj.",
-            "val_readout_proj.",
-            "v42_layer_mix_logits",
-            "v42_pol_pma_",
-            "v42_val_pma_",
-            "v43_pol_pma_",
-            "deck_stake_film.",
-            "v42_readout_gate",
-            "v42_pol_readout_gate",
-            "v42_val_readout_gate",
-            "norm.",
-        )
-    ):
-        return "readout"
-    # Direct new-feature adapters belong to the input encoder path so they never
-    # mask a frozen readout group in module_update_ratios.
-    if name.startswith(("new_feat_group_projs.", "new_feat_global_proj.")):
-        return "encoder"
-    if name.startswith(
-        (
-            "pointer_",
-            "v43_combat_macro_gate",
-            "policy_head.",
-            "blind_head.",
-            "combat_head.",
-            "shop_head.",
-            "pack_head.",
-            "action_net.",
-        )
-    ):
-        return "macro_head"
-    return "encoder"
 
 
-def _module_grad_sq_stats(
-    trainable_named: list[tuple[str, torch.Tensor]],
-) -> dict[str, float]:
-    """Per-module gradient squared norms with a single consolidated device sync."""
-    g_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
-    terms: list[torch.Tensor] = []
-    groups: list[str] = []
-    for p_name, p in trainable_named:
-        if p.grad is None:
-            continue
-        grp = _classify_param_module(p_name)
-        gv = p.grad.detach().float()
-        terms.append(torch.sum(gv * gv))
-        groups.append(grp)
-    if terms:
-        values = torch.stack(terms).cpu().tolist()
-        for grp, value in zip(groups, values, strict=False):
-            g_sq[grp] += float(value)
-    return g_sq
 
 
-def _snapshot_trainable_params(
-    trainable_named: list[tuple[str, torch.Tensor]],
-) -> dict[str, torch.Tensor]:
-    """Snapshot trainable params with one flat copy per dtype (few allocations)."""
-    by_dtype: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
-    for name, p in trainable_named:
-        by_dtype.setdefault(p.dtype, []).append((name, p))
-    snapshot: dict[str, torch.Tensor] = {}
-    for entries in by_dtype.values():
-        if len(entries) == 1:
-            name, p = entries[0]
-            snapshot[name] = p.detach().clone()
-            continue
-        flat = torch.cat([p.detach().reshape(-1) for _, p in entries], dim=0)
-        offset = 0
-        for name, p in entries:
-            numel = int(p.numel())
-            snapshot[name] = flat[offset : offset + numel].view(p.shape)
-            offset += numel
-    return snapshot
 
 
-def _module_update_sq_stats(
-    trainable_named: list[tuple[str, torch.Tensor]],
-    w_before: dict[str, torch.Tensor],
-) -> tuple[dict[str, float], dict[str, float], dict[str, bool]]:
-    """Per-module weight-delta/base squared norms with one consolidated sync."""
-    diff_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
-    base_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
-    has_grp: dict[str, bool] = {g: False for g in MODULE_DIAG_GROUPS}
-    terms: list[torch.Tensor] = []
-    meta: list[tuple[str, bool]] = []
-    for p_name, p in trainable_named:
-        grp = _classify_param_module(p_name)
-        has_grp[grp] = True
-        wb = w_before[p_name]
-        dw = p.detach().float() - wb.float()
-        wf = wb.float()
-        terms.append(torch.sum(dw * dw))
-        terms.append(torch.sum(wf * wf))
-        meta.append((grp, True))
-        meta.append((grp, False))
-    if terms:
-        values = torch.stack(terms).cpu().tolist()
-        for (grp, is_diff), value in zip(meta, values, strict=False):
-            if is_diff:
-                diff_sq[grp] += float(value)
-            else:
-                base_sq[grp] += float(value)
-    return diff_sq, base_sq, has_grp
 
 
-def lr_warmup_factor(local_cycle: int, warmup_cycles: int, min_frac: float = 0.1) -> float:
-    """Linear LR warmup multiplier ramping `min_frac -> 1.0` over `warmup_cycles`."""
-    wc = int(warmup_cycles)
-    if wc <= 0 or int(local_cycle) >= wc - 1:
-        return 1.0
-    if wc == 1:
-        return 1.0
-    c = max(0, int(local_cycle))
-    lo = float(min_frac)
-    return lo + (1.0 - lo) * (float(c) / float(wc - 1))
 
 
-def apply_subset_ent_floor_boost(
-    current_coef: float,
-    subset_entropy: float | None,
-    *,
-    floor: float,
-    base_coef: float,
-    max_coef: float,
-    boost: float = 2.0,
-) -> float:
-    """Smooth bounded boost when batch subset entropy dips below `floor`."""
-    cur = float(current_coef)
-    if subset_entropy is None or float(floor) <= 0.0 or float(boost) <= 1.0:
-        return min(float(max_coef), max(0.0, cur))
-    ent_val = float(subset_entropy)
-    if not math.isfinite(ent_val) or ent_val >= float(floor):
-        return min(float(max_coef), max(0.0, cur))
-    mult = 1.0 + 0.5 * (float(boost) - 1.0)
-    boosted = max(cur, max(0.0, float(base_coef))) * mult
-    return min(float(max_coef), max(0.0, boosted))
 
 
 _EMA_FOREACH_DTYPES = (torch.float32, torch.float64)
 _EMA_FOREACH_DEVICE_SUPPORT: dict[str, bool] = {}
 
 
-def _ema_foreach_supported(device: torch.device) -> bool:
-    """Probe once per device type whether batched scalar foreach ops are usable."""
-    key = device.type
-    cached = _EMA_FOREACH_DEVICE_SUPPORT.get(key)
-    if cached is not None:
-        return cached
-    ok = hasattr(torch, "_foreach_mul_") and hasattr(torch, "_foreach_add_")
-    if ok:
-        try:
-            with torch.no_grad():
-                probe_a = torch.ones((1,), dtype=torch.float32, device=device)
-                probe_b = torch.ones((2,), dtype=torch.float32, device=device)
-                torch._foreach_mul_([probe_a, probe_b], 0.9)
-                torch._foreach_add_([probe_a, probe_b], [probe_a, probe_b], alpha=0.1)
-        except RuntimeError, NotImplementedError, TypeError:
-            ok = False
-    _EMA_FOREACH_DEVICE_SUPPORT[key] = ok
-    return ok
 
 
-def _build_ema_update_plan(
-    ema_state_dict: dict[str, torch.Tensor],
-    model: torch.nn.Module,
-    *,
-    warmup_keys: set[str] | frozenset[str] | None = None,
-) -> dict[str, Any]:
-    """Capture source/EMA parameter pairs once for repeated shadow updates.
-
-    The plan keeps the exact per-parameter ``mul_(d).add_(src, alpha=1-d)``
-    arithmetic. Homogeneous contiguous float32/float64 tensors on one device are
-    grouped into batched ``_foreach_mul_``/``_foreach_add_`` calls (bit-identical
-    to the scalar ops on CPU); float16/bfloat16, non-contiguous, mismatched
-    device/dtype tensors and aliased state fall back to the exact scalar path.
-    """
-    normal_groups: dict[
-        tuple[torch.device, torch.dtype],
-        tuple[list[torch.Tensor], list[torch.Tensor]],
-    ] = {}
-    warm_groups: dict[
-        tuple[torch.device, torch.dtype],
-        tuple[list[torch.Tensor], list[torch.Tensor]],
-    ] = {}
-    fallback: list[tuple[torch.Tensor, torch.Tensor, bool]] = []
-    copy_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
-    legacy_entries: list[tuple[torch.Tensor, torch.Tensor, bool, bool]] = []
-    storage_ptrs: set[int] = set()
-    aliased = False
-    with torch.no_grad():
-        for key, param in model.state_dict().items():
-            ema_t = ema_state_dict.get(key)
-            if ema_t is None:
-                # Let the exact legacy loop perform clone-and-skip semantics.
-                return {"incomplete": True}
-            src = param.detach()
-            for tensor in (ema_t, src):
-                try:
-                    ptr = int(tensor.untyped_storage().data_ptr())
-                except AttributeError, RuntimeError:
-                    ptr = 0
-                if ptr != 0:
-                    if ptr in storage_ptrs:
-                        aliased = True
-                    else:
-                        storage_ptrs.add(ptr)
-            is_warm = bool(warmup_keys and key in warmup_keys)
-            is_float = bool(ema_t.is_floating_point())
-            legacy_entries.append((ema_t, src, is_warm, is_float))
-            if not is_float:
-                copy_pairs.append((ema_t, src))
-                continue
-            if (
-                ema_t.layout == torch.strided
-                and src.layout == torch.strided
-                and ema_t.device == src.device
-                and ema_t.dtype == src.dtype
-                and ema_t.dtype in _EMA_FOREACH_DTYPES
-                and ema_t.shape == src.shape
-                and ema_t.is_contiguous()
-                and src.is_contiguous()
-            ):
-                target_groups = warm_groups if is_warm else normal_groups
-                bucket = target_groups.setdefault((ema_t.device, ema_t.dtype), ([], []))
-                bucket[0].append(ema_t)
-                bucket[1].append(src)
-            else:
-                fallback.append((ema_t, src, is_warm))
-    if aliased:
-        return {
-            "legacy": True,
-            "entries": legacy_entries,
-        }
-    for groups, is_warm in ((normal_groups, False), (warm_groups, True)):
-        if not groups:
-            continue
-        device = next(iter(groups))[0]
-        if not _ema_foreach_supported(device):
-            for emas, srcs in groups.values():
-                fallback.extend((ema, src, is_warm) for ema, src in zip(emas, srcs, strict=False))
-            groups.clear()
-    return {
-        "normal_groups": normal_groups,
-        "warm_groups": warm_groups,
-        "fallback": fallback,
-        "copy_pairs": copy_pairs,
-    }
 
 
-def _apply_ema_update_plan(
-    plan: dict[str, Any],
-    d: float,
-    d_warm: float,
-    *,
-    use_warmup: bool,
-) -> None:
-    with torch.no_grad():
-        if plan.get("legacy"):
-            for ema_t, src, is_warm, is_float in plan["entries"]:
-                if src.device != ema_t.device:
-                    src = src.to(device=ema_t.device)
-                if is_float:
-                    eff_d = d_warm if (use_warmup and is_warm) else d
-                    ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
-                else:
-                    ema_t.copy_(src)
-            return
-        for groups, eff_d in (
-            (plan["normal_groups"], d),
-            (plan["warm_groups"], d_warm if use_warmup else d),
-        ):
-            alpha = 1.0 - eff_d
-            for emas, srcs in groups.values():
-                if len(emas) == 1:
-                    emas[0].mul_(eff_d).add_(srcs[0], alpha=alpha)
-                else:
-                    torch._foreach_mul_(emas, eff_d)
-                    torch._foreach_add_(emas, srcs, alpha=alpha)
-        for ema_t, src, is_warm in plan["fallback"]:
-            if src.device != ema_t.device:
-                src = src.to(device=ema_t.device)
-            eff_d = d_warm if (use_warmup and is_warm) else d
-            ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
-        for ema_t, src in plan["copy_pairs"]:
-            if src.device != ema_t.device:
-                src = src.to(device=ema_t.device)
-            ema_t.copy_(src)
 
 
-def _update_ema_state_dict_legacy(
-    ema_state_dict: dict[str, torch.Tensor],
-    model: torch.nn.Module,
-    d: float,
-    d_warm: float,
-    *,
-    warmup_keys: set[str] | frozenset[str] | None,
-    use_warmup: bool,
-) -> None:
-    with torch.no_grad():
-        for key, param in model.state_dict().items():
-            ema_t = ema_state_dict.get(key)
-            if ema_t is None:
-                ema_state_dict[key] = param.detach().clone()
-                continue
-            src = param.detach()
-            if src.device != ema_t.device:
-                src = src.to(device=ema_t.device)
-            if ema_t.is_floating_point():
-                eff_d = d_warm if (use_warmup and warmup_keys and key in warmup_keys) else d
-                ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
-            else:
-                ema_t.copy_(src)
 
 
-def update_ema_state_dict(
-    ema_state_dict: dict[str, torch.Tensor],
-    model: torch.nn.Module,
-    decay: float,
-    *,
-    warmup_keys: set[str] | frozenset[str] | None = None,
-    warmup_step: int | None = None,
-    plan: dict[str, Any] | None = None,
-) -> None:
-    """In-place exponential moving average update of shadow eval weights.
-
-    When ``warmup_keys`` and ``warmup_step`` are supplied, newly initialized
-    parameters use the standard warmup ramp ``min(decay, (1 + step) / (10 + step))``
-    to eliminate cold-start lag while preserving ``decay`` for pretrained weights.
-    ``plan`` may be prebuilt once with ``_build_ema_update_plan`` to avoid a
-    ``model.state_dict()`` rebuild on every minibatch; behavior is identical.
-    """
-    d = float(decay)
-    if d <= 0.0:
-        return
-    use_warmup = bool(warmup_keys) and warmup_step is not None
-    d_warm = (
-        min(d, (1.0 + float(warmup_step)) / (10.0 + float(warmup_step)))
-        if use_warmup and warmup_step is not None
-        else d
-    )
-    if plan is None:
-        plan = _build_ema_update_plan(ema_state_dict, model, warmup_keys=warmup_keys)
-    if plan.get("incomplete"):
-        _update_ema_state_dict_legacy(
-            ema_state_dict,
-            model,
-            d,
-            d_warm,
-            warmup_keys=warmup_keys,
-            use_warmup=use_warmup,
-        )
-        return
-    _apply_ema_update_plan(plan, d, d_warm, use_warmup=use_warmup)
 
 
-def _init_value_linear(layer: torch.nn.Linear) -> None:
-    """Initialize a public/privileged value projection near a small PureWin prior."""
-    nn.init.normal_(layer.weight, mean=0.0, std=0.01)
-    if layer.bias is not None:
-        if layer.out_features > 1:
-            nn.init.zeros_(layer.bias)
-        else:
-            nn.init.constant_(layer.bias, 0.15)
 
 
-def _reset_physics_skip_mlp(mod: Any) -> None:
-    """Reinitialize a PhysicsSkipResidualMLP to its step-0 zero-output residual state."""
-    fc1 = getattr(mod, "fc1", None)
-    if isinstance(fc1, torch.nn.Linear):
-        fc1.reset_parameters()
-    ln = getattr(mod, "ln", None)
-    if isinstance(ln, torch.nn.LayerNorm):
-        ln.reset_parameters()
-    ctx_film = getattr(mod, "ctx_film", None)
-    if isinstance(ctx_film, torch.nn.Linear):
-        nn.init.zeros_(ctx_film.weight)
-        if ctx_film.bias is not None:
-            nn.init.zeros_(ctx_film.bias)
-    fc2 = getattr(mod, "fc2", None)
-    if isinstance(fc2, torch.nn.Linear):
-        nn.init.zeros_(fc2.weight)
-        if fc2.bias is not None:
-            nn.init.zeros_(fc2.bias)
 
 
-def reset_critic_head(model: Any) -> list[str]:
-    """Reinitialize all present value/critic heads (legacy, split-phase, dual-privileged).
-
-    Shared encoder/trunk, readout/adapters, 36-macro policy heads, calibration heads,
-    and the play/discard subset scorers are left bit-identical.  Returns the exact list
-    of head attribute names that were actually reset.
-    """
-    reset_names: list[str] = []
-    with torch.no_grad():
-        vh = getattr(model, "value_head", None)
-        if isinstance(vh, torch.nn.Linear):
-            _init_value_linear(vh)
-            reset_names.append("value_head")
-
-        critic = getattr(model, "critic_mlp", None)
-        if critic is not None:
-            base = getattr(critic, "base", None)
-            if isinstance(base, torch.nn.Linear):
-                if isinstance(vh, torch.nn.Linear) and base.weight.shape == vh.weight.shape:
-                    base.weight.copy_(vh.weight)
-                    if base.bias is not None and vh.bias is not None:
-                        base.bias.copy_(vh.bias)
-                else:
-                    _init_value_linear(base)
-            residual = getattr(critic, "residual", None)
-            if residual is not None:
-                for layer in residual:
-                    if not isinstance(layer, torch.nn.Linear):
-                        continue
-                    if layer.out_features == 1:
-                        nn.init.zeros_(layer.weight)
-                        if layer.bias is not None:
-                            nn.init.zeros_(layer.bias)
-                    else:
-                        nn.init.kaiming_uniform_(layer.weight, a=math.sqrt(5))
-                        if layer.bias is not None:
-                            bound = 1.0 / math.sqrt(max(1, layer.in_features))
-                            nn.init.uniform_(layer.bias, -bound, bound)
-            reset_names.append("critic_mlp")
-
-        for attr in ("value_head_combat", "value_head_shop"):
-            head = getattr(model, attr, None)
-            if isinstance(head, torch.nn.Linear):
-                _init_value_linear(head)
-                reset_names.append(attr)
-
-        for attr in ("value_skip_combat", "value_skip_shop"):
-            skip = getattr(model, attr, None)
-            if isinstance(skip, torch.nn.Linear):
-                nn.init.zeros_(skip.weight)
-                if skip.bias is not None:
-                    nn.init.zeros_(skip.bias)
-                reset_names.append(attr)
-
-        for priv_attr, pub_attr in (
-            ("value_head_priv_combat", "value_head_combat"),
-            ("value_head_priv_shop", "value_head_shop"),
-        ):
-            priv_head = getattr(model, priv_attr, None)
-            if not isinstance(priv_head, torch.nn.Linear):
-                continue
-            pub_head = getattr(model, pub_attr, None)
-            if (
-                isinstance(pub_head, torch.nn.Linear)
-                and priv_head.out_features == pub_head.out_features
-                and priv_head.in_features >= pub_head.in_features
-            ):
-                pub_in = pub_head.in_features
-                priv_head.weight[:, :pub_in].copy_(pub_head.weight)
-                if priv_head.in_features > pub_in:
-                    priv_head.weight[:, pub_in:].zero_()
-                if priv_head.bias is not None and pub_head.bias is not None:
-                    priv_head.bias.copy_(pub_head.bias)
-            else:
-                _init_value_linear(priv_head)
-            reset_names.append(priv_attr)
-
-        for priv_attr, pub_attr in (
-            ("value_priv_skip_combat", "value_skip_combat"),
-            ("value_priv_skip_shop", "value_skip_shop"),
-        ):
-            priv_skip = getattr(model, priv_attr, None)
-            if not isinstance(priv_skip, torch.nn.Linear):
-                continue
-            pub_skip = getattr(model, pub_attr, None)
-            if (
-                isinstance(pub_skip, torch.nn.Linear)
-                and priv_skip.weight.shape == pub_skip.weight.shape
-            ):
-                priv_skip.weight.copy_(pub_skip.weight)
-            else:
-                nn.init.zeros_(priv_skip.weight)
-            if priv_skip.bias is not None:
-                nn.init.zeros_(priv_skip.bias)
-            reset_names.append(priv_attr)
-
-        for attr in ("value_priv_extra_combat", "value_priv_extra_shop"):
-            extra = getattr(model, attr, None)
-            if isinstance(extra, torch.nn.Linear):
-                nn.init.zeros_(extra.weight)
-                if extra.bias is not None:
-                    nn.init.zeros_(extra.bias)
-                reset_names.append(attr)
-
-        for attr in (
-            "value_skip_mlp_combat",
-            "value_skip_mlp_shop",
-            "value_priv_skip_mlp_combat",
-            "value_priv_skip_mlp_shop",
-        ):
-            mlp = getattr(model, attr, None)
-            if mlp is not None:
-                _reset_physics_skip_mlp(mlp)
-                reset_names.append(attr)
-
-    return reset_names
 
 
-def set_critic_only_trainable(model: Any, critic_only: bool) -> None:
-    for name, p in model.named_parameters():
-        if critic_only:
-            p.requires_grad_(name.startswith(CRITIC_HEAD_PREFIXES))
-        else:
-            p.requires_grad_(True)
 
 
-def _deterministic_sample_tensor(
-    shape: tuple[int, ...] | torch.Size,
-    *,
-    generator: torch.Generator,
-    low: float = 0.0,
-    high: float = 1.0,
-    mean: float = 0.0,
-    std: float = 1.0,
-    normal: bool = False,
-) -> torch.Tensor:
-    sample = torch.empty(tuple(shape), dtype=torch.float32, device="cpu")
-    if normal:
-        return sample.normal_(mean=float(mean), std=float(std), generator=generator)
-    return sample.uniform_(float(low), float(high), generator=generator)
 
 
-def _reset_p_win_calib_head_deterministic(head: Any) -> None:
-    """Reinitialize ``p_win_calib_head`` matching its fresh constructor.
-
-    Hidden Linear/LayerNorm layers get deterministic Kaiming-uniform/identity
-    initialization so gradients flow on the first update; the final Linear is
-    zeroed so the reset head emits a neutral ``p_win_prob == 0.5`` prior.
-    A CPU-local generator is used so the global RNG stream is untouched and
-    repeated resets are bit-identical.
-    """
-    leaves = [m for m in head.modules() if len(list(m.children())) == 0]
-    linear_leaves = [m for m in leaves if isinstance(m, nn.Linear)]
-    last_linear = linear_leaves[-1] if linear_leaves else None
-    gen = torch.Generator(device="cpu")
-    gen.manual_seed(_CALIBRATION_RESET_SEED_PWIN)
-    for module in leaves:
-        if isinstance(module, nn.LayerNorm):
-            if module.weight is not None:
-                module.weight.fill_(1.0)
-            if module.bias is not None:
-                module.bias.zero_()
-        elif isinstance(module, nn.Linear):
-            if module is last_linear:
-                nn.init.zeros_(module.weight)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
-                continue
-            bound = 1.0 / math.sqrt(max(1, int(module.in_features)))
-            sample_w = _deterministic_sample_tensor(
-                module.weight.shape,
-                generator=gen,
-                low=-bound,
-                high=bound,
-            )
-            module.weight.copy_(sample_w.to(device=module.weight.device, dtype=module.weight.dtype))
-            if module.bias is not None:
-                sample_b = _deterministic_sample_tensor(
-                    module.bias.shape,
-                    generator=gen,
-                    low=-bound,
-                    high=bound,
-                )
-                module.bias.copy_(sample_b.to(device=module.bias.device, dtype=module.bias.dtype))
 
 
-def _reset_aux_survival_head_deterministic(head: Any) -> None:
-    """Reinitialize ``aux_survival_head`` with the constructor's N(0, 0.01) prior."""
-    leaves = [m for m in head.modules() if len(list(m.children())) == 0]
-    gen = torch.Generator(device="cpu")
-    gen.manual_seed(_CALIBRATION_RESET_SEED_AUX)
-    for module in leaves:
-        if isinstance(module, nn.LayerNorm):
-            if module.weight is not None:
-                module.weight.fill_(1.0)
-            if module.bias is not None:
-                module.bias.zero_()
-        elif isinstance(module, nn.Linear):
-            sample_w = _deterministic_sample_tensor(
-                module.weight.shape,
-                generator=gen,
-                mean=0.0,
-                std=0.01,
-                normal=True,
-            )
-            module.weight.copy_(sample_w.to(device=module.weight.device, dtype=module.weight.dtype))
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
 
 
-def reset_calibration_heads(model: Any) -> list[str]:
-    """Reinitialize only ``p_win_calib_head`` and ``aux_survival_head``.
-
-    Returns the list of head attribute names actually reset (empty if neither
-    calibration head exists on ``model``). Encoder, policy, readout, subset,
-    value/critic, production/auxiliary policy heads, and all buffers are left
-    bit-identical. Deterministic CPU-local RNG keeps global RNG untouched.
-    """
-    reset_heads: list[str] = []
-    with torch.no_grad():
-        p_win_head = getattr(model, "p_win_calib_head", None)
-        if p_win_head is not None:
-            _reset_p_win_calib_head_deterministic(p_win_head)
-            reset_heads.append("p_win_calib_head")
-        aux_head = getattr(model, "aux_survival_head", None)
-        if aux_head is not None:
-            _reset_aux_survival_head_deterministic(aux_head)
-            reset_heads.append("aux_survival_head")
-    return reset_heads
 
 
-def set_policy_encoder_frozen(model: Any) -> list[str]:
-    """Freeze all params except critic/calibration heads; return trainable names.
-
-    Allowed prefixes are ``FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES`` (the
-    existing critic/calibration prefix set plus ``aux_survival_head.``).
-    """
-    trainable: list[str] = []
-    for name, param in model.named_parameters():
-        allowed = name.startswith(FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES)
-        param.requires_grad_(allowed)
-        if allowed:
-            trainable.append(name)
-    return trainable
 
 
-def set_update_trainable(
-    model: Any,
-    *,
-    critic_only: bool,
-    freeze_policy_encoder: bool = False,
-) -> None:
-    """Apply the requires_grad mask for the current optimizer update phase.
-
-    When ``freeze_policy_encoder`` is True the policy/encoder stays frozen for
-    the entire run regardless of critic-warmup state. Otherwise this is an
-    exact pass-through to the legacy ``set_critic_only_trainable`` behavior.
-    """
-    if freeze_policy_encoder:
-        set_policy_encoder_frozen(model)
-    else:
-        set_critic_only_trainable(model, critic_only=critic_only)
 
 
-def apply_head_reset_flags(model: Any, args: Any) -> dict[str, Any]:
-    """Apply --reset-critic-head / --reset-calibration-heads before optimizer creation."""
-    reset_critic_head_requested = bool(getattr(args, "reset_critic_head", False))
-    reset_calibration_heads_requested = bool(getattr(args, "reset_calibration_heads", False))
-    freeze_policy_encoder_requested = bool(getattr(args, "freeze_policy_encoder", False))
-    critic_heads_reset: list[str] = []
-    if reset_critic_head_requested:
-        critic_heads_reset = reset_critic_head(model)
-        if critic_heads_reset:
-            print(
-                "[critic-reset] reinitialized "
-                + " + ".join(critic_heads_reset)
-                + " only; encoder/policy/subset weights untouched",
-                flush=True,
-            )
-        else:
-            print(
-                "[critic-reset] requested but model has no critic heads to reset; nothing reset",
-                flush=True,
-            )
-    calibration_heads_reset: list[str] = []
-    if reset_calibration_heads_requested:
-        calibration_heads_reset = reset_calibration_heads(model)
-        if calibration_heads_reset:
-            print(
-                "[calibration-reset] reinitialized "
-                + " + ".join(calibration_heads_reset)
-                + " only; encoder/policy/readout/subset/value weights untouched",
-                flush=True,
-            )
-        else:
-            print(
-                "[calibration-reset] requested but model has no "
-                "p_win_calib_head or aux_survival_head; nothing reset",
-                flush=True,
-            )
-    return {
-        "reset_critic_head": reset_critic_head_requested,
-        "reset_calibration_heads": reset_calibration_heads_requested,
-        "freeze_policy_encoder": freeze_policy_encoder_requested,
-        "critic_heads_reset": critic_heads_reset,
-        "calibration_heads_reset": calibration_heads_reset,
-    }
 
 
-def record_trainer_reset_metadata(
-    cfg: dict[str, Any] | None,
-    online_state: dict[str, Any] | None,
-    reset_meta: dict[str, Any],
-) -> dict[str, Any]:
-    """Persist reset/freeze audit flags into checkpoint config + online_state."""
-    payload = {
-        "reset_critic_head": bool(reset_meta.get("reset_critic_head", False)),
-        "reset_calibration_heads": bool(reset_meta.get("reset_calibration_heads", False)),
-        "freeze_policy_encoder": bool(reset_meta.get("freeze_policy_encoder", False)),
-        "critic_heads_reset": list(reset_meta.get("critic_heads_reset", [])),
-        "calibration_heads_reset": list(reset_meta.get("calibration_heads_reset", [])),
-    }
-    if isinstance(cfg, dict):
-        cfg.update(payload)
-    if isinstance(online_state, dict):
-        online_state.update(payload)
-    return payload
 
 
-from balatro_fsd.training.metrics import ValueBucketMetrics  # noqa: E402
 from balatro_fsd.training.policy_math import (  # noqa: E402
-    POINTER_ENTITY_ACTION_TYPES,
     _sparse_subset_log_prob_and_entropy,
     masked_row_teacher_kl,
 )
@@ -2030,1092 +571,56 @@ from balatro_fsd.training.rollout_buffer import (  # noqa: E402
     slice_staged_batch_contiguous,
     slice_staged_subsets,
 )
-from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared  # noqa: E402
-
-
-def _precompute_pointer_active_masks(
-    actions_np: np.ndarray,
-    card_active_np: np.ndarray | None,
-    entity_slots_np: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Precompute boolean entity/card active masks over the full rollout once per cycle."""
-    from balatro_fsd.training.token_model import (
-        POINTER_ACT_PICK_PACK_ITEM,
-        POINTER_ACT_USE_CONSUMABLE,
-    )
-
-    atype = np.asarray(actions_np, dtype=np.int64).reshape(-1)
-    ent_mask = np.isin(atype, POINTER_ENTITY_ACTION_TYPES)
-    if card_active_np is not None and entity_slots_np is not None:
-        slot = np.asarray(entity_slots_np, dtype=np.int64).reshape(-1)
-        meta = np.full_like(slot, -1)
-        c_mask = (slot >= 27) & (slot <= 30)
-        p_mask = (slot >= 39) & (slot <= 43)
-        meta[c_mask] = slot[c_mask] - 27
-        meta[p_mask] = (slot[p_mask] - 39) + 4
-        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (atype == POINTER_ACT_USE_CONSUMABLE)
-        row_ok = type_ok & (meta >= 0) & (slot < POINTER_ENTITY_SEQ_LEN)
-        meta_s = np.clip(meta, 0, POINTER_NUM_CARD_ENTITIES - 1)
-        ca = np.asarray(card_active_np)
-        if ca.ndim == 2:
-            active_flag = ca[np.arange(slot.shape[0]), meta_s] != 0
-        else:
-            active_flag = ca.reshape(-1) != 0
-        card_mask = row_ok & active_flag
-    else:
-        card_mask = np.zeros(atype.shape[0], dtype=bool)
-    return ent_mask, card_mask
-
 
 _MPS_GRAD_NORM_CHUNK_NUMEL = 4_194_304
 
 
-def _chunked_grad_norm(
-    grads: list[torch.Tensor],
-    *,
-    chunk_numel: int = _MPS_GRAD_NORM_CHUNK_NUMEL,
-) -> torch.Tensor:
-    """L2 norm over gradients using bounded flat chunks (no full-gradient cat).
-
-    Mathematically ``||concat(g_i)||_2``; chunks avoid allocating a single
-    parameter-sized fp32 copy on MPS while keeping the vectorized reduction.
-    """
-    chunk_limit = max(1, int(chunk_numel))
-    pending: list[torch.Tensor] = []
-    pending_numel = 0
-    sq_sum: torch.Tensor | None = None
-
-    def _accumulate(gf: torch.Tensor) -> None:
-        nonlocal sq_sum
-        norm = torch.linalg.vector_norm(gf, ord=2.0)
-        sq = norm * norm
-        sq_sum = sq if sq_sum is None else sq_sum + sq
-
-    def _flush() -> None:
-        nonlocal pending, pending_numel
-        if not pending:
-            return
-        chunk = pending[0] if len(pending) == 1 else torch.cat(pending, dim=0)
-        _accumulate(chunk)
-        pending = []
-        pending_numel = 0
-
-    for g in grads:
-        gf = g.detach().float().reshape(-1)
-        n = int(gf.numel())
-        if n <= 0:
-            continue
-        if n >= chunk_limit:
-            _flush()
-            _accumulate(gf)
-            continue
-        if pending and pending_numel + n > chunk_limit:
-            _flush()
-        pending.append(gf)
-        pending_numel += n
-    _flush()
-    if sq_sum is None:
-        fallback_device = grads[0].device if grads else torch.device("cpu")
-        return torch.zeros((), dtype=torch.float32, device=fallback_device)
-    return torch.sqrt(sq_sum)
 
 
-def _fast_clip_grad_norm_(
-    parameters: Any,
-    max_norm: float,
-    *,
-    device: torch.device,
-) -> torch.Tensor:
-    """Device-neutral L2 gradient clipping avoiding MPS sequential 166-kernel loop."""
-    if device.type == "mps":
-        grads = [p.grad for p in parameters if p.grad is not None]
-        if not grads:
-            return torch.zeros((), dtype=torch.float32, device=device)
-        total_norm = _chunked_grad_norm(grads)
-        clip_coef = (float(max_norm) / (total_norm + 1e-6)).clamp(max=1.0)
-        coef_by_dtype: dict[torch.dtype, torch.Tensor] = {}
-        for g in grads:
-            c = coef_by_dtype.get(g.dtype)
-            if c is None:
-                c = clip_coef.to(dtype=g.dtype)
-                coef_by_dtype[g.dtype] = c
-            g.mul_(c)
-        return total_norm
-    return torch.nn.utils.clip_grad_norm_(parameters, float(max_norm), foreach=True)
 
 
 PUBLIC_BASELINE_SOURCES = ("collector", "learner")
 DEFAULT_PUBLIC_BASELINE_SOURCE = "collector"
 
 
-def _public_value_baseline_enabled(model: Any, args: Any) -> bool:
-    """Use public-state V_pub(s) as the GAE baseline for privileged critics."""
-    return bool(
-        model_uses_privileged_inputs(model) and bool(getattr(args, "public_value_baseline", True))
-    )
 
 
-def validate_public_baseline_source_args(args: Any) -> str:
-    """Validate ``--public-baseline-source`` (collector reuse vs learner forward)."""
-    raw = getattr(args, "public_baseline_source", DEFAULT_PUBLIC_BASELINE_SOURCE)
-    source = DEFAULT_PUBLIC_BASELINE_SOURCE if raw in (None, "") else str(raw)
-    if source not in PUBLIC_BASELINE_SOURCES:
-        raise ValueError(
-            f"--public-baseline-source must be one of {list(PUBLIC_BASELINE_SOURCES)}, got {raw!r}"
-        )
-    return source
 
 
-def apply_async_public_baseline_telemetry(
-    async_ring_info: dict[str, Any],
-    *,
-    public_baseline_active: bool,
-    behavior_weight_generation: int,
-    latest_published_generation: int,
-    policy_lag_cycles: int,
-    rollout_info: dict[str, Any] | None,
-) -> None:
-    """Populate public V_pub baseline telemetry on an async-ring cycle record.
-
-    With collector reuse, both the row V_pub baseline and the producer public
-    tail bootstrap come from the same behavior generation N, so the public
-    baseline lag offset is exactly 0 even when the actor policy lag is 1.
-    Learner-forward fallback preserves the legacy offset == policy_lag_cycles.
-    """
-    if not public_baseline_active:
-        async_ring_info["public_bootstrap_behavior_weight_generation"] = None
-        async_ring_info["public_baseline_learner_weight_generation"] = None
-        async_ring_info["public_baseline_weight_generation"] = None
-        async_ring_info["public_baseline_source"] = None
-        async_ring_info["public_baseline_skipped_forward"] = False
-        async_ring_info["public_bootstrap_lag_offset_cycles"] = None
-        return
-    info = rollout_info or {}
-    source = info.get("public_baseline_source")
-    if source not in ("collector_reused", "learner_forward"):
-        source = "learner_forward"
-    skipped = bool(info.get("public_baseline_skipped_forward", False))
-    reused = source == "collector_reused"
-    async_ring_info["public_bootstrap_behavior_weight_generation"] = int(behavior_weight_generation)
-    async_ring_info["public_baseline_learner_weight_generation"] = int(latest_published_generation)
-    async_ring_info["public_baseline_weight_generation"] = (
-        int(behavior_weight_generation) if reused else int(latest_published_generation)
-    )
-    async_ring_info["public_baseline_source"] = source
-    async_ring_info["public_baseline_skipped_forward"] = skipped
-    async_ring_info["public_bootstrap_lag_offset_cycles"] = 0 if reused else int(policy_lag_cycles)
 
 
-def validate_wth_cli_args(args: Any) -> None:
-    """Fail-fast validation for WT-H public-baseline/p_win replay CLI knobs."""
-    consistency_raw = getattr(args, "public_private_consistency_coef", 0.0)
-    consistency = 0.0 if consistency_raw is None else float(consistency_raw)
-    if not math.isfinite(consistency) or consistency < 0.0:
-        raise ValueError(
-            f"--public-private-consistency-coef must be finite and >= 0, got {consistency_raw}"
-        )
-    max_ece_raw = getattr(args, "mc_pwin_adv_max_ece", None)
-    if max_ece_raw is not None:
-        max_ece = float(max_ece_raw)
-        if not math.isfinite(max_ece) or max_ece < 0.0 or max_ece > 1.0:
-            raise ValueError(
-                f"--mc-pwin-adv-max-ece must be finite and in [0, 1], got {max_ece_raw}"
-            )
-    min_valid_raw = getattr(args, "mc_pwin_adv_min_valid", None)
-    if min_valid_raw is not None:
-        min_valid = int(min_valid_raw)
-        if min_valid < 1:
-            raise ValueError(f"--mc-pwin-adv-min-valid must be >= 1, got {min_valid_raw}")
-    max_pending_raw = getattr(args, "pwin_replay_max_pending_per_env", 512)
-    max_pending = 512 if max_pending_raw is None else int(max_pending_raw)
-    if max_pending < 1:
-        raise ValueError(f"--pwin-replay-max-pending-per-env must be >= 1, got {max_pending_raw}")
-    max_rows_raw = getattr(args, "pwin_replay_max_rows", 4096)
-    max_rows = 4096 if max_rows_raw is None else int(max_rows_raw)
-    if max_rows < 1:
-        raise ValueError(f"--pwin-replay-max-rows must be >= 1, got {max_rows_raw}")
-    validate_public_baseline_source_args(args)
 
 
-def collect_public_value_baseline(
-    model: Any,
-    buffer: TokenRolloutBuffer,
-    *,
-    device: torch.device,
-    batch_size: int = 4096,
-) -> np.ndarray:
-    """Evaluate public-state-only critic baseline ``V_pub(s)`` for every buffer row.
-
-    Always calls the model with ``privileged=None`` so privileged critic features
-    never enter the GAE baseline. For dual privileged critics this is the same
-    ``value_pub`` head used at inference; for legacy privileged critics it is the
-    public ``value_head`` path.
-    """
-    n = int(buffer.size)
-    out = np.zeros(n, dtype=np.float32)
-    if n <= 0:
-        return out
-    was_training = bool(model.training)
-    has_bf16_attr = hasattr(model, "use_bf16_autocast")
-    prev_bf16 = getattr(model, "use_bf16_autocast", None)
-    model.eval()
-    if has_bf16_attr:
-        model.use_bf16_autocast = False
-    bs = max(1, int(batch_size))
-    try:
-        with torch.no_grad():
-            for start in range(0, n, bs):
-                end = min(n, start + bs)
-                idx = np.arange(start, end, dtype=np.int64)
-                batch = buffer.batch_tensors(
-                    idx,
-                    device=device,
-                    include_subsets=False,
-                    include_pointer=False,
-                    include_privileged=False,
-                    include_action_mask=False,
-                )
-                fwd_kwargs: dict[str, Any] = {
-                    "privileged": None,
-                    "compute_aux_heads": False,
-                }
-                if getattr(model, "policy_head_mode", "") == "pointer_v1":
-                    fwd_kwargs["compute_pointer_entity"] = False
-                if bool(getattr(model, "use_physics_skip", False)):
-                    fwd_kwargs["physics_summary"] = batch.get("physics_summary")
-                res = model(
-                    batch["global"],
-                    batch["groups"],
-                    batch["cat_ids"],
-                    batch["pad_mask"],
-                    **fwd_kwargs,
-                )
-                v = res.get("value_pub", res["value"]).reshape(-1).float()
-                out[start:end] = v.detach().cpu().numpy().astype(np.float32, copy=False)
-    finally:
-        if has_bf16_attr:
-            model.use_bf16_autocast = prev_bf16
-        if was_training:
-            model.train()
-    return out
 
 
-def _collector_value_pub_baseline(buffer: Any, n: int) -> np.ndarray | None:
-    """Return collector-captured ``V_pub(s)`` rows when complete and finite.
-
-    Returns ``None`` (learner safe fallback) for legacy buffers lacking the
-    fields, opt-out/legacy-privileged rows marked invalid, non-finite rows, or
-    row-count/layout mismatches. Never returns private ``buffer.values``.
-    """
-    values_raw = getattr(buffer, "value_pub", None)
-    valid_raw = getattr(buffer, "value_pub_valid", None)
-    if values_raw is None or valid_raw is None:
-        return None
-    try:
-        values = np.asarray(values_raw[:n], dtype=np.float32).reshape(-1)
-        valid = np.asarray(valid_raw[:n], dtype=bool).reshape(-1)
-    except Exception:
-        return None
-    if values.shape[0] != n or valid.shape[0] != n:
-        return None
-    if not bool(valid.all()):
-        return None
-    if not bool(np.isfinite(values).all()):
-        return None
-    return np.ascontiguousarray(values, dtype=np.float32)
 
 
-def _collect_public_bootstrap_value(
-    model: Any,
-    rollout_state: Any,
-    *,
-    device: torch.device,
-) -> np.ndarray | None:
-    """Compute public ``V_pub(s')`` for rollout-tail env buffers when in-process."""
-    if rollout_state is None:
-        return None
-    for attr in ("global_buf", "group_buf", "cat_buf", "pad_buf"):
-        if not hasattr(rollout_state, attr):
-            return None
-    try:
-        g, groups, cats, pad = native_token_tensors(
-            rollout_state.global_buf,
-            rollout_state.group_buf,
-            rollout_state.cat_buf,
-            rollout_state.pad_buf,
-            device=device,
-            obs_version=str(getattr(rollout_state, "obs_version", DEFAULT_OBS_VERSION)),
-        )
-        fwd_kwargs: dict[str, Any] = {
-            "privileged": None,
-            "compute_aux_heads": False,
-        }
-        if getattr(model, "policy_head_mode", "") == "pointer_v1":
-            fwd_kwargs["compute_pointer_entity"] = False
-        if bool(getattr(model, "use_physics_skip", False)):
-            ps_buf = getattr(rollout_state, "physics_summary_buf", None)
-            if ps_buf is None:
-                return None
-            fwd_kwargs["physics_summary"] = torch.from_numpy(
-                np.ascontiguousarray(ps_buf, dtype=np.float32)
-            ).to(device)
-        was_training = bool(model.training)
-        has_bf16_attr = hasattr(model, "use_bf16_autocast")
-        prev_bf16 = getattr(model, "use_bf16_autocast", None)
-        model.eval()
-        if has_bf16_attr:
-            model.use_bf16_autocast = False
-        try:
-            with torch.no_grad():
-                res = model(g, groups, cats, pad, **fwd_kwargs)
-                v = res.get("value_pub", res["value"]).reshape(-1).float()
-                return v.detach().cpu().numpy().astype(np.float32, copy=False)
-        finally:
-            if has_bf16_attr:
-                model.use_bf16_autocast = prev_bf16
-            if was_training:
-                model.train()
-    except Exception:
-        return None
 
 
-def finalize_rollout_gae_public(
-    buffer: Any,
-    info: dict[str, Any],
-    *,
-    model: Any,
-    args: Any,
-    value_std: float,
-    value_std_state: dict[str, Any] | None,
-    rollout_state: Any | None = None,
-    device: torch.device,
-    batch_size: int = 4096,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Finalize rollout GAE in the learner with public baseline and action-class lambda.
-
-    - For privileged critics, ``V_pub(s)`` (``privileged=None``) replaces the
-      rollout's private ``buffer.values`` as the GAE baseline when
-      ``_public_value_baseline_enabled`` is true (default ON for privileged
-      critics; set ``args.public_value_baseline=False`` to keep legacy private V).
-    - Two-timescale lambda splitting uses the hand-consumption transition class:
-      PlayHand (action 3) -> combat lambda; all other actions (including
-      selecting-hand SellJoker/Discard/consumables) -> macro/long-horizon lambda.
-    - Legacy/trivial configurations route to the exact same array math as the
-      collector finalizer (bit-compatible default path).
-    """
-    n = int(buffer.size)
-    if "_bootstrap_values" not in info:
-        raise RuntimeError(
-            "rollout payload missing deferred bootstrap values; "
-            "collect_rollout_native must run with defer_gae=True"
-        )
-    bootstrap = np.asarray(info.pop("_bootstrap_values"), dtype=np.float32).reshape(-1)
-    public_bootstrap_payload = info.pop("_bootstrap_values_public", None)
-    public_baseline = _public_value_baseline_enabled(model, args)
-    requested_public_source = validate_public_baseline_source_args(args)
-    n_envs = int(getattr(args, "n_envs", 0) or 0)
-    steps_per_env = n // n_envs if n_envs > 0 and n % n_envs == 0 else 0
-    if n_envs <= 0 or steps_per_env <= 0:
-        raise ValueError(f"GAE finalize layout mismatch: n={n} n_envs={n_envs}")
-    bootstrap_public: np.ndarray | None = None
-    bootstrap_public_source: str | None = None
-    public_baseline_source: str | None = None
-    public_baseline_skipped_forward = False
-    if public_baseline:
-        collector_values: np.ndarray | None = None
-        if requested_public_source == "collector":
-            collector_values = _collector_value_pub_baseline(buffer, n)
-        if collector_values is not None:
-            # Zero-extra-forward reuse: row V_pub was captured from the existing
-            # collector action forward (same behavior weights generation as the
-            # producer public tail bootstrap when async).
-            baseline_values = collector_values
-            public_baseline_source = "collector_reused"
-            public_baseline_skipped_forward = True
-        else:
-            baseline_values = collect_public_value_baseline(
-                model, buffer, device=device, batch_size=batch_size
-            )
-            public_baseline_source = "learner_forward"
-            public_baseline_skipped_forward = False
-        bootstrap_public = _collect_public_bootstrap_value(model, rollout_state, device=device)
-        if bootstrap_public is not None:
-            bootstrap_public_source = "rollout_state"
-        elif public_bootstrap_payload is not None:
-            bootstrap_public = np.asarray(public_bootstrap_payload, dtype=np.float32).reshape(-1)
-            if bootstrap_public.shape[0] != n_envs:
-                raise ValueError(
-                    "public bootstrap length mismatch: "
-                    f"got {bootstrap_public.shape[0]}, expected {n_envs}"
-                )
-            bootstrap_public_source = "producer"
-        if bootstrap_public is None:
-            raise RuntimeError(
-                "public value baseline is enabled but no public bootstrap values "
-                "are available (in-process rollout_state missing and rollout payload "
-                "lacked producer _bootstrap_values_public); refusing to mix V_priv "
-                "tail bootstrap with V_pub baseline"
-            )
-        if bootstrap_public.shape[0] != n_envs:
-            raise ValueError(
-                "public bootstrap length mismatch: "
-                f"got {bootstrap_public.shape[0]}, expected {n_envs}"
-            )
-    else:
-        baseline_values = np.asarray(buffer.values[:n], dtype=np.float32)
-        public_baseline_source = None
-        public_baseline_skipped_forward = False
-    bootstrap_used = bootstrap_public if bootstrap_public is not None else bootstrap
-    truncated_raw = getattr(buffer, "truncated", None)
-    truncated_arr = (
-        np.asarray(truncated_raw[:n], dtype=bool).reshape(-1) if truncated_raw is not None else None
-    )
-    truncated_values_raw = getattr(buffer, "truncated_values", None)
-    truncated_values_arr = (
-        np.asarray(truncated_values_raw[:n], dtype=np.float32).reshape(-1)
-        if truncated_values_raw is not None
-        else None
-    )
-    truncated_values_valid_raw = getattr(buffer, "truncated_values_valid", None)
-    truncated_values_valid_arr = (
-        np.asarray(truncated_values_valid_raw[:n], dtype=bool).reshape(-1)
-        if truncated_values_valid_raw is not None
-        else None
-    )
-    phase_raw = getattr(buffer, "phase_idx", None)
-    phase_arr = (
-        np.asarray(phase_raw[:n], dtype=np.int64).reshape(-1) if phase_raw is not None else None
-    )
-    actions_raw = getattr(buffer, "actions", None)
-    actions_arr = (
-        np.asarray(actions_raw[:n], dtype=np.int64).reshape(-1) if actions_raw is not None else None
-    )
-    gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
-    gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
-    transition_split = bool(
-        actions_arr is not None and (gae_lambda_combat is not None or gae_lambda_macro is not None)
-    )
-    if (
-        not public_baseline
-        and not transition_split
-        and gae_lambda_combat is None
-        and gae_lambda_macro is None
-    ):
-        # Exact legacy path (collector finalizer) when no new behavior is requested.
-        adv, ret, stats = finalize_rollout_gae(
-            buffer,
-            n_envs=n_envs,
-            steps_per_env=steps_per_env,
-            bootstrap=bootstrap_used,
-            gamma=float(args.gamma),
-            gae_lambda=float(args.gae_lambda),
-            gae_lambda_combat=gae_lambda_combat,
-            gae_lambda_macro=gae_lambda_macro,
-            value_std=float(value_std),
-            value_std_state=(dict(value_std_state) if value_std_state is not None else None),
-            value_std_min=1.0e-3,
-        )
-    else:
-        adv, ret, stats = finalize_rollout_gae_arrays(
-            rewards_raw=np.asarray(buffer.rewards[:n], dtype=np.float32),
-            values_baseline=baseline_values,
-            dones=np.asarray(buffer.dones[:n], dtype=bool),
-            truncated=truncated_arr,
-            truncated_values=truncated_values_arr,
-            truncated_values_valid=truncated_values_valid_arr,
-            phase_idx=phase_arr,
-            actions=actions_arr,
-            n_envs=n_envs,
-            steps_per_env=steps_per_env,
-            bootstrap=bootstrap_used,
-            gamma=float(args.gamma),
-            gae_lambda=float(args.gae_lambda),
-            gae_lambda_combat=gae_lambda_combat,
-            gae_lambda_macro=gae_lambda_macro,
-            value_std=float(value_std),
-            value_std_state=(dict(value_std_state) if value_std_state is not None else None),
-            value_std_min=1.0e-3,
-        )
-    info.update(stats)
-    info["public_value_baseline"] = bool(public_baseline)
-    info["public_bootstrap_baseline"] = bool(bootstrap_public is not None)
-    info["public_bootstrap_source"] = bootstrap_public_source
-    info["public_baseline_source"] = public_baseline_source
-    info["public_baseline_skipped_forward"] = bool(public_baseline_skipped_forward)
-    info["public_baseline_source_requested"] = requested_public_source
-    info["transition_class_lambda"] = bool(transition_split)
-    return adv, ret
 
 
-def _extract_pwin_pending_blocks(
-    buffer: Any,
-    unresolved_mask: np.ndarray,
-) -> dict[int, dict[str, np.ndarray]]:
-    """Copy public-state feature rows for unresolved episodes from the rollout buffer."""
-    mask = np.asarray(unresolved_mask, dtype=bool)
-    if mask.ndim != 2:
-        raise ValueError(f"unresolved_mask must be 2D, got shape {mask.shape}")
-    n_envs, steps = int(mask.shape[0]), int(mask.shape[1])
-    blocks: dict[int, dict[str, np.ndarray]] = {}
-    for env in range(n_envs):
-        ts = np.nonzero(mask[env])[0]
-        if ts.size == 0:
-            continue
-        rows = env * steps + ts.astype(np.int64, copy=False)
-        # Integer fancy indexing already returns a fresh writable copy per key;
-        # only dtype conversion may allocate again.
-        block: dict[str, np.ndarray] = {
-            "global": np.asarray(buffer.global_feats[rows], dtype=np.float32),
-            "cat_ids": np.asarray(buffer.cat_ids[rows], dtype=np.int32),
-            "pad_mask": np.asarray(buffer.pad_mask[rows], dtype=bool),
-        }
-        for name in TOKEN_GROUPS:
-            groups = getattr(buffer, "groups", None)
-            if groups is not None and name in groups:
-                block[f"group.{name}"] = np.asarray(groups[name][rows], dtype=np.float32)
-        phys = getattr(buffer, "physics_summary", None)
-        if phys is not None:
-            block["physics_summary"] = np.asarray(phys[rows], dtype=np.float32)
-        blocks[int(env)] = block
-    return blocks
 
 
-def _pwin_fdr_done_flags_2d(
-    outcomes: Any,
-    dones: Any,
-    n_envs: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Map per-episode collector ``is_fdr_restart`` flags onto the done grid.
-
-    Rollout buffer rows are env-major (``env * steps + t``) while
-    ``rollout_info["outcomes"]`` appends one outcome per done in step-major,
-    env-minor order (matching the native collector loop). Unknown/missing
-    outcomes are conservatively treated as non-FDR.
-    """
-    n_env_i = int(n_envs)
-    dones_arr = np.asarray(dones, dtype=bool).reshape(-1)
-    n = int(dones_arr.shape[0])
-    if n_env_i <= 0 or n <= 0 or n % n_env_i != 0:
-        empty = np.zeros((max(0, n_env_i), 0), dtype=bool)
-        return empty, empty.copy()
-    steps = n // n_env_i
-    dones_2d = dones_arr.reshape(n_env_i, steps)
-    done_fdr = np.zeros_like(dones_2d, dtype=bool)
-    outcome_list = list(outcomes) if isinstance(outcomes, (list, tuple)) else []
-    oi = 0
-    for t in range(steps):
-        for e in range(n_env_i):
-            if not bool(dones_2d[e, t]):
-                continue
-            if oi >= len(outcome_list):
-                continue
-            out = outcome_list[oi]
-            oi += 1
-            done_fdr[e, t] = bool(
-                out.get("is_fdr_restart", False) if isinstance(out, dict) else False
-            )
-    return dones_2d, done_fdr
 
 
-def derive_pwin_fdr_replay_mask_from_outcomes(
-    outcomes: Any,
-    dones: Any,
-    n_envs: int,
-) -> np.ndarray:
-    """Return a flat env-major bool mask marking rows of FDR replay episodes.
-
-    Rows before each done belong to the episode ending at that done (matching
-    ``compute_undiscounted_win_targets_2d``); rows after the last done in the
-    chunk are unresolved tails (invalid p_win labels) and stay False.
-    """
-    dones_2d, done_fdr = _pwin_fdr_done_flags_2d(outcomes, dones, n_envs)
-    if dones_2d.size == 0:
-        return np.zeros(0, dtype=bool)
-    n_env_i, steps = dones_2d.shape
-    mask = np.zeros_like(dones_2d, dtype=bool)
-    for e in range(n_env_i):
-        current = False
-        for t in range(steps - 1, -1, -1):
-            if bool(dones_2d[e, t]):
-                current = bool(done_fdr[e, t])
-            mask[e, t] = current
-    return mask.reshape(-1)
 
 
-def derive_pwin_fdr_first_done_by_env(
-    outcomes: Any,
-    dones: Any,
-    n_envs: int,
-) -> dict[int, bool]:
-    """Return ``{env: is_fdr_restart}`` for each env's first done in the chunk.
-
-    The first done in a chunk settles any pending prior-chunk rows replayed by
-    :class:`PwinReplayCache` for that env, so this flag labels those replay rows.
-    """
-    dones_2d, done_fdr = _pwin_fdr_done_flags_2d(outcomes, dones, n_envs)
-    if dones_2d.size == 0:
-        return {}
-    first: dict[int, bool] = {}
-    for e in range(dones_2d.shape[0]):
-        ts = np.nonzero(dones_2d[e])[0]
-        if ts.size > 0:
-            first[int(e)] = bool(done_fdr[e, int(ts[0])])
-    return first
 
 
-def pwin_calib_fdr_replay_weights(
-    fdr_replay_mask: Any,
-    *,
-    fdr_mix_ratio: float = 0.0,
-) -> np.ndarray:
-    """Sampling-probability weights for ``p_win_calib_head`` calibration BCE.
-
-    FDR restarts replace fresh resets with replay episodes with probability
-    ``q = fdr_mix_ratio``; non-replay episodes are sampled with ``1 - q``. To
-    recover the natural (non-replay) label distribution, replay rows receive
-    weight ``0`` and non-replay rows receive inverse sampling probability
-    ``1 / (1 - q)``. Because the BCE is a weighted mean, the constant
-    ``1 / (1 - q)`` cancels in normalization while documenting the exact
-    importance-weighting derivation; no heuristic labels are used.
-    """
-    mask = np.asarray(fdr_replay_mask, dtype=bool).reshape(-1)
-    q = float(fdr_mix_ratio) if fdr_mix_ratio is not None else 0.0
-    if not math.isfinite(q):
-        q = 0.0
-    q = min(max(q, 0.0), 1.0)
-    non_replay_w = 1.0 if q >= 1.0 - 1.0e-12 else 1.0 / (1.0 - q)
-    weights = np.where(mask, 0.0, non_replay_w)
-    return np.ascontiguousarray(weights, dtype=np.float32)
 
 
-def pwin_replay_emitted_weights(
-    pwin_replay_cache: Any,
-    settled_envs: Any,
-    first_done_fdr_by_env: dict[int, bool],
-    *,
-    fdr_mix_ratio: float = 0.0,
-) -> np.ndarray | None:
-    """Return per-row weights aligned with ``PwinReplayCache.consume_chunk`` output.
-
-    Must be called before ``consume_chunk`` clears the settled envs' pending
-    blocks. Mirrors the cache's uniform ``max_replay_rows`` subsampling so the
-    emitted row order/count matches exactly.
-    """
-    s_envs = np.asarray(settled_envs, dtype=np.int64).reshape(-1)
-    if s_envs.size == 0:
-        return None
-    pending = getattr(pwin_replay_cache, "_pending", None)
-    max_rows = int(getattr(pwin_replay_cache, "max_replay_rows", 0) or 0)
-    n_envs_cache = int(getattr(pwin_replay_cache, "n_envs", 0) or 0)
-    env_ids: list[int] = []
-    raw_counts: list[int] = []
-    seen_envs: set[int] = set()
-    if isinstance(pending, list):
-        for e_raw in s_envs:
-            e = int(e_raw)
-            if e in seen_envs:
-                continue
-            seen_envs.add(e)
-            blocks = pending[e] if 0 <= e < min(n_envs_cache, len(pending)) else []
-            n_rows = int(sum(PwinReplayCache._row_count(block) for block in blocks))
-            if n_rows > 0:
-                env_ids.append(e)
-                raw_counts.append(n_rows)
-    total = int(sum(raw_counts))
-    if total <= 0:
-        return None
-    if max_rows > 0 and total > max_rows:
-        idx = _uniform_subsample_indices(total, max_rows)
-        emitted: list[int] = []
-        offset = 0
-        for n_rows in raw_counts:
-            next_offset = offset + n_rows
-            start = int(np.searchsorted(idx, offset, side="left"))
-            end = int(np.searchsorted(idx, next_offset, side="left"))
-            emitted.append(max(0, end - start))
-            offset = next_offset
-    else:
-        emitted = list(raw_counts)
-    mask = np.zeros(int(sum(emitted)), dtype=bool)
-    pos = 0
-    for e, count in zip(env_ids, emitted, strict=False):
-        if count > 0 and bool(first_done_fdr_by_env.get(int(e), False)):
-            mask[pos : pos + count] = True
-        pos += int(count)
-    return pwin_calib_fdr_replay_weights(mask, fdr_mix_ratio=fdr_mix_ratio)
 
 
-def _prepare_pwin_replay_batch_cpu(
-    replay_np: dict[str, np.ndarray],
-    model: Any,
-    *,
-    row_weights: Any | None = None,
-) -> dict[str, Any]:
-    """Convert cached public-state replay arrays into CPU tensors for PPO updates."""
-    if "targets" not in replay_np:
-        raise ValueError("pwin replay batch requires targets")
-    targets = np.asarray(replay_np["targets"], dtype=np.float32).reshape(-1)
-    n = int(targets.shape[0])
-    if n <= 0:
-        raise ValueError("pwin replay batch is empty")
-    global_t = torch.from_numpy(np.ascontiguousarray(replay_np["global"], dtype=np.float32))
-    groups: list[torch.Tensor] = []
-    for name in model.token_groups:
-        key = f"group.{name}"
-        if key not in replay_np:
-            raise ValueError(f"pwin replay batch missing public group {name!r}")
-        groups.append(torch.from_numpy(np.ascontiguousarray(replay_np[key], dtype=np.float32)))
-    cat_t = torch.from_numpy(np.ascontiguousarray(replay_np["cat_ids"], dtype=np.int64))
-    pad_t = torch.from_numpy(np.ascontiguousarray(replay_np["pad_mask"], dtype=bool))
-    global_t, groups, cat_t, pad_t = slice_token_inputs_for_model(
-        model, global_t, groups, cat_t, pad_t
-    )
-    out: dict[str, Any] = {
-        "global": global_t,
-        "groups": list(groups),
-        "cat_ids": cat_t,
-        "pad_mask": pad_t,
-        "targets": torch.from_numpy(targets),
-    }
-    if row_weights is not None:
-        weights = np.asarray(row_weights, dtype=np.float32).reshape(-1)
-        if weights.shape[0] != n:
-            raise ValueError(f"pwin replay row_weights length {weights.shape[0]} != targets {n}")
-        if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
-            raise ValueError("pwin replay row_weights must be finite and >= 0")
-        out["weights"] = torch.from_numpy(np.ascontiguousarray(weights))
-    if bool(getattr(model, "use_physics_skip", False)):
-        phys = replay_np.get("physics_summary")
-        if phys is None:
-            raise ValueError("pwin replay batch missing physics_summary for skip model")
-        out["physics_summary"] = torch.from_numpy(np.ascontiguousarray(phys, dtype=np.float32))
-    return out
 
 
-def _stage_pwin_replay_batch_to_device(
-    replay_batch: dict[str, Any],
-    device: torch.device,
-) -> dict[str, Any]:
-    """Stage CPU replay tensors once per cycle so microbatches slice on-device."""
-    out: dict[str, Any] = {
-        "global": replay_batch["global"].to(device=device, dtype=torch.float32),
-        "groups": [g.to(device=device, dtype=torch.float32) for g in replay_batch["groups"]],
-        "cat_ids": replay_batch["cat_ids"].to(device=device, dtype=torch.long),
-        "pad_mask": replay_batch["pad_mask"].to(device=device, dtype=torch.bool),
-        "targets": replay_batch["targets"].to(device=device, dtype=torch.float32),
-    }
-    if replay_batch.get("weights") is not None:
-        out["weights"] = replay_batch["weights"].to(device=device, dtype=torch.float32)
-    if replay_batch.get("physics_summary") is not None:
-        out["physics_summary"] = replay_batch["physics_summary"].to(
-            device=device, dtype=torch.float32
-        )
-    return out
 
 
-def _slice_pwin_replay_batch(
-    replay_batch: dict[str, Any] | None,
-    *,
-    start: int,
-    end: int,
-    offset: int,
-    device: torch.device,
-) -> dict[str, torch.Tensor] | None:
-    if replay_batch is None or end <= start:
-        return None
-    targets = replay_batch["targets"]
-    total = int(targets.shape[0])
-    if total <= 0:
-        return None
-    idx = (
-        torch.arange(
-            int(start),
-            int(end),
-            dtype=torch.long,
-            device=targets.device,
-        )
-        + int(offset)
-    ) % total
-    out: dict[str, torch.Tensor] = {
-        "global": replay_batch["global"]
-        .index_select(0, idx)
-        .to(device=device, dtype=torch.float32),
-        "groups": [
-            g.index_select(0, idx).to(device=device, dtype=torch.float32)
-            for g in replay_batch["groups"]
-        ],
-        "cat_ids": replay_batch["cat_ids"].index_select(0, idx).to(device=device, dtype=torch.long),
-        "pad_mask": replay_batch["pad_mask"]
-        .index_select(0, idx)
-        .to(device=device, dtype=torch.bool),
-        "targets": targets.index_select(0, idx).to(device=device, dtype=torch.float32),
-    }
-    if replay_batch.get("weights") is not None:
-        out["weights"] = (
-            replay_batch["weights"].index_select(0, idx).to(device=device, dtype=torch.float32)
-        )
-    if replay_batch.get("physics_summary") is not None:
-        out["physics_summary"] = (
-            replay_batch["physics_summary"]
-            .index_select(0, idx)
-            .to(device=device, dtype=torch.float32)
-        )
-    return out
 
 
-def _pwin_replay_logits(
-    model: Any,
-    micro: dict[str, torch.Tensor],
-    *,
-    device: torch.device,
-    use_amp: bool,
-) -> torch.Tensor:
-    fwd_kwargs: dict[str, Any] = {
-        "privileged": None,
-        "compute_aux_heads": False,
-    }
-    if getattr(model, "policy_head_mode", "") == "pointer_v1":
-        fwd_kwargs["compute_pointer_entity"] = False
-    if bool(getattr(model, "use_physics_skip", False)):
-        fwd_kwargs["physics_summary"] = micro.get("physics_summary")
-    if use_amp:
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
-            out = model(
-                micro["global"],
-                micro["groups"],
-                micro["cat_ids"],
-                micro["pad_mask"],
-                **fwd_kwargs,
-            )
-    else:
-        out = model(
-            micro["global"],
-            micro["groups"],
-            micro["cat_ids"],
-            micro["pad_mask"],
-            **fwd_kwargs,
-        )
-    return out["p_win_calib_logit"].float().reshape(-1)
 
 
-def snapshot_ppg_cycle_slice(
-    buffer: TokenRolloutBuffer,
-    returns: np.ndarray | torch.Tensor,
-    *,
-    samples_per_cycle: int,
-    pointer_mode: bool,
-    rng: np.random.Generator,
-) -> dict[str, Any]:
-    """Subsample one completed rollout cycle into detached CPU tensors for PPG aux."""
-    n_total = int(buffer.size)
-    if n_total <= 0:
-        raise ValueError("Cannot snapshot PPG slice from empty rollout buffer")
-    k = min(n_total, max(1, int(samples_per_cycle)))
-    if k < n_total:
-        idx_np = np.sort(rng.choice(n_total, size=k, replace=False).astype(np.int64))
-    else:
-        idx_np = np.arange(n_total, dtype=np.int64)
-    batch_cpu = buffer.batch_tensors(
-        idx_np,
-        device=torch.device("cpu"),
-        non_blocking=False,
-        include_subsets=False,
-        include_pointer=bool(pointer_mode),
-        include_privileged=False,
-        include_action_mask=not bool(pointer_mode),
-    )
-    mask_t = batch_cpu["action_type_mask"] if bool(pointer_mode) else batch_cpu["action_mask"]
-    if isinstance(returns, torch.Tensor):
-        ret_cpu = returns.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
-        ret_slice = ret_cpu.index_select(0, torch.from_numpy(idx_np)).clone()
-    else:
-        ret_np = np.asarray(returns, dtype=np.float32).reshape(-1)[idx_np]
-        ret_slice = torch.from_numpy(np.ascontiguousarray(ret_np))
-    out: dict[str, Any] = {
-        "global": batch_cpu["global"].detach().clone(),
-        "groups": [g.detach().clone() for g in batch_cpu["groups"]],
-        "cat_ids": batch_cpu["cat_ids"].detach().clone(),
-        "pad_mask": batch_cpu["pad_mask"].detach().clone(),
-        "mask": mask_t.detach().to(dtype=torch.bool).clone(),
-        "returns": ret_slice,
-    }
-    if "physics_summary" in batch_cpu and batch_cpu["physics_summary"] is not None:
-        out["physics_summary"] = batch_cpu["physics_summary"].detach().clone()
-    return out
 
 
-def run_ppg_aux_phase(
-    *,
-    model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    ppg_buffer: list[dict[str, Any]],
-    device: torch.device,
-    aux_epochs: int = 2,
-    beta_clone: float = 1.0,
-    aux_lr_mult: float = 0.5,
-    minibatch_size: int = 4096,
-    microbatch_size: int | None = None,
-    max_grad_norm: float = 0.5,
-    amp_bf16: bool = False,
-    rng: torch.Generator | None = None,
-) -> dict[str, float]:
-    """Run one opt-in PPG auxiliary value + fp32 policy-cloning phase and clear buffer.
-
-    Optimizes ``L_value_hl_gauss(V_pub, returns) + beta_clone * KL(pi_old || pi_cur)``
-    with ``pi_old`` precomputed in fp32 under ``torch.no_grad()``. Temporarily sets
-    ``model.v43_val_l3_grad_scale = 1.0`` and scales optimizer param-group LRs by
-    ``aux_lr_mult``, restoring both unconditionally in ``finally`` and clearing
-    ``ppg_buffer`` to keep host RAM flat.
-    """
-    t0 = time.monotonic()
-    if not ppg_buffer:
-        return {"ppg_aux_val_loss": 0.0, "ppg_aux_kl": 0.0, "ppg_aux_s": 0.0}
-    has_phys = all("physics_summary" in s for s in ppg_buffer)
-    global_all = torch.cat([s["global"] for s in ppg_buffer], dim=0)
-    num_groups = len(ppg_buffer[0]["groups"])
-    groups_all = [
-        torch.cat([s["groups"][gi] for s in ppg_buffer], dim=0) for gi in range(num_groups)
-    ]
-    cat_ids_all = torch.cat([s["cat_ids"] for s in ppg_buffer], dim=0)
-    pad_mask_all = torch.cat([s["pad_mask"] for s in ppg_buffer], dim=0)
-    mask_all = torch.cat([s["mask"] for s in ppg_buffer], dim=0).to(dtype=torch.bool)
-    returns_all = torch.cat([s["returns"] for s in ppg_buffer], dim=0).float()
-    phys_all = (
-        torch.cat([s["physics_summary"] for s in ppg_buffer], dim=0)
-        if has_phys and bool(getattr(model, "use_physics_skip", False))
-        else None
-    )
-    n = int(global_all.shape[0])
-    mb_size = max(1, min(int(minibatch_size), n))
-    micro_size = max(1, min(int(microbatch_size or mb_size), mb_size))
-    use_hl_gauss = getattr(model, "critic_mode", "scalar") == "hl_gauss"
-    hl_targets_all = (
-        hl_gauss_target_probs(
-            returns_all,
-            num_bins=int(getattr(model, "critic_num_bins", 51)),
-            vmin=float(getattr(model, "critic_vmin", 0.0)),
-            vmax=float(getattr(model, "critic_vmax", 1.0)),
-            sigma_ratio=float(getattr(model, "critic_sigma_ratio", 0.75)),
-        ).cpu()
-        if use_hl_gauss
-        else None
-    )
-    use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
-    was_training = bool(model.training)
-    has_val_l3_attr = hasattr(model, "v43_val_l3_grad_scale")
-    orig_val_l3_scale = getattr(model, "v43_val_l3_grad_scale", None)
-    orig_lrs = [float(pg["lr"]) for pg in optimizer.param_groups]
-    val_losses: list[float] = []
-    kl_losses: list[float] = []
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-
-    def _slice_forward(idx_cpu: torch.Tensor) -> dict[str, torch.Tensor]:
-        g_mb = global_all.index_select(0, idx_cpu).to(device=device)
-        gr_mb = [gr.index_select(0, idx_cpu).to(device=device) for gr in groups_all]
-        c_mb = cat_ids_all.index_select(0, idx_cpu).to(device=device)
-        p_mb = pad_mask_all.index_select(0, idx_cpu).to(device=device)
-        fk: dict[str, Any] = {
-            "compute_pointer_entity": False,
-            "compute_aux_heads": False,
-        }
-        if phys_all is not None:
-            fk["physics_summary"] = phys_all.index_select(0, idx_cpu).to(device=device)
-        return model(g_mb, gr_mb, c_mb, p_mb, privileged=None, **fk)
-
-    try:
-        # Step 1: Precompute pi_old macro logits strictly in fp32 under no_grad.
-        model.eval()
-        pi_old_chunks: list[torch.Tensor] = []
-        with torch.no_grad():
-            for start in range(0, n, micro_size):
-                end = min(n, start + micro_size)
-                idx_cpu = torch.arange(start, end, dtype=torch.long)
-                out_old = _slice_forward(idx_cpu)
-                pi_old_chunks.append(out_old["policy_logits"].detach().float().cpu())
-        pi_old_all = torch.cat(pi_old_chunks, dim=0)
-        del pi_old_chunks
-
-        # Step 2: Unfreeze L3 value gradient path and scale optimizer LRs.
-        if has_val_l3_attr:
-            model.v43_val_l3_grad_scale = 1.0  # type: ignore[assignment]
-        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs, strict=False):
-            pg["lr"] = float(orig_lr) * float(aux_lr_mult)
-
-        model.train(True)
-        for _ep in range(max(1, int(aux_epochs))):
-            perm_cpu = torch.randperm(n, generator=rng)
-            for start in range(0, n, mb_size):
-                end = min(n, start + mb_size)
-                mb_idx = perm_cpu[start:end]
-                mb_count = int(mb_idx.numel())
-                if mb_count <= 0:
-                    continue
-                optimizer.zero_grad(set_to_none=True)
-                mb_val_acc = 0.0
-                mb_kl_acc = 0.0
-                for micro_start in range(0, mb_count, micro_size):
-                    micro_end = min(mb_count, micro_start + micro_size)
-                    micro_n = micro_end - micro_start
-                    micro_weight = float(micro_n) / float(mb_count)
-                    sub_cpu = mb_idx[micro_start:micro_end]
-                    mask_mb = mask_all.index_select(0, sub_cpu).to(device=device)
-                    pi_old_mb = pi_old_all.index_select(0, sub_cpu).to(device=device)
-                    if use_amp:
-                        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
-                            out = _slice_forward(sub_cpu)
-                    else:
-                        out = _slice_forward(sub_cpu)
-                    # Keep HL-Gauss value loss and cloning KL strictly in fp32.
-                    if hl_targets_all is not None:
-                        v_logits = (
-                            out["value_logits_pub"]
-                            if "value_logits_pub" in out
-                            else out["value_logits"]
-                        ).float()
-                        tgt_mb = hl_targets_all.index_select(0, sub_cpu).to(device=device)
-                        val_loss = -(tgt_mb * F.log_softmax(v_logits, dim=-1)).sum(dim=-1).mean()
-                    else:
-                        v_pred = (
-                            (out["value_pub"] if "value_pub" in out else out["value"])
-                            .float()
-                            .reshape(-1)
-                        )
-                        ret_mb = returns_all.index_select(0, sub_cpu).to(device=device)
-                        val_loss = F.mse_loss(v_pred, ret_mb)
-                    kl_loss = masked_teacher_kl(
-                        out["policy_logits"],
-                        pi_old_mb,
-                        mask_mb,
-                        temperature=1.0,
-                    ).mean()
-                    loss = val_loss + float(beta_clone) * kl_loss
-                    if not torch.isfinite(loss):
-                        raise RuntimeError(
-                            f"Non-finite PPG aux loss: val={val_loss.item()} kl={kl_loss.item()}"
-                        )
-                    (loss * micro_weight).backward()
-                    mb_val_acc += float(val_loss.detach().item()) * micro_weight
-                    mb_kl_acc += float(kl_loss.detach().item()) * micro_weight
-                if trainable_params and float(max_grad_norm) > 0.0:
-                    torch.nn.utils.clip_grad_norm_(trainable_params, float(max_grad_norm))
-                optimizer.step()
-                val_losses.append(mb_val_acc)
-                kl_losses.append(mb_kl_acc)
-        del pi_old_all
-    finally:
-        if has_val_l3_attr:
-            model.v43_val_l3_grad_scale = orig_val_l3_scale  # type: ignore[assignment]
-        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs, strict=False):
-            pg["lr"] = orig_lr
-        model.train(was_training)
-        ppg_buffer.clear()
-
-    elapsed_s = max(0.0, float(time.monotonic() - t0))
-    return {
-        "ppg_aux_val_loss": round(float(np.mean(val_losses)), 6) if val_losses else 0.0,
-        "ppg_aux_kl": round(float(np.mean(kl_losses)), 6) if kl_losses else 0.0,
-        "ppg_aux_s": round(elapsed_s, 4),
-    }
 
 
 def ppo_update(
@@ -4725,817 +2230,20 @@ def ppo_update(
     return result
 
 
-def eval_pre_and_staleness(
-    model: Any,
-    buffer: TokenRolloutBuffer,
-    targets_norm: np.ndarray,
-    *,
-    value_std: float,
-    device: torch.device,
-    args: argparse.Namespace,
-    batch_size: int = 8192,
-    eval_temp: float = 1.5,
-    amp_bf16: bool = False,
-    staged: dict[str, Any] | None = None,
-    has_teacher: bool = True,
-    returns_t: torch.Tensor | None = None,
-    old_log_probs_t: torch.Tensor | None = None,
-    compute_staleness: bool = True,
-) -> tuple[dict[str, Any], dict[str, float]]:
-    """Fused single-pass pre-eval (`metrics_pre`) + optional sparse staleness KL.
-
-    When ``compute_staleness=False`` (e.g. ``metrics_post`` or non-async
-    ``metrics_pre``), skips pointer-entity/subset forward work and dual-priv
-    ``pre_ev_*`` keys while keeping ``has_teacher`` gating and
-    ``_safe_masked_teacher_kl`` active.
-    """
-    n = int(buffer.size)
-    if n <= 0:
-        empty_metrics = PhaseMetrics().metrics(value_std=value_std)
-        empty_metrics["value_buckets"] = ValueBucketMetrics().metrics(
-            value_std=value_std, min_cell_count=50
-        )
-        return empty_metrics, {
-            "staleness_kl": 0.0,
-            "staleness_max_abs_logp_diff": 0.0,
-            "staleness_clip_fraction": 0.0,
-            "staleness_rows": 0,
-        }
-    want_staleness = bool(compute_staleness)
-    use_subset = bool(
-        want_staleness
-        and getattr(args, "enable_subset_scorer", False)
-        and getattr(model, "enable_subset_scorer", False)
-    )
-    use_priv = model_uses_privileged_inputs(model)
-    pointer_mode = bool(
-        getattr(buffer, "pointer_mode", False)
-        or getattr(model, "policy_head_mode", "") == "pointer_v1"
-    )
-    ent_active_mask_all: np.ndarray | None = None
-    card_active_mask_all: np.ndarray | None = None
-    if pointer_mode and want_staleness:
-        ent_active_mask_all, card_active_mask_all = _precompute_pointer_active_masks(
-            buffer.actions[:n],
-            buffer.card_active[:n],
-            buffer.pointer_entity_slots[:n],
-        )
-    metrics = PhaseMetrics()
-    use_dual_priv_eval = bool(
-        want_staleness and getattr(model, "use_dual_privileged_critic", False) and use_priv
-    )
-    collect_pwin_eval = getattr(model, "p_win_calib_head", None) is not None
-    pwin_parts: list[torch.Tensor] = []
-    stacked_pub_parts: list[torch.Tensor] = []
-    buckets = ValueBucketMetrics()
-    logp_parts: list[torch.Tensor] = []
-    old_parts: list[torch.Tensor] = []
-    stacked_parts: list[torch.Tensor] = []
-    was_training = bool(model.training)
-    model.eval()
-    bs = max(1, int(batch_size))
-    try:
-        with torch.inference_mode():
-            for start in range(0, n, bs):
-                end = min(n, start + bs)
-                idx = np.arange(start, end, dtype=np.int64)
-                if staged is not None:
-                    batch = slice_staged_batch_contiguous(staged, start, end)
-                    actions = batch["actions"]
-                else:
-                    batch = buffer.batch_tensors(
-                        idx,
-                        device=device,
-                        include_subsets=False,
-                        include_pointer=pointer_mode,
-                        include_privileged=use_priv,
-                        include_action_mask=not pointer_mode,
-                    )
-                    actions = torch.from_numpy(buffer.actions[idx]).long().to(device)
-                priv = batch["privileged"] if use_priv else None
-                model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
-                if bool(getattr(model, "use_physics_skip", False)):
-                    model_forward_kwargs["physics_summary"] = batch["physics_summary"]
-                ent_active_idx: torch.Tensor | None = None
-                if pointer_mode:
-                    if want_staleness:
-                        assert ent_active_mask_all is not None and card_active_mask_all is not None
-                        ent_active_idx = torch.from_numpy(
-                            np.nonzero(ent_active_mask_all[idx])[0].astype(np.int64, copy=False)
-                        ).to(device=device, dtype=torch.long)
-                        card_active_idx = torch.from_numpy(
-                            np.nonzero(card_active_mask_all[idx])[0].astype(np.int64, copy=False)
-                        ).to(device=device, dtype=torch.long)
-                        model_forward_kwargs.update(
-                            {
-                                "entity_mask": batch["entity_mask"],
-                                "chosen_action_type": actions,
-                                "chosen_entity_slot": batch["pointer_entity_slots"],
-                                "target_hand_mask": batch["pointer_card_targets"],
-                                "card_active": batch["card_active"],
-                                "card_min": batch["card_min"],
-                                "card_max": batch["card_max"],
-                                "card_allowed": batch["card_allowed"],
-                                "card_forced": batch["card_forced"],
-                                "sparse_pointer_entity": True,
-                                "pointer_entity_active_idx": ent_active_idx,
-                                "card_active_idx": card_active_idx,
-                            }
-                        )
-                    elif getattr(model, "policy_head_mode", "") == "pointer_v1":
-                        model_forward_kwargs["compute_pointer_entity"] = False
-                if use_subset:
-                    if staged is not None and "_subset_meta" in staged:
-                        sub_act = slice_staged_subsets(staged, idx, device=device)
-                    else:
-                        sub_act = buffer.active_subset_batch(idx, device=device)
-                else:
-                    sub_act = None
-                use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
-                if use_amp:
-                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
-                        out = model(
-                            batch["global"],
-                            batch["groups"],
-                            batch["cat_ids"],
-                            batch["pad_mask"],
-                            privileged=priv,
-                            **model_forward_kwargs,
-                        )
-                        if use_subset:
-                            assert sub_act is not None
-                            subset_lp, _sub_ent = _sparse_subset_log_prob_and_entropy(
-                                model=model,
-                                cls_out=out["features"],
-                                hand_out=out["hand_out"],
-                                hand_pad_mask=out["hand_pad_mask"],
-                                actions=actions,
-                                need_entropy=False,
-                                **sub_act,
-                            )
-                else:
-                    out = model(
-                        batch["global"],
-                        batch["groups"],
-                        batch["cat_ids"],
-                        batch["pad_mask"],
-                        privileged=priv,
-                        **model_forward_kwargs,
-                    )
-                    if use_subset:
-                        assert sub_act is not None
-                        subset_lp, _sub_ent = _sparse_subset_log_prob_and_entropy(
-                            model=model,
-                            cls_out=out["features"],
-                            hand_out=out["hand_out"],
-                            hand_pad_mask=out["hand_pad_mask"],
-                            actions=actions,
-                            need_entropy=False,
-                            **sub_act,
-                        )
-                student_logits = out["policy_logits"]
-                logits_f = student_logits.float()
-                if pointer_mode:
-                    action_mask = batch["action_type_mask"]
-                    log_probs, probs = masked_distribution(logits_f, action_mask)
-                    assert probs is not None
-                    if want_staleness:
-                        type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
-                        ent_logits_in = out.get("pointer_entity_selected_logits")
-                        if ent_logits_in is None:
-                            ent_logits_in = out["pointer_entity_logits"]
-                        ent_lp, _ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
-                            ent_logits_in,
-                            batch["entity_mask"],
-                            actions,
-                            batch["pointer_entity_slots"],
-                            active_idx=ent_active_idx,
-                        )
-                        card_lp = out.get("card_target_log_prob")
-                        if card_lp is None:
-                            raise RuntimeError(
-                                "pointer_v1 forward did not return card-target terms"
-                            )
-                        logp_macro = type_logp + ent_lp + card_lp.float()
-                    else:
-                        logp_macro = None
-                    s_ent = -(probs * log_probs).sum(dim=-1)
-                    if has_teacher:
-                        teacher_log_probs = (
-                            batch["teacher_type_log_probs"]
-                            if staged is not None and "teacher_type_log_probs" in batch
-                            else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(device)
-                        )
-                        kl1 = _safe_masked_teacher_kl(
-                            logits_f,
-                            teacher_log_probs,
-                            action_mask,
-                            temperature=1.0,
-                            is_log_probs=True,
-                        )
-                        kl15 = _safe_masked_teacher_kl(
-                            logits_f,
-                            teacher_log_probs,
-                            action_mask,
-                            temperature=eval_temp,
-                            is_log_probs=True,
-                        )
-                        t_has_valid = action_mask.any(dim=-1)
-                        t_lp_in = teacher_log_probs.to(device=device, dtype=torch.float32)
-                        t_logp = F.log_softmax(
-                            torch.where(
-                                action_mask,
-                                t_lp_in,
-                                torch.full_like(t_lp_in, -1e9),
-                            ),
-                            dim=-1,
-                        )
-                        t_ent = torch.where(
-                            t_has_valid,
-                            -(t_logp.exp() * t_logp).sum(dim=-1),
-                            torch.zeros_like(s_ent),
-                        )
-                        s_argmax = torch.where(
-                            action_mask, logits_f, torch.full_like(logits_f, -1e9)
-                        ).argmax(dim=-1)
-                        t_argmax = torch.where(
-                            action_mask, t_lp_in, torch.full_like(t_lp_in, -1e9)
-                        ).argmax(dim=-1)
-                        top1 = torch.where(
-                            t_has_valid,
-                            (s_argmax == t_argmax).float(),
-                            torch.zeros_like(s_ent),
-                        )
-                    else:
-                        z = logits_f.new_zeros(logits_f.shape[0])
-                        kl1 = z
-                        kl15 = z
-                        t_ent = z
-                        top1 = z
-                else:
-                    action_mask = batch["action_mask"]
-                    log_probs, probs = masked_distribution(logits_f, action_mask)
-                    assert probs is not None
-                    logp_macro = (
-                        log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
-                        if want_staleness
-                        else None
-                    )
-                    s_ent = -(probs * log_probs).sum(dim=-1)
-                    if has_teacher:
-                        teacher_logits = (
-                            batch["teacher_logits"]
-                            if staged is not None and "teacher_logits" in batch
-                            else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
-                        )
-                        kl1 = _safe_masked_teacher_kl(
-                            logits_f,
-                            teacher_logits,
-                            action_mask,
-                            temperature=1.0,
-                            is_log_probs=False,
-                        )
-                        kl15 = _safe_masked_teacher_kl(
-                            logits_f,
-                            teacher_logits,
-                            action_mask,
-                            temperature=eval_temp,
-                            is_log_probs=False,
-                        )
-                        t_ent = masked_entropy(teacher_logits, action_mask)
-                        t_l_in = teacher_logits.to(device=device, dtype=torch.float32)
-                        s_argmax = torch.where(
-                            action_mask, logits_f, torch.full_like(logits_f, -1e9)
-                        ).argmax(dim=-1)
-                        t_argmax = torch.where(
-                            action_mask, t_l_in, torch.full_like(t_l_in, -1e9)
-                        ).argmax(dim=-1)
-                        top1 = torch.where(
-                            action_mask.any(dim=-1),
-                            (s_argmax == t_argmax).float(),
-                            torch.zeros_like(s_ent),
-                        )
-                    else:
-                        z = logits_f.new_zeros(logits_f.shape[0])
-                        kl1 = z
-                        kl15 = z
-                        t_ent = z
-                        top1 = z
-                if want_staleness:
-                    assert logp_macro is not None
-                    logp_act = logp_macro + subset_lp if use_subset else logp_macro
-                    old = (
-                        old_log_probs_t[start:end]
-                        if old_log_probs_t is not None
-                        else torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(device)
-                    )
-                    logp_parts.append(logp_act.detach().float())
-                    old_parts.append(old.detach().float())
-
-                values = out["value"].reshape(-1)
-                target_t = (
-                    returns_t[start:end]
-                    if returns_t is not None
-                    else torch.from_numpy(np.asarray(targets_norm[idx], dtype=np.float32)).to(
-                        device
-                    )
-                )
-                stacked_parts.append(
-                    torch.stack(
-                        [
-                            kl1.float(),
-                            kl15.float(),
-                            top1.float(),
-                            s_ent.float(),
-                            t_ent.float(),
-                            values.float(),
-                            target_t.float(),
-                        ],
-                        dim=1,
-                    ).detach()
-                )
-                if use_dual_priv_eval and "value_pub" in out:
-                    stacked_pub_parts.append(out["value_pub"].reshape(-1).detach().float())
-                if collect_pwin_eval and "p_win_prob" in out:
-                    pwin_parts.append(out["p_win_prob"].reshape(-1).detach().float())
-    finally:
-        if was_training:
-            model.train()
-    stacked_all = torch.cat(stacked_parts, dim=0).cpu().numpy()
-    metrics.update_batch(
-        buffer.phase_idx[:n],
-        kl1=stacked_all[:, 0],
-        kl15=stacked_all[:, 1],
-        top1=stacked_all[:, 2],
-        teacher_ent=stacked_all[:, 4],
-        student_ent=stacked_all[:, 3],
-        target_value=stacked_all[:, 6],
-        pred_value=stacked_all[:, 5],
-        actions=buffer.actions[:n],
-    )
-    buckets.update_batch(
-        buffer.ante[:n],
-        buffer.dollars[:n],
-        target_value=stacked_all[:, 6],
-        pred_value=stacked_all[:, 5],
-    )
-    if want_staleness:
-        logp_all = torch.cat(logp_parts)
-        old_all = torch.cat(old_parts)
-        log_ratio = logp_all - old_all
-        clip_range = float(getattr(args, "clip_range", 0.2))
-        staleness_stacked = torch.stack(
-            [
-                ((torch.exp(log_ratio) - 1.0) - log_ratio).mean().float(),
-                log_ratio.abs().max().float(),
-                (torch.abs(torch.exp(log_ratio) - 1.0) > clip_range).float().mean(),
-            ]
-        ).cpu()
-        staleness = {
-            "staleness_kl": float(staleness_stacked[0].item()),
-            "staleness_max_abs_logp_diff": float(staleness_stacked[1].item()),
-            "staleness_clip_fraction": float(staleness_stacked[2].item()),
-            "staleness_rows": int(n),
-        }
-    else:
-        staleness = {
-            "staleness_kl": 0.0,
-            "staleness_max_abs_logp_diff": 0.0,
-            "staleness_clip_fraction": 0.0,
-            "staleness_rows": 0,
-        }
-    result = metrics.metrics(value_std=value_std)
-    result["value_buckets"] = buckets.metrics(value_std=value_std, min_cell_count=50)
-    if use_dual_priv_eval and stacked_pub_parts:
-        pred_priv_np = stacked_all[:, 5]
-        pred_pub_np = torch.cat(stacked_pub_parts, dim=0).cpu().numpy()
-        target_np = stacked_all[:, 6]
-        ph_np = buffer.phase_idx[:n]
-
-        def _ev_masked(mask: np.ndarray, pred: np.ndarray) -> float | None:
-            if not np.any(mask):
-                return None
-            y = target_np[mask].astype(np.float64)
-            p = pred[mask].astype(np.float64)
-            var_y = float(np.var(y))
-            if var_y <= 1e-12:
-                return None
-            return float(1.0 - float(np.var(y - p)) / var_y)
-
-        blind_mask = ph_np == 1
-        shop_mask = (ph_np == 3) | (ph_np == 4)
-        result["pre_ev_blind_priv"] = _ev_masked(blind_mask, pred_priv_np)
-        result["pre_ev_shop_priv"] = _ev_masked(shop_mask, pred_priv_np)
-        result["pre_ev_blind_pub"] = _ev_masked(blind_mask, pred_pub_np)
-        result["pre_ev_shop_pub"] = _ev_masked(shop_mask, pred_pub_np)
-    if collect_pwin_eval and pwin_parts:
-        result["pre_p_win_probs"] = torch.cat(pwin_parts, dim=0)
-    return result, staleness
 
 
-def compute_policy_staleness_kl(
-    model: Any,
-    buffer: TokenRolloutBuffer,
-    *,
-    device: torch.device,
-    args: argparse.Namespace,
-    batch_size: int = 4096,
-    amp_bf16: bool = False,
-) -> dict[str, float]:
-    """Measure KL(current theta_t || behavior theta_{t-1}) before epoch 1.
-
-    ``buffer.log_probs`` is the producer-recorded behavior log-probability and is never
-    recomputed.  Only the current policy logprob is evaluated here (no_grad).
-    """
-    n = int(buffer.size)
-    if n <= 0:
-        return {
-            "staleness_kl": 0.0,
-            "staleness_max_abs_logp_diff": 0.0,
-            "staleness_clip_fraction": 0.0,
-            "staleness_rows": 0,
-        }
-    use_subset = bool(
-        getattr(args, "enable_subset_scorer", False)
-        and getattr(model, "enable_subset_scorer", False)
-    )
-    pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
-    was_training = bool(model.training)
-    model.eval()
-    logp_parts: list[torch.Tensor] = []
-    old_parts: list[torch.Tensor] = []
-    bs = max(1, int(batch_size))
-    try:
-        with torch.no_grad():
-            for start in range(0, n, bs):
-                end = min(n, start + bs)
-                idx = np.arange(start, end, dtype=np.int64)
-                batch = buffer.batch_tensors(idx, device=device)
-                priv = batch["privileged"] if model_uses_privileged_inputs(model) else None
-                subset_model_kwargs: dict[str, Any] = {}
-                if use_subset:
-                    subset_model_kwargs = {
-                        "play_masks": batch["subset_masks"],
-                        "play_feats": batch["subset_feats"],
-                        "play_counts": batch["subset_counts"],
-                        "disc_masks": batch["subset_masks"],
-                        "disc_feats": batch["subset_feats"],
-                        "disc_counts": batch["subset_counts"],
-                    }
-                actions = torch.from_numpy(buffer.actions[idx]).long().to(device)
-                model_forward_kwargs: dict[str, Any] = dict(subset_model_kwargs)
-                if bool(getattr(model, "use_physics_skip", False)):
-                    model_forward_kwargs["physics_summary"] = batch["physics_summary"]
-                if pointer_mode:
-                    model_forward_kwargs.update(
-                        {
-                            "entity_mask": batch["entity_mask"],
-                            "chosen_action_type": actions,
-                            "chosen_entity_slot": batch["pointer_entity_slots"],
-                            "target_hand_mask": batch["pointer_card_targets"],
-                            "card_active": batch["card_active"],
-                            "card_min": batch["card_min"],
-                            "card_max": batch["card_max"],
-                            "card_allowed": batch["card_allowed"],
-                            "card_forced": batch["card_forced"],
-                        }
-                    )
-                use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
-                if use_amp:
-                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
-                        out = model(
-                            batch["global"],
-                            batch["groups"],
-                            batch["cat_ids"],
-                            batch["pad_mask"],
-                            privileged=priv,
-                            **model_forward_kwargs,
-                        )
-                else:
-                    out = model(
-                        batch["global"],
-                        batch["groups"],
-                        batch["cat_ids"],
-                        batch["pad_mask"],
-                        privileged=priv,
-                        **model_forward_kwargs,
-                    )
-                logits = out["policy_logits"].float()
-                if pointer_mode:
-                    log_probs, _probs = masked_distribution(logits, batch["action_type_mask"])
-                    type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
-                    ent_lp, _ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
-                        out["pointer_entity_logits"],
-                        batch["entity_mask"],
-                        actions,
-                        batch["pointer_entity_slots"],
-                    )
-                    card_lp = out.get("card_target_log_prob")
-                    if card_lp is None:
-                        raise RuntimeError("pointer_v1 forward did not return card-target terms")
-                    logp_macro = type_logp + ent_lp + card_lp.float()
-                else:
-                    log_probs, _probs = masked_distribution(logits, batch["action_mask"])
-                    logp_macro = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
-                if use_subset:
-                    subset_lp = subset_select_log_prob(
-                        out["play_subset_logits"].float(),
-                        out["disc_subset_logits"].float(),
-                        actions,
-                        batch["subset_chosen"],
-                        batch["subset_counts"],
-                        batch["subset_counts"],
-                    )
-                    logp_act = logp_macro + subset_lp
-                else:
-                    logp_act = logp_macro
-                old = torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(device)
-                logp_parts.append(logp_act.detach().float().cpu())
-                old_parts.append(old.detach().float().cpu())
-    finally:
-        if was_training:
-            model.train()
-    logp_all = torch.cat(logp_parts)
-    old_all = torch.cat(old_parts)
-    log_ratio = logp_all - old_all
-    approx_kl, ratio_m1 = _safe_approx_kl_and_ratio_m1(log_ratio)
-    clip_range = float(getattr(args, "clip_range", 0.2))
-    clip_frac = (ratio_m1.abs() > clip_range).float().mean()
-    return {
-        "staleness_kl": float(approx_kl.item()),
-        "staleness_max_abs_logp_diff": float(log_ratio.abs().max().item()),
-        "staleness_clip_fraction": float(clip_frac.item()),
-        "staleness_rows": int(n),
-    }
 
 
-def attach_training_aux_econ_head(model, device):
-    head = nn.Sequential(nn.Linear(int(model.d_model), 64), nn.GELU(), nn.Linear(64, 3))
-    for lin in (head[0], head[2]):
-        nn.init.normal_(lin.weight, 0.0, 0.01)
-        nn.init.zeros_(lin.bias)
-    model.aux_econ_head = head.to(device)
-
-    def _drop(_m, sd, _p, _meta):
-        [sd.pop(k, None) for k in list(sd) if k.startswith("aux_econ_head.")]
-
-    model.register_state_dict_post_hook(_drop)
 
 
-def optimizer_state_dict_without_prefix(optimizer, model, prefix="aux_econ_head."):
-    sd = optimizer.state_dict()
-    aux = {id(p) for n, p in model.named_parameters() if n.startswith(prefix)}
-    flat = [p for g in optimizer.param_groups for p in g["params"]]
-    mp = {old: new for new, old in enumerate(i for i, p in enumerate(flat) if id(p) not in aux)}
-    for g in sd["param_groups"]:
-        g["params"] = [mp[i] for i in g["params"] if i in mp]
-    sd["state"] = {mp[k]: v for k, v in sd["state"].items() if k in mp}
-    return sd
 
 
-def _checkpoint_stats_scale_bits(stats: dict[str, Any]) -> tuple[str, str]:
-    """Return IEEE-754 hex bits of the distilled value scale metadata."""
-    distill = dict(stats.get("distill") or {})
-    value_mean = float(distill.get("value_mean", stats.get("value_mean", 0.0)))
-    value_std = float(distill.get("value_std", stats.get("value_std", 1.0)))
-    return value_mean.hex(), value_std.hex()
 
 
-def _save_cycle_checkpoint(
-    args: argparse.Namespace,
-    model: Any,
-    cfg: dict[str, Any],
-    stats: dict[str, Any],
-    online_state: dict[str, Any],
-    *,
-    optimizer: torch.optim.Optimizer,
-    cycle: int,
-    global_cycle: int,
-    obs_version: str,
-    milestone_state: dict[str, Any],
-    ckpt_saver: AsyncCheckpointSaver | None = None,
-    model_state_dict_cpu: dict[str, Any] | None = None,
-    ema_state_dict: dict[str, Any] | None = None,
-    force: bool = False,
-) -> Path | None:
-    """Atomic latest checkpoint + optional time/cycle milestone save/prune."""
-    save_interval = max(1, int(getattr(args, "checkpoint_save_interval", 1) or 1))
-    keep = int(getattr(args, "milestone_keep", 3) or 0)
-    interval_sec = float(getattr(args, "milestone_interval_sec", 1800) or 0)
-    interval_cycles = int(getattr(args, "milestone_interval_cycles", 120) or 0)
-    now = time.monotonic()
-    due = keep > 0 and (
-        (
-            interval_cycles > 0
-            and int(global_cycle) - int(milestone_state.get("last_cycle", 0)) >= interval_cycles
-        )
-        or (interval_sec > 0 and now - float(milestone_state.get("last_time", now)) >= interval_sec)
-    )
-    should_save_latest = bool(force) or due or (int(global_cycle) % save_interval == 0)
-    if not should_save_latest:
-        return None
-    save_kwargs = {
-        "optimizer_state_dict": optimizer_state_dict_without_prefix(optimizer, model),
-        "rng_state": capture_rng_state(),
-        "cycle": int(cycle),
-        "global_cycle": int(global_cycle),
-        "obs_version": obs_version,
-    }
-    if ckpt_saver is not None:
-        ckpt_saver.submit(
-            args.out,
-            model,
-            cfg,
-            stats,
-            online_state,
-            model_state_dict_cpu=model_state_dict_cpu,
-            ema_state_dict=ema_state_dict,
-            **save_kwargs,
-        )
-    else:
-        save_token_checkpoint(
-            args.out,
-            model,
-            cfg,
-            stats,
-            online_state,
-            ema_state_dict=ema_state_dict,
-            **save_kwargs,
-        )
-    if not due:
-        return None
-    if ckpt_saver is not None:
-        ckpt_saver.wait()
-    mpath = milestone_checkpoint_path(args.out, int(global_cycle))
-    save_token_checkpoint(
-        mpath,
-        model,
-        cfg,
-        stats,
-        online_state,
-        ema_state_dict=ema_state_dict,
-        **save_kwargs,
-    )
-    kept = prune_milestone_checkpoints(args.out, keep)
-    milestone_state["last_time"] = now
-    milestone_state["last_cycle"] = int(global_cycle)
-    milestone_state["last_path"] = str(mpath)
-    print(
-        f"[milestone] saved {mpath.name} global_cycle={global_cycle} kept={len(kept)}/{keep}",
-        flush=True,
-    )
-    return mpath
 
 
-def _collect_value_support_probe_batch(
-    *,
-    model: Any,
-    args: argparse.Namespace,
-    device: torch.device,
-    reward_cfg: dict[str, float],
-    requested_version: str,
-    pointer_mode: bool,
-    probe_prefix: str,
-    stake_mixture: list[tuple[int, float]] | None,
-    probe_seed: int,
-) -> dict[str, Any]:
-    """Collect a tiny discarded public-state probe batch before first training rollout.
-
-    Only observations are retained for HL-Gauss value-head reprojection; the probe
-    state/actions/GAE are never fed into training or online_state.
-    """
-    probe_n_envs = max(1, min(int(getattr(args, "n_envs", 1) or 1), 16))
-    target_steps = 1024
-    requested_rollout = int(getattr(args, "rollout_steps", target_steps) or target_steps)
-    probe_rollout_steps = max(probe_n_envs, min(requested_rollout, target_steps))
-    model_use_skip = bool(getattr(model, "use_physics_skip", False))
-    physics_dim = int(getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM)
-    probe_state = NativeTokenRolloutState(
-        n_envs=probe_n_envs,
-        n_threads=int(getattr(args, "n_threads", None) or 4),
-        stake=int(getattr(args, "stake", 1) or 1),
-        seed_prefix=probe_prefix,
-        max_steps=int(getattr(args, "max_steps", 2000) or 2000),
-        reward_mode=str(getattr(args, "reward_mode", "pure_win")),
-        reward_cfg=reward_cfg,
-        hard_seeds=None,
-        stop_on_win=bool(getattr(args, "stop_on_win", False)),
-        stake_mixture=stake_mixture,
-        enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False) or pointer_mode),
-        pointer_mode=bool(pointer_mode),
-        optimize_order=bool(getattr(args, "optimize_order", False)),
-        obs_version=requested_version,
-        deck=str(getattr(args, "deck", "b_red") or "b_red"),
-        back=getattr(args, "back", None),
-        fdr_mix_ratio=0.0,
-        use_physics_skip=model_use_skip,
-        physics_skip_dim=physics_dim if model_use_skip else PHYSICS_SUMMARY_DIM,
-    )
-    try:
-        from balatro_fsd.training import native_collector as _probe_native
-
-        generator = torch.Generator().manual_seed(int(probe_seed))
-        buffer, _advantages, _returns, _info = _probe_native.collect_rollout_native(
-            model=model,
-            teacher_policy=None,
-            device=device,
-            teacher_device=torch.device("cpu"),
-            n_envs=probe_n_envs,
-            n_threads=int(getattr(args, "n_threads", None) or 4),
-            rollout_steps=probe_rollout_steps,
-            cycle_prefix=probe_prefix,
-            stake=int(getattr(args, "stake", 1) or 1),
-            max_steps=int(getattr(args, "max_steps", 2000) or 2000),
-            reward_mode=str(getattr(args, "reward_mode", "pure_win")),
-            reward_cfg=reward_cfg,
-            action_mode="sample",
-            generator=generator,
-            value_std=1.0,
-            gamma=float(getattr(args, "gamma", 0.99) or 0.99),
-            gae_lambda=float(getattr(args, "gae_lambda", 0.95) or 0.95),
-            hard_seeds=None,
-            state=probe_state,
-            stop_on_win=bool(getattr(args, "stop_on_win", False)),
-            stake_mixture=stake_mixture,
-            pin_buffer=False,
-            enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False) or pointer_mode),
-            pointer_mode=bool(pointer_mode),
-            optimize_order=bool(getattr(args, "optimize_order", False)),
-            obs_version=requested_version,
-            deck=str(getattr(args, "deck", "b_red") or "b_red"),
-            back=getattr(args, "back", None),
-            value_std_state=None,
-            defer_gae=True,
-            profile_collector=False,
-            use_physics_skip=model_use_skip,
-            physics_skip_dim=physics_dim if model_use_skip else None,
-        )
-        n = int(buffer.size)
-        if n <= 0:
-            raise RuntimeError("value-support probe rollout produced 0 transitions")
-        probe_n = min(2048, n)
-        probe_idx = np.linspace(0, n - 1, probe_n).astype(np.int64)
-        return buffer.batch_tensors(
-            probe_idx,
-            device=device,
-            include_subsets=False,
-            include_pointer=False,
-            include_privileged=False,
-        )
-    finally:
-        try:
-            probe_state.env.close()
-        except Exception as _exc:
-            _LOG.debug("suppressed non-fatal error at L5515: %s", _exc)
 
 
-def _reproject_pending_value_support(
-    *,
-    model: Any,
-    online_state: dict[str, Any] | None,
-    transition_meta: dict[str, Any],
-    pending: bool,
-    probe_batch: dict[str, Any],
-    device: torch.device,
-    steps: int,
-    lr: float,
-    log_label: str,
-) -> tuple[bool, dict[str, Any]]:
-    """Safely distill old-support V(s) into the new HL-Gauss support before rollout."""
-    if not pending:
-        return False, transition_meta
-    if not isinstance(probe_batch, dict) or not probe_batch:
-        raise RuntimeError("HL-Gauss value support transition pending but probe batch is empty")
-    old_ref_model = clone_model_with_value_support(
-        model,
-        float(transition_meta.get("old_v_min", 0.0)),
-        float(transition_meta.get("old_v_max", 1.0)),
-    )
-    reproj = reproject_hl_gauss_value_head(
-        old_ref_model,
-        model,
-        probe_batch,
-        device=device,
-        steps=int(steps),
-        lr=float(lr),
-        eval_batch=probe_batch,
-        max_samples=2048,
-    )
-    print(
-        f"[value-support] {log_label} mae={reproj.get('mae'):.6g} "
-        f"max_abs_diff={reproj.get('max_abs_diff'):.6g} "
-        f"steps={reproj.get('steps_run')} "
-        f"old=[{reproj.get('old_v_min')},{reproj.get('old_v_max')}] "
-        f"new=[{reproj.get('new_v_min')},{reproj.get('new_v_max')}]",
-        flush=True,
-    )
-    new_meta = dict(transition_meta)
-    new_meta["pending"] = False
-    new_meta["reprojection"] = dict(reproj)
-    if isinstance(online_state, dict):
-        online_state["value_support_transition"] = dict(new_meta)
-    old_ref_model = None
-    return False, new_meta
 
 
 def run_critic(
@@ -6041,302 +2749,14 @@ def run_critic(
     atomic_write_json(summary_path, summary)
 
 
-def fresh_token_config(
-    *,
-    num_layers: int = 4,
-    d_model: int = 256,
-    nhead: int = 4,
-    dim_feedforward: int = 1024,
-    enable_subset_scorer: bool = False,
-    use_privileged_critic: bool = False,
-    obs_version: str = DEFAULT_OBS_VERSION,
-    policy_head_mode: str = "phase_multi",
-    play_score_prior_init: float = 0.0,
-    critic_mode: str = "scalar",
-    critic_num_bins: int = 51,
-    critic_sigma_ratio: float = 0.75,
-    critic_vmin: float = 0.0,
-    critic_vmax: float = 1.0,
-    use_post_readout_queries: bool = False,
-    num_readout_queries: int = 4,
-    use_split_phase_heads: bool = False,
-    readout_fuse_mode: str = "add",
-    use_physics_skip: bool = False,
-    physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
-    physics_summary_version: int = PHYSICS_SUMMARY_VERSION_LEGACY,
-    separate_physics_skip_heads: bool = False,
-    use_nonlinear_physics_skip: bool = False,
-    use_context_conditioned_physics_skip: bool = False,
-    use_aux_survival_head: bool = False,
-    use_p_win_head: bool = False,
-    p_win_trunk_grad_scale: float = 1.0,
-    use_mean_pool_readout_skip: bool = False,
-    use_l2_readout_skip: bool = False,
-    use_phase_readout_adapter: bool = False,
-    use_dual_privileged_critic: bool = False,
-    use_v41_new_feature_adapter: bool = False,
-    v41_new_feature_init_std: float = V41_DEFAULT_NEW_FEATURE_INIT_STD,
-    use_v41_cls_readout: bool = False,
-    v41_cls_readout_init_std: float = V41_DEFAULT_CLS_READOUT_INIT_STD,
-    v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
-    v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
-    use_v42_decoupled_readout: bool = False,
-    use_v42_layer_fused_pma: bool = False,
-    v42_pma_pol_queries: int = 4,
-    v42_pma_val_queries: int = 4,
-    v43_val_l3_grad_scale: float = 1.0,
-    use_v43_phase_routed_pma: bool = False,
-    use_v43_combat_macro_gate: bool = False,
-    use_deck_stake_film: bool = False,
-    checkpoint_schema_version: int = 1,
-) -> dict[str, Any]:
-    """Canonical fresh-init config for the current entity-token layout."""
-    layout = obs_layout_for_version(obs_version)
-    version = layout.version
-    is_v8 = version != OBS_VERSION_V7
-    saved_version = OBS_VERSION if version == OBS_VERSION_V7 else version
-    group_dims = layout.group_dims
-    global_dim = layout.global_token_dim
-    return {
-        "d_model": int(d_model),
-        "nhead": int(nhead),
-        "num_layers": int(num_layers),
-        "dim_feedforward": int(dim_feedforward),
-        "dropout": 0.0,
-        "num_actions": NUM_MACRO_ACTIONS,
-        "use_bf16_autocast": True,
-        "use_pos_embedding": True,
-        "use_catalog_embeddings": True,
-        "policy_head_mode": str(policy_head_mode),
-        "detach_value_trunk": False,
-        "obs_version": saved_version,
-        "context_key_visible": bool(is_v8),
-        "token_seq_len": TOKEN_SEQ_LEN,
-        "group_dims": dict(group_dims),
-        "group_max_slots": dict(GROUP_MAX_SLOTS),
-        "cat_fields": list(CAT_FIELDS),
-        "token_groups": list(TOKEN_GROUPS),
-        "context_groups": list(CONTEXT_GROUPS),
-        "global_token_dim": global_dim,
-        "use_privileged_critic": bool(use_privileged_critic),
-        "priv_dim": PRIV_DIM,
-        "critic_hidden_dim": 256,
-        "enable_subset_scorer": bool(enable_subset_scorer),
-        "play_score_prior_init": float(play_score_prior_init),
-        "critic_mode": str(critic_mode or "scalar"),
-        "critic_num_bins": int(critic_num_bins),
-        "critic_vmin": float(critic_vmin),
-        "critic_vmax": float(critic_vmax),
-        "value_v_min": float(critic_vmin),
-        "value_v_max": float(critic_vmax),
-        "critic_sigma_ratio": float(critic_sigma_ratio),
-        "use_post_readout_queries": bool(use_post_readout_queries),
-        "num_readout_queries": int(num_readout_queries),
-        "use_split_phase_heads": bool(use_split_phase_heads),
-        "readout_fuse_mode": str(readout_fuse_mode or "add"),
-        "use_physics_skip": bool(use_physics_skip),
-        "physics_skip_dim": int(physics_skip_dim),
-        "physics_summary_version": int(physics_summary_version),
-        "separate_physics_skip_heads": bool(separate_physics_skip_heads),
-        "use_nonlinear_physics_skip": bool(use_nonlinear_physics_skip),
-        "use_context_conditioned_physics_skip": bool(use_context_conditioned_physics_skip),
-        "use_aux_survival_head": bool(use_aux_survival_head),
-        "use_p_win_head": bool(use_p_win_head),
-        "p_win_trunk_grad_scale": float(p_win_trunk_grad_scale),
-        "use_mean_pool_readout_skip": bool(use_mean_pool_readout_skip),
-        "use_l2_readout_skip": bool(use_l2_readout_skip),
-        "use_phase_readout_adapter": bool(use_phase_readout_adapter),
-        "use_dual_privileged_critic": bool(use_dual_privileged_critic),
-        "use_v41_new_feature_adapter": bool(use_v41_new_feature_adapter),
-        "v41_new_feature_init_std": float(v41_new_feature_init_std),
-        "use_v41_cls_readout": bool(use_v41_cls_readout),
-        "v41_cls_readout_init_std": float(v41_cls_readout_init_std),
-        "v42_readout_mode": normalize_v42_readout_mode(v42_readout_mode),
-        "v42_readout_gate_init": float(v42_readout_gate_init),
-        "use_v42_decoupled_readout": bool(use_v42_decoupled_readout),
-        "use_v42_layer_fused_pma": bool(use_v42_layer_fused_pma),
-        "v42_pma_pol_queries": int(v42_pma_pol_queries),
-        "v42_pma_val_queries": int(v42_pma_val_queries),
-        "v43_val_l3_grad_scale": float(v43_val_l3_grad_scale),
-        "use_v43_phase_routed_pma": bool(use_v43_phase_routed_pma),
-        "use_v43_combat_macro_gate": bool(use_v43_combat_macro_gate),
-        "use_deck_stake_film": bool(use_deck_stake_film),
-        "checkpoint_schema_version": int(checkpoint_schema_version),
-    }
 
 
-def init_fresh_token_model(
-    *,
-    device: torch.device,
-    enable_subset_scorer: bool = False,
-    use_privileged_critic: bool = False,
-    num_layers: int = 4,
-    d_model: int = 256,
-    nhead: int = 4,
-    dim_feedforward: int = 1024,
-    checkpoint_schema_version: int = 1,
-    obs_version: str = DEFAULT_OBS_VERSION,
-    policy_head_mode: str = "phase_multi",
-    play_score_prior_init: float = 0.0,
-    critic_mode: str = "scalar",
-    critic_num_bins: int = 51,
-    critic_sigma_ratio: float = 0.75,
-    critic_vmin: float = 0.0,
-    critic_vmax: float = 1.0,
-    use_post_readout_queries: bool = False,
-    num_readout_queries: int = 4,
-    use_split_phase_heads: bool = False,
-    readout_fuse_mode: str = "add",
-    use_physics_skip: bool = False,
-    physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
-    physics_summary_version: int = PHYSICS_SUMMARY_VERSION_LEGACY,
-    separate_physics_skip_heads: bool = False,
-    use_nonlinear_physics_skip: bool = False,
-    use_context_conditioned_physics_skip: bool = False,
-    use_aux_survival_head: bool = False,
-    use_p_win_head: bool = False,
-    p_win_trunk_grad_scale: float = 1.0,
-    use_mean_pool_readout_skip: bool = False,
-    use_l2_readout_skip: bool = False,
-    use_phase_readout_adapter: bool = False,
-    use_dual_privileged_critic: bool = False,
-    use_v41_new_feature_adapter: bool = False,
-    v41_new_feature_init_std: float = V41_DEFAULT_NEW_FEATURE_INIT_STD,
-    use_v41_cls_readout: bool = False,
-    v41_cls_readout_init_std: float = V41_DEFAULT_CLS_READOUT_INIT_STD,
-    v42_readout_mode: str = V42_DEFAULT_READOUT_MODE,
-    v42_readout_gate_init: float = V42_DEFAULT_READOUT_GATE_INIT,
-    use_v42_decoupled_readout: bool = False,
-    use_v42_layer_fused_pma: bool = False,
-    v42_pma_pol_queries: int = 4,
-    v42_pma_val_queries: int = 4,
-    v43_val_l3_grad_scale: float = 1.0,
-    use_v43_phase_routed_pma: bool = False,
-    use_v43_combat_macro_gate: bool = False,
-    use_deck_stake_film: bool = False,
-) -> tuple[
-    BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]
-]:
-    """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
-    if str(policy_head_mode) == "pointer_v1":
-        enable_subset_scorer = True
-    cfg = fresh_token_config(
-        num_layers=num_layers,
-        d_model=d_model,
-        nhead=nhead,
-        dim_feedforward=dim_feedforward,
-        checkpoint_schema_version=checkpoint_schema_version,
-        enable_subset_scorer=enable_subset_scorer,
-        use_privileged_critic=use_privileged_critic,
-        obs_version=obs_version,
-        policy_head_mode=policy_head_mode,
-        play_score_prior_init=play_score_prior_init,
-        critic_mode=critic_mode,
-        critic_num_bins=critic_num_bins,
-        critic_sigma_ratio=critic_sigma_ratio,
-        critic_vmin=critic_vmin,
-        critic_vmax=critic_vmax,
-        use_post_readout_queries=use_post_readout_queries,
-        num_readout_queries=num_readout_queries,
-        use_split_phase_heads=use_split_phase_heads,
-        readout_fuse_mode=readout_fuse_mode,
-        use_physics_skip=use_physics_skip,
-        physics_skip_dim=physics_skip_dim,
-        physics_summary_version=physics_summary_version,
-        separate_physics_skip_heads=separate_physics_skip_heads,
-        use_nonlinear_physics_skip=use_nonlinear_physics_skip,
-        use_context_conditioned_physics_skip=use_context_conditioned_physics_skip,
-        use_aux_survival_head=use_aux_survival_head,
-        use_p_win_head=use_p_win_head,
-        p_win_trunk_grad_scale=p_win_trunk_grad_scale,
-        use_mean_pool_readout_skip=use_mean_pool_readout_skip,
-        use_l2_readout_skip=use_l2_readout_skip,
-        use_phase_readout_adapter=use_phase_readout_adapter,
-        use_dual_privileged_critic=use_dual_privileged_critic,
-        use_v41_new_feature_adapter=use_v41_new_feature_adapter,
-        v41_new_feature_init_std=v41_new_feature_init_std,
-        use_v41_cls_readout=use_v41_cls_readout,
-        v41_cls_readout_init_std=v41_cls_readout_init_std,
-        v42_readout_mode=v42_readout_mode,
-        v42_readout_gate_init=v42_readout_gate_init,
-        use_v42_decoupled_readout=use_v42_decoupled_readout,
-        use_v42_layer_fused_pma=use_v42_layer_fused_pma,
-        v42_pma_pol_queries=v42_pma_pol_queries,
-        v42_pma_val_queries=v42_pma_val_queries,
-        v43_val_l3_grad_scale=v43_val_l3_grad_scale,
-        use_v43_phase_routed_pma=use_v43_phase_routed_pma,
-        use_v43_combat_macro_gate=use_v43_combat_macro_gate,
-        use_deck_stake_film=use_deck_stake_film,
-    )
-    kwargs = model_kwargs_from_config(cfg, dropout=0.0)
-    model = BalatroEntityTokenTransformer(**kwargs)
-    model.to(device)
-    model.eval()
-    stats: dict[str, Any] = {"init": "fresh_random"}
-    return model, cfg, stats, 0.0, 1.0, {}
 
 
-def resolve_input_checkpoint(args: argparse.Namespace) -> Path | None:
-    ckpt = getattr(args, "checkpoint", None)
-    return Path(ckpt) if ckpt is not None else None
 
 
-def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.device) -> Any:
-    """Build a separate CPU inference snapshot for pipelined rollout collection."""
-    kwargs = model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
-    kwargs["enable_subset_scorer"] = bool(getattr(model, "enable_subset_scorer", False))
-    kwargs["use_privileged_critic"] = bool(getattr(model, "use_privileged_critic", False))
-    kwargs["priv_dim"] = int(getattr(model, "priv_dim", PRIV_DIM))
-    kwargs["critic_hidden_dim"] = int(getattr(model, "critic_hidden_dim", 256))
-    kwargs["play_score_prior_init"] = float(getattr(model, "play_score_prior_init", 0.0))
-    kwargs["use_post_readout_queries"] = bool(getattr(model, "use_post_readout_queries", False))
-    kwargs["num_readout_queries"] = int(getattr(model, "num_readout_queries", 4))
-    kwargs["use_split_phase_heads"] = bool(getattr(model, "use_split_phase_heads", False))
-    kwargs["readout_fuse_mode"] = str(getattr(model, "readout_fuse_mode", "add"))
-    kwargs["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
-    kwargs["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
-    kwargs["physics_summary_version"] = int(
-        getattr(
-            model,
-            "physics_summary_version",
-            PHYSICS_SUMMARY_VERSION_LEGACY,
-        )
-    )
-    kwargs["use_dual_privileged_critic"] = bool(getattr(model, "use_dual_privileged_critic", False))
-    kwargs["use_v41_cls_readout"] = bool(getattr(model, "use_v41_cls_readout", False))
-    kwargs["v41_cls_readout_init_std"] = float(
-        getattr(model, "v41_cls_readout_init_std", V41_DEFAULT_CLS_READOUT_INIT_STD)
-    )
-    kwargs["use_v41_new_feature_adapter"] = bool(
-        getattr(model, "use_v41_new_feature_adapter", False)
-    )
-    kwargs["v41_new_feature_init_std"] = float(
-        getattr(model, "v41_new_feature_init_std", V41_DEFAULT_NEW_FEATURE_INIT_STD)
-    )
-    kwargs["use_v42_decoupled_readout"] = bool(getattr(model, "use_v42_decoupled_readout", False))
-    kwargs["use_v42_layer_fused_pma"] = bool(getattr(model, "use_v42_layer_fused_pma", False))
-    kwargs["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
-    kwargs["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
-    kwargs["v43_val_l3_grad_scale"] = float(getattr(model, "v43_val_l3_grad_scale", 1.0))
-    kwargs["use_v43_phase_routed_pma"] = bool(getattr(model, "use_v43_phase_routed_pma", False))
-    kwargs["use_v43_combat_macro_gate"] = bool(getattr(model, "use_v43_combat_macro_gate", False))
-    kwargs["use_deck_stake_film"] = bool(getattr(model, "use_deck_stake_film", False))
-    infer = BalatroEntityTokenTransformer(**kwargs)
-    if hasattr(model, "detach_value_trunk"):
-        infer.detach_value_trunk = bool(model.detach_value_trunk)
-    infer.to(device)
-    infer.eval()
-    for p in infer.parameters():
-        p.requires_grad_(False)
-    return infer
 
 
-def sync_infer_snapshot(infer_model: Any, model: Any) -> None:
-    """Copy the current training model weights into the CPU inference snapshot."""
-    cpu_state = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
-    with torch.no_grad():
-        infer_model.load_state_dict(cpu_state)
-    infer_model.eval()
 
 
 DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES = 2
@@ -6344,215 +2764,16 @@ ASYNC_PREFETCH_MODES = ("lag0", "lag1")
 DEFAULT_ASYNC_PREFETCH_MODE = "lag0"
 
 
-def validate_async_prefetch_args(args: Any) -> str:
-    """Fail-fast validation for async-ring prefetch mode and lag guard config."""
-    mode = str(
-        getattr(args, "async_prefetch_mode", DEFAULT_ASYNC_PREFETCH_MODE)
-        or DEFAULT_ASYNC_PREFETCH_MODE
-    )
-    if mode not in ASYNC_PREFETCH_MODES:
-        raise ValueError(
-            f"--async-prefetch-mode must be one of {list(ASYNC_PREFETCH_MODES)}, got {mode!r}"
-        )
-    max_lag = int(
-        getattr(
-            args,
-            "async_max_policy_lag_cycles",
-            DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
-        )
-    )
-    if max_lag < 0:
-        raise ValueError(f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}")
-    if mode == "lag1":
-        if not bool(getattr(args, "async_ring_buffer", False)):
-            raise ValueError("--async-prefetch-mode lag1 requires --async-ring-buffer")
-        if max_lag < 1:
-            raise ValueError(
-                "--async-prefetch-mode lag1 requires "
-                f"--async-max-policy-lag-cycles >= 1, got {max_lag} "
-                "(lag1 prefetches with the currently published generation while "
-                "the learner publishes the next generation, so steady-state true "
-                "policy_lag_cycles == 1)"
-            )
-    return mode
 
 
-def compute_async_lag1_overlap_saved_s(
-    *,
-    prefetch_send_t: float,
-    update_start_t: float,
-    update_end_t: float,
-    collect_elapsed_s: float,
-    receive_t: float | None = None,
-) -> float:
-    """Estimate actual overlap (seconds) between lag1 collection and update/publish.
-
-    Formula (monotonic timestamps on the learner plus the producer-reported
-    ``collect_elapsed_s`` duration of ``collect_rollout_native``):
-
-        update_s = max(0, update_end_t - update_start_t)
-        collect_s = clamp(collect_elapsed_s, 0, receive_t - prefetch_send_t)
-        overlap = max(0, min(update_end_t, prefetch_send_t + collect_s)
-                         - max(update_start_t, prefetch_send_t))
-        overlap_saved_s = min(overlap, update_s, collect_s)
-
-    The collection interval is anchored at the prefetch send timestamp (the
-    producer starts collecting only after receiving the command and applying/
-    confirming weights, so this is a tight upper bound capped by both the
-    update/publish duration and the reported collection duration). lag0 never
-    overlaps update/publish because prefetch is sent after publish completes, so
-    lag0 always records exactly 0.0.
-    """
-    send_t = float(prefetch_send_t)
-    update_start = float(update_start_t)
-    update_end = float(update_end_t)
-    update_s = max(0.0, update_end - update_start)
-    collect_s = max(0.0, float(collect_elapsed_s))
-    if receive_t is not None:
-        collect_s = min(collect_s, max(0.0, float(receive_t) - send_t))
-    if update_s <= 0.0 or collect_s <= 0.0:
-        return 0.0
-    overlap = max(
-        0.0,
-        min(update_end, send_t + collect_s) - max(update_start, send_t),
-    )
-    return max(0.0, min(overlap, update_s, collect_s))
 
 
-def compute_policy_lag_cycles(
-    behavior_weight_generation: int, latest_published_generation: int
-) -> int:
-    """Return true learner weight-generation lag of a rollout's behavior policy.
-
-    Weight generations increment by exactly one per completed learner PPO update
-    (``write_state_dict_to_shared`` publish), so
-    ``max(0, latest_published_generation - behavior_weight_generation)`` equals the
-    number of policy updates between the weights used for collection and the latest
-    weights published by the learner when the rollout is consumed.
-    """
-    behavior = int(behavior_weight_generation)
-    latest = int(latest_published_generation)
-    if behavior <= 0 or latest <= 0:
-        raise ValueError(
-            f"weight generations must be positive integers: behavior={behavior} latest={latest}"
-        )
-    return max(0, latest - behavior)
 
 
-def enforce_async_policy_lag_bound(
-    *,
-    behavior_weight_generation: int,
-    latest_published_generation: int,
-    max_policy_lag_cycles: int,
-    cycle: int,
-) -> int:
-    """Validate true async policy lag against the configured freshness bound.
-
-    Returns the computed lag. Raises ``RuntimeError`` with actionable diagnostics when
-    the rollout is staler than ``max_policy_lag_cycles`` so stale data can never be
-    silently consumed or hang the ring producer.
-    """
-    max_lag = int(max_policy_lag_cycles)
-    if max_lag < 0:
-        raise ValueError(f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}")
-    lag = compute_policy_lag_cycles(behavior_weight_generation, latest_published_generation)
-    if lag > max_lag:
-        raise RuntimeError(
-            "async ring policy staleness guard triggered: "
-            f"cycle={int(cycle)} "
-            f"behavior_weight_generation={int(behavior_weight_generation)} "
-            f"latest_published_generation={int(latest_published_generation)} "
-            f"policy_lag_cycles={lag} > max_policy_lag_cycles={max_lag}; "
-            "refusing stale rollout (increase --async-max-policy-lag-cycles or "
-            "investigate shared-weight generation sync)"
-        )
-    return lag
 
 
-def consume_async_weights_applied_ack(
-    session: Any,
-    *,
-    expected_generation: int,
-    timeout_s: float = 120.0,
-) -> int:
-    """Consume/verify a lag1 producer ``weights_applied`` ack message.
-
-    The producer sends this ack only when ``ack_weights_applied`` is enabled
-    (lag1) and always sends it after verifying/applying the requested shared
-    weight generation and BEFORE starting rollout collection. Consuming it for
-    both the initial prime collect and every later prefetch guarantees the
-    learner never overwrites shared weights with N+1 while the producer is still
-    reading generation N.
-    """
-    ack_msg = recv_async_message(
-        session, expected_type="weights_applied", timeout_s=float(timeout_s)
-    )
-    ack_generation = int(ack_msg[1])
-    if ack_generation != int(expected_generation):
-        raise RuntimeError(
-            "async producer weight-apply ack generation mismatch: "
-            f"expected {int(expected_generation)}, got {ack_generation}"
-        )
-    return ack_generation
 
 
-def publish_weights_and_prefetch_async(
-    *,
-    storage: Any,
-    weight_layout: dict[str, Any],
-    state_dict: dict[str, Any],
-    latest_published_generation: int,
-    session: Any | None = None,
-    next_cycle: int | None = None,
-    prefetch_slot_idx: int | None = None,
-    next_cycle_seed: int | None = None,
-) -> tuple[int, dict[str, Any] | None, dict[str, str], str | None, int | None]:
-    """Publish updated weights, then prefetch the next rollout on the opposite slot.
-
-    Ordering contract: call this only AFTER the learner PPO update finishes. Shared
-    weights are written and their generation header increments to ``N + 1`` BEFORE the
-    ``collect`` command is sent with generation ``N + 1``, so the producer always
-    collects cycle ``t + 1`` with the freshly published weights. When ``next_cycle`` is
-    ``None`` (final cycle) only the weight publish occurs.
-    """
-    new_generation = int(latest_published_generation) + 1
-    cpu_sd = write_state_dict_to_shared(
-        storage.weights,
-        weight_layout,
-        state_dict,
-        generation=new_generation,
-        return_cpu_dict=True,
-    )
-    prefetch_slot: str | None = None
-    prefetch_generation: int | None = None
-    if next_cycle is not None:
-        if session is None or prefetch_slot_idx is None or next_cycle_seed is None:
-            raise ValueError("prefetch requires session, prefetch_slot_idx, and next_cycle_seed")
-        if int(prefetch_slot_idx) not in (0, 1):
-            raise ValueError(f"invalid prefetch slot index {prefetch_slot_idx}")
-        prefetch_slot = "A" if int(prefetch_slot_idx) == 0 else "B"
-        prefetch_generation = int(new_generation)
-        session.conn.send(
-            (
-                "collect",
-                int(next_cycle),
-                int(prefetch_slot_idx),
-                int(prefetch_generation),
-                int(next_cycle_seed),
-            )
-        )
-    hashes = model_weight_hashes_from_shared(
-        storage.weights,
-        weight_layout,
-        key_order=list(state_dict.keys()),
-    )
-    return (
-        new_generation,
-        cpu_sd,
-        hashes,
-        prefetch_slot,
-        prefetch_generation,
-    )
 
 
 def run_ppo(
