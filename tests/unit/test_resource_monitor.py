@@ -215,11 +215,26 @@ class ResourceMonitorTests(unittest.TestCase):
             import torch  # noqa: F401
         except ImportError:
             self.skipTest("torch unavailable in lightweight Python interpreter")
+        import types
+
         repo_root = Path(__file__).resolve().parents[2]
         scripts_dir = str(repo_root / "scripts")
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
-        import train_token_ppo  # type: ignore[import-not-found]
+        native_stub = None
+        if "balatro_fsd._native" not in sys.modules:
+            try:
+                import balatro_fsd._native  # noqa: F401
+            except ImportError:
+                native_stub = types.ModuleType("balatro_fsd._native")
+                native_stub.NativeHybridVecEnv = object
+        ctx = (
+            mock.patch.dict(sys.modules, {"balatro_fsd._native": native_stub})
+            if native_stub is not None
+            else mock.patch.dict(sys.modules, {})
+        )
+        with ctx:
+            import train_token_ppo  # type: ignore[import-not-found]
 
         parser = train_token_ppo.build_parser()
         args = parser.parse_args([])
