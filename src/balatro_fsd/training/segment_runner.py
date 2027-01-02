@@ -1564,3 +1564,7 @@ def write_markdown_report(
     tmp = p.parent / f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     tmp.write_text("\n".join(lines), encoding="utf-8")
     os.replace(tmp, p)
+
+
+# Role-based alias preserving backward compatibility for legacy callers.
+should_trigger_asymmetric_sp = should_trigger_v42_asymmetric_sp

@@ -253,47 +253,10 @@ V42_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
 
 
 def parse_deck_mixture(spec: str | None) -> list[tuple[str, float]] | None:
-    """Parse ``--deck-mixture`` like ``"b_red:0.4,b_blue:0.15,..."``.
+    """SSOT wrapper delegating to ``balatro_fsd.eval.deck_spec.parse_deck_mixture``."""
+    from balatro_fsd.eval.deck_spec import parse_deck_mixture as _parse_deck_mixture
 
-    Validates non-empty deck keys and positive finite numeric weights; rejects
-    booleans, negative/zero/NaN/Inf weights, and malformed pairs. Returns ``None``
-    when omitted or empty/whitespace-only.
-    """
-    if spec is None:
-        return None
-    if isinstance(spec, bool):
-        raise ValueError(f"--deck-mixture must be a string or None, got {spec!r}")
-    raw_spec = str(spec).strip()
-    if not raw_spec:
-        return None
-    entries: list[tuple[str, float]] = []
-    for raw in raw_spec.split(","):
-        item = raw.strip()
-        if not item:
-            continue
-        if ":" not in item:
-            raise ValueError(f"invalid deck mixture entry {item!r} (expected deck:weight)")
-        deck_raw, weight_raw = item.split(":", 1)
-        deck_key = deck_raw.strip()
-        weight_str = weight_raw.strip()
-        if not deck_key:
-            raise ValueError(f"invalid deck mixture entry {item!r}: deck key must be non-empty")
-        if not weight_str or weight_str.lower() in ("true", "false"):
-            raise ValueError(f"invalid deck mixture weight {weight_raw!r} for deck {deck_key!r}")
-        try:
-            weight = float(weight_str)
-        except ValueError as exc:
-            raise ValueError(
-                f"invalid deck mixture weight {weight_raw!r} for deck {deck_key!r}"
-            ) from exc
-        if not math.isfinite(weight) or weight <= 0.0:
-            raise ValueError(
-                f"deck mixture weight must be finite and > 0, got {weight!r} for {deck_key!r}"
-            )
-        entries.append((deck_key, float(weight)))
-    if not entries:
-        raise ValueError(f"invalid deck mixture {spec!r}: no valid deck:weight entries found")
-    return entries
+    return _parse_deck_mixture(spec)
 
 
 def compute_fdr_deck_priorities(
@@ -363,8 +326,8 @@ MODULE_DIAG_GROUPS: tuple[str, ...] = (
 )
 
 
-def _validate_v42_gate_lr(value: Any, *, name: str = "--v42-gate-lr") -> float | None:
-    """Validate opt-in absolute LR for V42 readout gate parameters (None = disabled)."""
+def _validate_gate_lr(value: Any, *, name: str = "--v42-gate-lr") -> float | None:
+    """Validate opt-in absolute LR for readout gate parameters (None = disabled)."""
     if value is None:
         return None
     if isinstance(value, bool):
@@ -378,9 +341,13 @@ def _validate_v42_gate_lr(value: Any, *, name: str = "--v42-gate-lr") -> float |
     return gate_lr
 
 
-def validate_v42_gate_lr_arg(args: Any) -> float | None:
+def validate_gate_lr_arg(args: Any) -> float | None:
     """Validate CLI ``--v42-gate-lr`` (default None preserves legacy grouping)."""
-    return _validate_v42_gate_lr(getattr(args, "v42_gate_lr", None))
+    return _validate_gate_lr(getattr(args, "v42_gate_lr", None))
+
+
+_validate_v42_gate_lr = _validate_gate_lr
+validate_v42_gate_lr_arg = validate_gate_lr_arg
 
 
 def _validate_base_weight_decay(value: Any) -> float:
@@ -1089,7 +1056,7 @@ V42_SP_L3_VAL_PREFIXES: tuple[str, ...] = (
 )
 
 
-def v42_sp_layer_prefixes(num_layers: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def asymmetric_sp_layer_prefixes(num_layers: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return dynamic S&P ``(lower_and_input_prefixes, final_layer_and_val_prefixes)``.
 
     For 4L models this matches ``V42_SP_L0_2_PREFIXES`` (L0..L2) and
@@ -1105,6 +1072,9 @@ def v42_sp_layer_prefixes(num_layers: int) -> tuple[tuple[str, ...], tuple[str, 
     lower_layers = tuple(f"encoder.layers.{i}." for i in range(max(1, n_layers - 1)))
     final_layer = (f"encoder.layers.{n_layers - 1}.",) if n_layers >= 2 else ()
     return (lower_layers + lower_non_layer, final_layer + final_non_layer)
+
+
+v42_sp_layer_prefixes = asymmetric_sp_layer_prefixes
 
 
 V42_SP_POL_PREFIXES: tuple[str, ...] = (

@@ -2455,3 +2455,9 @@ def v42_readout_branch_norms(
             }
         )
     return out
+
+
+# Role-based aliases preserving backward compatibility for legacy callers.
+layer_mix_weights = v42_layer_mix_weights
+readout_gate_stats = v42_readout_gate_stats
+readout_branch_norms = v42_readout_branch_norms

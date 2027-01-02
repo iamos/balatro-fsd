@@ -3065,3 +3065,33 @@ def prune_milestone_checkpoints(out_path: Path | str, keep: int) -> list[Path]:
             _LOG.debug("suppressed non-fatal error at L3061: %s", _exc)
     removed_names = {p for _, p in remove}
     return [p for _, p in found if p not in removed_names]
+
+
+def validate_v1_checkpoint_contract(
+    path: Path | str,
+    *,
+    expected_keys: int = 285,
+    expected_obs_version: str | None = None,
+) -> Any:
+    """Validate a saved v1 checkpoint payload against key-count and metadata contracts."""
+    from balatro_fsd.training.schemas import CheckpointValidationReport
+
+    p = Path(path)
+    ckpt = torch.load(p, map_location="cpu", weights_only=False)
+    sd = ckpt.get("state_dict") or ckpt.get("model_state_dict") or {}
+    cfg = ckpt.get("config") or {}
+    obs_version = str(ckpt.get("obs_version") or cfg.get("obs_version") or "")
+    schema_version = int(cfg.get("checkpoint_schema_version", 1) or 1)
+    n_keys = len(sd) if isinstance(sd, dict) else 0
+    has_ema = isinstance(ckpt.get("ema_state_dict"), dict) and bool(ckpt.get("ema_state_dict"))
+    ok = (n_keys == expected_keys) and (
+        expected_obs_version is None or obs_version == expected_obs_version
+    )
+    return CheckpointValidationReport(
+        path=str(p),
+        n_keys=n_keys,
+        schema_version=schema_version,
+        obs_version=obs_version,
+        has_ema=has_ema,
+        ok=ok,
+    )
