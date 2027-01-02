@@ -111,11 +111,7 @@ def card_target_requirement(
     if not key:
         name = str(card.get("name") or "").strip().lower()
         key = _CARD_NAME_TO_KEY.get(name, "")
-    table = (
-        PACK_CARD_TARGET_REQUIREMENTS
-        if for_pack
-        else CONSUMABLE_CARD_TARGET_REQUIREMENTS
-    )
+    table = PACK_CARD_TARGET_REQUIREMENTS if for_pack else CONSUMABLE_CARD_TARGET_REQUIREMENTS
     req = table.get(key)
     if req is None and key == "c_aura":
         req = (1, 1)
@@ -164,7 +160,7 @@ def snapshot_hand_context(
         for raw_idx in mask.get("forced_hand_indices") or []:
             try:
                 idx = int(raw_idx)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             if 0 <= idx < length:
                 forced_pos = idx
@@ -181,7 +177,11 @@ def snapshot_hand_context(
 def pointer_card_meta_index(token_slot: int) -> int | None:
     """Return the metadata index (0..8) for an absolute entity token slot."""
     slot = int(token_slot)
-    if POINTER_CONSUMABLE_TOKEN_START <= slot <= POINTER_CONSUMABLE_TOKEN_START + POINTER_CONSUMABLE_CARD_SLOTS - 1:
+    if (
+        POINTER_CONSUMABLE_TOKEN_START
+        <= slot
+        <= POINTER_CONSUMABLE_TOKEN_START + POINTER_CONSUMABLE_CARD_SLOTS - 1
+    ):
         return slot - POINTER_CONSUMABLE_TOKEN_START
     if POINTER_PACK_TOKEN_START <= slot <= POINTER_PACK_TOKEN_START + POINTER_PACK_CARD_SLOTS - 1:
         return (slot - POINTER_PACK_TOKEN_START) + POINTER_CONSUMABLE_CARD_SLOTS
@@ -204,17 +204,9 @@ def card_target_masks(
     forced_pos = ctx.get("forced_pos")
     editionless_mask = int(ctx.get("editionless_mask", 0)) & 0xFFFF
     if is_aura:
-        allowed = (
-            editionless_mask & forced_mask
-            if forced_pos is not None
-            else editionless_mask
-        )
+        allowed = editionless_mask & forced_mask if forced_pos is not None else editionless_mask
     else:
-        allowed = (
-            forced_mask
-            if forced_pos is not None and max_k <= 1
-            else all_mask
-        )
+        allowed = forced_mask if forced_pos is not None and max_k <= 1 else all_mask
     return (
         1,
         int(min_k),
@@ -249,9 +241,7 @@ def has_valid_target_selection(
     for_pack: bool = False,
 ) -> bool:
     """Whether at least one legal target selection exists for ``card``."""
-    info = allowed_target_masks_for_card(
-        snapshot, card, mask=mask, for_pack=for_pack
-    )
+    info = allowed_target_masks_for_card(snapshot, card, mask=mask, for_pack=for_pack)
     if info is None:
         return True
     min_k, max_k, allowed, forced, _is_aura = info
@@ -277,14 +267,14 @@ def _masked_card_indices(
     for raw in mask.get(indices_key) or []:
         try:
             out.add(int(raw))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
     for choice in mask.get(choices_key) or []:
         if not isinstance(choice, Mapping):
             continue
         try:
             out.add(int(choice.get("index")))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
     return out
 
@@ -301,9 +291,7 @@ def build_pointer_card_metadata(
     card_forced = [0] * POINTER_NUM_CARD_ENTITIES
     ctx = snapshot_hand_context(snapshot, mask)
 
-    usable = _masked_card_indices(
-        mask, "usable_consumable_indices", "usable_consumable_choices"
-    )
+    usable = _masked_card_indices(mask, "usable_consumable_indices", "usable_consumable_choices")
     consumables = list(snapshot.get("consumables") or [])
     for idx in range(min(len(consumables), POINTER_CONSUMABLE_CARD_SLOTS)):
         if mask is not None and idx not in usable:
@@ -318,9 +306,7 @@ def build_pointer_card_metadata(
         card_allowed[idx] = allowed
         card_forced[idx] = forced
 
-    pickable = _masked_card_indices(
-        mask, "pickable_pack_indices", "pickable_pack_choices"
-    )
+    pickable = _masked_card_indices(mask, "pickable_pack_indices", "pickable_pack_choices")
     pack_cards = _snapshot_pack_cards(snapshot)
     for idx in range(min(len(pack_cards), POINTER_PACK_CARD_SLOTS)):
         if mask is not None and idx not in pickable:
@@ -355,7 +341,7 @@ def validate_pointer_card_targets(
     meta_idx: int,
     target_mask: int,
 ) -> tuple[list[int] | None, str | None]:
-    """Validate a target bitmask against metadata; mirrors Rust ``validated_pointer_card_targets``."""
+    """Validate a target bitmask against metadata; mirrors Rust ``validated_pointer_card_targets``."""  # noqa: E501
     if not (0 <= int(meta_idx) < POINTER_NUM_CARD_ENTITIES):
         return None, None
     active = int((metadata.get("card_active") or [0] * 9)[int(meta_idx)])
@@ -365,13 +351,9 @@ def validate_pointer_card_targets(
     allowed = int((metadata.get("card_allowed") or [0] * 9)[int(meta_idx)]) & 0xFFFF
     forced = int((metadata.get("card_forced") or [0] * 9)[int(meta_idx)]) & 0xFFFF
     if bits & ~allowed:
-        return None, (
-            f"pointer card target mask {bits:#06x} escapes allowed mask {allowed:#06x}"
-        )
+        return None, (f"pointer card target mask {bits:#06x} escapes allowed mask {allowed:#06x}")
     if bits & forced != forced:
-        return None, (
-            f"pointer card target mask {bits:#06x} omits forced card mask {forced:#06x}"
-        )
+        return None, (f"pointer card target mask {bits:#06x} omits forced card mask {forced:#06x}")
     count = bits.bit_count()
     min_k = int((metadata.get("card_min") or [0] * 9)[int(meta_idx)])
     max_k = int((metadata.get("card_max") or [0] * 9)[int(meta_idx)])

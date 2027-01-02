@@ -7,28 +7,28 @@ import math
 from typing import Any
 
 from balatro_fsd.training.vocab import (
-    BOOSTER_KEYS,
-    BOSS_BLIND_KEYS,
-    CONSUMABLE_KEYS,
-    ENTITY_DIM,
-    GLOBAL_DIM,
-    HYBRID_OBS_DIM,
-    ITEM_KEY_TO_ID,
-    JOKER_EMBED_DIM,
-    JOKER_KEY_TO_ID,
-    MACRO_ID_REROLL_BOSS,
-    MAX_ENTITIES,
-    NUM_ITEM_IDS,
-    NUM_JOKER_IDS,
-    NUM_MACRO_ACTIONS,
-    NUM_MACRO_ACTIONS_V3,
-    TAG_KEYS,
-    VANILLA_JOKER_KEYS,
-    VOUCHER_KEYS,
     _BOSS_KEY_TO_INDEX,
     _TAG_KEY_TO_INDEX,
     _VOUCHER_KEY_TO_INDEX,
+    ENTITY_DIM,
+    GLOBAL_DIM,
+    ITEM_KEY_TO_ID,
+    MACRO_ID_REROLL_BOSS,
+    MAX_ENTITIES,
+    NUM_MACRO_ACTIONS,
+    TAG_KEYS,
 )
+from balatro_fsd.training.vocab import BOOSTER_KEYS as BOOSTER_KEYS
+from balatro_fsd.training.vocab import BOSS_BLIND_KEYS as BOSS_BLIND_KEYS
+from balatro_fsd.training.vocab import CONSUMABLE_KEYS as CONSUMABLE_KEYS
+from balatro_fsd.training.vocab import HYBRID_OBS_DIM as HYBRID_OBS_DIM
+from balatro_fsd.training.vocab import JOKER_EMBED_DIM as JOKER_EMBED_DIM
+from balatro_fsd.training.vocab import JOKER_KEY_TO_ID as JOKER_KEY_TO_ID
+from balatro_fsd.training.vocab import NUM_ITEM_IDS as NUM_ITEM_IDS
+from balatro_fsd.training.vocab import NUM_JOKER_IDS as NUM_JOKER_IDS
+from balatro_fsd.training.vocab import NUM_MACRO_ACTIONS_V3 as NUM_MACRO_ACTIONS_V3
+from balatro_fsd.training.vocab import VANILLA_JOKER_KEYS as VANILLA_JOKER_KEYS
+from balatro_fsd.training.vocab import VOUCHER_KEYS as VOUCHER_KEYS
 
 _PHASE_INDEX = {
     "blind_select": 0,
@@ -101,7 +101,7 @@ def _encode_joker_functional_fields(tok: list[float], card: dict[str, Any]) -> N
 
 
 def encode_entity_joker_ids(snapshot: dict[str, Any]) -> list[int]:
-    """Return `[MAX_ENTITIES]` unified integer Item IDs (`0` for playing cards/unknown) aligned with `encode_state`."""
+    """Return `[MAX_ENTITIES]` unified integer Item IDs (`0` for playing cards/unknown) aligned with `encode_state`."""  # noqa: E501
     ids: list[int] = []
 
     def push_id(jid: int) -> None:
@@ -148,7 +148,9 @@ def encode_solver_feats(
         return [0.0, 0.0, 0.0, 0.0]
     best_score = float(combat.get("expected_score", 0.0))
     clears = 1.0 if combat.get("clears_blind") else 0.0
-    remaining = max(1.0, float(snapshot.get("blind_chips", 0.0)) - float(snapshot.get("chips", 0.0)))
+    remaining = max(
+        1.0, float(snapshot.get("blind_chips", 0.0)) - float(snapshot.get("chips", 0.0))
+    )
     return [
         math.log1p(max(0.0, best_score)) / 16.0,
         clears,
@@ -163,20 +165,23 @@ def encode_hybrid_obs_and_mask(
     combat: dict[str, Any] | None = None,
     num_macro_actions: int = NUM_MACRO_ACTIONS,
 ) -> tuple[list[float], list[bool]]:
-    """Shared `obs_v4` (769-dim) + `macro_v3` (36-dim) encoder for `BalatroHybridEnv` and `HybridPPOPolicy`."""
+    """Shared `obs_v4` (769-dim) + `macro_v3` (36-dim) encoder for `BalatroHybridEnv` and `HybridPPOPolicy`."""  # noqa: E501
     g, ent, _pad, amask, jids = encode_state_v2(snapshot, mask, num_macro_actions=num_macro_actions)
     # SwapJokersRight (macro_id=5) is handled automatically inside Rust worker.
     amask[5] = False
 
-    # UXGuard anti-suicide rules shared identically across training (HybridEnv) & evaluation (HybridPPOPolicy):
+    # UXGuard anti-suicide rules shared identically across training (HybridEnv) & evaluation
+    # (HybridPPOPolicy):
     if snapshot.get("phase") == "selecting_hand" and amask[4] and combat is not None:
         clears = bool(combat.get("clears_blind"))
         hands_left = int(snapshot.get("hands_left", 0))
         discards_left = int(snapshot.get("discards_left", 0))
-        # 1) Never PlayHand on final hand with discards remaining if best hand fails to clear (saves The Needle / clutches).
+        # 1) Never PlayHand on final hand with discards remaining if best hand fails to clear (saves
+        # The Needle / clutches).
         if not clears and hands_left == 1 and discards_left > 0:
             amask[3] = False
-        # 2) On The Mouth Turn 1 (chips == 0), don't lock the round onto un-leveled High Card when discards remain.
+        # 2) On The Mouth Turn 1 (chips == 0), don't lock the round onto un-leveled High Card when
+        # discards remain.
         blind = snapshot.get("blind") or {}
         if (
             not clears
@@ -365,13 +370,30 @@ def encode_state(
     held_tags = snapshot.get("held_tags") or []
     global_feats[170] = min(2.0, len(held_tags) / 4.0)
     global_feats[171] = 1.0 if "tag_double" in held_tags else 0.0
-    global_feats[172] = 1.0 if any(
-        t in held_tags for t in ("tag_investment", "tag_economy", "tag_handy", "tag_garbage", "tag_skip")
-    ) else 0.0
+    global_feats[172] = (
+        1.0
+        if any(
+            t in held_tags
+            for t in ("tag_investment", "tag_economy", "tag_handy", "tag_garbage", "tag_skip")
+        )
+        else 0.0
+    )
     global_feats[173] = 1.0 if any(t in held_tags for t in ("tag_coupon", "tag_d_six")) else 0.0
-    global_feats[174] = 1.0 if any(
-        t in held_tags for t in ("tag_negative", "tag_polychrome", "tag_holo", "tag_foil", "tag_rare", "tag_uncommon")
-    ) else 0.0
+    global_feats[174] = (
+        1.0
+        if any(
+            t in held_tags
+            for t in (
+                "tag_negative",
+                "tag_polychrome",
+                "tag_holo",
+                "tag_foil",
+                "tag_rare",
+                "tag_uncommon",
+            )
+        )
+        else 0.0
+    )
     global_feats[175] = 1.0 if "tag_boss" in held_tags else 0.0
     global_feats[176] = 1.0 if snapshot.get("last_tarot_planet") else 0.0
 
@@ -566,13 +588,23 @@ def action_to_macro_id(action: list[Any] | None) -> int | None:
         return 20 + int(action[1])
     if op == "SkipPack":
         return 25
-    if op == "SellCard" and len(action) >= 3 and str(action[1]) == "jokers" and 0 <= int(action[2]) < 5:
+    if (
+        op == "SellCard"
+        and len(action) >= 3
+        and str(action[1]) == "jokers"
+        and 0 <= int(action[2]) < 5
+    ):
         return 26 + int(action[2])
     if op == "UseConsumable" and len(action) >= 2 and 0 <= int(action[1]) < 2:
         return 31 + int(action[1])
     if op == "RerollBoss":
         return MACRO_ID_REROLL_BOSS
-    if op == "SellCard" and len(action) >= 3 and str(action[1]) == "consumables" and 0 <= int(action[2]) < 2:
+    if (
+        op == "SellCard"
+        and len(action) >= 3
+        and str(action[1]) == "consumables"
+        and 0 <= int(action[2]) < 2
+    ):
         return 34 + int(action[2])
     return None
 
@@ -659,4 +691,3 @@ def macro_id_to_action(
         idx = macro_id - 34
         return ["SellCard", "consumables", idx], f"Sell Consumable #{idx}"
     raise ValueError(f"Unknown macro_id: {macro_id}")
-

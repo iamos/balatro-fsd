@@ -49,10 +49,10 @@ from balatro_fsd.training.pwin_calibrator import (
     CANONICAL_15_DECKS,
     CHECKPOINT_META_KEY,
     PerDeckPlattCalibrator,
-    calibration_report as platt_calibration_report,
     compute_episode_length_weights,
     probs_to_logits_fp32,
 )
+from balatro_fsd.training.pwin_calibrator import calibration_report as platt_calibration_report
 
 GRVC_SCHEMA = "grvc_pwin_calibration_v1"
 

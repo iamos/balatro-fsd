@@ -75,11 +75,11 @@ class TestFightingSpiritAux(unittest.TestCase):
             save_token_checkpoint,
         )
         from balatro_fsd.training.policy_math import hl_gauss_target_probs
+        from balatro_fsd.training.ppo_trainer import fresh_token_config
         from balatro_fsd.training.token_model import (
             BalatroEntityTokenTransformer,
             model_kwargs_from_config,
         )
-        from balatro_fsd.training.ppo_trainer import fresh_token_config
 
         cfg = fresh_token_config()
         self.assertEqual(cfg["critic_vmin"], 0.0)
@@ -116,9 +116,7 @@ class TestFightingSpiritAux(unittest.TestCase):
         # Default target projection matches explicit old v_min=0.0 exactly.
         ys = torch.tensor([0.0, 0.25, 0.5, 0.9, 1.0], dtype=torch.float32)
         q_default = hl_gauss_target_probs(ys, num_bins=51)
-        q_explicit = hl_gauss_target_probs(
-            ys, num_bins=51, vmin=0.0, vmax=1.0, sigma_ratio=0.75
-        )
+        q_explicit = hl_gauss_target_probs(ys, num_bins=51, vmin=0.0, vmax=1.0, sigma_ratio=0.75)
         self.assertTrue(torch.equal(q_default, q_explicit))
 
         # A fresh tiny model config with/without explicit value metadata is bit-exact.
@@ -136,9 +134,7 @@ class TestFightingSpiritAux(unittest.TestCase):
         model_a = BalatroEntityTokenTransformer(**model_kwargs_from_config(base_cfg))
         torch.manual_seed(7)
         model_b = BalatroEntityTokenTransformer(
-            **model_kwargs_from_config(
-                {**base_cfg, "value_v_min": 0.0, "value_v_max": 1.0}
-            )
+            **model_kwargs_from_config({**base_cfg, "value_v_min": 0.0, "value_v_max": 1.0})
         )
         g = torch.zeros((3, model_a.global_token_dim), dtype=torch.float32)
         g[:, 1] = 1.0
@@ -146,7 +142,9 @@ class TestFightingSpiritAux(unittest.TestCase):
             torch.zeros((3, model_a.group_max_slots[n], model_a.group_dims[n]), dtype=torch.float32)
             for n in model_a.token_groups
         ]
-        cats = torch.zeros((3, model_a.token_seq_len - 1, len(model_a.cat_fields)), dtype=torch.long)
+        cats = torch.zeros(
+            (3, model_a.token_seq_len - 1, len(model_a.cat_fields)), dtype=torch.long
+        )
         pad = torch.zeros((3, model_a.token_seq_len), dtype=torch.bool)
         with torch.no_grad():
             out_a = model_a(g, groups, cats, pad, compute_pointer_entity=False)
@@ -175,14 +173,10 @@ class TestFightingSpiritAux(unittest.TestCase):
             legacy_payload.pop("value_v_min", None)
             legacy_payload.pop("value_v_max", None)
             legacy_payload["config"] = {
-                k: v
-                for k, v in ckpt["config"].items()
-                if k not in ("value_v_min", "value_v_max")
+                k: v for k, v in ckpt["config"].items() if k not in ("value_v_min", "value_v_max")
             }
             torch.save(legacy_payload, legacy_path)
-            m_old, cfg_old, *_rest, online_old = load_token_checkpoint(
-                legacy_path, device="cpu"
-            )
+            m_old, cfg_old, *_rest, online_old = load_token_checkpoint(legacy_path, device="cpu")
             self.assertEqual(m_old.critic_vmin, 0.0)
             self.assertNotIn("value_support_transition", online_old)
             self.assertEqual(cfg_old.get("critic_vmin"), 0.0)
@@ -247,12 +241,8 @@ class TestFightingSpiritAux(unittest.TestCase):
         num_bins = 51
         ratios = torch.tensor([0.0, 0.2, 0.5, 0.8, 1.0], dtype=torch.float32)
         ys = -coef * (1.0 - ratios)
-        q = hl_gauss_target_probs(
-            ys, num_bins=num_bins, vmin=vmin, vmax=vmax, sigma_ratio=0.75
-        )
-        edges, centers = hl_gauss_bin_edges_and_centers(
-            num_bins=num_bins, vmin=vmin, vmax=vmax
-        )
+        q = hl_gauss_target_probs(ys, num_bins=num_bins, vmin=vmin, vmax=vmax, sigma_ratio=0.75)
+        edges, centers = hl_gauss_bin_edges_and_centers(num_bins=num_bins, vmin=vmin, vmax=vmax)
         self.assertEqual(tuple(q.shape), (5, num_bins))
         self.assertTrue(torch.isfinite(q).all())
         self.assertTrue((q >= 0.0).all())
@@ -273,9 +263,7 @@ class TestFightingSpiritAux(unittest.TestCase):
 
         # Critic gradient: ratio=0.2 (larger penalty) separates from ratio=0.8.
         logits = torch.zeros((2, num_bins), dtype=torch.float32, requires_grad=True)
-        targets = torch.tensor(
-            [-coef * (1.0 - 0.2), -coef * (1.0 - 0.8)], dtype=torch.float32
-        )
+        targets = torch.tensor([-coef * (1.0 - 0.2), -coef * (1.0 - 0.8)], dtype=torch.float32)
         loss = hl_gauss_cross_entropy_loss(
             logits, targets, num_bins=num_bins, vmin=vmin, vmax=vmax, sigma_ratio=0.75
         )
@@ -283,18 +271,22 @@ class TestFightingSpiritAux(unittest.TestCase):
         self.assertTrue(torch.isfinite(grad).all())
         self.assertGreater(float((grad[0] - grad[1]).abs().sum().item()), 1.0e-4)
         with torch.no_grad():
-            expect0 = float((F.softmax(logits[0:1] - 0.5 * grad[0:1], dim=-1) * centers).sum().item())
-            expect1 = float((F.softmax(logits[1:2] - 0.5 * grad[1:2], dim=-1) * centers).sum().item())
+            expect0 = float(
+                (F.softmax(logits[0:1] - 0.5 * grad[0:1], dim=-1) * centers).sum().item()
+            )
+            expect1 = float(
+                (F.softmax(logits[1:2] - 0.5 * grad[1:2], dim=-1) * centers).sum().item()
+            )
         self.assertLess(expect0, expect1)
         # Short gradient descent drives expectations toward their distinct targets.
         cur = torch.zeros((2, num_bins), dtype=torch.float32, requires_grad=True)
         opt = torch.optim.Adam([cur], lr=0.05)
         for _ in range(150):
             opt.zero_grad(set_to_none=True)
-            l = hl_gauss_cross_entropy_loss(
+            loss_val = hl_gauss_cross_entropy_loss(
                 cur, targets, num_bins=num_bins, vmin=vmin, vmax=vmax, sigma_ratio=0.75
             )
-            l.backward()
+            loss_val.backward()
             opt.step()
         with torch.no_grad():
             m_final = (F.softmax(cur.detach(), dim=-1) * centers).sum(dim=-1)
@@ -328,9 +320,7 @@ class TestFightingSpiritAux(unittest.TestCase):
             self.assertFalse(support["explicit"])
             self.assertEqual(support["source"], "legacy_critic_vmin")
             self.assertEqual(support["old_v_min"], 0.0)
-            old_model, _cfg, *_rest = load_token_checkpoint(
-                ckpt_path, device="cpu", use_ema=True
-            )
+            old_model, _cfg, *_rest = load_token_checkpoint(ckpt_path, device="cpu", use_ema=True)
             new_model, _cfg2, *_rest2 = load_token_checkpoint(
                 ckpt_path,
                 device="cpu",

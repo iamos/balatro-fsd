@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
-import os
-import random
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -31,16 +25,12 @@ from balatro_fsd.training.token_encoder import (
     PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (
-    POINTER_CARD_ENTITY_SLOTS,
-    POINTER_CARD_MAX_STEPS,
-    POINTER_CARD_STOP_INDEX,
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
     POINTER_NUM_CARD_ENTITIES,
     PRIV_DIM,
     SUBSET_FEAT_DIM,
     BalatroEntityTokenTransformer,
-    model_kwargs_from_config,
     model_uses_privileged_inputs,
     next_fixed_bucket,
     pad_first_dim,
@@ -69,18 +59,14 @@ CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
 )
 
 
-from balatro_fsd.training.metrics import PhaseMetrics, ValueBucketMetrics
-from balatro_fsd.training.policy_math import (
+from balatro_fsd.training.metrics import PhaseMetrics, ValueBucketMetrics  # noqa: E402
+from balatro_fsd.training.policy_math import (  # noqa: E402
     POINTER_ENTITY_ACTION_TYPES,
     SUBSET_MAX,
-    encode_step,
     masked_entropy,
     masked_teacher_kl,
     masked_type_teacher_kl,
-    phase_index_from_global,
-    phase_macro_mean,
     slice_token_inputs_for_model,
-    teacher_logits_and_value,
 )
 
 _ROLLOUT_LAYOUT_ALIGN_BYTES = 64
@@ -269,9 +255,7 @@ class TokenRolloutBuffer:
         self.group_dims = group_dims_for_version(self.obs_version)
         self.group_flat_offsets = group_flat_offsets_for_version(self.obs_version)
         self.group_flat_dim = self.group_flat_offsets[-1]
-        self.is_pinned = bool(
-            pin_memory and shared_memory is None and torch.cuda.is_available()
-        )
+        self.is_pinned = bool(pin_memory and shared_memory is None and torch.cuda.is_available())
         self._pinned_backing: list[torch.Tensor] = []
         self.shared_memory = shared_memory
         self.shared_layout = compute_rollout_buffer_layout(
@@ -318,9 +302,7 @@ class TokenRolloutBuffer:
                 arrays[key] = _zeros(shape, np_dtype, torch_dtype)
 
         self.global_feats = arrays["global_feats"]
-        self.groups = {
-            name: arrays[f"groups.{name}"] for name in TOKEN_GROUPS
-        }
+        self.groups = {name: arrays[f"groups.{name}"] for name in TOKEN_GROUPS}
         self.cat_ids = arrays["cat_ids"]
         self.pad_mask = arrays["pad_mask"]
         self.privileged = arrays["privileged"]
@@ -359,7 +341,8 @@ class TokenRolloutBuffer:
         if self.use_physics_skip:
             self.physics_summary = arrays["physics_summary"]
         # Learner-side optional fp16 buffers for Full-Head Teacher KL Kickstart.
-        # Kept outside `rollout_buffer_field_specs` so the shared-memory ring layout stays unchanged.
+        # Kept outside `rollout_buffer_field_specs` so the shared-memory ring layout stays
+        # unchanged.
         self.teacher_subset_log_probs: np.ndarray | None = None
         self.teacher_pointer_entity_log_probs: np.ndarray | None = None
         self.teacher_has_subset_kl: bool = False
@@ -458,9 +441,7 @@ class TokenRolloutBuffer:
         if privileged is not None:
             self.privileged[i] = np.asarray(privileged, dtype=np.float32).reshape(-1)
         if self.use_physics_skip and physics_summary is not None:
-            self.physics_summary[i] = np.asarray(
-                physics_summary, dtype=np.float32
-            ).reshape(-1)
+            self.physics_summary[i] = np.asarray(physics_summary, dtype=np.float32).reshape(-1)
         self.action_mask[i] = action_mask
         self.actions[i] = int(action)
         self.log_probs[i] = float(log_prob)
@@ -523,14 +504,10 @@ class TokenRolloutBuffer:
             self.privileged[idx] = priv_src[:count]
         if self.use_physics_skip:
             if physics_summary_buf is None:
-                raise ValueError(
-                    "physics_summary_buf is required when use_physics_skip=True"
-                )
+                raise ValueError("physics_summary_buf is required when use_physics_skip=True")
             ps_src = np.asarray(physics_summary_buf, dtype=np.float32)
             if ps_src.ndim != 2 or ps_src.shape[1] != self.physics_skip_dim:
-                raise ValueError(
-                    f"physics_summary buffer must be [B, {self.physics_skip_dim}]"
-                )
+                raise ValueError(f"physics_summary buffer must be [B, {self.physics_skip_dim}]")
             self.physics_summary[idx] = ps_src[:count]
         self.global_feats[idx] = global_buf[:count]
         group_src = np.ascontiguousarray(group_buf[:count], dtype=np.float32)
@@ -683,11 +660,7 @@ class TokenRolloutBuffer:
         groups = [_to_device(self.groups[name][idx]) for name in TOKEN_GROUPS]
         cats = _to_device(self.cat_ids[idx], dtype=torch.long)
         pad = _to_device(self.pad_mask[idx])
-        priv = (
-            _to_device(self.privileged[idx])
-            if include_privileged
-            else None
-        )
+        priv = _to_device(self.privileged[idx]) if include_privileged else None
         out: dict[str, Any] = {
             "global": g,
             "groups": groups,
@@ -704,9 +677,7 @@ class TokenRolloutBuffer:
                 np.ascontiguousarray(self.subset_masks[idx], dtype=np.int64),
                 dtype=torch.long,
             )
-            out["subset_feats"] = _to_device(
-                self.subset_feats[idx], dtype=torch.float32
-            )
+            out["subset_feats"] = _to_device(self.subset_feats[idx], dtype=torch.float32)
             out["subset_counts"] = _to_device(
                 np.ascontiguousarray(self.subset_counts[idx], dtype=np.int64),
                 dtype=torch.long,
@@ -801,9 +772,7 @@ class TokenRolloutBuffer:
             )
             if want_teacher_sub:
                 assert self.teacher_subset_log_probs is not None
-                out[f"{prefix}_teacher_lp_act"] = _to_dev(
-                    self.teacher_subset_log_probs[gidx]
-                )
+                out[f"{prefix}_teacher_lp_act"] = _to_dev(self.teacher_subset_log_probs[gidx])
         return out
 
     def compact_byte_size(
@@ -815,7 +784,9 @@ class TokenRolloutBuffer:
         n = int(self.size)
         if n <= 0:
             return 0
-        total = self.global_feats[:n].nbytes + self.pad_mask[:n].nbytes + self.action_mask[:n].nbytes
+        total = (
+            self.global_feats[:n].nbytes + self.pad_mask[:n].nbytes + self.action_mask[:n].nbytes
+        )
         total += self.cat_ids[:n].size * 4  # int32 staged
         total += sum(self.groups[name][:n].nbytes for name in TOKEN_GROUPS)
         total += n * 8 * 2  # actions + phase_idx as int64
@@ -855,9 +826,7 @@ class TokenRolloutBuffer:
         n = int(self.size)
         use_pinned = bool(non_blocking) and device.type == "cuda"
 
-        def _to_device(
-            arr: np.ndarray, *, dtype: torch.dtype | None = None
-        ) -> torch.Tensor:
+        def _to_device(arr: np.ndarray, *, dtype: torch.dtype | None = None) -> torch.Tensor:
             c = np.ascontiguousarray(arr)
             if c.dtype == np.uint32:
                 c = np.ascontiguousarray(c, dtype=np.int32)
@@ -887,8 +856,11 @@ class TokenRolloutBuffer:
             base["action_mask"] = _to_device(self.action_mask[:n])
         else:
             base["action_type_mask"] = _to_device(self.action_type_mask[:n])
-            # Pre-gather only the chosen action's entity mask row: [N, 49] (17x smaller than [N, 17, 49]).
-            act_safe = np.clip(actions_np.astype(np.int64, copy=False), 0, POINTER_NUM_ACTION_TYPES - 1)
+            # Pre-gather only the chosen action's entity mask row: [N, 49] (17x smaller than [N, 17,
+            # 49]).
+            act_safe = np.clip(
+                actions_np.astype(np.int64, copy=False), 0, POINTER_NUM_ACTION_TYPES - 1
+            )
             ent_sel_np = self.entity_mask[np.arange(n), act_safe, :POINTER_ENTITY_SEQ_LEN]
             base["entity_mask"] = _to_device(ent_sel_np)
             # Keep native compact dtypes (uint8 / int32) instead of 4x-8x int64 bloat.
@@ -897,8 +869,12 @@ class TokenRolloutBuffer:
             base["card_max"] = _to_device(self.card_max[:n])
             base["card_allowed"] = _to_device(self.card_allowed[:n])
             base["card_forced"] = _to_device(self.card_forced[:n])
-            base["pointer_entity_slots"] = _to_device(self.pointer_entity_slots[:n], dtype=torch.long)
-            base["pointer_card_targets"] = _to_device(self.pointer_card_targets[:n], dtype=torch.long)
+            base["pointer_entity_slots"] = _to_device(
+                self.pointer_entity_slots[:n], dtype=torch.long
+            )
+            base["pointer_card_targets"] = _to_device(
+                self.pointer_card_targets[:n], dtype=torch.long
+            )
         if include_teacher:
             if self.pointer_mode:
                 base["teacher_type_log_probs"] = _to_device(self.teacher_type_log_probs[:n])
@@ -978,9 +954,7 @@ class TokenRolloutBuffer:
         if k_total > 0:
             use_pinned = bool(non_blocking) and device.type == "cuda"
 
-            def _to_dev(
-                arr: np.ndarray, *, dtype: torch.dtype | None = None
-            ) -> torch.Tensor:
+            def _to_dev(arr: np.ndarray, *, dtype: torch.dtype | None = None) -> torch.Tensor:
                 c = np.ascontiguousarray(arr)
                 t = torch.from_numpy(c)
                 if dtype is not None:
@@ -1018,9 +992,7 @@ class TokenRolloutBuffer:
                 and hasattr(disc_scorer, "precompute_static_phys")
             ):
                 phys_dt = (
-                    precompute_phys_dtype
-                    if precompute_phys_dtype is not None
-                    else torch.float32
+                    precompute_phys_dtype if precompute_phys_dtype is not None else torch.float32
                 )
                 m = int(feats_p.shape[1])
                 fdim = int(feats_p.shape[2])
@@ -1030,16 +1002,10 @@ class TokenRolloutBuffer:
                     is_play_p = play_mask_all[active_rows]
                     play_p_idx_np = np.nonzero(is_play_p)[0].astype(np.int64, copy=False)
                     disc_p_idx_np = np.nonzero(~is_play_p)[0].astype(np.int64, copy=False)
-                    phys_in_p = torch.empty(
-                        (k_total, m, fdim * 3), dtype=phys_dt, device=device
-                    )
-                    score_ratio_p = torch.zeros(
-                        (k_total, m), dtype=torch.float32, device=device
-                    )
+                    phys_in_p = torch.empty((k_total, m, fdim * 3), dtype=phys_dt, device=device)
+                    score_ratio_p = torch.zeros((k_total, m), dtype=torch.float32, device=device)
                     if play_p_idx_np.size > 0:
-                        pi_t = torch.from_numpy(play_p_idx_np).to(
-                            device=device, dtype=torch.long
-                        )
+                        pi_t = torch.from_numpy(play_p_idx_np).to(device=device, dtype=torch.long)
                         p_phys, p_sr = play_scorer.precompute_static_phys(
                             feats_p.index_select(0, pi_t),
                             counts_p.index_select(0, pi_t),
@@ -1049,9 +1015,7 @@ class TokenRolloutBuffer:
                         if p_sr is not None:
                             score_ratio_p.index_copy_(0, pi_t, p_sr)
                     if disc_p_idx_np.size > 0:
-                        di_t = torch.from_numpy(disc_p_idx_np).to(
-                            device=device, dtype=torch.long
-                        )
+                        di_t = torch.from_numpy(disc_p_idx_np).to(device=device, dtype=torch.long)
                         d_phys, _d_sr = disc_scorer.precompute_static_phys(
                             feats_p.index_select(0, di_t),
                             counts_p.index_select(0, di_t),
@@ -1110,9 +1074,7 @@ def fill_anchor_logits(
                 want_ent_shape, _FP16_MASK_SENTINEL, dtype=np.float16
             )
         else:
-            buffer.teacher_pointer_entity_log_probs[: buffer.size].fill(
-                _FP16_MASK_SENTINEL
-            )
+            buffer.teacher_pointer_entity_log_probs[: buffer.size].fill(_FP16_MASK_SENTINEL)
 
     was_training = anchor_model.training
     anchor_model.eval()
@@ -1136,15 +1098,13 @@ def fill_anchor_logits(
             )
             if anchor_has_pointer:
                 actions_np = buffer.actions[start:end]
-                ent_active_np = np.nonzero(
-                    np.isin(actions_np, POINTER_ENTITY_ACTION_TYPES)
-                )[0].astype(np.int64, copy=False)
-                actions_t = torch.from_numpy(
-                    np.ascontiguousarray(actions_np, dtype=np.int64)
-                ).to(device=device)
-                ent_active_t = torch.from_numpy(ent_active_np).to(
-                    device=device, dtype=torch.long
+                ent_active_np = np.nonzero(np.isin(actions_np, POINTER_ENTITY_ACTION_TYPES))[
+                    0
+                ].astype(np.int64, copy=False)
+                actions_t = torch.from_numpy(np.ascontiguousarray(actions_np, dtype=np.int64)).to(
+                    device=device
                 )
+                ent_active_t = torch.from_numpy(ent_active_np).to(device=device, dtype=torch.long)
                 anchor_fwd = {
                     "compute_pointer_entity": True,
                     "entity_mask": batch["entity_mask"],
@@ -1168,12 +1128,8 @@ def fill_anchor_logits(
                     has_valid = row_em_a.any(dim=-1)
                     row_fallback = torch.zeros_like(row_em_a)
                     row_fallback[:, 0] = True
-                    safe_em = torch.where(
-                        has_valid.unsqueeze(-1), row_em_a, row_fallback
-                    )
-                    ent_lp_a = F.log_softmax(
-                        ent_logits_a.masked_fill(~safe_em, -1.0e9), dim=-1
-                    )
+                    safe_em = torch.where(has_valid.unsqueeze(-1), row_em_a, row_fallback)
+                    ent_lp_a = F.log_softmax(ent_logits_a.masked_fill(~safe_em, -1.0e9), dim=-1)
                     ent_lp_a = ent_lp_a.clamp(min=_FP16_LOGP_MIN)
                     ent_lp_a = torch.where(
                         row_em_a & has_valid.unsqueeze(-1),
@@ -1181,9 +1137,9 @@ def fill_anchor_logits(
                         torch.full_like(ent_lp_a, _FP16_MASK_SENTINEL),
                     )
                     assert buffer.teacher_pointer_entity_log_probs is not None
-                    buffer.teacher_pointer_entity_log_probs[
-                        start + ent_active_np
-                    ] = ent_lp_a.to(dtype=torch.float16).detach().cpu().numpy()
+                    buffer.teacher_pointer_entity_log_probs[start + ent_active_np] = (
+                        ent_lp_a.to(dtype=torch.float16).detach().cpu().numpy()
+                    )
             else:
                 anchor_fwd = {"compute_pointer_entity": False}
                 if bool(getattr(anchor_model, "use_physics_skip", False)):
@@ -1195,9 +1151,7 @@ def fill_anchor_logits(
                     at_mask = torch.from_numpy(buffer.action_type_mask[start:end]).to(
                         device=logits.device
                     )
-                    type_log_probs = F.log_softmax(
-                        logits.masked_fill(~at_mask, -1e9), dim=-1
-                    )
+                    type_log_probs = F.log_softmax(logits.masked_fill(~at_mask, -1e9), dim=-1)
                 else:
                     from balatro_fsd.training.policy_math import (
                         macro_teacher_to_pointer_log_probs,
@@ -1212,9 +1166,7 @@ def fill_anchor_logits(
                 )
             else:
                 logits_np = logits.detach().cpu().numpy()
-                buffer.teacher_logits[start:end] = logits_np.astype(
-                    np.float32, copy=False
-                )
+                buffer.teacher_logits[start:end] = logits_np.astype(np.float32, copy=False)
             if anchor_has_subset:
                 assert buffer.teacher_subset_log_probs is not None
                 sub_act = buffer.active_subset_batch(
@@ -1242,18 +1194,12 @@ def fill_anchor_logits(
                         pad_first_dim(counts_a, bucket, 1),
                     )[:k_rows].float()
                     m = sub_logits.shape[1]
-                    valid = torch.arange(m, device=device).unsqueeze(
-                        0
-                    ) < counts_a.unsqueeze(1)
+                    valid = torch.arange(m, device=device).unsqueeze(0) < counts_a.unsqueeze(1)
                     has_valid = valid.any(dim=-1)
                     row_fallback = torch.zeros_like(valid)
                     row_fallback[:, 0] = True
-                    safe_valid = torch.where(
-                        has_valid.unsqueeze(-1), valid, row_fallback
-                    )
-                    sub_lp = F.log_softmax(
-                        sub_logits.masked_fill(~safe_valid, -1.0e9), dim=-1
-                    )
+                    safe_valid = torch.where(has_valid.unsqueeze(-1), valid, row_fallback)
+                    sub_lp = F.log_softmax(sub_logits.masked_fill(~safe_valid, -1.0e9), dim=-1)
                     sub_lp = sub_lp.clamp(min=_FP16_LOGP_MIN)
                     sub_lp = torch.where(
                         valid & has_valid.unsqueeze(-1),
@@ -1402,9 +1348,7 @@ def evaluate_buffer(
                     teacher_log_probs = (
                         batch["teacher_type_log_probs"]
                         if staged is not None and "teacher_type_log_probs" in batch
-                        else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(
-                            device
-                        )
+                        else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(device)
                     )
                     kl1 = masked_type_teacher_kl(
                         logits_f, teacher_log_probs, action_mask, temperature=1.0
@@ -1456,9 +1400,7 @@ def evaluate_buffer(
                         if staged is not None and "teacher_logits" in batch
                         else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
                     )
-                    kl1 = masked_teacher_kl(
-                        logits_f, teacher_logits, action_mask, temperature=1.0
-                    )
+                    kl1 = masked_teacher_kl(logits_f, teacher_logits, action_mask, temperature=1.0)
                     kl15 = masked_teacher_kl(
                         logits_f, teacher_logits, action_mask, temperature=eval_temp
                     )
@@ -1534,4 +1476,3 @@ def evaluate_buffer(
     result = metrics.metrics(value_std=value_std)
     result["value_buckets"] = buckets.metrics(value_std=value_std, min_cell_count=50)
     return result
-

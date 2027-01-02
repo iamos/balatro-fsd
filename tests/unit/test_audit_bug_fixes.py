@@ -5,19 +5,19 @@ from __future__ import annotations
 import ast
 import inspect
 import math
+import unittest
 from pathlib import Path
 from typing import get_type_hints
-import unittest
 
 import torch
 
 from balatro_fsd.search.belief_macro_spec import belief_macro_kl_loss
 from balatro_fsd.training.exit_distill import compute_exit_ce_loss_and_acc
+from balatro_fsd.training.resource_monitor import LightweightTBLogger
 from balatro_fsd.training.run_foresight import (
     ALL_TARGET_NAMES,
     RunForesightHead,
 )
-from balatro_fsd.training.resource_monitor import LightweightTBLogger
 
 
 class _StubSubsetModel(torch.nn.Module):
@@ -60,7 +60,7 @@ class _StubSubsetModel(torch.nn.Module):
 
 class TestAuditBugFixes(unittest.TestCase):
     def test_ppo_trainer_subset_entropy_import_not_shadowed(self) -> None:
-        """F811 fix: subset_entropy is not imported in ppo_trainer while keyword arg stays intact."""
+        """F811 fix: subset_entropy is not imported in ppo_trainer while keyword arg stays intact."""  # noqa: E501
         ppo_path = (
             Path(__file__).resolve().parents[2]
             / "src"
@@ -80,8 +80,7 @@ class TestAuditBugFixes(unittest.TestCase):
         fn_node = next(
             node
             for node in tree.body
-            if isinstance(node, ast.FunctionDef)
-            and node.name == "apply_subset_ent_floor_boost"
+            if isinstance(node, ast.FunctionDef) and node.name == "apply_subset_ent_floor_boost"
         )
         arg_names = [a.arg for a in fn_node.args.args]
         self.assertIn("subset_entropy", arg_names)
@@ -120,12 +119,8 @@ class TestAuditBugFixes(unittest.TestCase):
         torch.manual_seed(0)
         head = RunForesightHead(d_model=8, hidden_dim=8, detach_input=True)
         features = torch.randn((4, 8), dtype=torch.float32)
-        targets = {
-            name: torch.zeros((4,), dtype=torch.float32) for name in ALL_TARGET_NAMES
-        }
-        valid = {
-            name: torch.ones((4,), dtype=torch.float32) for name in ALL_TARGET_NAMES
-        }
+        targets = {name: torch.zeros((4,), dtype=torch.float32) for name in ALL_TARGET_NAMES}
+        valid = {name: torch.ones((4,), dtype=torch.float32) for name in ALL_TARGET_NAMES}
         weights = {name: 0.0 for name in ALL_TARGET_NAMES}
         weights["surv_ante_1"] = float("nan")
         weights["boss_clear"] = float("inf")
@@ -155,14 +150,10 @@ class TestAuditBugFixes(unittest.TestCase):
             [[False, False, False], [True, True, True]],
             dtype=torch.bool,
         )
-        per_row = belief_macro_kl_loss(
-            logits, pi_search, legal_mask, reduction="none"
-        )
+        per_row = belief_macro_kl_loss(logits, pi_search, legal_mask, reduction="none")
         self.assertTrue(torch.isfinite(per_row).all().item())
         self.assertEqual(float(per_row[0].item()), 0.0)
-        mean_loss = belief_macro_kl_loss(
-            logits, pi_search, legal_mask, reduction="mean"
-        )
+        mean_loss = belief_macro_kl_loss(logits, pi_search, legal_mask, reduction="mean")
         self.assertTrue(torch.isfinite(mean_loss).item())
         mean_loss.backward()
         self.assertIsNotNone(logits.grad)
@@ -221,9 +212,7 @@ class TestAuditBugFixes(unittest.TestCase):
             ):
                 found += 1
                 if isinstance(node.value.body, ast.Name) and node.value.body.id == "_receiver":
-                    self.assertTrue(
-                        any(a.arg == "_receiver" for a in node.value.args.args)
-                    )
+                    self.assertTrue(any(a.arg == "_receiver" for a in node.value.args.args))
         self.assertGreaterEqual(found, 2)
 
     def test_grvc_calibration_no_duplicate_train_after_block(self) -> None:

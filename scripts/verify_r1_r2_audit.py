@@ -79,7 +79,9 @@ def _slots_of(group_row: np.ndarray, name: str) -> np.ndarray:
     return flat[offset : offset + slots * dim].reshape(slots, dim)
 
 
-def decode_jokers(group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.ndarray) -> list[dict[str, Any]]:
+def decode_jokers(
+    group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.ndarray
+) -> list[dict[str, Any]]:
     feats = _slots_of(group_row, "jokers")
     start = TOKEN_GROUP_START["jokers"]
     out: list[dict[str, Any]] = []
@@ -107,7 +109,9 @@ def decode_jokers(group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.ndarra
     return out
 
 
-def decode_consumables(group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.ndarray) -> list[dict[str, Any]]:
+def decode_consumables(
+    group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.ndarray
+) -> list[dict[str, Any]]:
     feats = _slots_of(group_row, "consumables")
     start = TOKEN_GROUP_START["consumables"]
     out: list[dict[str, Any]] = []
@@ -127,7 +131,9 @@ def decode_consumables(group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.n
     return out
 
 
-def decode_shop(group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.ndarray) -> list[dict[str, Any]]:
+def decode_shop(
+    group_row: np.ndarray, cat_row: np.ndarray, pad_row: np.ndarray
+) -> list[dict[str, Any]]:
     feats = _slots_of(group_row, "shop")
     start = TOKEN_GROUP_START["shop"]
     out: list[dict[str, Any]] = []
@@ -192,9 +198,7 @@ def physics_score_sig(group_row: np.ndarray) -> np.ndarray:
     jokers = _slots_of(group_row, "jokers")
     shop = _slots_of(group_row, "shop")
     pack = _slots_of(group_row, "pack")
-    return np.concatenate(
-        [jokers[:, 11], shop[:, 12], pack[:, 11]]
-    ).astype(np.float32)
+    return np.concatenate([jokers[:, 11], shop[:, 12], pack[:, 11]]).astype(np.float32)
 
 
 def max_abs_diff(a: np.ndarray, b: np.ndarray) -> float:
@@ -243,11 +247,7 @@ def default_shop_action(
                     if xm:
                         return xm[0][0]
                 elif len(jokers) == 1 and jokers[0]["xmult"] > 0.001:
-                    plus = [
-                        o
-                        for o in options
-                        if o[1]["mult"] > 0.01 and o[1]["xmult"] <= 0.001
-                    ]
+                    plus = [o for o in options if o[1]["mult"] > 0.01 and o[1]["xmult"] <= 0.001]
                     if plus:
                         return plus[0][0]
             return options[0][0]
@@ -530,17 +530,12 @@ def gate2() -> tuple[bool, str]:
             if selected is None and ph == 3 and len(jokers) == 5:
                 eternal = [j for j in jokers if j["eternal"]]
                 sellable = [j for j in jokers if not j["eternal"]]
-                shop_jokers = [
-                    it
-                    for it in shop
-                    if it["is_joker"] and 0 <= it["shop_index"] < 4
-                ]
+                shop_jokers = [it for it in shop if it["is_joker"] and 0 <= it["shop_index"] < 4]
                 if eternal and sellable and shop_jokers:
                     sell_candidates = [
                         j
                         for j in sellable
-                        if 0 <= j["slot"] < 5
-                        and bool(bufs.masks[r][26 + j["slot"]])
+                        if 0 <= j["slot"] < 5 and bool(bufs.masks[r][26 + j["slot"]])
                     ]
                     buy_item = None
                     for s in sell_candidates:
@@ -589,12 +584,10 @@ def gate2() -> tuple[bool, str]:
                             if not bought_ok or not sold_ok:
                                 failures.append(
                                     f"successor joker roster mismatch: parent={parent_keys}, "
-                                    f"succ={succ_keys}, sold={sell_joker['key']}, bought={buy_item['key']}"
+                                    f"succ={succ_keys}, sold={sell_joker['key']}, bought={buy_item['key']}"  # noqa: E501
                                 )
                             if len(succ_jokers) != 5:
-                                failures.append(
-                                    f"successor joker count {len(succ_jokers)} != 5"
-                                )
+                                failures.append(f"successor joker count {len(succ_jokers)} != 5")
                             if not (pmax > 0.0):
                                 failures.append(
                                     f"physics_hint not refreshed after sell->buy ({pmax})"
@@ -609,7 +602,7 @@ def gate2() -> tuple[bool, str]:
                                 failures.append("Eternal sell->buy candidate unexpectedly valid")
                             if not (int(bufs.la_flags[base + 1]) & SHOP_LA_FLAG_INVALID):
                                 failures.append(
-                                    f"Eternal sell candidate missing INVALID flag: {int(bufs.la_flags[base + 1])}"
+                                    f"Eternal sell candidate missing INVALID flag: {int(bufs.la_flags[base + 1])}"  # noqa: E501
                                 )
                             if not (
                                 np.all(bufs.la_g[base + 1] == 0.0)
@@ -639,9 +632,7 @@ def gate2() -> tuple[bool, str]:
             )
             executed_followups += 1
         else:
-            arena.step_batch_i64(
-                np.asarray(acts, dtype=np.int64), batch_latency_ms=0.0
-            )
+            arena.step_batch_i64(np.asarray(acts, dtype=np.int64), batch_latency_ms=0.0)
         steps += 1
     # Final read to verify post-followup buffers are finite.
     if not arena.is_done:
@@ -771,7 +762,9 @@ def gate3() -> tuple[bool, str]:
                             and 0 <= item["shop_index"] < 4
                             and bool(bufs.masks[r, 10 + item["shop_index"]])
                         ):
-                            candidates.append((key, 10 + item["shop_index"], 10 + item["shop_index"]))
+                            candidates.append(
+                                (key, 10 + item["shop_index"], 10 + item["shop_index"])
+                            )
                             break
                     if any(c[0] == key for c in candidates):
                         continue
@@ -819,8 +812,12 @@ def gate3() -> tuple[bool, str]:
                         )
                         _w2, _dt2 = call_shop_la(arena, bufs, r, plans, k, flags=True)
                         diffs = [
-                            max_abs_diff(snap[0].astype(np.float32), bufs.la_valid.astype(np.float32)),
-                            max_abs_diff(snap[1].astype(np.float32), bufs.la_flags.astype(np.float32)),
+                            max_abs_diff(
+                                snap[0].astype(np.float32), bufs.la_valid.astype(np.float32)
+                            ),
+                            max_abs_diff(
+                                snap[1].astype(np.float32), bufs.la_flags.astype(np.float32)
+                            ),
                             max_abs_diff(snap[2], bufs.la_g),
                             max_abs_diff(snap[3], bufs.la_grp),
                             max_abs_diff(snap[4], bufs.la_cat),
@@ -851,8 +848,7 @@ def gate3() -> tuple[bool, str]:
         f"(valid={seen_valid}, flags={seen_flags}), "
         f"live_repeat_max_abs_diff={live_repeat_max_diff:.3f}, "
         f"hidden_RNG_invariant({rust_info}) max_abs_diff={hidden_diff:.3f}, "
-        f"steps={steps}"
-        + (f", failures={failures}" if failures else "")
+        f"steps={steps}" + (f", failures={failures}" if failures else "")
     )
     return ok, metric
 
@@ -913,18 +909,18 @@ def gate4() -> tuple[bool, str]:
                         )
                         succ_keys = [j["key"] for j in succ_jokers]
                         if len(succ_keys) == len(parent_keys) and len(parent_keys) >= 2:
-                            swapped = succ_keys[:2] == [parent_keys[1], parent_keys[0]] and succ_keys[2:] == parent_keys[2:]
+                            swapped = (
+                                succ_keys[:2] == [parent_keys[1], parent_keys[0]]
+                                and succ_keys[2:] == parent_keys[2:]
+                            )
                             if not swapped:
                                 failures.append(
-                                    f"joker order not swapped: parent={parent_keys}, succ={succ_keys}"
+                                    f"joker order not swapped: parent={parent_keys}, succ={succ_keys}"  # noqa: E501
                                 )
                             if not (
-                                succ_jokers[0]["mult"] > 0.01
-                                and succ_jokers[1]["xmult"] > 0.001
+                                succ_jokers[0]["mult"] > 0.01 and succ_jokers[1]["xmult"] > 0.001
                             ):
-                                failures.append(
-                                    "post-swap joker mult/xmult features not reordered"
-                                )
+                                failures.append("post-swap joker mult/xmult features not reordered")
                         else:
                             failures.append("joker count changed or <2 after swap")
                         parent_sig = physics_sig(bufs.grp[r])
@@ -1142,17 +1138,10 @@ def gate5() -> tuple[bool, str]:
             shop_steps = [i for i, p in enumerate(phases) if p == 3]
             shop_counts[deck] = len(shop_steps)
             physics_nonzero[deck] = sum(
-                1
-                for i in shop_steps
-                if np.max(np.abs(physics_sig(base["grp"][i, 0]))) > 0.0
+                1 for i in shop_steps if np.max(np.abs(physics_sig(base["grp"][i, 0]))) > 0.0
             )
         shop_ok = all(shop_counts[d] > 0 for d in ("b_red", "b_plasma"))
-        ok = (
-            max_diff == 0.0
-            and boss_features_ok
-            and averaging_ok
-            and shop_ok
-        )
+        ok = max_diff == 0.0 and boss_features_ok and averaging_ok and shop_ok
         metric = (
             f"cycles={cycles} decks=2 steps/cycle={G5_STEPS + 1} "
             f"shop_steps={shop_counts['b_red']}/{shop_counts['b_plasma']} "
@@ -1206,11 +1195,9 @@ def gate6() -> tuple[bool, str]:
         env.reset_all_tokens_into(b.obs, b.masks, b.g, b.grp, b.cat, b.pad)
         if b.g.shape != (1, GLOBAL_V8) or b.grp.shape != (1, GROUP_V8):
             failures.append(f"{key}: token dims {b.g.shape}/{b.grp.shape}")
-        for step in range(15):
+        for _step in range(15):
             if not (
-                np.isfinite(b.obs).all()
-                and np.isfinite(b.g).all()
-                and np.isfinite(b.grp).all()
+                np.isfinite(b.obs).all() and np.isfinite(b.g).all() and np.isfinite(b.grp).all()
             ):
                 total_nan_inf += 1
             infos = _g5_step(env, b)
@@ -1220,9 +1207,7 @@ def gate6() -> tuple[bool, str]:
                 if bool(info.get("TimeLimit.truncated", False)):
                     truncated_count += 1
             if not (
-                np.isfinite(b.obs).all()
-                and np.isfinite(b.g).all()
-                and np.isfinite(b.grp).all()
+                np.isfinite(b.obs).all() and np.isfinite(b.g).all() and np.isfinite(b.grp).all()
             ):
                 total_nan_inf += 1
         summary = json.loads(env.steering_metrics_json())

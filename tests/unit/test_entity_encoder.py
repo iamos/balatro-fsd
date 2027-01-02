@@ -11,7 +11,6 @@ from balatro_fsd.training.encoder import (
     MACRO_ID_REROLL_BOSS,
     MAX_ENTITIES,
     NUM_MACRO_ACTIONS,
-    NUM_MACRO_ACTIONS_V3,
     action_to_macro_id,
     encode_hybrid_obs_and_mask,
     encode_state,
@@ -92,7 +91,8 @@ class EntityEncoderUnitTest(unittest.TestCase):
             "can_play_hand": True,
         }
 
-        # Shop: sell joker legal, planet/no-target consumable (idx 0) legal, hand-targeted (idx 1) blocked.
+        # Shop: sell joker legal, planet/no-target consumable (idx 0) legal, hand-targeted (idx 1)
+        # blocked.
         shop_snap = {
             "phase": "shop",
             "jokers": [base_joker],
@@ -104,10 +104,10 @@ class EntityEncoderUnitTest(unittest.TestCase):
         _, ent_shop, _, shop_mask, jids_shop = encode_state_v2(shop_snap, base_mask)
         self.assertEqual(jids_shop[1], JOKER_KEY_TO_ID["j_green_joker"])
         self.assertGreater(ent_shop[1][7], 0.0)  # mult_val > 0
-        self.assertEqual(ent_shop[1][9], 1.0)    # is_scaling == True
-        self.assertTrue(shop_mask[26])           # Sell Joker #0 legal in shop
-        self.assertTrue(shop_mask[31])           # Planet/no-target consumable legal in shop
-        self.assertTrue(shop_mask[32])           # Hand-targeted Tarot phase-gate removed (engine decides)
+        self.assertEqual(ent_shop[1][9], 1.0)  # is_scaling == True
+        self.assertTrue(shop_mask[26])  # Sell Joker #0 legal in shop
+        self.assertTrue(shop_mask[31])  # Planet/no-target consumable legal in shop
+        self.assertTrue(shop_mask[32])  # Hand-targeted Tarot phase-gate removed (engine decides)
 
         # Selecting hand (non-Verdant Leaf): phase gate removed, engine mask controls legality.
         hand_snap = {
@@ -147,7 +147,13 @@ class EntityEncoderUnitTest(unittest.TestCase):
         self.assertEqual(MAX_ENTITIES, 28)
         self.assertEqual(HYBRID_OBS_DIM, 769)
         hands = [
-            {"name": f"Hand{i}", "level": 1 if i != 6 else 5, "chips": 35.0 if i != 6 else 95.0, "mult": 4.0 if i != 6 else 12.0, "played": 0}
+            {
+                "name": f"Hand{i}",
+                "level": 1 if i != 6 else 5,
+                "chips": 35.0 if i != 6 else 95.0,
+                "mult": 4.0 if i != 6 else 12.0,
+                "played": 0,
+            }
             for i in range(12)
         ]
         snap = {
@@ -224,7 +230,9 @@ class EntityEncoderUnitTest(unittest.TestCase):
             "pack_cards": [],
         }
         _, m_needle = encode_hybrid_obs_and_mask(
-            needle_snap, base_mask, {"expected_score": 400.0, "clears_blind": False, "hand_type": "Pair"}
+            needle_snap,
+            base_mask,
+            {"expected_score": 400.0, "clears_blind": False, "hand_type": "Pair"},
         )
         self.assertFalse(m_needle[3])
         self.assertTrue(m_needle[4])
@@ -245,14 +253,18 @@ class EntityEncoderUnitTest(unittest.TestCase):
             "pack_cards": [],
         }
         _, m_mouth = encode_hybrid_obs_and_mask(
-            mouth_snap, base_mask, {"expected_score": 50.0, "clears_blind": False, "hand_type": "High Card"}
+            mouth_snap,
+            base_mask,
+            {"expected_score": 50.0, "clears_blind": False, "hand_type": "High Card"},
         )
         self.assertFalse(m_mouth[3])
         self.assertTrue(m_mouth[4])
 
         # Zero-score combat (Mouth lock with no valid hand / The Eye repeated hand): Discard forced.
         _, m_zero = encode_hybrid_obs_and_mask(
-            mouth_snap, base_mask, {"expected_score": 0.0, "clears_blind": False, "hand_type": "High Card"}
+            mouth_snap,
+            base_mask,
+            {"expected_score": 0.0, "clears_blind": False, "hand_type": "High Card"},
         )
         self.assertFalse(m_zero[3])
         self.assertTrue(m_zero[4])
@@ -281,7 +293,9 @@ class EntityEncoderUnitTest(unittest.TestCase):
             "last_tarot_planet": "c_jupiter",
             "held_tags": ["tag_double", "tag_investment"],
             "round_played_hands": [False] * 6 + [True] + [False] * 5,
-            "poker_hands": [{"level": 1, "chips": 10.0, "mult": 1.0, "played": 4} for _ in range(12)],
+            "poker_hands": [
+                {"level": 1, "chips": 10.0, "mult": 1.0, "played": 4} for _ in range(12)
+            ],
             "deck_total": 52,
             "deck_remaining": 44,
             "deck_summary": {
@@ -315,7 +329,14 @@ class EntityEncoderUnitTest(unittest.TestCase):
         act, _ = macro_id_to_action(MACRO_ID_REROLL_BOSS, snap_blind, mask_blind)
         self.assertEqual(act, ["RerollBoss"])
 
-        snap_shop = {"phase": "shop", "hand": [], "jokers": [], "consumables": [], "shop_items": [], "pack_cards": []}
+        snap_shop = {
+            "phase": "shop",
+            "hand": [],
+            "jokers": [],
+            "consumables": [],
+            "shop_items": [],
+            "pack_cards": [],
+        }
         mask_shop = {"can_next_round": True, "sellable_consumable_indices": [0, 1]}
         _, _, _, shop_mask = encode_state(snap_shop, mask_shop)
         self.assertTrue(shop_mask[34])

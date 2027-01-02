@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -18,6 +19,8 @@ from typing import Any
 
 from balatro_fsd.training.obs_versions import OBS_VERSION_V9, OBS_VERSION_V11
 from balatro_fsd.util.json_safe import json_safe_cli as _json_safe
+
+_LOG = logging.getLogger(__name__)
 
 REVIEW_SCRIPT = "review_lost_games.py"
 TRAIN_SCRIPT = "train_token_ppo.py"
@@ -583,8 +586,8 @@ def _detect_physical_cores() -> int:
             value = int(out)
             if value > 0:
                 return value
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L586: %s", _exc)
     elif sys.platform.startswith("linux"):
         try:
             cores: set[tuple[str, str]] = set()
@@ -606,8 +609,8 @@ def _detect_physical_cores() -> int:
                 cores.add((phys_id, core_id))
             if cores:
                 return len(cores)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L609: %s", _exc)
     logical = int(os.cpu_count() or 1)
     return max(1, logical)
 
@@ -636,14 +639,14 @@ def resolve_auto_device(torch_module: Any | None = None) -> str:
         mps_fn = getattr(mps_backend, "is_available", None)
         if callable(mps_fn) and bool(mps_fn()):
             return "mps"
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L639: %s", _exc)
     try:
         cuda_fn = getattr(getattr(torch_module, "cuda", None), "is_available", None)
         if callable(cuda_fn) and bool(cuda_fn()):
             return "cuda"
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L645: %s", _exc)
     return "cpu"
 
 

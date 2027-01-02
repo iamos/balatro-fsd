@@ -38,17 +38,15 @@ from balatro_fsd.cli_presets import (  # noqa: E402,F401
     STANDARD_DEFAULTS,
     V39C_EXIT_SEED_MAX_INDEX,
     V39C_NUM_SEEDS,
-    V39C_PRESET_NAMES,
     V39C_POSITIVE_MINING,
+    V39C_PRESET_NAMES,
     V39C_RESET_EXIT_SCHEDULE,
     V39C_SEED_START,
     is_v39c_preset,
     validate_v39c_seed_window,
 )
-from balatro_fsd.review.postgame_review import (  # noqa: E402
-    CATEGORIES as REVIEW_CATEGORIES,
-    DEFAULT_REVIEW_CATEGORIES,
-)
+from balatro_fsd.review.postgame_review import CATEGORIES as REVIEW_CATEGORIES  # noqa: E402
+from balatro_fsd.review.postgame_review import DEFAULT_REVIEW_CATEGORIES  # noqa: E402
 from balatro_fsd.training.obs_versions import (  # noqa: E402
     OBS_VERSION_CHOICES,
     OBS_VERSION_V9,
@@ -170,9 +168,7 @@ def _resolve_review_categories(categories: Any) -> tuple[str, ...]:
         raise ValueError("review categories must be non-empty")
     unknown = [c for c in cats if c not in REVIEW_CATEGORIES]
     if unknown:
-        raise ValueError(
-            f"unknown review categories {unknown}; allowed: {list(REVIEW_CATEGORIES)}"
-        )
+        raise ValueError(f"unknown review categories {unknown}; allowed: {list(REVIEW_CATEGORIES)}")
     # Preserve order while deduplicating.
     seen: set[str] = set()
     out: list[str] = []
@@ -197,14 +193,9 @@ def _validate_fighting_spirit_overrides(
     )
     if not math.isfinite(coef) or coef < 0.0 or coef >= 1.0:
         raise ValueError(
-            "loss_terminal_score_coef must be finite with 0 <= coef < 1.0, "
-            f"got {coef}"
+            f"loss_terminal_score_coef must be finite with 0 <= coef < 1.0, got {coef}"
         )
-    vmin = (
-        STANDARD_DEFAULTS["value_v_min"]
-        if value_v_min is None
-        else float(value_v_min)
-    )
+    vmin = STANDARD_DEFAULTS["value_v_min"] if value_v_min is None else float(value_v_min)
     if vmin is not None and (not math.isfinite(float(vmin)) or float(vmin) >= 1.0):
         raise ValueError(f"value_v_min must be finite and < 1.0, got {vmin}")
     warmup = int(
@@ -270,9 +261,7 @@ def _train_override_flags(
     if fighting["value_v_min"] is not None:
         flags.extend(["--value-v-min", repr(float(fighting["value_v_min"]))])
     if fighting["score_ratio_tie_tau"] is not None:
-        flags.extend(
-            ["--score-ratio-tie-tau", repr(float(fighting["score_ratio_tie_tau"]))]
-        )
+        flags.extend(["--score-ratio-tie-tau", repr(float(fighting["score_ratio_tie_tau"]))])
     return flags
 
 
@@ -329,9 +318,7 @@ def build_pipeline_plan(
     std = dict(STANDARD_DEFAULTS)
     preset_name = str(preset).strip().lower()
     if preset_name not in REVIEW_PRESETS:
-        raise ValueError(
-            f"unsupported preset {preset!r}; expected one of {list(REVIEW_PRESETS)}"
-        )
+        raise ValueError(f"unsupported preset {preset!r}; expected one of {list(REVIEW_PRESETS)}")
     step = str(from_step).strip().lower()
     if step not in PIPELINE_STEPS:
         raise ValueError(
@@ -339,13 +326,7 @@ def build_pipeline_plan(
         )
     tag_source = gen_tag if gen_tag is not None else run_name
     rn = str(tag_source).strip()
-    if (
-        not rn
-        or Path(rn).name != rn
-        or rn in (".", "..")
-        or "/" in rn
-        or "\\" in rn
-    ):
+    if not rn or Path(rn).name != rn or rn in (".", "..") or "/" in rn or "\\" in rn:
         raise ValueError(f"gen_tag/run_name must be a simple file-safe name, got {tag_source!r}")
     ckpt_source = parent_ckpt if parent_ckpt is not None else checkpoint
     if ckpt_source is None or not str(ckpt_source).strip():
@@ -364,19 +345,13 @@ def build_pipeline_plan(
     except ValueError as exc:
         raise ValueError(f"unsupported obs_version: {obs_version!r}") from exc
     warm_v9_to_v10 = (
-        bool(allow_v9_to_v10_warmstart)
-        if allow_v9_to_v10_warmstart is not None
-        else False
+        bool(allow_v9_to_v10_warmstart) if allow_v9_to_v10_warmstart is not None else False
     )
     warm_v9_to_v11 = (
-        bool(allow_v9_to_v11_warmstart)
-        if allow_v9_to_v11_warmstart is not None
-        else False
+        bool(allow_v9_to_v11_warmstart) if allow_v9_to_v11_warmstart is not None else False
     )
     warm_v10_to_v11 = (
-        bool(allow_v10_to_v11_warmstart)
-        if allow_v10_to_v11_warmstart is not None
-        else False
+        bool(allow_v10_to_v11_warmstart) if allow_v10_to_v11_warmstart is not None else False
     )
     warm_flags: list[str] = []
 
@@ -386,22 +361,16 @@ def build_pipeline_plan(
         or rn.lower().startswith("v39c")
         or str(run_name).strip().lower().startswith("v39c")
     )
-    default_seed_start = (
-        V39C_SEED_START if v39c_preset else int(std["seeds_start"])
-    )
+    default_seed_start = V39C_SEED_START if v39c_preset else int(std["seeds_start"])
     default_num_seeds = V39C_NUM_SEEDS if v39c_preset else int(std["num_seeds"])
     default_exit_seed_max = (
-        V39C_EXIT_SEED_MAX_INDEX
-        if v39c_preset
-        else int(std["exit_seed_max_index"])
+        V39C_EXIT_SEED_MAX_INDEX if v39c_preset else int(std["exit_seed_max_index"])
     )
     window = _resolve_seed_window(
         seeds_start=int(default_seed_start if seeds_start is None else seeds_start),
         num_seeds=int(default_num_seeds if num_seeds is None else num_seeds),
         exit_seed_max_index=int(
-            default_exit_seed_max
-            if exit_seed_max_index is None
-            else exit_seed_max_index
+            default_exit_seed_max if exit_seed_max_index is None else exit_seed_max_index
         ),
     )
     if v39c_requested:
@@ -425,28 +394,20 @@ def build_pipeline_plan(
         else noncombat_exploration_injection
     )
     noncombat_m = int(
-        std["noncombat_candidates_m"]
-        if noncombat_candidates_m is None
-        else noncombat_candidates_m
+        std["noncombat_candidates_m"] if noncombat_candidates_m is None else noncombat_candidates_m
     )
     if noncombat_m < 2:
         raise ValueError(f"noncombat_candidates_m must be >= 2, got {noncombat_m}")
-    max_infl = int(
-        std["max_inflections"] if max_inflections is None else max_inflections
-    )
+    max_infl = int(std["max_inflections"] if max_inflections is None else max_inflections)
     if max_infl < 1:
         raise ValueError(f"max_inflections must be >= 1, got {max_infl}")
     categories_tuple = _resolve_review_categories(categories)
     categories_arg = ",".join(categories_tuple)
     pwin_tie = bool(
-        std["pwin_tie_score_ratio"]
-        if pwin_tie_score_ratio is None
-        else pwin_tie_score_ratio
+        std["pwin_tie_score_ratio"] if pwin_tie_score_ratio is None else pwin_tie_score_ratio
     )
     cps_aux = bool(
-        std["cps_single_blind_aux"]
-        if cps_single_blind_aux is None
-        else cps_single_blind_aux
+        std["cps_single_blind_aux"] if cps_single_blind_aux is None else cps_single_blind_aux
     )
     audit_enabled = bool(
         std["audit_exit_dataset"] if audit_exit_dataset is None else audit_exit_dataset
@@ -488,9 +449,7 @@ def build_pipeline_plan(
     grvc_train_npz = run_dir / (
         f"grvc_train_{window['grvc_train_start']}_{window['grvc_train_end']}.npz"
     )
-    grvc_val_npz = run_dir / (
-        f"grvc_val_{window['grvc_val_start']}_{window['grvc_val_end']}.npz"
-    )
+    grvc_val_npz = run_dir / (f"grvc_val_{window['grvc_val_start']}_{window['grvc_val_end']}.npz")
     grvc_ckpt = run_dir / f"{rn}_grvc_calibrated.pt"
     grvc_report = run_dir / "grvc_report.json"
     exit_jsonl = run_dir / f"{rn}_exit_all_candidates.jsonl"
@@ -738,9 +697,7 @@ def build_pipeline_plan(
         else:
             extra = [f"--extra-train-flag={tok}" for tok in train_flags]
             converge_reset_flags = (
-                ["--reset-exit-schedule-on-start"]
-                if reset_exit_schedule_enabled
-                else []
+                ["--reset-exit-schedule-on-start"] if reset_exit_schedule_enabled else []
             )
             converge_warm_flags = list(warm_flags)
             train_cmd = _stage_cmd(
@@ -896,10 +853,11 @@ def build_pipeline_plan(
         "expected_outputs": [p for stage in stages for p in stage["expected_outputs"]],
     }
 
+
 def _finite_float(value: Any) -> float | None:
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if out != out or out in (float("inf"), float("-inf")):
         return None
@@ -988,8 +946,7 @@ def check_grvc_gate(
 
 def _print_gate_failure(details: dict[str, Any]) -> None:
     print(
-        "[pipeline] GRVC gate FAILED: "
-        + json.dumps(details, sort_keys=True, ensure_ascii=False),
+        "[pipeline] GRVC gate FAILED: " + json.dumps(details, sort_keys=True, ensure_ascii=False),
         file=sys.stderr,
     )
 
@@ -1069,9 +1026,7 @@ def execute_pipeline(plan: dict[str, Any]) -> int:
                         "val_ece": details["val_ece"],
                         "train_ece": details["train_ece"],
                         "abs_train_val_gap": details["abs_train_val_gap"],
-                        "policy_logits_max_abs_diff": details[
-                            "policy_logits_max_abs_diff"
-                        ],
+                        "policy_logits_max_abs_diff": details["policy_logits_max_abs_diff"],
                     },
                     sort_keys=True,
                 ),
@@ -1102,10 +1057,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="One-command v38c pipeline: GRVC -> Pool Reanalyze -> GISE/segment training"
     )
-    parser.add_argument("--checkpoint", default=None, help="Parent checkpoint (alias for --parent-ckpt).")
+    parser.add_argument(
+        "--checkpoint", default=None, help="Parent checkpoint (alias for --parent-ckpt)."
+    )
     parser.add_argument("--parent-ckpt", default=None, help="Parent checkpoint path.")
-    parser.add_argument("--run-name", default=None, help="Generation run name (alias for --gen-tag).")
-    parser.add_argument("--gen-tag", default=None, help="Generation tag (artifact run directory name).")
+    parser.add_argument(
+        "--run-name", default=None, help="Generation run name (alias for --gen-tag)."
+    )
+    parser.add_argument(
+        "--gen-tag", default=None, help="Generation tag (artifact run directory name)."
+    )
     parser.add_argument(
         "--preset",
         choices=REVIEW_PRESETS,
@@ -1154,13 +1115,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--end-segment",
         type=int,
         default=None,
-        help="Optional final segment; when set, train stage runs run_v32a_converge.py segments 1..N.",
+        help="Optional final segment; when set, train stage runs run_v32a_converge.py segments 1..N.",  # noqa: E501
     )
     parser.add_argument(
         "--balanced-extraction",
         action=argparse.BooleanOptionalAction,
         default=bool(STANDARD_DEFAULTS["balanced_extraction"]),
-        help="Review balanced extraction (standard default ON; opt-out with --no-balanced-extraction).",
+        help="Review balanced extraction (standard default ON; opt-out with --no-balanced-extraction).",  # noqa: E501
     )
     parser.add_argument(
         "--ante-stratified-noncombat",
@@ -1211,13 +1172,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--pwin-tie-score-ratio",
         action=argparse.BooleanOptionalAction,
         default=bool(STANDARD_DEFAULTS["pwin_tie_score_ratio"]),
-        help="GISE/review p_win tie score-ratio (standard default ON; opt-out with --no-pwin-tie-score-ratio).",
+        help="GISE/review p_win tie score-ratio (standard default ON; opt-out with --no-pwin-tie-score-ratio).",  # noqa: E501
     )
     parser.add_argument(
         "--cps-single-blind-aux",
         action=argparse.BooleanOptionalAction,
         default=bool(STANDARD_DEFAULTS["cps_single_blind_aux"]),
-        help="Review cSell single-blind aux (standard default ON; opt-out with --no-cps-single-blind-aux).",
+        help="Review cSell single-blind aux (standard default ON; opt-out with --no-cps-single-blind-aux).",  # noqa: E501
     )
     parser.add_argument(
         "--positive-mining",
@@ -1302,22 +1263,16 @@ def main(argv: list[str] | None = None) -> int:
             deck=(args.deck if "deck" in explicit else None),
             preset=args.preset,
             from_step=args.from_step,
-            seeds_start=(
-                args.seeds_start if "seeds_start" in explicit else None
-            ),
+            seeds_start=(args.seeds_start if "seeds_start" in explicit else None),
             num_seeds=(args.num_seeds if "num_seeds" in explicit else None),
             exit_seed_max_index=(
-                args.exit_seed_max_index
-                if "exit_seed_max_index" in explicit
-                else None
+                args.exit_seed_max_index if "exit_seed_max_index" in explicit else None
             ),
             prev_exit_dataset=args.prev_exit_dataset,
             end_segment=args.end_segment,
             balanced_extraction=bool(args.balanced_extraction),
             ante_stratified_noncombat=bool(args.ante_stratified_noncombat),
-            noncombat_exploration_injection=bool(
-                args.noncombat_exploration_injection
-            ),
+            noncombat_exploration_injection=bool(args.noncombat_exploration_injection),
             noncombat_candidates_m=int(args.noncombat_candidates_m),
             max_inflections=int(args.max_inflections),
             categories=args.categories,
@@ -1329,12 +1284,8 @@ def main(argv: list[str] | None = None) -> int:
             reset_exit_schedule=args.reset_exit_schedule,
             obs_version=args.obs_version,
             allow_v9_to_v10_warmstart=bool(args.allow_v9_to_v10_warmstart),
-            allow_v9_to_v11_warmstart=bool(
-                getattr(args, "allow_v9_to_v11_warmstart", False)
-            ),
-            allow_v10_to_v11_warmstart=bool(
-                getattr(args, "allow_v10_to_v11_warmstart", False)
-            ),
+            allow_v9_to_v11_warmstart=bool(getattr(args, "allow_v9_to_v11_warmstart", False)),
+            allow_v10_to_v11_warmstart=bool(getattr(args, "allow_v10_to_v11_warmstart", False)),
             loss_terminal_score_coef=args.loss_terminal_score_coef,
             value_v_min=args.value_v_min,
             critic_warmup_updates=args.critic_warmup_updates,

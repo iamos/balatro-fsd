@@ -43,9 +43,7 @@ if str(ROOT / "src") not in sys.path:
 from balatro_fsd.training.obs_versions import OBS_VERSION_V11  # noqa: E402
 
 V40_CANDIDATE_PATH = "artifacts/v40_true_win/phase3_vsr_exit/V40_CANDIDATE.pt"
-V40_CANDIDATE_SHA256 = (
-    "34e7a07a7a6457a8a4f149552f039557aef701d39f5303ce710d251c863bd699"
-)
+V40_CANDIDATE_SHA256 = "34e7a07a7a6457a8a4f149552f039557aef701d39f5303ce710d251c863bd699"
 
 UNSEEN_V41_STAGE1: tuple[str, int, int] = ("UNSEEN_V41_", 21500, 500)
 UNSEEN_V41_STAGE2: tuple[str, int, int] = ("UNSEEN_V41_", 22000, 1000)
@@ -71,9 +69,7 @@ DEFAULT_PILOT_KL_BETA0 = 0.02
 # per cycle. 180 cycles * 32768 = 5,898,240 steps <= 200 cycles * 32768 = 6,553,600,
 # so kl_beta decays cleanly from 0.02 -> 0.0 before the end of seg2.
 DEFAULT_PILOT_KL_KICKSTART_CYCLES = 180
-DEFAULT_PILOT_KL_KICKSTART_STEPS = (
-    DEFAULT_PILOT_KL_KICKSTART_CYCLES * DEFAULT_ROLLOUT_STEPS
-)
+DEFAULT_PILOT_KL_KICKSTART_STEPS = DEFAULT_PILOT_KL_KICKSTART_CYCLES * DEFAULT_ROLLOUT_STEPS
 
 DEFAULT_FDR_MIN_ANTE = 1
 DEFAULT_FDR_MAX_ANTE = 5
@@ -105,8 +101,16 @@ PROMOTION_CRITERIA: dict[str, Any] = {
         "prefix": "UNSEEN_V41_",
         "start": 21500,
         "end_inclusive": 22999,
-        "stage1": {"prefix": UNSEEN_V41_STAGE1[0], "start": UNSEEN_V41_STAGE1[1], "games": UNSEEN_V41_STAGE1[2]},
-        "stage2": {"prefix": UNSEEN_V41_STAGE2[0], "start": UNSEEN_V41_STAGE2[1], "games": UNSEEN_V41_STAGE2[2]},
+        "stage1": {
+            "prefix": UNSEEN_V41_STAGE1[0],
+            "start": UNSEEN_V41_STAGE1[1],
+            "games": UNSEEN_V41_STAGE1[2],
+        },
+        "stage2": {
+            "prefix": UNSEEN_V41_STAGE2[0],
+            "start": UNSEEN_V41_STAGE2[1],
+            "games": UNSEEN_V41_STAGE2[2],
+        },
         "total_games": UNSEEN_V41_STAGE1[2] + UNSEEN_V41_STAGE2[2],
     },
     "reference_only_window": {
@@ -145,7 +149,7 @@ def _finite_float(value: Any) -> float | None:
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return num if math.isfinite(num) else None
 
@@ -173,9 +177,7 @@ def verify_file_sha256(path: Path | str, expected_sha256: str) -> str:
             digest.update(chunk)
     actual = digest.hexdigest().lower()
     if actual != expected:
-        raise ValueError(
-            f"SHA-256 mismatch for {target}: expected {expected}, got {actual}"
-        )
+        raise ValueError(f"SHA-256 mismatch for {target}: expected {expected}, got {actual}")
     return actual
 
 
@@ -202,9 +204,7 @@ def validate_seed_window(
         raise ValueError(f"seed_start must be >= 0, got {seed_start}")
     for forbidden in _FORBIDDEN_SEED_PREFIXES:
         if upper_prefix.startswith(forbidden):
-            raise ValueError(
-                f"seed prefix {norm_prefix!r} is a sealed holdout and forbidden"
-            )
+            raise ValueError(f"seed prefix {norm_prefix!r} is a sealed holdout and forbidden")
     if not allow_v40_reference and upper_prefix == V40_UNSEEN_REF[0].upper():
         ref_start = V40_UNSEEN_REF[1]
         ref_end = ref_start + V40_UNSEEN_REF[2] - 1
@@ -239,14 +239,10 @@ def _common_v41_converge_flags(
     """Assemble ``scripts/run_v32a_converge.py`` flags verified against its parser."""
     if weight_decay is not None:
         if isinstance(weight_decay, bool):
-            raise ValueError(
-                f"--weight-decay must be finite and >= 0, got {weight_decay!r}"
-            )
+            raise ValueError(f"--weight-decay must be finite and >= 0, got {weight_decay!r}")
         wd = float(weight_decay)
         if not math.isfinite(wd) or wd < 0.0:
-            raise ValueError(
-                f"--weight-decay must be finite and >= 0, got {weight_decay!r}"
-            )
+            raise ValueError(f"--weight-decay must be finite and >= 0, got {weight_decay!r}")
     extra_train_tokens = [
         "--clip-range",
         repr(float(DEFAULT_CLIP_RANGE)),
@@ -305,11 +301,7 @@ def _common_v41_converge_flags(
         str(seed_prefix),
         "--base-lr",
         repr(float(base_lr)),
-        *(
-            ["--weight-decay", repr(float(weight_decay))]
-            if weight_decay is not None
-            else []
-        ),
+        *(["--weight-decay", repr(float(weight_decay))] if weight_decay is not None else []),
         "--lr-min-frac",
         "1.0",
         "--target-kl",
@@ -328,11 +320,7 @@ def _common_v41_converge_flags(
         repr(float(kl_beta0)),
         "--kl-kickstart-steps",
         str(int(kl_kickstart_steps)),
-        *(
-            ["--kl-anchor-checkpoint", str(base_checkpoint)]
-            if float(kl_beta0) > 0.0
-            else []
-        ),
+        *(["--kl-anchor-checkpoint", str(base_checkpoint)] if float(kl_beta0) > 0.0 else []),
         "--async-prefetch-mode",
         "lag1",
         "--public-baseline-source",
@@ -417,9 +405,7 @@ def build_main_cmd(
 ) -> list[str]:
     """Build the V41 main command (default ``--neural-gate-mode block``, KL strictly OFF)."""
     if neural_gate_mode not in ("warn", "block", "off"):
-        raise ValueError(
-            f"invalid neural_gate_mode {neural_gate_mode!r}; expected warn/block/off"
-        )
+        raise ValueError(f"invalid neural_gate_mode {neural_gate_mode!r}; expected warn/block/off")
     py = python_exe or resolve_python()
     base = out_dir.rstrip("/")
     pilot_ckpt = f"{base}/pilot/entity_token_v41_pilot_seg{int(pilot_segments)}.pt"
@@ -523,9 +509,7 @@ def _extract_active_blocks(
         gate = student.get("neural_utilization_gate")
         if isinstance(gate, dict):
             checks = gate.get("checks")
-            if isinstance(checks, dict) and isinstance(
-                checks.get("new_feature_blocks"), dict
-            ):
+            if isinstance(checks, dict) and isinstance(checks.get("new_feature_blocks"), dict):
                 util = checks["new_feature_blocks"]
     if util is None:
         return None
@@ -599,9 +583,7 @@ def extract_pilot_11_metrics(
         "cls_to_pool_ratio": _finite_float(rh.get("cls_to_pool_ratio")),
         "active_blocks": _extract_active_blocks(student, seg_entry),
         "h3_masked_decision_tv": h3_tv,
-        "missed_oneshot_total": int(missed_total)
-        if missed_total is not None
-        else None,
+        "missed_oneshot_total": int(missed_total) if missed_total is not None else None,
         "hl1_fatal": int(hl1_fatal) if _finite_float(hl1_fatal) is not None else None,
         "discard_share": discard_share,
         "d1_3_death_pct": _extract_d1_3_death_pct(student),
@@ -807,9 +789,7 @@ def _run_subprocess(cmd: list[str], *, log_path: Path | None = None) -> int:
         with log_path.open("w", encoding="utf-8") as fh:
             fh.write(f"# cmd={' '.join(cmd)}\n")
             fh.flush()
-            proc = subprocess.run(
-                cmd, cwd=str(ROOT), env=env, stdout=fh, stderr=subprocess.STDOUT
-            )
+            proc = subprocess.run(cmd, cwd=str(ROOT), env=env, stdout=fh, stderr=subprocess.STDOUT)
             return int(proc.returncode)
     proc = subprocess.run(cmd, cwd=str(ROOT), env=env)
     return int(proc.returncode)
@@ -851,8 +831,7 @@ def _extract_sla_pass(student: dict[str, Any]) -> bool:
 def _merge_sla_reports(stages: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate per-stage ``sla`` dicts (fail closed if any stage lacks ``sla``)."""
     all_present = bool(stages) and all(
-        isinstance(s.get("sla"), dict) and isinstance(s["sla"].get("passed"), bool)
-        for s in stages
+        isinstance(s.get("sla"), dict) and isinstance(s["sla"].get("passed"), bool) for s in stages
     )
     softlocks = sum(int(s.get("softlocks", 0) or 0) for s in stages)
     refused = sum(int(s.get("refused_actions", 0) or 0) for s in stages)
@@ -1009,8 +988,7 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
     wins_total = int(d1.get("wins", 0) or 0) + int(d2.get("wins", 0) or 0)
     win_rate_pct = 100.0 * wins_total / total_g
     mean_ante = (
-        float(d1.get("mean_ante", 0.0) or 0.0) * g1
-        + float(d2.get("mean_ante", 0.0) or 0.0) * g2
+        float(d1.get("mean_ante", 0.0) or 0.0) * g1 + float(d2.get("mean_ante", 0.0) or 0.0) * g2
     ) / total_g
     d1_3_1 = _extract_d1_3_death_pct(d1) or 0.0
     d1_3_2 = _extract_d1_3_death_pct(d2) or 0.0
@@ -1067,9 +1045,7 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
         "strategic_diversity": strategic_diversity,
     }
     _write_json(unseen_dir / "unseen_v41_summary.json", out_summary)
-    _write_unseen_report(
-        unseen_dir, summary=out_summary, scorecard=strategic_diversity
-    )
+    _write_unseen_report(unseen_dir, summary=out_summary, scorecard=strategic_diversity)
     print(json.dumps(out_summary, indent=2, sort_keys=True))
     return 0 if verdict["verdict"] == "PROMOTE" else 3
 
@@ -1102,8 +1078,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help=(
-            "Opt-in AdamW weight decay forwarded to train_token_ppo "
-            "(default None = legacy 0.0)."
+            "Opt-in AdamW weight decay forwarded to train_token_ppo (default None = legacy 0.0)."
         ),
     )
     p.add_argument(
@@ -1136,8 +1111,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _check_base_sha_if_needed(args)
 
-    pilot_segs = int(args.max_segments) if (args.mode == "pilot" and args.max_segments) else DEFAULT_PILOT_SEGMENTS
-    main_segs = int(args.max_segments) if (args.mode == "main" and args.max_segments) else DEFAULT_MAIN_SEGMENTS
+    pilot_segs = (
+        int(args.max_segments)
+        if (args.mode == "pilot" and args.max_segments)
+        else DEFAULT_PILOT_SEGMENTS
+    )
+    main_segs = (
+        int(args.max_segments)
+        if (args.mode == "main" and args.max_segments)
+        else DEFAULT_MAIN_SEGMENTS
+    )
     pilot_cmd = build_pilot_cmd(
         base_checkpoint=args.base_checkpoint,
         out_dir=args.out_dir,
@@ -1147,11 +1130,11 @@ def main(argv: list[str] | None = None) -> int:
         deck=str(args.deck),
         weight_decay=args.weight_decay,
     )
-    main_gate_mode = (
-        str(args.neural_gate_mode) if args.neural_gate_mode is not None else "block"
-    )
+    main_gate_mode = str(args.neural_gate_mode) if args.neural_gate_mode is not None else "block"
     main_cmd = build_main_cmd(
-        base_checkpoint=None if args.mode == "dry-run" else (args.base_checkpoint if args.base_checkpoint != V40_CANDIDATE_PATH else None),
+        base_checkpoint=None
+        if args.mode == "dry-run"
+        else (args.base_checkpoint if args.base_checkpoint != V40_CANDIDATE_PATH else None),
         out_dir=args.out_dir,
         max_segments=main_segs,
         cycles_per_segment=args.cycles_per_segment,
@@ -1189,7 +1172,9 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "mode": "dry-run",
             "base_checkpoint": args.base_checkpoint,
-            "expected_sha256": None if (args.allow_from_scratch or args.skip_sha_check) else V40_CANDIDATE_SHA256,
+            "expected_sha256": None
+            if (args.allow_from_scratch or args.skip_sha_check)
+            else V40_CANDIDATE_SHA256,
             "pilot_kl_kickstart_steps": compute_pilot_kl_kickstart_steps(
                 max_segments=pilot_segs,
                 cycles_per_segment=args.cycles_per_segment,
@@ -1216,13 +1201,9 @@ def main(argv: list[str] | None = None) -> int:
         prog_path = pilot_dir / "entity_token_v41_pilot_progress.json"
         eval_data = json.loads(gold_path.read_text(encoding="utf-8"))
         prog_data = (
-            json.loads(prog_path.read_text(encoding="utf-8"))
-            if prog_path.exists()
-            else None
+            json.loads(prog_path.read_text(encoding="utf-8")) if prog_path.exists() else None
         )
-        metrics = extract_pilot_11_metrics(
-            eval_data, prog_data, seg_key=f"seg{pilot_segs}"
-        )
+        metrics = extract_pilot_11_metrics(eval_data, prog_data, seg_key=f"seg{pilot_segs}")
         from balatro_fsd.diagnostics.strategic_diversity import (
             extract_strategic_diversity_scorecard,
         )

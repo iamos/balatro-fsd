@@ -33,14 +33,12 @@ import audit_gold_losses as agl  # noqa: E402
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
 
 from balatro_fsd.diagnostics.repr_health import MissedOneshotTracker  # noqa: E402
-from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
-from balatro_fsd.review.seed_registry import validate_eval_seed_window  # noqa: E402
 from balatro_fsd.review.postgame_review import (  # noqa: E402
-    CandidateStat,
     EXIT_TRAIN_MAX_INDEX,
+    SCHEMA_EXIT_DATASET,
+    CandidateStat,
     InflectionReview,
     PointerAction,
-    SCHEMA_EXIT_DATASET,
     _action_policy_logp,
     _masked_log_softmax_1d,
     _sample_mean_se,
@@ -48,6 +46,8 @@ from balatro_fsd.review.postgame_review import (  # noqa: E402
     validate_exit_train_seed,
     write_exit_dataset,
 )
+from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
+from balatro_fsd.review.seed_registry import validate_eval_seed_window  # noqa: E402
 from balatro_fsd.training.checkpoint import (  # noqa: E402
     checkpoint_obs_version,
     ensure_obs_version_match,
@@ -141,9 +141,7 @@ def _scrub_obj(obj: Any) -> Any:
 
 
 def _b64_f32(arr: np.ndarray) -> str:
-    return base64.b64encode(
-        np.ascontiguousarray(arr, dtype=np.float32).tobytes()
-    ).decode("ascii")
+    return base64.b64encode(np.ascontiguousarray(arr, dtype=np.float32).tobytes()).decode("ascii")
 
 
 def validate_exit_record(record: dict[str, Any]) -> bool:
@@ -214,9 +212,7 @@ def _load_model(
         raise RuntimeError("v35b closed-loop evaluator requires a pointer_v1 checkpoint")
     physics_skip = bool(getattr(model, "use_physics_skip", False))
     physics_skip_dim = int(
-        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
-        if physics_skip
-        else 0
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM) if physics_skip else 0
     )
     return model, cfg, normalize_obs_version(obs_version), physics_skip, physics_skip_dim
 
@@ -382,9 +378,7 @@ def _evaluate_rollout(
     last_pad = np.zeros_like(b["pad"])
     last_physics = np.zeros_like(b["physics"])
     has_last_obs = np.zeros((n,), dtype=bool)
-    init_obs_idx = np.nonzero(
-        (b["status"] == CL_RUNNING) | (b["status"] == CL_CLEARED)
-    )[0]
+    init_obs_idx = np.nonzero((b["status"] == CL_RUNNING) | (b["status"] == CL_CLEARED))[0]
     if init_obs_idx.size:
         last_global[init_obs_idx] = b["global"][init_obs_idx]
         last_group[init_obs_idx] = b["group"][init_obs_idx]
@@ -422,9 +416,7 @@ def _evaluate_rollout(
             ps_t = torch.from_numpy(
                 np.ascontiguousarray(b["physics"][idx, :physics_skip_dim], dtype=np.float32)
             ).to(device)
-        at_mask_bool = (
-            (b["at_mask"][idx, None] >> at_bits[None, :]) & np.uint32(1)
-        ).astype(bool)
+        at_mask_bool = ((b["at_mask"][idx, None] >> at_bits[None, :]) & np.uint32(1)).astype(bool)
         ent_mask_bool = (
             (b["entity_mask"][idx, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
         ).astype(bool)
@@ -439,18 +431,14 @@ def _evaluate_rollout(
             "play_masks": torch.from_numpy(
                 np.ascontiguousarray(b["play_masks"][idx], dtype=np.int64)
             ).to(device),
-            "play_feats": torch.from_numpy(
-                np.ascontiguousarray(b["play_feats"][idx])
-            ).to(device),
+            "play_feats": torch.from_numpy(np.ascontiguousarray(b["play_feats"][idx])).to(device),
             "play_counts": torch.from_numpy(
                 np.ascontiguousarray(b["play_counts"][idx], dtype=np.int64)
             ).to(device),
             "disc_masks": torch.from_numpy(
                 np.ascontiguousarray(b["disc_masks"][idx], dtype=np.int64)
             ).to(device),
-            "disc_feats": torch.from_numpy(
-                np.ascontiguousarray(b["disc_feats"][idx])
-            ).to(device),
+            "disc_feats": torch.from_numpy(np.ascontiguousarray(b["disc_feats"][idx])).to(device),
             "disc_counts": torch.from_numpy(
                 np.ascontiguousarray(b["disc_counts"][idx], dtype=np.int64)
             ).to(device),
@@ -523,15 +511,9 @@ def _evaluate_rollout(
                 card_forced=card_forced_t,
                 action_mode="argmax",
             )
-            a_types = (
-                ptr["action_types"].detach().cpu().numpy().astype(np.int64, copy=False)
-            )
-            e_slots = (
-                ptr["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
-            )
-            t_masks = (
-                ptr["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
-            )
+            a_types = ptr["action_types"].detach().cpu().numpy().astype(np.int64, copy=False)
+            e_slots = ptr["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
+            t_masks = ptr["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
             p_logits = out["play_subset_logits"].detach().float().cpu().numpy()
             d_logits = out["disc_subset_logits"].detach().float().cpu().numpy()
 
@@ -588,9 +570,7 @@ def _evaluate_rollout(
         ps_t = None
         if physics_skip:
             ps_t = torch.from_numpy(
-                np.ascontiguousarray(
-                    physics_src[idx, :physics_skip_dim], dtype=np.float32
-                )
+                np.ascontiguousarray(physics_src[idx, :physics_skip_dim], dtype=np.float32)
             ).to(device)
         with torch.no_grad():
             out_v = _forward_tokens(
@@ -629,9 +609,7 @@ def _evaluate_rollout(
             if math.isfinite(v):
                 scores[wi] = v
     if leaf_value_source == "p_win":
-        leaf_idx = np.nonzero(
-            ((status == CL_ABORTED) | (status == CL_RUNNING)) & has_last_obs
-        )[0]
+        leaf_idx = np.nonzero(((status == CL_ABORTED) | (status == CL_RUNNING)) & has_last_obs)[0]
         if leaf_idx.size:
             vals = _score_leaf_indices(
                 leaf_idx,
@@ -648,7 +626,6 @@ def _evaluate_rollout(
     lost_idx = np.nonzero(status == CL_LOST)[0]
     scores[lost_idx] = 0.0
     return scores, status
-
 
 
 def _aggregate_candidate_worlds(
@@ -793,9 +770,7 @@ def _make_v38_gise_review(
 ) -> InflectionReview | None:
     """Convert one search-triggered decision into a GISE-compatible review."""
     try:
-        seed_ok = validate_exit_train_seed(
-            str(seed), max_index=int(exit_seed_max_index)
-        )
+        seed_ok = validate_exit_train_seed(str(seed), max_index=int(exit_seed_max_index))
     except ValueError:
         return None
     if not cands:
@@ -923,7 +898,9 @@ def _make_v38_gise_review(
         best_mean_pwin=float(best_stat.mean_pwin),
         best_se_pwin=float(best_stat.se_pwin),
         combined_se=float(combined_se),
-        z_score=float(delta / combined_se) if combined_se and math.isfinite(combined_se) and combined_se > 1e-12 else 0.0,
+        z_score=float(delta / combined_se)
+        if combined_se and math.isfinite(combined_se) and combined_se > 1e-12
+        else 0.0,
         accepted=accepted,
         reject_reason="search_accepted" if accepted else "below_search_margin",
         meta={"phase": str(phase), "kind": str(kind)},
@@ -996,8 +973,7 @@ def _build_combat_candidates(
     other_types = [
         at
         for at in POINTER_ENTITY_ACTION_TYPES
-        if at not in (PTR_PLAY, PTR_DISCARD)
-        and bool(at_mask_bool[row, at])
+        if at not in (PTR_PLAY, PTR_DISCARD) and bool(at_mask_bool[row, at])
     ]
     for at in sorted(other_types, key=lambda t: float(type_probs[row, t]), reverse=True)[:1]:
         slots = np.nonzero(ent_mask_bool[row, at])[0]
@@ -1023,9 +999,7 @@ def _build_shop_candidates(
     args: argparse.Namespace,
 ) -> list[tuple[int, int, int, int]]:
     base_at = int(actions_np[row])
-    base_slot = (
-        int(entity_slots_np[row]) if base_at in POINTER_ENTITY_ACTION_TYPES else 0
-    )
+    base_slot = int(entity_slots_np[row]) if base_at in POINTER_ENTITY_ACTION_TYPES else 0
     base = (base_at, base_slot, 0, int(card_targets_np[row]) & 0xFFFF)
     scored: list[tuple[float, tuple[int, int, int, int]]] = []
     for at in PTR_SHOP_ENTITY_TYPES:
@@ -1195,8 +1169,12 @@ def _run_eval(
                 raise RuntimeError(f"pointer mask mismatch {kp} != {k}")
 
             g_t, grp_t, cat_t, pad_t = native_token_tensors(
-                global_f[:k], group_f[:k], cat_f[:k], pad_f[:k],
-                device=device, obs_version=obs_version,
+                global_f[:k],
+                group_f[:k],
+                cat_f[:k],
+                pad_f[:k],
+                device=device,
+                obs_version=obs_version,
             )
             ps_t = (
                 torch.from_numpy(
@@ -1206,24 +1184,22 @@ def _run_eval(
                 else None
             )
             subset_kwargs = {
-                "play_masks": torch.from_numpy(
-                    np.ascontiguousarray(play_m[:k], dtype=np.int64)
-                ).to(device),
+                "play_masks": torch.from_numpy(np.ascontiguousarray(play_m[:k], dtype=np.int64)).to(
+                    device
+                ),
                 "play_feats": torch.from_numpy(np.ascontiguousarray(play_f[:k])).to(device),
                 "play_counts": torch.from_numpy(
                     np.ascontiguousarray(play_c[:k], dtype=np.int64)
                 ).to(device),
-                "disc_masks": torch.from_numpy(
-                    np.ascontiguousarray(disc_m[:k], dtype=np.int64)
-                ).to(device),
+                "disc_masks": torch.from_numpy(np.ascontiguousarray(disc_m[:k], dtype=np.int64)).to(
+                    device
+                ),
                 "disc_feats": torch.from_numpy(np.ascontiguousarray(disc_f[:k])).to(device),
                 "disc_counts": torch.from_numpy(
                     np.ascontiguousarray(disc_c[:k], dtype=np.int64)
                 ).to(device),
             }
-            at_mask_bool = (
-                (at_buf[:k, None] >> at_bits[None, :]) & np.uint32(1)
-            ).astype(bool)
+            at_mask_bool = ((at_buf[:k, None] >> at_bits[None, :]) & np.uint32(1)).astype(bool)
             ent_mask_bool = (
                 (ent_buf[:k, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
             ).astype(bool)
@@ -1249,10 +1225,7 @@ def _run_eval(
                     subset_kwargs=subset_kwargs,
                 )
                 logits_t = out["policy_logits"].float()
-                finite_batch = (
-                    torch.isfinite(logits_t).all()
-                    & torch.isfinite(out["value"]).all()
-                )
+                finite_batch = torch.isfinite(logits_t).all() & torch.isfinite(out["value"]).all()
                 if not bool(finite_batch.item()):
                     nan_counter[0] += 1
                 ptr_sample = sample_pointer_policy(
@@ -1359,9 +1332,7 @@ def _run_eval(
                             flat_cm[base + ci] = cm
                             flat_tm[base + ci] = tm
                     selected = [
-                        i
-                        for i in range(len(trigger_rows))
-                        if i in cand_lists and counts[i] > 0
+                        i for i in range(len(trigger_rows)) if i in cand_lists and counts[i] > 0
                     ]
                     if selected and int(counts.sum()) > 0:
                         # Compact arrays for selected rows only.
@@ -1422,9 +1393,7 @@ def _run_eval(
                             for ci in range(n_c):
                                 world_base = (sel_pos_c * max_c + ci) * wpc
                                 cand_scores.append(
-                                    _aggregate_candidate_worlds(
-                                        scores, statuses, world_base, wpc
-                                    )
+                                    _aggregate_candidate_worlds(scores, statuses, world_base, wpc)
                                 )
                             search_triggers += 1
                             valid_idx = [i for i, v in enumerate(cand_scores) if v is not None]
@@ -1474,9 +1443,7 @@ def _run_eval(
                                     args=args,
                                 )
                                 if rec is not None and validate_exit_record(rec):
-                                    rec_json = json.dumps(
-                                        _scrub_obj(rec), separators=(",", ":")
-                                    )
+                                    rec_json = json.dumps(_scrub_obj(rec), separators=(",", ":"))
                                     export_fh.write(rec_json + "\n")
                                     exit_records += 1
                             if gise_export_path is not None and (override or confident_gain):
@@ -1543,9 +1510,7 @@ def _run_eval(
                         if not trigger and float(top1_prob[row]) < float(
                             args.shop_uncertain_threshold
                         ):
-                            trigger = bool(
-                                float(gap_prob[row]) <= float(args.shop_gap_threshold)
-                            )
+                            trigger = bool(float(gap_prob[row]) <= float(args.shop_gap_threshold))
                     if trigger:
                         shop_trigger_rows.append(row)
                 if shop_trigger_rows:
@@ -1642,9 +1607,7 @@ def _run_eval(
                             for ci in range(n_c):
                                 world_base = (sel_pos * max_c + ci) * wpc
                                 cand_scores.append(
-                                    _aggregate_candidate_worlds(
-                                        scores, statuses, world_base, wpc
-                                    )
+                                    _aggregate_candidate_worlds(scores, statuses, world_base, wpc)
                                 )
                             search_triggers += 1
                             valid_idx = [i for i, v in enumerate(cand_scores) if v is not None]
@@ -1694,9 +1657,7 @@ def _run_eval(
                                     args=args,
                                 )
                                 if rec is not None and validate_exit_record(rec):
-                                    rec_json = json.dumps(
-                                        _scrub_obj(rec), separators=(",", ":")
-                                    )
+                                    rec_json = json.dumps(_scrub_obj(rec), separators=(",", ":"))
                                     export_fh.write(rec_json + "\n")
                                     exit_records += 1
                             if gise_export_path is not None and (override or confident_gain):
@@ -1839,9 +1800,7 @@ def _run_eval(
         "missed_oneshot_audit": missed,
         "search_triggers": int(search_triggers),
         "search_overrides": int(search_overrides),
-        "search_override_rate_pct": round(
-            100.0 * search_overrides / max(1, search_triggers), 2
-        ),
+        "search_override_rate_pct": round(100.0 * search_overrides / max(1, search_triggers), 2),
         "override_rate_pct": round(100.0 * search_overrides / max(1, total_decisions), 3),
         "total_decisions": int(total_decisions),
         "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 3),
@@ -1854,9 +1813,7 @@ def _run_eval(
         "search_latency_p95_ms": round(float(np.percentile(search_lat, 95)), 3)
         if search_lat.size
         else 0.0,
-        "search_latency_max_ms": round(float(search_lat.max()), 3)
-        if search_lat.size
-        else 0.0,
+        "search_latency_max_ms": round(float(search_lat.max()), 3) if search_lat.size else 0.0,
         "search_budget_ms": float(budget_ms),
         "leaf_value_source": str(getattr(args, "leaf_value_source", "value")),
         "exit_records_written": int(exit_records),
@@ -1865,12 +1822,8 @@ def _run_eval(
         "gise_exit_dataset_jsonl": (
             gise_dataset_paths["jsonl"].name if gise_dataset_paths else None
         ),
-        "gise_exit_dataset_npz": (
-            gise_dataset_paths["npz"].name if gise_dataset_paths else None
-        ),
-        "gise_exit_dataset_schema": (
-            SCHEMA_EXIT_DATASET if gise_export_path is not None else None
-        ),
+        "gise_exit_dataset_npz": (gise_dataset_paths["npz"].name if gise_dataset_paths else None),
+        "gise_exit_dataset_schema": (SCHEMA_EXIT_DATASET if gise_export_path is not None else None),
         "elapsed_s": round(time.monotonic() - t0, 2),
         "physics_skip": bool(physics_skip),
         "obs_version": obs_version,
@@ -1996,9 +1949,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    validate_eval_seed_window(
-        str(args.seed_prefix), int(args.seed_start), int(args.games)
-    )
+    validate_eval_seed_window(str(args.seed_prefix), int(args.seed_start), int(args.games))
     try:
         validate_postmortem_seed(str(args.seed_prefix))
     except ValueError as exc:
@@ -2014,10 +1965,7 @@ def main() -> None:
         raise FileNotFoundError(args.checkpoint)
     if args.export_exit_dataset is not None and not args.export_exit_dataset.is_absolute():
         args.export_exit_dataset = root / args.export_exit_dataset
-    if (
-        args.export_gise_dataset is not None
-        and not args.export_gise_dataset.is_absolute()
-    ):
+    if args.export_gise_dataset is not None and not args.export_gise_dataset.is_absolute():
         args.export_gise_dataset = root / args.export_gise_dataset
     if not args.out.is_absolute():
         args.out = root / args.out
@@ -2057,9 +2005,7 @@ def main() -> None:
     results: dict[str, Any] = {}
     for m_name, c_on, s_on in mode_plan:
         exp_path = args.export_exit_dataset if m_name == export_mode else None
-        gise_exp_path = (
-            args.export_gise_dataset if m_name == export_mode else None
-        )
+        gise_exp_path = args.export_gise_dataset if m_name == export_mode else None
         if args.export_exit_dataset is not None and exp_path is None:
             # Ensure a clean/empty dataset exists if only greedy mode was selected.
             pass
@@ -2157,9 +2103,7 @@ def main() -> None:
             "records": int(results[export_mode]["gise_exit_records_written"])
             if export_mode is not None
             else 0,
-            "skipped_non_exit_train": int(
-                results[export_mode]["gise_exit_records_skipped"]
-            )
+            "skipped_non_exit_train": int(results[export_mode]["gise_exit_records_skipped"])
             if export_mode is not None
             else 0,
             "schema": SCHEMA_EXIT_DATASET,

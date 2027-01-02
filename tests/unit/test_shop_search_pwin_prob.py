@@ -225,7 +225,9 @@ class TestShopSearchPWinProb(unittest.TestCase):
         pad = torch.zeros((2, 1), dtype=torch.uint8)
 
         with mock.patch.object(
-            self.mod, "slice_token_inputs_for_model", side_effect=lambda _m, a, b, c, d: (a, b, c, d)
+            self.mod,
+            "slice_token_inputs_for_model",
+            side_effect=lambda _m, a, b, c, d: (a, b, c, d),
         ):
             out = self.mod._forward_tokens_opt(
                 model, g, grp, cat, pad, compute_pointer_entity=False

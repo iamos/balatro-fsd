@@ -17,10 +17,10 @@ Covers:
 from __future__ import annotations
 
 import ast
+import unittest
 from multiprocessing import shared_memory
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 from unittest import mock
 
 import numpy as np
@@ -125,8 +125,16 @@ class TestPolicyMathCategoricalValidateArgs(unittest.TestCase):
         ref_idx = np.zeros(6, dtype=np.int64)
         ref_logp = torch.zeros(6, dtype=torch.float32)
         for rows, logits, counts in (
-            (np.nonzero((macro_actions.numpy() == 3) & (play_counts > 0))[0], play_logits, play_counts),
-            (np.nonzero((macro_actions.numpy() == 4) & (disc_counts > 0))[0], disc_logits, disc_counts),
+            (
+                np.nonzero((macro_actions.numpy() == 3) & (play_counts > 0))[0],
+                play_logits,
+                play_counts,
+            ),
+            (
+                np.nonzero((macro_actions.numpy() == 4) & (disc_counts > 0))[0],
+                disc_logits,
+                disc_counts,
+            ),
         ):
             c = torch.as_tensor(counts[rows], dtype=torch.long)
             valid = torch.arange(logits.shape[1]).unsqueeze(0) < c.unsqueeze(1)
@@ -148,8 +156,12 @@ class TestPolicyMathCategoricalValidateArgs(unittest.TestCase):
                 return self._out[: cls_r.shape[0]]
 
         dummy_model = SimpleNamespace(
-            play_scorer=_DummyScorer(play_logits[np.nonzero((macro_actions.numpy() == 3) & (play_counts > 0))[0]]),
-            disc_scorer=_DummyScorer(disc_logits[np.nonzero((macro_actions.numpy() == 4) & (disc_counts > 0))[0]]),
+            play_scorer=_DummyScorer(
+                play_logits[np.nonzero((macro_actions.numpy() == 3) & (play_counts > 0))[0]]
+            ),
+            disc_scorer=_DummyScorer(
+                disc_logits[np.nonzero((macro_actions.numpy() == 4) & (disc_counts > 0))[0]]
+            ),
         )
         g_sp = torch.Generator(device="cpu").manual_seed(999)
         idx_sp, logp_sp = policy_math._score_and_select_active_subsets(
@@ -205,9 +217,7 @@ class TestTokenModelPmaAndV41Readout(unittest.TestCase):
             kpm_ref = kpm.clone()
             kpm_ref[all_pad, 0] = False
             q = model.readout_queries.expand(bsz, -1, -1)
-            q_out, _ = model.readout_attn(
-                q, kv, kv, key_padding_mask=kpm_ref, need_weights=False
-            )
+            q_out, _ = model.readout_attn(q, kv, kv, key_padding_mask=kpm_ref, need_weights=False)
             q_out = torch.where(all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out)
             ref = model.readout_proj(model.readout_norm(q_out).reshape(bsz, -1))
 
@@ -231,8 +241,7 @@ class TestTokenModelPmaAndV41Readout(unittest.TestCase):
         seq_len = int(model.token_seq_len)
         gen = torch.Generator(device="cpu").manual_seed(99)
         tap_hidden = [
-            torch.randn(bsz, seq_len, 32, generator=gen) * 50.0
-            for _ in range(model.num_layers - 1)
+            torch.randn(bsz, seq_len, 32, generator=gen) * 50.0 for _ in range(model.num_layers - 1)
         ]
         encoded = torch.randn(bsz, seq_len, 32, generator=gen) * 50.0
         full_pad_mask = torch.zeros(bsz, seq_len, dtype=torch.bool)
@@ -282,7 +291,8 @@ class TestTokenModelPmaAndV41Readout(unittest.TestCase):
                     self.assertTrue(torch.equal(got_fp32, ref))
 
                     # Outer CPU bf16 autocast with fp32 inputs must stay 0-ULP identical
-                    # because pooling + optional branch LN + projection are inside autocast(enabled=False).
+                    # because pooling + optional branch LN + projection are inside
+                    # autocast(enabled=False).
                     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
                         got_ac_fp32 = model._compute_v41_cls_readout(
                             tap_hidden,
@@ -347,11 +357,7 @@ class TestSharedRingWriteEquivalence(unittest.TestCase):
                     offset=int(spec["offset"]),
                 )
                 src = sd[key]
-                expected = (
-                    src.detach().numpy()
-                    if hasattr(src, "detach")
-                    else np.asarray(src)
-                )
+                expected = src.detach().numpy() if hasattr(src, "detach") else np.asarray(src)
                 expected = np.ascontiguousarray(expected, dtype=np.dtype(spec["dtype"]))
                 self.assertEqual(got.tobytes(), expected.tobytes(), msg=f"key={key}")
                 self.assertEqual(cpu_out[key].tobytes(), expected.tobytes(), msg=f"cpu_out={key}")
@@ -395,7 +401,8 @@ class TestPpoTrainerTelemetryAndWarmup(unittest.TestCase):
                 },
             )
 
-        # Ensure cycle/summary dicts serialize MPS memory unconditionally (outside BFSD_LOG_MEM_STATS).
+        # Ensure cycle/summary dicts serialize MPS memory unconditionally (outside
+        # BFSD_LOG_MEM_STATS).
         src = PPO_TRAINER_PATH.read_text(encoding="utf-8")
         self.assertIn("mps_mem_stats = _mps_memory_stats_mb(device)", src)
         self.assertIn("**mps_mem_stats,", src)
@@ -454,9 +461,7 @@ class TestPpoTrainerTelemetryAndWarmup(unittest.TestCase):
         report_block = None
         for node in ast.walk(ppo_fn):
             if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp):
-                names = [
-                    el.id for el in node.test.values if isinstance(el, ast.Name)
-                ]
+                names = [el.id for el in node.test.values if isinstance(el, ast.Name)]
                 if "_v41_util_acc" in names:
                     report_block = node
                     break

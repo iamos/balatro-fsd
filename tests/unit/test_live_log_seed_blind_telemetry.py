@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import tempfile
 import unittest
@@ -31,9 +30,7 @@ from tests.unit.test_win11_false_gameover_hud_fix import _run_agent_with_cli
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
 
 
@@ -228,7 +225,9 @@ class LiveLogRotatorAndAsyncLoggerSeedTest(unittest.TestCase):
             rot.set_session_metadata(git_sha="abc123", checkpoint="ckpt.pt")
             p1 = rot.start_run("BLUE", "WHITE", session_fields={"seed": "SEED_RUN_1"})
             assert p1 is not None
-            rot.write_outcome("loss", step=3, seed="SEED_RUN_1", blind_name="The Water", blind_key="bl_water")
+            rot.write_outcome(
+                "loss", step=3, seed="SEED_RUN_1", blind_name="The Water", blind_key="bl_water"
+            )
             rot.end_run()
 
             # Second run opened without seed must NOT inherit SEED_RUN_1.
@@ -320,12 +319,8 @@ class AgentJsonlSeedAndBlindTelemetryTest(unittest.TestCase):
         client = Client()
 
         def patch(stack: Any, mod: Any) -> None:
-            stack.enter_context(
-                mock.patch.object(rotator_mod, "DEFAULT_LIVE_LOG_DIR", log_dir)
-            )
-            stack.enter_context(
-                mock.patch.object(mod, "LiveStateSource", lambda *_a, **_k: source)
-            )
+            stack.enter_context(mock.patch.object(rotator_mod, "DEFAULT_LIVE_LOG_DIR", log_dir))
+            stack.enter_context(mock.patch.object(mod, "LiveStateSource", lambda *_a, **_k: source))
             stack.enter_context(
                 mock.patch.object(mod, "BalatroBotRPCClient", lambda *_a, **_k: client)
             )

@@ -17,6 +17,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import calibrate_pwin_grvc  # noqa: E402
+
 from balatro_fsd.review.grvc_calibration import (  # noqa: E402
     calibration_metrics,
     derive_episode_lengths,
@@ -54,9 +55,7 @@ def _make_synthetic_15_deck_data(
         true_logits = rng.normal(loc=-1.0, scale=1.4, size=n_per_deck).astype(np.float64)
         if deck == "b_plasma":
             # Force target win rate around ~0.27 while raw logits predict ~0.15.
-            true_logits = rng.normal(loc=-1.2, scale=1.1, size=n_per_deck).astype(
-                np.float64
-            )
+            true_logits = rng.normal(loc=-1.2, scale=1.1, size=n_per_deck).astype(np.float64)
             true_probs = _sigmoid_np(true_logits)
             raw_logits = (true_logits - 0.85) / 1.15
         else:
@@ -81,12 +80,8 @@ def _make_synthetic_15_deck_data(
 
 class TestPerDeckPlattCalibrator(unittest.TestCase):
     def test_synthetic_15_deck_eliminates_plasma_bias_and_low_ece(self) -> None:
-        tr_logits, tr_y, tr_decks, tr_len = _make_synthetic_15_deck_data(
-            n_per_deck=1200, seed=101
-        )
-        va_logits, va_y, va_decks, va_len = _make_synthetic_15_deck_data(
-            n_per_deck=1000, seed=202
-        )
+        tr_logits, tr_y, tr_decks, tr_len = _make_synthetic_15_deck_data(n_per_deck=1200, seed=101)
+        va_logits, va_y, va_decks, va_len = _make_synthetic_15_deck_data(n_per_deck=1000, seed=202)
 
         cal = PerDeckPlattCalibrator().fit(
             tr_logits,
@@ -135,9 +130,7 @@ class TestPerDeckPlattCalibrator(unittest.TestCase):
         short_steps = 5
         long_steps = 500
 
-        logits = np.zeros(
-            n_short_eps * short_steps + n_long_eps * long_steps, dtype=np.float32
-        )
+        logits = np.zeros(n_short_eps * short_steps + n_long_eps * long_steps, dtype=np.float32)
         targets = np.concatenate(
             [
                 np.zeros(n_short_eps * short_steps, dtype=np.float32),
@@ -182,8 +175,7 @@ class TestPerDeckPlattCalibrator(unittest.TestCase):
 
         cal = PerDeckPlattCalibrator(
             params={
-                deck: (0.9 + 0.02 * i, -0.3 + 0.05 * i)
-                for i, deck in enumerate(CANONICAL_15_DECKS)
+                deck: (0.9 + 0.02 * i, -0.3 + 0.05 * i) for i, deck in enumerate(CANONICAL_15_DECKS)
             }
         )
         ckpt = {"state_dict": orig_sd, "step": 100}
@@ -222,7 +214,9 @@ class TestPerDeckPlattCalibrator(unittest.TestCase):
 
         # Verify policy logits are completely untouched.
         _ = restored.predict_proba(torch.randn(16, dtype=torch.float32), ["b_plasma"] * 16)
-        max_logit_diff = float(torch.max(torch.abs(policy_logits_before - policy_logits_copy)).item())
+        max_logit_diff = float(
+            torch.max(torch.abs(policy_logits_before - policy_logits_copy)).item()
+        )
         self.assertEqual(max_logit_diff, 0.0)
 
     def test_fp32_stability_unknown_fallback_and_edge_decks(self) -> None:

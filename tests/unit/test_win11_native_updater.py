@@ -333,9 +333,7 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
                 raise PermissionError("sharing violation")
             real_replace(src, dst)
 
-        with mock.patch.object(
-            nu.os, "replace", side_effect=locked_while_target_exists
-        ):
+        with mock.patch.object(nu.os, "replace", side_effect=locked_while_target_exists):
             nu._atomic_install_bytes(b"new2", target, retries=2, sleep_fn=lambda _s: None)
         self.assertEqual(target.read_bytes(), b"new2")
         self.assertGreaterEqual(direct_calls["n"], 2)
@@ -347,18 +345,13 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         real_replace = os.replace
 
         def fail_install_and_restore(src: Any, dst: Any) -> None:
-            if (
-                Path(dst) == target
-                and Path(src).name.startswith(target.name + ".tmp.")
-            ):
+            if Path(dst) == target and Path(src).name.startswith(target.name + ".tmp."):
                 raise PermissionError("install blocked")
             real_replace(src, dst)
 
         with mock.patch.object(nu.os, "replace", side_effect=fail_install_and_restore):
             with self.assertRaises(PermissionError):
-                nu._atomic_install_bytes(
-                    b"new", target, retries=2, sleep_fn=lambda _s: None
-                )
+                nu._atomic_install_bytes(b"new", target, retries=2, sleep_fn=lambda _s: None)
         self.assertEqual(target.read_bytes(), b"old")
         self.assertFalse(target.with_name(target.name + ".bak").exists())
         self.assertFalse(list(self.tmp.glob("*.tmp*")))
@@ -453,18 +446,21 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         artifacts.mkdir(parents=True, exist_ok=True)
         old_sums_bytes = f"{old_sha}  _native.pyd\n".encode("ascii")
         (artifacts / "SHA256SUMS.txt").write_bytes(old_sums_bytes)
-        old_state_bytes = json.dumps(
-            {
-                "schema": nu.NATIVE_STATE_SCHEMA,
-                "sha256": old_sha,
-                "version_marker": nu.NATIVE_VERSION_MARKER,
-                "source": "release",
-                "tag": "v-old",
-                "updated_at": 1,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8") + b"\n"
+        old_state_bytes = (
+            json.dumps(
+                {
+                    "schema": nu.NATIVE_STATE_SCHEMA,
+                    "sha256": old_sha,
+                    "version_marker": nu.NATIVE_VERSION_MARKER,
+                    "source": "release",
+                    "tag": "v-old",
+                    "updated_at": 1,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
         (artifacts / "native_update_state.json").write_bytes(old_state_bytes)
 
         bad_pe = _pe_bytes(symbols=(b"PyInit__native",), extra=b"MISSING-SYMBOLS")
@@ -482,9 +478,7 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         self.assertEqual(len(calls["download"]), 1)
         self.assertEqual(native_path.read_bytes(), old_pe)
         self.assertEqual((artifacts / "SHA256SUMS.txt").read_bytes(), old_sums_bytes)
-        self.assertEqual(
-            (artifacts / "native_update_state.json").read_bytes(), old_state_bytes
-        )
+        self.assertEqual((artifacts / "native_update_state.json").read_bytes(), old_state_bytes)
         self.assertFalse(list(native_path.parent.glob("*.tmp*")))
         self.assertFalse(list(native_path.parent.glob("*.bak")))
         phases = [item["phase"] for item in statuses]
@@ -797,7 +791,6 @@ class DevCargoFallbackTest(unittest.TestCase):
                 native_path = _write_native(repo, old_pe)
                 cargo_runner, cargo_calls = self._cargo_runner(built, code)
                 if name == "invalid-empty-artifact":
-
                     calls_ref = cargo_calls
 
                     def empty_runner(
@@ -806,12 +799,7 @@ class DevCargoFallbackTest(unittest.TestCase):
                         **kwargs: Any,
                     ) -> _Completed:
                         _calls.append(list(cmd))
-                        target = (
-                            Path(str(kwargs.get("cwd")))
-                            / "target"
-                            / "release"
-                            / "_native.dll"
-                        )
+                        target = Path(str(kwargs.get("cwd"))) / "target" / "release" / "_native.dll"
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(b"")
                         return _Completed(0, "", "")
@@ -849,9 +837,7 @@ class DevCargoFallbackTest(unittest.TestCase):
                 native_path = _write_native(repo, old_pe)
                 artifacts = repo / "artifacts"
                 artifacts.mkdir(parents=True, exist_ok=True)
-                old_sums = f"{hashlib.sha256(old_pe).hexdigest()}  _native.pyd\n".encode(
-                    "ascii"
-                )
+                old_sums = f"{hashlib.sha256(old_pe).hexdigest()}  _native.pyd\n".encode("ascii")
                 (artifacts / "SHA256SUMS.txt").write_bytes(old_sums)
                 cargo_runner, cargo_calls = self._cargo_runner(built)
                 result = _run_native(
@@ -867,9 +853,7 @@ class DevCargoFallbackTest(unittest.TestCase):
                 self.assertEqual(len(cargo_calls), 1)
                 self.assertEqual(result["phase"], "error")
                 self.assertTrue(result["native_ready"])
-                self.assertEqual(
-                    result["message"], "Native build failed; existing binary kept"
-                )
+                self.assertEqual(result["message"], "Native build failed; existing binary kept")
                 self.assertEqual(native_path.read_bytes(), old_pe)
                 self.assertEqual((artifacts / "SHA256SUMS.txt").read_bytes(), old_sums)
                 self.assertFalse(list(native_path.parent.glob("*.tmp*")))
@@ -945,9 +929,7 @@ class DevCargoFallbackTest(unittest.TestCase):
             python_exe=r"D:\repo\.venv\Scripts\python.exe",
         )
         self.assertEqual(result3["phase"], "updated")
-        self.assertEqual(
-            capture3["env"]["PYO3_PYTHON"], r"D:\repo\.venv\Scripts\python.exe"
-        )
+        self.assertEqual(capture3["env"]["PYO3_PYTHON"], r"D:\repo\.venv\Scripts\python.exe")
 
     def test_dev_cargo_post_check_failure_restores_old_binary(self) -> None:
         repo = self.tmp / "repo-dev-post-check"
@@ -955,9 +937,7 @@ class DevCargoFallbackTest(unittest.TestCase):
         native_path = _write_native(repo, old_pe)
         artifacts = repo / "artifacts"
         artifacts.mkdir(parents=True, exist_ok=True)
-        old_sums = f"{hashlib.sha256(old_pe).hexdigest()}  _native.pyd\n".encode(
-            "ascii"
-        )
+        old_sums = f"{hashlib.sha256(old_pe).hexdigest()}  _native.pyd\n".encode("ascii")
         (artifacts / "SHA256SUMS.txt").write_bytes(old_sums)
         cargo_runner, _calls = self._cargo_runner(_pe_bytes(extra=b"DEV-NEW"))
         with mock.patch.object(
@@ -1109,9 +1089,7 @@ class GitHubUrlSafetyTest(unittest.TestCase):
                 "browser_download_url": 123,
             },
         ]
-        with mock.patch.dict(
-            os.environ, {"GH_TOKEN": "super-secret-token", "GITHUB_TOKEN": ""}
-        ):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "super-secret-token", "GITHUB_TOKEN": ""}):
             for index, asset in enumerate(bad_assets):
                 with self.subTest(asset=asset):
                     dest = self.tmp / f"out-{index}.pyd"
@@ -1135,9 +1113,7 @@ class GitHubUrlSafetyTest(unittest.TestCase):
             captured.append((request, timeout))
             return _FakeResponse(b"native-payload")
 
-        with mock.patch.dict(
-            os.environ, {"GH_TOKEN": "secret-token", "GITHUB_TOKEN": ""}
-        ):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "secret-token", "GITHUB_TOKEN": ""}):
             dest = self.tmp / "native.pyd"
             nu.download_release_asset(
                 self.repo,
@@ -1222,14 +1198,10 @@ class GitHubUrlSafetyTest(unittest.TestCase):
         def fake_open(request: Any, timeout: float | None = None) -> _FakeResponse:
             captured.append(request)
             return _FakeResponse(
-                json.dumps(
-                    {"tagName": "v9", "assets": [{"name": "_native.pyd"}]}
-                ).encode("utf-8")
+                json.dumps({"tagName": "v9", "assets": [{"name": "_native.pyd"}]}).encode("utf-8")
             )
 
-        with mock.patch.dict(
-            os.environ, {"GH_TOKEN": "api-secret", "GITHUB_TOKEN": ""}
-        ):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "api-secret", "GITHUB_TOKEN": ""}):
             payload = nu.fetch_latest_release(
                 self.repo,
                 runner=self._git_runner("git@github.com:owner/repo.git"),
@@ -1280,9 +1252,7 @@ class LocalNativeCheckTest(unittest.TestCase):
         digest = hashlib.sha256(pe).hexdigest()
         artifacts = repo / "artifacts"
         artifacts.mkdir(parents=True, exist_ok=True)
-        (artifacts / "SHA256SUMS.txt").write_text(
-            f"{digest}  _native.pyd\n", encoding="ascii"
-        )
+        (artifacts / "SHA256SUMS.txt").write_text(f"{digest}  _native.pyd\n", encoding="ascii")
         result = nu.check_local_native(repo)
         self.assertTrue(result["valid"], result)
         self.assertTrue(result["required_symbols_ok"])
@@ -1359,18 +1329,14 @@ class LocalNativeCheckTest(unittest.TestCase):
         native_path.write_bytes(pe)
         artifacts = repo / "artifacts"
         artifacts.mkdir(parents=True, exist_ok=True)
-        (artifacts / "SHA256SUMS.txt").write_text(
-            f"{'f' * 64}  _native.pyd\n", encoding="ascii"
-        )
+        (artifacts / "SHA256SUMS.txt").write_text(f"{'f' * 64}  _native.pyd\n", encoding="ascii")
         result = nu.check_local_native(repo)
         self.assertFalse(result["valid"])
         self.assertFalse(result["sha_match"])
         self.assertIn("SHA-256 mismatch", " ".join(result["issues"]))
 
     def test_check_only_cli_rejects_non_empty_invalid_binaries(self) -> None:
-        module_path = (
-            REPO / "src" / "balatro_fsd" / "live" / "native_updater.py"
-        )
+        module_path = REPO / "src" / "balatro_fsd" / "live" / "native_updater.py"
         cases: list[tuple[str, bytes, dict[str, Any]]] = [
             ("non-empty-corrupt", b"NOT-A-PE-OR-NATIVE-BINARY" * 40, {}),
             ("wrong-arch", _pe_bytes(machine=0xAA64), {}),
@@ -1455,12 +1421,8 @@ class LocalNativeCheckTest(unittest.TestCase):
 
     def test_parse_sha256sums_strict_and_cli_check_only(self) -> None:
         digest = hashlib.sha256(b"x").hexdigest()
-        self.assertEqual(
-            nu.parse_sha256sums_text(f"{digest}  _native.pyd\n"), digest
-        )
-        self.assertEqual(
-            nu.parse_sha256sums_text(f"{digest}  _native.pyd\r\n"), digest
-        )
+        self.assertEqual(nu.parse_sha256sums_text(f"{digest}  _native.pyd\n"), digest)
+        self.assertEqual(nu.parse_sha256sums_text(f"{digest}  _native.pyd\r\n"), digest)
         for bad in (
             "",
             "garbage\n",
@@ -1520,9 +1482,7 @@ class ModLuaSyncTest(unittest.TestCase):
         self.assertIn("restart", first["message"])
         self.assertLessEqual(len(first["message"]), nu.MAX_STATUS_MESSAGE_LEN)
         self.assertEqual(
-            (self.mods_root / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").read_text(
-                encoding="utf-8"
-            ),
+            (self.mods_root / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").read_text(encoding="utf-8"),
             "return 'hud-v1'\n",
         )
         self.assertEqual(
@@ -1542,9 +1502,7 @@ class ModLuaSyncTest(unittest.TestCase):
         self.assertEqual(saved["notice"], RESTART_NOTICE)
 
         mtimes = {
-            path: path.stat().st_mtime_ns
-            for path in self.mods_root.rglob("*")
-            if path.is_file()
+            path: path.stat().st_mtime_ns for path in self.mods_root.rglob("*") if path.is_file()
         }
         second = self._run_mods(hud_dir=hud_dir, now=1001.0)
         self.assertEqual(second["phase"], "idle")
@@ -1568,9 +1526,7 @@ class ModLuaSyncTest(unittest.TestCase):
         self.assertTrue(third["restart_required"])
         self.assertEqual(third["notice"], RESTART_NOTICE)
         self.assertEqual(
-            (self.mods_root / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").read_text(
-                encoding="utf-8"
-            ),
+            (self.mods_root / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").read_text(encoding="utf-8"),
             "return 'hud-v2'\n",
         )
         self.assertEqual(third["seq"], 8)
@@ -1636,9 +1592,7 @@ class ModLuaSyncTest(unittest.TestCase):
             "publishedAt": "2026-01-01T00:00:00Z",
             "assets": [],
         }
-        with mock.patch.object(
-            nu, "sync_release_native", side_effect=RuntimeError("boom")
-        ):
+        with mock.patch.object(nu, "sync_release_native", side_effect=RuntimeError("boom")):
             result = nu.run_update(
                 repo,
                 hud_dir=hud_dir,
@@ -1732,9 +1686,7 @@ class ModLuaSyncTest(unittest.TestCase):
             real_replace(src, dst)
 
         with mock.patch.object(nu.os, "replace", side_effect=block_target):
-            failed = nu.sync_mods(
-                self.repo, appdata=self.appdata, sleep_fn=lambda _s: None
-            )
+            failed = nu.sync_mods(self.repo, appdata=self.appdata, sleep_fn=lambda _s: None)
         self.assertFalse(failed["ok"])
         self.assertTrue(failed["errors"])
         self.assertEqual(target_lua.read_text(encoding="utf-8"), "return 'hud-v1'\n")
@@ -1746,9 +1698,7 @@ class ModLuaSyncTest(unittest.TestCase):
 
     def test_sync_mods_injected_mods_root_override(self) -> None:
         custom = self.tmp / "custom-mods"
-        result = nu.sync_mods(
-            self.repo, mods_root=custom, sleep_fn=lambda _s: None
-        )
+        result = nu.sync_mods(self.repo, mods_root=custom, sleep_fn=lambda _s: None)
         self.assertTrue(result["ok"], result)
         self.assertTrue((custom / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua").is_file())
         self.assertFalse((self.appdata / "Balatro").exists())
@@ -1970,9 +1920,7 @@ class ModLuaAutoRestartAndRuntimePreservationTest(unittest.TestCase):
         self.assertTrue(self.marker.is_file())
         self.assertEqual(target_lua.read_text(encoding="utf-8"), "return 'hud-v2'\n")
         self.assertTrue(any("steam://rungameid/2379780" in line for line in logs))
-        saved = nu.read_status(
-            self.repo / "artifacts" / nu.DEFAULT_STATUS_FILENAME
-        )
+        saved = nu.read_status(self.repo / "artifacts" / nu.DEFAULT_STATUS_FILENAME)
         assert saved is not None
         self.assertTrue(saved["balatro_restarted"])
         self.assertEqual(saved["balatro_restart_action"], "restarted")
@@ -2224,10 +2172,7 @@ class HudUpdateStatusLuaTest(unittest.TestCase):
         }
         self._hud_set_file(lua, path, json.dumps(status), modtime=100.0)
         lua.globals().MOCK_TIME = 10.0
-        lua.execute(
-            "BalatroFSD_HUD._update_last_poll_t = -1; "
-            "BalatroFSD_HUD._poll_update_status()"
-        )
+        lua.execute("BalatroFSD_HUD._update_last_poll_t = -1; BalatroFSD_HUD._poll_update_status()")
         line_fn = lua.eval("function() return BalatroFSD_HUD._update_status_line() end")
         self.assertEqual(str(line_fn()), "Downloading native binary")
         self.assertEqual(str(lua.globals().BalatroFSD_HUD.update.phase), "downloading")
@@ -2398,7 +2343,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             "--check-only",
             "--json",
             "ConvertFrom-Json",
-            "PSObject.Properties.Name -contains \"valid\"",
+            'PSObject.Properties.Name -contains "valid"',
             "[bool]$parsed.valid",
             "$exitCode -eq 0",
             "Valid = $false",
@@ -2419,16 +2364,12 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             exec_part.index("$existingNativeUsable = $false"),
             exec_part.index("Get-NativeLocalCheck"),
         )
-        valid_check_block = _extract_ps_block(
-            exec_part, "if ($nativeLocalCheck.Valid) {"
-        )
+        valid_check_block = _extract_ps_block(exec_part, "if ($nativeLocalCheck.Valid) {")
         self.assertIn("$existingNativeUsable = $true", valid_check_block)
         existing_block = _extract_ps_block(exec_part, "if ($existingNativeUsable) {")
         self.assertIn("Start-NativeModUpdaterBackground", existing_block)
         self.assertNotIn("Invoke-NativeModUpdater", existing_block)
-        started_block = _extract_ps_block(
-            existing_block, "if ($backgroundUpdater.Started) {"
-        )
+        started_block = _extract_ps_block(existing_block, "if ($backgroundUpdater.Started) {")
         self.assertIn("$backgroundUpdaterStarted = $true", started_block)
         self.assertIn("$updaterInfo.Handled = $true", started_block)
         self.assertIn("$updaterInfo.NativeReady = $true", started_block)
@@ -2443,9 +2384,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         self.assertIn("background native/mod updater failed to start", bg_fallback_block)
         self.assertEqual(exec_part.count("$updaterInfo.Handled = $true"), 1)
         self.assertEqual(exec_part.count("$updaterInfo.NativeReady = $true"), 1)
-        sync_fallback = _extract_ps_block(
-            exec_part, "if (-not $backgroundUpdaterStarted) {"
-        )
+        sync_fallback = _extract_ps_block(exec_part, "if (-not $backgroundUpdaterStarted) {")
         self.assertIn(
             "$updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot", sync_fallback
         )
@@ -2459,7 +2398,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             main.index("Start-NativeModUpdaterBackground -Repo"),
             main.index("Start-Process @startParams"),
         )
-        self.assertIn('$updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot', main)
+        self.assertIn("$updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot", main)
         exec_part = main[main.index("$launcherLockAcquired = $false") :]
         self.assertLess(
             exec_part.index("Sync-GitRepository"),
@@ -2485,12 +2424,8 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         main = _ps_main(text)
         exec_part = main[main.index("$launcherLockAcquired = $false") :]
         existing_block = _extract_ps_block(exec_part, "if ($existingNativeUsable) {")
-        started_block = _extract_ps_block(
-            existing_block, "if ($backgroundUpdater.Started) {"
-        )
-        sync_fallback = _extract_ps_block(
-            exec_part, "if (-not $backgroundUpdaterStarted) {"
-        )
+        started_block = _extract_ps_block(existing_block, "if ($backgroundUpdater.Started) {")
+        sync_fallback = _extract_ps_block(exec_part, "if (-not $backgroundUpdaterStarted) {")
         return text, exec_part, existing_block, started_block + "\n---\n" + sync_fallback
 
     def test_ps1_invalid_existing_native_uses_sync_fallback_and_legacy_gate(self) -> None:
@@ -2503,20 +2438,14 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         # Length-only usability is gone; only the real local check sets usable.
         self.assertNotIn("Length -gt 0", exec_part)
         self.assertEqual(exec_part.count("$existingNativeUsable = $true"), 1)
-        valid_block = _extract_ps_block(
-            exec_part, "if ($nativeLocalCheck.Valid) {"
-        )
+        valid_block = _extract_ps_block(exec_part, "if ($nativeLocalCheck.Valid) {")
         self.assertIn("$existingNativeUsable = $true", valid_block)
-        self.assertIn(
-            "existing _native.pyd failed fast local validation", exec_part
-        )
+        self.assertIn("existing _native.pyd failed fast local validation", exec_part)
         # Invalid existing -> existingNativeUsable stays false -> background is
         # skipped -> backgroundUpdaterStarted stays false -> sync Invoke runs.
         self.assertIn("Start-NativeModUpdaterBackground", existing_block)
         self.assertIn("$backgroundUpdaterStarted = $false", exec_part)
-        sync_fallback = _extract_ps_block(
-            exec_part, "if (-not $backgroundUpdaterStarted) {"
-        )
+        sync_fallback = _extract_ps_block(exec_part, "if (-not $backgroundUpdaterStarted) {")
         self.assertIn(
             "$updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot",
             sync_fallback,
@@ -2538,23 +2467,15 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
 
     def test_ps1_background_start_failure_runs_sync_fallback_not_skipping_legacy(self) -> None:
         _text, exec_part, existing_block, _rest = self._ps_decision_parts()
-        started_block = _extract_ps_block(
-            existing_block, "if ($backgroundUpdater.Started) {"
-        )
-        after_started = existing_block[
-            existing_block.index(started_block) + len(started_block) :
-        ]
+        started_block = _extract_ps_block(existing_block, "if ($backgroundUpdater.Started) {")
+        after_started = existing_block[existing_block.index(started_block) + len(started_block) :]
         # False Started path must not mark handled/nativeReady.
-        self.assertIn(
-            "background native/mod updater failed to start", after_started
-        )
+        self.assertIn("background native/mod updater failed to start", after_started)
         self.assertNotIn("$backgroundUpdaterStarted = $true", after_started)
         self.assertNotIn("$updaterInfo.Handled = $true", after_started)
         self.assertNotIn("$updaterInfo.NativeReady = $true", after_started)
         # Since backgroundUpdaterStarted remains false, sync fallback executes.
-        sync_fallback = _extract_ps_block(
-            exec_part, "if (-not $backgroundUpdaterStarted) {"
-        )
+        sync_fallback = _extract_ps_block(exec_part, "if (-not $backgroundUpdaterStarted) {")
         self.assertIn("Invoke-NativeModUpdater", sync_fallback)
         self.assertIn(
             "synchronous native/mod updater did not run; falling back to legacy native gate",
@@ -2577,9 +2498,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
 
     def test_ps1_valid_existing_waits_bounded_for_background_updater_before_launch(self) -> None:
         text, exec_part, existing_block, _rest = self._ps_decision_parts()
-        started_block = _extract_ps_block(
-            existing_block, "if ($backgroundUpdater.Started) {"
-        )
+        started_block = _extract_ps_block(existing_block, "if ($backgroundUpdater.Started) {")
         self.assertIn("$backgroundUpdaterStarted = $true", started_block)
         self.assertIn("$updaterInfo.Handled = $true", started_block)
         self.assertIn("$updaterInfo.NativeReady = $true", started_block)
@@ -2603,9 +2522,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         self.assertIn('WindowStyle = "Hidden"', bg_fn)
         self.assertNotIn("WaitForExit", bg_fn)
         # Background path skips sync Invoke and legacy gate; launch still runs.
-        self.assertNotIn(
-            "$updaterInfo = Invoke-NativeModUpdater", started_block
-        )
+        self.assertNotIn("$updaterInfo = Invoke-NativeModUpdater", started_block)
         main = _ps_main(text)
         self.assertIn("Start-Process @startParams", exec_part)
         self.assertLess(
@@ -2619,9 +2536,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
 
     def test_ps1_background_updater_timeout_and_status_fallback_keep_validated_native(self) -> None:
         text, exec_part, existing_block, _rest = self._ps_decision_parts()
-        started_block = _extract_ps_block(
-            existing_block, "if ($backgroundUpdater.Started) {"
-        )
+        started_block = _extract_ps_block(existing_block, "if ($backgroundUpdater.Started) {")
         for needle in (
             "if ($backgroundWait.StatusRefreshed -and $backgroundWait.TerminalStatus "
             "-and (-not $backgroundWait.TimedOut)) {",
@@ -2640,8 +2555,8 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             "$statusSeq -gt $PreviousSeq",
             "StatusRefreshed = $true",
             "TerminalStatus = $false",
-            "if (($result.Phase -eq \"updated\") -or ($result.Phase -eq \"error\") "
-            "-or ($result.Phase -eq \"idle\")) {",
+            'if (($result.Phase -eq "updated") -or ($result.Phase -eq "error") '
+            '-or ($result.Phase -eq "idle")) {',
             "NativeReady = [bool]$status.native_ready",
             "RestartRequired = [bool]$status.restart_required",
             "$proc.WaitForExit($TimeoutMs)",
@@ -2724,9 +2639,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             nu.resolve_mods_root(appdata="C:/AppData"),
             Path("C:/AppData") / "Balatro" / "Mods",
         )
-        self.assertEqual(
-            nu.resolve_mods_root(mods_root="custom-mods"), Path("custom-mods")
-        )
+        self.assertEqual(nu.resolve_mods_root(mods_root="custom-mods"), Path("custom-mods"))
 
     def test_ps1_wires_mods_root_auto_restart_and_health_wait(self) -> None:
         text = LAUNCHER_PATH.read_text(encoding="utf-8")
@@ -2751,9 +2664,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
                 "Balatro terminated and relaunched via Steam",
             ):
                 self.assertIn(needle, body, (name, needle))
-        wait_fn = _extract_ps_function(
-            text, "Wait-BalatroBotServerHealthAfterRestart"
-        )
+        wait_fn = _extract_ps_function(text, "Wait-BalatroBotServerHealthAfterRestart")
         self.assertIn("Test-BalatroBotServerHealth", wait_fn)
         self.assertIn("Start-Sleep -Milliseconds 500", wait_fn)
         self.assertIn("if ($script:DryRun)", wait_fn)
@@ -2766,7 +2677,9 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             main.index("Wait-BalatroBotServerHealthAfterRestart -Url $script:BalatroBotUrl"),
             main.index("Start-Process @startParams"),
         )
-        self.assertIn("$updaterInfo.BalatroRestarted = [bool]$backgroundWait.BalatroRestarted", main)
+        self.assertIn(
+            "$updaterInfo.BalatroRestarted = [bool]$backgroundWait.BalatroRestarted", main
+        )
 
 
 class GitHubAuthTokenFallbackTest(unittest.TestCase):

@@ -240,7 +240,9 @@ class TestStandaloneS2Boundaries(unittest.TestCase):
             patches = data.get("patches")
             self.assertIsInstance(patches, list, f"missing [[patches]] in {toml_path}")
             module_patches = [p["module"] for p in patches if isinstance(p, dict) and "module" in p]
-            pattern_patches = [p["pattern"] for p in patches if isinstance(p, dict) and "pattern" in p]
+            pattern_patches = [
+                p["pattern"] for p in patches if isinstance(p, dict) and "pattern" in p
+            ]
             self.assertTrue(
                 any(
                     m.get("source") == source_file
@@ -306,9 +308,7 @@ class TestStandaloneS2Boundaries(unittest.TestCase):
                     self.fail(f"helper {helper!r} must not be exposed on _G (line {idx + 1})")
                 if re.search(rf"^\s*function\s+{re.escape(helper)}\b", line):
                     self.fail(f"helper {helper!r} defined as global function (line {idx + 1})")
-                if idx < first_decl and re.search(
-                    rf"^\s*{re.escape(helper)}\s*=", line
-                ):
+                if idx < first_decl and re.search(rf"^\s*{re.escape(helper)}\s*=", line):
                     self.fail(
                         f"helper {helper!r} assigned before local declaration (line {idx + 1})"
                     )

@@ -561,6 +561,7 @@ def collect_filtered_winner_bc(
     """Collect greedy filtered clean-winner trajectories and save NPZ + summary."""
     _require_torch_deps()
     from balatro_fsd._native import NativeEvalArena
+
     from balatro_fsd.training.encoder import HYBRID_OBS_DIM
     from balatro_fsd.training.token_online import load_token_checkpoint
 

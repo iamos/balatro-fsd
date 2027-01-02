@@ -12,30 +12,32 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_LOG = logging.getLogger(__name__)
+
 _LOGGER = logging.getLogger(__name__)
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-import torch
+import torch  # noqa: E402
 
-from balatro_fsd.bridge.rules import (
+from balatro_fsd.bridge.rules import (  # noqa: E402
     SHOP_REROLL_CAP,
     apply_shop_reroll_guard,
 )
-from balatro_fsd.card_targets import (
+from balatro_fsd.card_targets import (  # noqa: E402
     build_pointer_card_metadata,
     decode_target_mask,
     pointer_card_meta_index,
 )
-from balatro_fsd.schema import (
+from balatro_fsd.schema import (  # noqa: E402
     SCHEMA_VERSION,
     ActionDecision,
     ActionProposal,
     OperationMode,
     PhaseKind,
 )
-from balatro_fsd.strategy.base import UXGuard
-from balatro_fsd.strategy.combat_physics import (
+from balatro_fsd.strategy.base import UXGuard  # noqa: E402
+from balatro_fsd.strategy.combat_physics import (  # noqa: E402
     SUBSET_FEAT_DIM,
     SUBSET_MAX,
     build_discard_subsets_py,
@@ -44,21 +46,19 @@ from balatro_fsd.strategy.combat_physics import (
     compute_physics_probe_py,
     estimate_boss_impact_py,
 )
-from balatro_fsd.strategy.joker_reorder import compute_joker_reorder
-from balatro_fsd.strategy.mask_math import (
-    bitmask_to_indices as _bitmask_to_indices,
-    masked_log_softmax_1d as _shared_masked_log_softmax_1d,
-    masked_log_softmax_rows as _masked_log_softmax_rows,
-)
-from balatro_fsd.training.checkpoint import checkpoint_obs_version, load_token_checkpoint
-from balatro_fsd.training.encoder import (
+from balatro_fsd.strategy.joker_reorder import compute_joker_reorder  # noqa: E402
+from balatro_fsd.strategy.mask_math import bitmask_to_indices as _bitmask_to_indices  # noqa: E402
+from balatro_fsd.strategy.mask_math import masked_log_softmax_1d as _shared_masked_log_softmax_1d  # noqa: E402
+from balatro_fsd.strategy.mask_math import masked_log_softmax_rows as _masked_log_softmax_rows  # noqa: E402
+from balatro_fsd.training.checkpoint import checkpoint_obs_version, load_token_checkpoint  # noqa: E402
+from balatro_fsd.training.encoder import (  # noqa: E402
     ENTITY_DIM,
     GLOBAL_DIM,
     MAX_ENTITIES,
     encode_hybrid_obs_and_mask,
     macro_id_to_action,
 )
-from balatro_fsd.training.obs_versions import (
+from balatro_fsd.training.obs_versions import (  # noqa: E402
     GROUP_MAX_SLOTS,
     OBS_VERSION_V11,
     TOKEN_GROUPS,
@@ -67,17 +67,17 @@ from balatro_fsd.training.obs_versions import (
     group_flat_offsets_for_version,
     normalize_obs_version,
 )
-from balatro_fsd.training.policy_math import (
+from balatro_fsd.training.policy_math import (  # noqa: E402
     POINTER_ENTITY_ACTION_TYPES,
     sample_pointer_policy,
     slice_token_inputs_for_model,
 )
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.token_encoder import (  # noqa: E402
     PHYSICS_SUMMARY_H3_START,
     PHYSICS_SUMMARY_VERSION_LEGACY,
     encode_entity_tokens,
 )
-from balatro_fsd.training.token_model import (
+from balatro_fsd.training.token_model import (  # noqa: E402
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
 )
@@ -229,9 +229,7 @@ def _unpack_native_live_frame_tokens(
     flat_cats = payload["cat_ids"]
     n_slots = sum(GROUP_MAX_SLOTS[name] for name in TOKEN_GROUPS)
     cat_width = len(flat_cats) // n_slots if n_slots > 0 else 0
-    cat_ids = [
-        flat_cats[s * cat_width : (s + 1) * cat_width] for s in range(n_slots)
-    ]
+    cat_ids = [flat_cats[s * cat_width : (s + 1) * cat_width] for s in range(n_slots)]
     return {
         "global": payload["global"],
         "groups": groups,
@@ -310,9 +308,7 @@ def _is_extra_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _normalize_extra_number(
-    raw: Any, default: int | float
-) -> tuple[int | float, bool]:
+def _normalize_extra_number(raw: Any, default: int | float) -> tuple[int | float, bool]:
     """Match ``snapshot.rs:69-82`` numeric coercion, falling back to config default."""
     if _is_extra_number(raw):
         if isinstance(raw, int) or math.isfinite(raw):
@@ -321,7 +317,7 @@ def _normalize_extra_number(
     if isinstance(raw, str):
         try:
             parsed = float(raw)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return default, True
         if math.isfinite(parsed):
             if isinstance(default, int) and parsed.is_integer():
@@ -380,9 +376,7 @@ def _normalize_extra_value(raw: Any, expected: Any) -> tuple[Any, bool]:
             return raw, False
         return expected, True
     if _is_extra_number(expected):
-        if _is_extra_number(raw) and (
-            isinstance(raw, int) or math.isfinite(raw)
-        ):
+        if _is_extra_number(raw) and (isinstance(raw, int) or math.isfinite(raw)):
             return raw, False
         normalized, _ = _normalize_extra_number(raw, expected)
         return normalized, True
@@ -407,9 +401,7 @@ def _normalize_extra_value(raw: Any, expected: Any) -> tuple[Any, bool]:
     return raw, False
 
 
-def _normalize_card_extra(
-    card: Any, configs: Mapping[str, Any]
-) -> tuple[Any, bool]:
+def _normalize_card_extra(card: Any, configs: Mapping[str, Any]) -> tuple[Any, bool]:
     if not isinstance(card, Mapping):
         return card, False
     key = card.get("key")
@@ -429,9 +421,7 @@ def _normalize_card_extra(
     return new_card, True
 
 
-def _normalize_card_list_extra(
-    cards: Any, configs: Mapping[str, Any]
-) -> tuple[Any, bool]:
+def _normalize_card_list_extra(cards: Any, configs: Mapping[str, Any]) -> tuple[Any, bool]:
     if not isinstance(cards, list):
         return cards, False
     changed = False
@@ -527,17 +517,11 @@ def encode_live_frame_from_player_view_native(
                 parsed_pv = None
             if parsed_pv is not None:
                 normalized_pv = _normalize_player_view_ability_extra(parsed_pv)
-                pv_json = (
-                    player_view
-                    if normalized_pv is parsed_pv
-                    else json.dumps(normalized_pv)
-                )
+                pv_json = player_view if normalized_pv is parsed_pv else json.dumps(normalized_pv)
             else:
                 pv_json = player_view
         else:
-            pv_json = json.dumps(
-                _normalize_player_view_ability_extra(player_view)
-            )
+            pv_json = json.dumps(_normalize_player_view_ability_extra(player_view))
         raw = fn(
             pv_json,
             obs_version=obs_version,
@@ -546,7 +530,7 @@ def encode_live_frame_from_player_view_native(
         )
         if not isinstance(raw, str):
             _LOGGER.warning(
-                "Rust _native encode_live_frame_from_player_view_json returned non-str %s; falling back to Python",
+                "Rust _native encode_live_frame_from_player_view_json returned non-str %s; falling back to Python",  # noqa: E501
                 type(raw).__name__,
             )
             return None, f"invalid_return_type:{type(raw).__name__}"
@@ -557,15 +541,15 @@ def encode_live_frame_from_player_view_native(
             expected_physics_summary_version=expected_physics_summary_version,
         ):
             _LOGGER.warning(
-                "Rust _native encode_live_frame_from_player_view_json failed schema validation; falling back to Python"
+                "Rust _native encode_live_frame_from_player_view_json failed schema validation; falling back to Python"  # noqa: E501
             )
             return None, "invalid_payload"
         return payload, ""
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt, SystemExit:
         raise
     except BaseException as exc:
         _LOGGER.warning(
-            "Rust _native encode_live_frame_from_player_view_json raised %s: %s; falling back to Python",
+            "Rust _native encode_live_frame_from_player_view_json raised %s: %s; falling back to Python",  # noqa: E501
             type(exc).__name__,
             exc,
             exc_info=True,
@@ -592,9 +576,8 @@ def validate_live_frame_json_payload(
     ps_version = payload.get("physics_summary_version")
     if isinstance(ps_version, bool) or not isinstance(ps_version, int) or ps_version < 0:
         return False
-    if (
-        expected_physics_summary_version is not None
-        and ps_version != int(expected_physics_summary_version)
+    if expected_physics_summary_version is not None and ps_version != int(
+        expected_physics_summary_version
     ):
         return False
     for seq_key in (
@@ -694,7 +677,8 @@ def _targets_for_choice(mask: dict[str, Any], key: str, index: int) -> Any:
         try:
             if int(choice.get("index", -1)) == int(index):
                 return choice.get("targets")
-        except Exception:
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L678: %s", _exc)
             continue
     return None
 
@@ -800,15 +784,10 @@ def _pointer_legal_masks(
     fallback for callers that only supply ``amask``.
     """
     at_mask = [False] * POINTER_NUM_ACTION_TYPES
-    ent_mask = [
-        [False] * POINTER_ENTITY_SEQ_LEN for _ in range(POINTER_NUM_ACTION_TYPES)
-    ]
+    ent_mask = [[False] * POINTER_ENTITY_SEQ_LEN for _ in range(POINTER_NUM_ACTION_TYPES)]
 
     def bind_slot(at: int, slot: int) -> None:
-        if (
-            0 <= at < POINTER_NUM_ACTION_TYPES
-            and 0 <= slot < POINTER_ENTITY_SEQ_LEN
-        ):
+        if 0 <= at < POINTER_NUM_ACTION_TYPES and 0 <= slot < POINTER_ENTITY_SEQ_LEN:
             at_mask[at] = True
             ent_mask[at][slot] = True
 
@@ -835,7 +814,7 @@ def _pointer_legal_masks(
                 raw = raw.get("index")
             try:
                 idx = int(raw)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             if idx not in out:
                 out.append(idx)
@@ -845,7 +824,7 @@ def _pointer_legal_masks(
                     continue
                 try:
                     idx = int(choice.get("index"))
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     continue
                 if idx not in out:
                     out.append(idx)
@@ -868,9 +847,7 @@ def _pointer_legal_masks(
     buyable = indices("buyable_shop_indices")
     if buyable is None:
         buyable = [
-            i
-            for i in range(min(len(shop_items), 8))
-            if 6 + i < len(amask) and bool(amask[6 + i])
+            i for i in range(min(len(shop_items), 8)) if 6 + i < len(amask) and bool(amask[6 + i])
         ]
     for idx in buyable:
         if 0 <= idx < min(len(shop_items), 8):
@@ -878,9 +855,7 @@ def _pointer_legal_masks(
     buy_use = indices("buy_and_use_choices")
     if buy_use is None:
         buy_use = [
-            i
-            for i in range(min(len(shop_items), 8))
-            if 10 + i < len(amask) and bool(amask[10 + i])
+            i for i in range(min(len(shop_items), 8)) if 10 + i < len(amask) and bool(amask[10 + i])
         ]
     for idx in buy_use:
         if 0 <= idx < min(len(shop_items), 8):
@@ -888,9 +863,7 @@ def _pointer_legal_masks(
     voucher_indices = indices("redeemable_voucher_indices")
     if voucher_indices is None:
         voucher_indices = [
-            i
-            for i in range(min(len(vouchers), 2))
-            if 14 + i < len(amask) and bool(amask[14 + i])
+            i for i in range(min(len(vouchers), 2)) if 14 + i < len(amask) and bool(amask[14 + i])
         ]
     for idx in voucher_indices:
         slot = 31 + len(shop_items) + idx
@@ -899,9 +872,7 @@ def _pointer_legal_masks(
     booster_indices = indices("openable_booster_indices")
     if booster_indices is None:
         booster_indices = [
-            i
-            for i in range(min(len(boosters), 2))
-            if 16 + i < len(amask) and bool(amask[16 + i])
+            i for i in range(min(len(boosters), 2)) if 16 + i < len(amask) and bool(amask[16 + i])
         ]
     for idx in booster_indices:
         slot = 31 + len(shop_items) + len(vouchers) + idx
@@ -916,9 +887,7 @@ def _pointer_legal_masks(
     pickable = indices("pickable_pack_indices", "pickable_pack_choices")
     if pickable is None:
         pickable = [
-            i
-            for i in range(min(len(pack_cards), 5))
-            if 20 + i < len(amask) and bool(amask[20 + i])
+            i for i in range(min(len(pack_cards), 5)) if 20 + i < len(amask) and bool(amask[20 + i])
         ]
     for idx in pickable:
         if 0 <= idx < min(len(pack_cards), 5):
@@ -934,9 +903,7 @@ def _pointer_legal_masks(
         joker_indices = []
     else:
         joker_indices = []
-        any_sell_joker_macro = any(
-            26 + i < len(amask) and bool(amask[26 + i]) for i in range(5)
-        )
+        any_sell_joker_macro = any(26 + i < len(amask) and bool(amask[26 + i]) for i in range(5))
         for i, joker in enumerate(jokers[:10]):
             if i < 5 and 26 + i < len(amask) and bool(amask[26 + i]):
                 joker_indices.append(i)
@@ -956,9 +923,7 @@ def _pointer_legal_masks(
         if isinstance(mask, dict):
             sellable_cons = []
         else:
-            any_sell_cons_macro = any(
-                34 + i < len(amask) and bool(amask[34 + i]) for i in range(2)
-            )
+            any_sell_cons_macro = any(34 + i < len(amask) and bool(amask[34 + i]) for i in range(2))
             sellable_cons = []
             for i in range(min(len(consumables), 4)):
                 if i < 2 and 34 + i < len(amask) and bool(amask[34 + i]):
@@ -973,9 +938,7 @@ def _pointer_legal_masks(
         if isinstance(mask, dict):
             usable_cons = []
         else:
-            any_use_cons_macro = any(
-                31 + i < len(amask) and bool(amask[31 + i]) for i in range(2)
-            )
+            any_use_cons_macro = any(31 + i < len(amask) and bool(amask[31 + i]) for i in range(2))
             usable_cons = []
             for i, cons in enumerate(consumables[:4]):
                 if isinstance(cons, dict) and (
@@ -1118,25 +1081,15 @@ class TokenTransformerPolicy:
         self.physics_summary_version = int(
             getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY)
         )
-        self.use_nonlinear_physics_skip = bool(
-            getattr(model, "use_nonlinear_physics_skip", False)
-        )
+        self.use_nonlinear_physics_skip = bool(getattr(model, "use_nonlinear_physics_skip", False))
         self.use_context_conditioned_physics_skip = bool(
             getattr(model, "use_context_conditioned_physics_skip", False)
         )
-        self.use_aux_survival_head = bool(
-            getattr(model, "use_aux_survival_head", False)
-        )
+        self.use_aux_survival_head = bool(getattr(model, "use_aux_survival_head", False))
         self.use_p_win_head = bool(getattr(model, "use_p_win_head", False))
-        self.use_mean_pool_readout_skip = bool(
-            getattr(model, "use_mean_pool_readout_skip", False)
-        )
-        self.use_l2_readout_skip = bool(
-            getattr(model, "use_l2_readout_skip", False)
-        )
-        self.use_dual_privileged_critic = bool(
-            getattr(model, "use_dual_privileged_critic", False)
-        )
+        self.use_mean_pool_readout_skip = bool(getattr(model, "use_mean_pool_readout_skip", False))
+        self.use_l2_readout_skip = bool(getattr(model, "use_l2_readout_skip", False))
+        self.use_dual_privileged_critic = bool(getattr(model, "use_dual_privileged_critic", False))
         # Guard against config/model flag drift for v34/v35a/v36a/v36b/v37a/v37b checkpoints.
         if "physics_summary_version" in cfg and int(cfg["physics_summary_version"]) != int(
             self.physics_summary_version
@@ -1242,7 +1195,7 @@ class TokenTransformerPolicy:
             self.physics_summary_version == PHYSICS_SUMMARY_VERSION_LEGACY
             and self.physics_skip_dim > PHYSICS_SUMMARY_H3_START
         ):
-            values[PHYSICS_SUMMARY_H3_START :] = [0.0] * (
+            values[PHYSICS_SUMMARY_H3_START:] = [0.0] * (
                 self.physics_skip_dim - PHYSICS_SUMMARY_H3_START
             )
         return torch.tensor([values], dtype=torch.float32, device=self.device)
@@ -1633,12 +1586,8 @@ class TokenTransformerPolicy:
                 fwd_kwargs.update(_subset_tensors(play_bundle, disc_bundle, self.device))
             if is_pointer:
                 assert card_meta is not None and card_meta_tensors is not None
-                at_mask_t = torch.tensor(
-                    [at_mask_np], dtype=torch.bool, device=self.device
-                )
-                ent_mask_t = torch.tensor(
-                    [ent_mask_np], dtype=torch.bool, device=self.device
-                )
+                at_mask_t = torch.tensor([at_mask_np], dtype=torch.bool, device=self.device)
+                ent_mask_t = torch.tensor([ent_mask_np], dtype=torch.bool, device=self.device)
                 card_active_t = card_meta_tensors["card_active"]
                 card_min_t = card_meta_tensors["card_min"]
                 card_max_t = card_meta_tensors["card_max"]
@@ -1691,13 +1640,9 @@ class TokenTransformerPolicy:
                         chosen_disc_indices = decoded
                 if collect_candidates:
                     if play_logits is not None:
-                        play_logits_np = (
-                            play_logits[0].detach().float().cpu().numpy()
-                        )
+                        play_logits_np = play_logits[0].detach().float().cpu().numpy()
                     if disc_logits is not None:
-                        disc_logits_np = (
-                            disc_logits[0].detach().float().cpu().numpy()
-                        )
+                        disc_logits_np = disc_logits[0].detach().float().cpu().numpy()
         model_ms = (time.perf_counter() - t_model0) * 1000.0
 
         proposals: list[ActionProposal] = []
@@ -1732,36 +1677,28 @@ class TokenTransformerPolicy:
                 target_indices: list[int] | None = None
                 card_target_mask = 0
                 target_source = "none"
-                meta_idx = (
-                    pointer_card_meta_index(slot) if at in (11, 15) else None
-                )
+                meta_idx = pointer_card_meta_index(slot) if at in (11, 15) else None
                 if (
                     meta_idx is not None
                     and 0 <= meta_idx < len(card_meta["card_active"])
                     and int(card_meta["card_active"][meta_idx]) != 0
                 ):
-                    at_t = torch.tensor(
-                        [at], dtype=torch.long, device=self.device
-                    )
-                    slot_t = torch.tensor(
-                        [slot], dtype=torch.long, device=self.device
-                    )
+                    at_t = torch.tensor([at], dtype=torch.long, device=self.device)
+                    slot_t = torch.tensor([slot], dtype=torch.long, device=self.device)
                     t_target0 = time.perf_counter()
                     with torch.no_grad():
-                        target_bits_t, _card_lp, _card_ent = (
-                            self.model.sample_pointer_card_targets(
-                                out["pointer_encoded"],
-                                out["pointer_hand_out"],
-                                pad_t,
-                                at_t,
-                                slot_t,
-                                card_active_t,
-                                card_min_t,
-                                card_max_t,
-                                card_allowed_t,
-                                card_forced_t,
-                                action_mode="argmax",
-                            )
+                        target_bits_t, _card_lp, _card_ent = self.model.sample_pointer_card_targets(
+                            out["pointer_encoded"],
+                            out["pointer_hand_out"],
+                            pad_t,
+                            at_t,
+                            slot_t,
+                            card_active_t,
+                            card_min_t,
+                            card_max_t,
+                            card_allowed_t,
+                            card_forced_t,
+                            action_mode="argmax",
                         )
                     model_ms += (time.perf_counter() - t_target0) * 1000.0
                     card_target_mask = int(target_bits_t[0].item()) & 0xFFFF
@@ -1801,9 +1738,7 @@ class TokenTransformerPolicy:
                     elif at == 4 and chosen_disc_indices:
                         for idx in chosen_disc_indices:
                             baseline_cm |= 1 << int(idx)
-                    baseline_tm = (
-                        int(card_target_mask) & 0xFFFF if at in (11, 15) else 0
-                    )
+                    baseline_tm = int(card_target_mask) & 0xFFFF if at in (11, 15) else 0
                     baseline_pointer_key = (
                         int(at),
                         int(slot),
@@ -1816,9 +1751,7 @@ class TokenTransformerPolicy:
                         "meta_index": meta_idx,
                         "card_target_mask": int(card_target_mask),
                         "hand_targets": (
-                            list(target_indices)
-                            if target_indices is not None
-                            else []
+                            list(target_indices) if target_indices is not None else []
                         ),
                         "target_source": target_source,
                     }
@@ -1862,7 +1795,7 @@ class TokenTransformerPolicy:
                     else:
                         uniform = 1.0 / float(len(legal_slots))
                         slot_probs = [uniform] * len(legal_slots)
-                    for s, sp in zip(legal_slots, slot_probs):
+                    for s, sp in zip(legal_slots, slot_probs, strict=False):
                         if (int(at), int(s)) in seen_at_slots:
                             continue
                         secondary.append((float(type_probs[at]) * float(sp), int(at), int(s)))
@@ -1895,13 +1828,14 @@ class TokenTransformerPolicy:
                         )
                     )
                 if len(proposals) > 2:
-                    proposals = [proposals[0], *sorted(proposals[1:], key=lambda p: p.prob, reverse=True)]
+                    proposals = [
+                        proposals[0],
+                        *sorted(proposals[1:], key=lambda p: p.prob, reverse=True),
+                    ]
         else:
             legal_ids = [i for i, ok in enumerate(amask) if ok]
             if legal_ids:
-                ranked = sorted(
-                    legal_ids, key=lambda i: float(probs[i].item()), reverse=True
-                )
+                ranked = sorted(legal_ids, key=lambda i: float(probs[i].item()), reverse=True)
                 for rank_idx, macro_id in enumerate(ranked[:3]):
                     guard_overridden = False
                     if macro_id == 3 and chosen_play_indices:
@@ -2111,9 +2045,7 @@ class TokenTransformerPolicy:
                     def _rep(t: torch.Tensor) -> torch.Tensor:
                         return t.repeat((k,) + (1,) * (t.ndim - 1))
 
-                    at_t = torch.tensor(
-                        [p[0] for p in pairs], dtype=torch.long, device=self.device
-                    )
+                    at_t = torch.tensor([p[0] for p in pairs], dtype=torch.long, device=self.device)
                     slot_t = torch.tensor(
                         [p[1] for p in pairs], dtype=torch.long, device=self.device
                     )
@@ -2214,9 +2146,7 @@ class TokenTransformerPolicy:
             if t == 3:
                 if cm == 0 or play_lp.size == 0:
                     return None
-                matches = np.flatnonzero(
-                    play_masks_arr[: play_lp.size] == int(cm)
-                )
+                matches = np.flatnonzero(play_masks_arr[: play_lp.size] == int(cm))
                 if matches.size == 0:
                     return None
                 sub = float(play_lp[int(matches[0])])
@@ -2224,9 +2154,7 @@ class TokenTransformerPolicy:
             if t == 4:
                 if cm == 0 or disc_lp.size == 0:
                     return None
-                matches = np.flatnonzero(
-                    disc_masks_arr[: disc_lp.size] == int(cm)
-                )
+                matches = np.flatnonzero(disc_masks_arr[: disc_lp.size] == int(cm))
                 if matches.size == 0:
                     return None
                 sub = float(disc_lp[int(matches[0])])

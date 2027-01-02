@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 try:
     import numpy as np
@@ -457,8 +460,8 @@ class LivePimcController:
         if result is not baseline and result is not None:
             try:
                 result.latency_ms = elapsed_ms
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L460: %s", _exc)
         self.last_info = info
         return result
 

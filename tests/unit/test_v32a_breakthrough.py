@@ -38,13 +38,16 @@ class TestV32ABreakthrough(unittest.TestCase):
         row_sums = probs.sum(dim=-1)
         self.assertLess(float((row_sums - 1.0).abs().max().item()), 1e-6)
 
-        # Interior targets reconstruct expectation accurately (boundary targets clip slightly inward).
+        # Interior targets reconstruct expectation accurately (boundary targets clip slightly
+        # inward).
         exp_val = (probs * centers.unsqueeze(0)).sum(dim=-1)
         interior_err = (exp_val[1:4] - targets[1:4]).abs().max().item()
         self.assertLess(float(interior_err), 1e-3)
 
         logits = torch.zeros((7, 51), dtype=torch.float32, requires_grad=True)
-        loss = hl_gauss_cross_entropy_loss(logits, targets, num_bins=51, vmin=0.0, vmax=1.0, sigma_ratio=0.75)
+        loss = hl_gauss_cross_entropy_loss(
+            logits, targets, num_bins=51, vmin=0.0, vmax=1.0, sigma_ratio=0.75
+        )
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
         self.assertIsNotNone(logits.grad)
@@ -144,12 +147,8 @@ class TestV32ABreakthrough(unittest.TestCase):
         self.assertAlmostEqual(
             kl_kickstart_beta(12_500_000, beta0=0.15, kickstart_steps=25_000_000), 0.075, places=8
         )
-        self.assertEqual(
-            kl_kickstart_beta(25_000_000, beta0=0.15, kickstart_steps=25_000_000), 0.0
-        )
-        self.assertEqual(
-            kl_kickstart_beta(40_000_000, beta0=0.15, kickstart_steps=25_000_000), 0.0
-        )
+        self.assertEqual(kl_kickstart_beta(25_000_000, beta0=0.15, kickstart_steps=25_000_000), 0.0)
+        self.assertEqual(kl_kickstart_beta(40_000_000, beta0=0.15, kickstart_steps=25_000_000), 0.0)
         self.assertEqual(kl_kickstart_beta(0, beta0=0.15, kickstart_steps=0), 0.0)
 
     def test_adaptive_shop_entropy_floor_and_mask(self) -> None:
@@ -217,12 +216,8 @@ class TestV32ABreakthrough(unittest.TestCase):
             ],
             dtype=torch.float32,
         )
-        t_lp = torch.nn.functional.log_softmax(
-            t_logits.masked_fill(~valid_mask, -1e9), dim=-1
-        )
-        t_lp = torch.where(valid_mask, t_lp, torch.full_like(t_lp, -10000.0)).to(
-            torch.float16
-        )
+        t_lp = torch.nn.functional.log_softmax(t_logits.masked_fill(~valid_mask, -1e9), dim=-1)
+        t_lp = torch.where(valid_mask, t_lp, torch.full_like(t_lp, -10000.0)).to(torch.float16)
         s_logits = torch.tensor(
             [
                 [0.3, 0.9, -0.4, -100.0],
@@ -251,6 +246,7 @@ class TestV32ABreakthrough(unittest.TestCase):
 
     def test_full_head_teacher_kl_fill_update_and_beta_zero_skip(self) -> None:
         import argparse
+
         import numpy as np
 
         from balatro_fsd.training.ppo_trainer import ppo_update
@@ -264,9 +260,9 @@ class TestV32ABreakthrough(unittest.TestCase):
             TOKEN_GROUPS,
         )
         from balatro_fsd.training.token_model import (
-            BalatroEntityTokenTransformer,
             POINTER_ENTITY_SEQ_LEN,
             POINTER_NUM_ACTION_TYPES,
+            BalatroEntityTokenTransformer,
         )
 
         torch.manual_seed(7)
@@ -302,9 +298,7 @@ class TestV32ABreakthrough(unittest.TestCase):
         )
         buf.size = n
         rng = np.random.default_rng(11)
-        buf.global_feats[:] = rng.normal(0.0, 0.2, size=(n, GLOBAL_TOKEN_DIM_V9)).astype(
-            np.float32
-        )
+        buf.global_feats[:] = rng.normal(0.0, 0.2, size=(n, GLOBAL_TOKEN_DIM_V9)).astype(np.float32)
         buf.global_feats[:, :6] = 0.0
         buf.global_feats[0, 1] = 1.0  # play
         buf.global_feats[1, 1] = 1.0  # discard
@@ -312,9 +306,9 @@ class TestV32ABreakthrough(unittest.TestCase):
         buf.global_feats[3, 0] = 1.0  # macro-only
         buf.global_feats[4, 3] = 1.0  # pointer edge case (all-False entity mask)
         for name in TOKEN_GROUPS:
-            buf.groups[name][:] = rng.normal(
-                0.0, 0.2, size=buf.groups[name].shape
-            ).astype(np.float32)
+            buf.groups[name][:] = rng.normal(0.0, 0.2, size=buf.groups[name].shape).astype(
+                np.float32
+            )
         buf.pad_mask[:, :8] = False
         buf.pad_mask[:, 8:] = True
         buf.action_type_mask[:, :] = False
@@ -336,9 +330,7 @@ class TestV32ABreakthrough(unittest.TestCase):
         buf.subset_counts[:] = np.array([4, 3, 0, 0, 0], dtype=np.int16)
         buf.subset_masks[0, :4] = np.array([1, 3, 7, 15], dtype=np.uint16)
         buf.subset_masks[1, :3] = np.array([1, 2, 6], dtype=np.uint16)
-        buf.subset_feats[:] = rng.normal(0.0, 0.3, size=buf.subset_feats.shape).astype(
-            np.float16
-        )
+        buf.subset_feats[:] = rng.normal(0.0, 0.3, size=buf.subset_feats.shape).astype(np.float16)
         buf.subset_chosen[:] = np.array([1, 2, 0, 0, 0], dtype=np.int16)
 
         # Verify fp16 fill_anchor_logits has no NaN/Inf.
@@ -349,9 +341,7 @@ class TestV32ABreakthrough(unittest.TestCase):
         assert buf.teacher_pointer_entity_log_probs is not None
         self.assertEqual(buf.teacher_subset_log_probs.dtype, np.float16)
         self.assertEqual(buf.teacher_pointer_entity_log_probs.dtype, np.float16)
-        self.assertEqual(
-            buf.teacher_pointer_entity_log_probs.shape, (n, POINTER_ENTITY_SEQ_LEN)
-        )
+        self.assertEqual(buf.teacher_pointer_entity_log_probs.shape, (n, POINTER_ENTITY_SEQ_LEN))
         self.assertTrue(np.isfinite(buf.teacher_subset_log_probs).all())
         self.assertTrue(np.isfinite(buf.teacher_pointer_entity_log_probs).all())
         self.assertEqual(buf.teacher_type_log_probs.shape, (n, POINTER_NUM_ACTION_TYPES))
@@ -435,15 +425,9 @@ class TestV32ABreakthrough(unittest.TestCase):
             device=torch.device("cpu"),
         )
         self.assertTrue(np.isfinite(stats_z["policy_loss"]))
-        self.assertEqual(
-            float((student.play_scorer.out.weight - play_w_z).abs().max()), 0.0
-        )
-        self.assertEqual(
-            float((student.disc_scorer.out.weight - disc_w_z).abs().max()), 0.0
-        )
-        self.assertEqual(
-            float((student.pointer_entity_query.weight - ptr_w_z).abs().max()), 0.0
-        )
+        self.assertEqual(float((student.play_scorer.out.weight - play_w_z).abs().max()), 0.0)
+        self.assertEqual(float((student.disc_scorer.out.weight - disc_w_z).abs().max()), 0.0)
+        self.assertEqual(float((student.pointer_entity_query.weight - ptr_w_z).abs().max()), 0.0)
 
 
 if __name__ == "__main__":

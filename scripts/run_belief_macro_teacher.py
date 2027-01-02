@@ -30,6 +30,7 @@ from balatro_fsd.search.belief_macro_teacher import (
     save_belief_macro_records_jsonl,
     save_belief_macro_records_npz,
 )
+from balatro_fsd.training.obs_versions import OBS_VERSION_CHOICES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -52,7 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-steps", type=int, default=256)
     parser.add_argument("--budget-ms", type=float, default=15000.0)
     parser.add_argument("--temperature", type=float, default=0.05)
-    parser.add_argument("--obs-version", default="v11_zero_drop_p2")
+    parser.add_argument(
+        "--obs-version",
+        default="v11_zero_drop_p2",
+        choices=OBS_VERSION_CHOICES,
+    )
     parser.add_argument("--rayon-threads", type=int, default=2)
     parser.add_argument("--teacher-id", default="belief_macro_teacher_v1")
     parser.add_argument(

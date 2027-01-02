@@ -183,7 +183,9 @@ class ExporterBlindSelectReadinessTest(unittest.TestCase):
         lua, exporter = _load_exporter()
         g = _make_blind_select_g("Boss", "Select")
         g_tbl = _lua_table(lua, g)
-        _attach_blind_pane(lua, g_tbl, "Boss", has_select_button=True, has_skip_button=False, has_tag_node=False)
+        _attach_blind_pane(
+            lua, g_tbl, "Boss", has_select_button=True, has_skip_button=False, has_tag_node=False
+        )
         lua.globals().G = g_tbl
 
         view = json.loads(exporter.export_json())
@@ -228,7 +230,6 @@ class ExporterBlindSelectReadinessTest(unittest.TestCase):
         assert m3 is not None
         self.assertGreater(m3["state_epoch"], e2)
 
-
     @unittest.skipUnless(HAS_LUPA, "lupa unavailable")
     def test_readiness_metadata_change_emits_snapshot_with_same_public_state(self) -> None:
         lua, exporter = _load_exporter(with_mock_socket=True)
@@ -265,9 +266,7 @@ class ExporterBlindSelectReadinessTest(unittest.TestCase):
             self.assertFalse(meta1["phase_ready"])
 
             self.assertTrue(exporter.tick(None, 10.0))
-            sends_after_first = [
-                c for c in _socket_calls(lua) if c[0] == "send"
-            ]
+            sends_after_first = [c for c in _socket_calls(lua) if c[0] == "send"]
             self.assertEqual(len(sends_after_first), 1)
 
             _attach_blind_pane(lua, g_tbl, "Small")
@@ -339,9 +338,7 @@ class ActionBarrierFSMTest(unittest.TestCase):
         # blind_select_ready=false blocks even when blind_on_deck is present.
         obs_small = {"phase": "blind_select", "blind_on_deck": "Small"}
         self.assertEqual(
-            fsm.pre_dispatch_block_reason(
-                "SelectBlind", obs_small, {"blind_select_ready": False}
-            ),
+            fsm.pre_dispatch_block_reason("SelectBlind", obs_small, {"blind_select_ready": False}),
             "blind_select_not_ready",
         )
         # Missing blind_on_deck blocks even if legacy ready metadata is absent.
@@ -353,14 +350,10 @@ class ActionBarrierFSMTest(unittest.TestCase):
         # once blind_on_deck exists; non-blind actions are unaffected.
         self.assertIsNone(fsm.pre_dispatch_block_reason("SelectBlind", obs_small, {}))
         self.assertIsNone(
-            fsm.pre_dispatch_block_reason(
-                "SkipBlind", obs_small, {"blind_select_ready": True}
-            )
+            fsm.pre_dispatch_block_reason("SkipBlind", obs_small, {"blind_select_ready": True})
         )
         self.assertIsNone(
-            fsm.pre_dispatch_block_reason(
-                "PlayHand", {"phase": "selecting_hand"}, None
-            )
+            fsm.pre_dispatch_block_reason("PlayHand", {"phase": "selecting_hand"}, None)
         )
         fsm.clear_pre_dispatch_hold()
         self.assertIsNone(fsm.pre_dispatch_hold_reason)
@@ -369,7 +362,13 @@ class ActionBarrierFSMTest(unittest.TestCase):
     def test_consecutive_skip_blind_turbo_blocks_stale_second_skip(self) -> None:
         clock = _FakeClock()
         fsm = ActionBarrierFSM(commit_timeout_s=3.0, settle_timeout_s=5.0, clock=clock)
-        pre_obs = {"phase": "blind_select", "ante": 1, "round": 0, "blind_on_deck": "Small", "skips": 0}
+        pre_obs = {
+            "phase": "blind_select",
+            "ante": 1,
+            "round": 0,
+            "blind_on_deck": "Small",
+            "skips": 0,
+        }
         pre_meta = {
             "state_epoch": 10,
             "blind_on_deck": "Small",
@@ -389,13 +388,24 @@ class ActionBarrierFSMTest(unittest.TestCase):
 
         # Rapid <18ms tick returns stale Small/Skipped with same state_epoch.
         clock.advance(0.015)
-        stale_meta = dict(pre_meta, blind_status_on_deck="Skipped", blind_select_ready=False, tag_transition_pending=True)
+        stale_meta = dict(
+            pre_meta,
+            blind_status_on_deck="Skipped",
+            blind_select_ready=False,
+            tag_transition_pending=True,
+        )
         self.assertEqual(fsm.observe(pre_obs, stale_meta), BarrierState.AWAITING_COMMIT)
         self.assertTrue(fsm.is_blocking)
 
         # Big pane appears but still settling (tag_transition_pending=True).
         clock.advance(0.020)
-        big_obs = {"phase": "blind_select", "ante": 1, "round": 0, "blind_on_deck": "Big", "skips": 1}
+        big_obs = {
+            "phase": "blind_select",
+            "ante": 1,
+            "round": 0,
+            "blind_on_deck": "Big",
+            "skips": 1,
+        }
         big_unsettled = {
             "state_epoch": 11,
             "blind_on_deck": "Big",
@@ -496,7 +506,12 @@ class ActionBarrierFSMTest(unittest.TestCase):
                 {"phase": "shop"},
                 {"state_epoch": 5},
                 {"phase": "blind_select", "blind_on_deck": "Big"},
-                {"state_epoch": 6, "blind_select_ready": True, "tag_transition_pending": False, "phase_ready": True},
+                {
+                    "state_epoch": 6,
+                    "blind_select_ready": True,
+                    "tag_transition_pending": False,
+                    "phase_ready": True,
+                },
             ),
             (
                 "Buy",
@@ -589,7 +604,9 @@ class ActionBarrierFSMTest(unittest.TestCase):
 
         # Fresh RPC snapshot without exporter-only fields settles back to IDLE_READY.
         self.assertEqual(
-            fsm.observe({"phase": "blind_select", "blind_on_deck": "Big"}, None, source="balatrobot"),
+            fsm.observe(
+                {"phase": "blind_select", "blind_on_deck": "Big"}, None, source="balatrobot"
+            ),
             BarrierState.IDLE_READY,
         )
         self.assertTrue(fsm.is_ready)
@@ -664,9 +681,7 @@ class ActionBarrierFSMTest(unittest.TestCase):
                     0.0,
                 )
                 self.assertTrue(
-                    fsm.check_pre_dispatch(
-                        obs, meta, source="exporter", action_kind=kind
-                    )
+                    fsm.check_pre_dispatch(obs, meta, source="exporter", action_kind=kind)
                 )
 
         # notify_transition_start("new_run") / state reset / state_epoch change
@@ -690,9 +705,7 @@ class ActionBarrierFSMTest(unittest.TestCase):
                     0.0,
                 )
                 self.assertTrue(
-                    fsm.check_pre_dispatch(
-                        obs, cur_meta, source="exporter", action_kind=kind
-                    )
+                    fsm.check_pre_dispatch(obs, cur_meta, source="exporter", action_kind=kind)
                 )
 
         # force_reset (new run / game_over hard reset) likewise leaves 0ms.
@@ -704,9 +717,7 @@ class ActionBarrierFSMTest(unittest.TestCase):
             0.0,
         )
         self.assertTrue(
-            fsm.check_pre_dispatch(
-                shop_obs, shop_meta, source="exporter", action_kind="Buy"
-            )
+            fsm.check_pre_dispatch(shop_obs, shop_meta, source="exporter", action_kind="Buy")
         )
 
     def test_blind_boundary_debounce_capped_within_80ms_and_new_run_after_restart(self) -> None:
@@ -733,9 +744,7 @@ class ActionBarrierFSMTest(unittest.TestCase):
             )
             self.assertGreater(rem, 0.0)
             self.assertLessEqual(rem, 0.08)
-            self.assertFalse(
-                fsm.check_pre_dispatch(obs, meta, source="exporter", action_kind=kind)
-            )
+            self.assertFalse(fsm.check_pre_dispatch(obs, meta, source="exporter", action_kind=kind))
 
         # auto_restart new_run resets blind-boundary readiness but stays <=80ms.
         fsm.notify_transition_start("new_run")
@@ -788,28 +797,38 @@ class ActionBarrierFSMTest(unittest.TestCase):
         no_bod_obs = {"phase": "blind_select"}
         no_bod_meta = dict(ready_meta, blind_on_deck=None)
         self.assertFalse(
-            fsm.check_pre_dispatch(no_bod_obs, no_bod_meta, source="exporter", action_kind="SelectBlind")
+            fsm.check_pre_dispatch(
+                no_bod_obs, no_bod_meta, source="exporter", action_kind="SelectBlind"
+            )
         )
         clock.advance(0.5)
         self.assertFalse(
-            fsm.check_pre_dispatch(no_bod_obs, no_bod_meta, source="exporter", action_kind="SelectBlind")
+            fsm.check_pre_dispatch(
+                no_bod_obs, no_bod_meta, source="exporter", action_kind="SelectBlind"
+            )
         )
 
         # blind_select_ready=False blocked.
         unready_bs = dict(ready_meta, blind_select_ready=False)
         self.assertFalse(
-            fsm.check_pre_dispatch(base_obs, unready_bs, source="exporter", action_kind="SelectBlind")
+            fsm.check_pre_dispatch(
+                base_obs, unready_bs, source="exporter", action_kind="SelectBlind"
+            )
         )
 
         # Skipped blind status blocked.
         skipped_bs = dict(ready_meta, blind_status_on_deck="Skipped")
         self.assertFalse(
-            fsm.check_pre_dispatch(base_obs, skipped_bs, source="exporter", action_kind="SelectBlind")
+            fsm.check_pre_dispatch(
+                base_obs, skipped_bs, source="exporter", action_kind="SelectBlind"
+            )
         )
 
         # Key change (Small -> Big) resets the <=80ms blind-boundary timer.
         self.assertFalse(
-            fsm.check_pre_dispatch(base_obs, ready_meta, source="exporter", action_kind="SelectBlind")
+            fsm.check_pre_dispatch(
+                base_obs, ready_meta, source="exporter", action_kind="SelectBlind"
+            )
         )
         clock.advance(0.15)
         big_obs = {"phase": "blind_select", "blind_on_deck": "Big"}

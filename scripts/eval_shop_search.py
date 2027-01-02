@@ -27,7 +27,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from balatro_fsd._native import NativeEvalArena  # noqa: E402
 from eval_token_transformer import (  # noqa: E402
     HYBRID_OBS_DIM,
     NUM_MACRO_ACTIONS,
@@ -47,7 +48,6 @@ from eval_token_transformer import (  # noqa: E402
     check_fixture_logit_parity,
 )
 
-from balatro_fsd._native import NativeEvalArena  # noqa: E402
 from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
 from balatro_fsd.review.seed_registry import validate_eval_seed_window  # noqa: E402
 from balatro_fsd.training.obs_versions import (  # noqa: E402
@@ -260,7 +260,7 @@ def pointer_to_shop_macro_map(
             v_macros = [m for m in (14, 15) if bool(legacy_mask_row[m])]
         else:
             v_macros = [14, 15][: len(v_slots)]
-        for slot, macro_id in zip(v_slots, v_macros):
+        for slot, macro_id in zip(v_slots, v_macros, strict=False):
             ptr_to_macro[(PTR_BUY_VOUCHER, slot)] = macro_id
             macro_to_ptr[macro_id] = (PTR_BUY_VOUCHER, slot)
 
@@ -391,7 +391,7 @@ def _estimate_followup_buy_log_pi(
     is_pointer: bool,
 ) -> np.ndarray:
     """Compute log pi(BuyCard(j) | s') for slots j=0..3 from batched 1-ply forward outputs."""
-    b = int(out_s1["policy_logits"].shape[0])
+    _b = int(out_s1["policy_logits"].shape[0])
     if is_pointer:
         type_logits = out_s1["policy_logits"].float()
         shop_mask = torch.zeros_like(type_logits, dtype=torch.bool)
@@ -547,7 +547,7 @@ def _run_combat_lookahead(
     budget_ms: float,
     bufs: dict[str, np.ndarray],
 ) -> tuple[int, int, int]:
-    """Run Combat Phase 0 CRN lookahead on SelectingHand rows and return (eligible, changed, fallbacks)."""
+    """Run Combat Phase 0 CRN lookahead on SelectingHand rows and return (eligible, changed, fallbacks)."""  # noqa: E501
     max_cands = int(bufs["max_cands"])
     c_types = bufs["types"]
     c_masks = bufs["masks"]
@@ -561,9 +561,7 @@ def _run_combat_lookahead(
     c_ps = bufs.get("summary")
     physics_skip = bool(getattr(model, "use_physics_skip", False))
     physics_skip_dim = int(
-        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
-        if physics_skip
-        else 0
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM) if physics_skip else 0
     )
 
     c_types.fill(0)
@@ -690,9 +688,7 @@ def _run_combat_lookahead(
                 if c_ps is None:
                     raise RuntimeError("combat lookahead physics_summary buffer missing")
                 leaf_ps_t = torch.from_numpy(
-                    np.ascontiguousarray(
-                        c_ps[chunk_idx, :physics_skip_dim], dtype=np.float32
-                    )
+                    np.ascontiguousarray(c_ps[chunk_idx, :physics_skip_dim], dtype=np.float32)
                 ).to(device)
             with torch.no_grad():
                 cout = _forward_tokens_opt(
@@ -705,7 +701,7 @@ def _run_combat_lookahead(
                     physics_summary=leaf_ps_t,
                 )
                 vals[start:end] = _public_values(model, cout, critic_source)
-        for flat, v in zip(eval_flat_rows, vals):
+        for flat, v in zip(eval_flat_rows, vals, strict=False):
             fv = float(v)
             if math.isfinite(fv):
                 leaf_val_map[flat] = fv
@@ -772,9 +768,7 @@ def _run_eval(
     is_pointer = getattr(model, "policy_head_mode", "") == "pointer_v1"
     physics_skip = bool(getattr(model, "use_physics_skip", False))
     physics_skip_dim = int(
-        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
-        if physics_skip
-        else 0
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM) if physics_skip else 0
     )
     combat_la = bool(getattr(args, "combat_lookahead", False))
     if (subset_mode or is_pointer) and not bool(getattr(model, "enable_subset_scorer", False)):
@@ -782,11 +776,11 @@ def _run_eval(
             "--subset-select-mode / pointer_v1 requires a model with enable_subset_scorer=True"
         )
     if combat_la and not (subset_mode and is_pointer):
-        raise RuntimeError("--combat-lookahead currently requires pointer_v1 + --subset-select-mode")
+        raise RuntimeError(
+            "--combat-lookahead currently requires pointer_v1 + --subset-select-mode"
+        )
 
-    obs_version = normalize_obs_version(
-        getattr(args, "obs_version", None) or DEFAULT_OBS_VERSION
-    )
+    obs_version = normalize_obs_version(getattr(args, "obs_version", None) or DEFAULT_OBS_VERSION)
     global_token_dim = global_token_dim_for_version(obs_version)
     group_flat_dim = group_flat_dim_for_version(obs_version)
     n_slots = max(1, min(int(args.n_slots), int(args.games)))
@@ -820,9 +814,7 @@ def _run_eval(
     disc_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
     disc_c = np.empty((max_slots,), dtype=np.int32)
     physics_summary_f = (
-        np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32)
-        if physics_skip
-        else None
+        np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32) if physics_skip else None
     )
 
     action_type_mask_buf = entity_mask_buf = None
@@ -847,11 +839,7 @@ def _run_eval(
     la_grp = np.empty((nrows, group_flat_dim), dtype=np.float32)
     la_cat = np.empty((nrows, CAT_STRIDE), dtype=np.int64)
     la_pad = np.empty((nrows, TOKEN_SEQ_LEN), dtype=np.uint8)
-    la_ps = (
-        np.zeros((nrows, PHYSICS_SUMMARY_DIM), dtype=np.float32)
-        if physics_skip
-        else None
-    )
+    la_ps = np.zeros((nrows, PHYSICS_SUMMARY_DIM), dtype=np.float32) if physics_skip else None
 
     # Combat lookahead buffers (allocated only when enabled).
     combat_bufs: dict[str, np.ndarray] | None = None
@@ -872,9 +860,7 @@ def _run_eval(
             "cat": np.empty((c_rows, CAT_STRIDE), dtype=np.int64),
             "pad": np.empty((c_rows, TOKEN_SEQ_LEN), dtype=np.uint8),
             "summary": (
-                np.zeros((c_rows, PHYSICS_SUMMARY_DIM), dtype=np.float32)
-                if physics_skip
-                else None
+                np.zeros((c_rows, PHYSICS_SUMMARY_DIM), dtype=np.float32) if physics_skip else None
             ),
         }
 
@@ -925,13 +911,9 @@ def _run_eval(
             assert physics_summary_f is not None
             ks_ps = int(arena.write_physics_summary_into(physics_summary_f))
             if ks_ps != k:
-                raise RuntimeError(
-                    f"arena physics_summary batch size mismatch: {ks_ps} != {k}"
-                )
+                raise RuntimeError(f"arena physics_summary batch size mismatch: {ks_ps} != {k}")
             ps_t = torch.from_numpy(
-                np.ascontiguousarray(
-                    physics_summary_f[:k, :physics_skip_dim], dtype=np.float32
-                )
+                np.ascontiguousarray(physics_summary_f[:k, :physics_skip_dim], dtype=np.float32)
             ).to(device)
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
             global_f[:k],
@@ -947,9 +929,7 @@ def _run_eval(
         play_m_k = disc_m_k = play_c_k = disc_c_k = None
         if subset_mode:
             ks = int(
-                arena.write_combat_subsets_into(
-                    play_m, play_f, play_c, disc_m, disc_f, disc_c
-                )
+                arena.write_combat_subsets_into(play_m, play_f, play_c, disc_m, disc_f, disc_c)
             )
             if ks != k:
                 raise RuntimeError(f"arena subset batch size mismatch: {ks} != {k}")
@@ -958,20 +938,20 @@ def _run_eval(
             disc_m_k = disc_m[:k]
             disc_c_k = disc_c[:k]
             subset_kwargs = {
-                "play_masks": torch.from_numpy(
-                    np.ascontiguousarray(play_m_k, dtype=np.int64)
-                ).to(device),
+                "play_masks": torch.from_numpy(np.ascontiguousarray(play_m_k, dtype=np.int64)).to(
+                    device
+                ),
                 "play_feats": torch.from_numpy(np.ascontiguousarray(play_f[:k])).to(device),
-                "play_counts": torch.from_numpy(
-                    np.ascontiguousarray(play_c_k, dtype=np.int64)
-                ).to(device),
-                "disc_masks": torch.from_numpy(
-                    np.ascontiguousarray(disc_m_k, dtype=np.int64)
-                ).to(device),
+                "play_counts": torch.from_numpy(np.ascontiguousarray(play_c_k, dtype=np.int64)).to(
+                    device
+                ),
+                "disc_masks": torch.from_numpy(np.ascontiguousarray(disc_m_k, dtype=np.int64)).to(
+                    device
+                ),
                 "disc_feats": torch.from_numpy(np.ascontiguousarray(disc_f[:k])).to(device),
-                "disc_counts": torch.from_numpy(
-                    np.ascontiguousarray(disc_c_k, dtype=np.int64)
-                ).to(device),
+                "disc_counts": torch.from_numpy(np.ascontiguousarray(disc_c_k, dtype=np.int64)).to(
+                    device
+                ),
             }
 
         action_type_mask_t = entity_mask_t = None
@@ -1004,8 +984,7 @@ def _run_eval(
                 (action_type_mask_buf[:k, None] >> at_bits[None, :]) & np.uint32(1)
             ).astype(bool)
             ent_mask_bool_np = (
-                (entity_mask_buf[:k, :, None] >> ent_shifts[None, None, :])
-                & np.uint64(1)
+                (entity_mask_buf[:k, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
             ).astype(bool)
             action_type_mask_t = torch.from_numpy(at_mask_bool_np).to(device)
             entity_mask_t = torch.from_numpy(ent_mask_bool_np).to(device)
@@ -1055,25 +1034,13 @@ def _run_eval(
                     action_mode="argmax",
                 )
                 actions_np = (
-                    ptr_sample["action_types"]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                    .astype(np.int64, copy=True)
+                    ptr_sample["action_types"].detach().cpu().numpy().astype(np.int64, copy=True)
                 )
                 entity_slots_np = (
-                    ptr_sample["entity_slots"]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                    .astype(np.int64, copy=True)
+                    ptr_sample["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=True)
                 )
                 card_targets_np = (
-                    ptr_sample["card_targets"]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                    .astype(np.int64, copy=True)
+                    ptr_sample["card_targets"].detach().cpu().numpy().astype(np.int64, copy=True)
                 )
                 if shop_search:
                     log_p_type_np, log_p_ent_np = compute_pointer_action_log_probs(
@@ -1089,11 +1056,7 @@ def _run_eval(
             else:
                 masked_logits = logits_t.masked_fill(~mask_t, -1e9)
                 actions_np = (
-                    masked_logits.argmax(dim=-1)
-                    .detach()
-                    .cpu()
-                    .numpy()
-                    .astype(np.int64, copy=True)
+                    masked_logits.argmax(dim=-1).detach().cpu().numpy().astype(np.int64, copy=True)
                 )
                 entity_slots_np = None
                 card_targets_np = None
@@ -1199,7 +1162,9 @@ def _run_eval(
                         chosen_2ply_cancelled += 1
 
             shop_rows = [
-                int(r) for r in np.nonzero(phases == SHOP_PHASE)[0] if int(r) not in skip_search_rows
+                int(r)
+                for r in np.nonzero(phases == SHOP_PHASE)[0]
+                if int(r) not in skip_search_rows
             ]
             if shop_rows:
                 shop_batches += 1
@@ -1215,9 +1180,7 @@ def _run_eval(
                     assert logits_np is not None
                     safe_logits = np.where(mask_bool_np, logits_np, -1e9).astype(np.float32)
                     max_logits = safe_logits.max(axis=1, keepdims=True)
-                    log_z = max_logits[:, 0] + np.log(
-                        np.exp(safe_logits - max_logits).sum(axis=1)
-                    )
+                    log_z = max_logits[:, 0] + np.log(np.exp(safe_logits - max_logits).sum(axis=1))
                     log_pi_legacy = safe_logits - log_z[:, None]
                 else:
                     log_pi_legacy = None
@@ -1253,9 +1216,7 @@ def _run_eval(
                         base_key: Any = (base_at, base_slot)
                         base_macro = ptr_to_macro.get(base_key)
                         legal_det_macros = list(macro_to_ptr.keys())
-                        lp_by_macro = {
-                            m: lp_by_key[ptr_key] for m, ptr_key in macro_to_ptr.items()
-                        }
+                        lp_by_macro = {m: lp_by_key[ptr_key] for m, ptr_key in macro_to_ptr.items()}
                         row_meta[row] = {
                             "ptr_to_macro": ptr_to_macro,
                             "macro_to_ptr": macro_to_ptr,
@@ -1266,12 +1227,8 @@ def _run_eval(
                         }
                     else:
                         assert log_pi_legacy is not None
-                        legal_det_macros = [
-                            m for m in DET_SHOP_MACROS if bool(legal_legacy[m])
-                        ]
-                        all_macros = [
-                            m for m in range(NUM_MACRO_ACTIONS) if bool(legal_legacy[m])
-                        ]
+                        legal_det_macros = [m for m in DET_SHOP_MACROS if bool(legal_legacy[m])]
+                        all_macros = [m for m in range(NUM_MACRO_ACTIONS) if bool(legal_legacy[m])]
                         lp_by_key = {m: float(log_pi_legacy[row, m]) for m in all_macros}
                         base_macro = int(actions_np[row])
                         row_meta[row] = {
@@ -1371,9 +1328,7 @@ def _run_eval(
                             )
                             chunk_vals = _public_values(model, cout, args.critic_source)
                             chunk_fu_lp = (
-                                _estimate_followup_buy_log_pi(
-                                    cout, cpad_t, is_pointer=is_pointer
-                                )
+                                _estimate_followup_buy_log_pi(cout, cpad_t, is_pointer=is_pointer)
                                 if need_ent
                                 else None
                             )
@@ -1382,14 +1337,14 @@ def _run_eval(
                             for offset in range(end - start):
                                 r_i, a1_i, a2_i = valid_meta[start + offset]
                                 if a2_i < 0 and (r_i, a1_i) in rows_with_2ply:
-                                    followup_lp_by_flat[int(chunk_idx[offset])] = (
-                                        chunk_fu_lp[offset]
-                                    )
+                                    followup_lp_by_flat[int(chunk_idx[offset])] = chunk_fu_lp[
+                                        offset
+                                    ]
                     if not np.all(np.isfinite(valid_values)):
                         nan_found = True
 
                 value_by_flat: dict[int, float] = {}
-                for i, (row_i, _a1, a2) in enumerate(valid_meta):
+                for i, (_row_i, _a1, a2) in enumerate(valid_meta):
                     v = float(valid_values[i])
                     if not math.isfinite(v):
                         continue
@@ -1498,9 +1453,7 @@ def _run_eval(
                         macro_key = f"{chosen_key}" + (
                             f"+{chosen_follow}" if chosen_follow >= 0 else ""
                         )
-                    chosen_macro_counts[macro_key] = (
-                        chosen_macro_counts.get(macro_key, 0) + 1
-                    )
+                    chosen_macro_counts[macro_key] = chosen_macro_counts.get(macro_key, 0) + 1
 
         batch_ms = (time.perf_counter() - t_dec) * 1000.0
         if is_pointer:
@@ -1570,9 +1523,7 @@ def _run_eval(
         "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 4),
         "latency_p95_ms": round(float(summary.get("latency_p95_ms", 0.0)), 4),
         "latency_p99_ms": round(float(summary.get("latency_p99_ms", 0.0)), 4),
-        "latency_mean_ms": round(
-            float(summary.get("mean_decision_latency_ms", 0.0)), 4
-        ),
+        "latency_mean_ms": round(float(summary.get("mean_decision_latency_ms", 0.0)), 4),
         "batch_decisions": batches,
         "batch_mean_size": round(steps_done / max(1, batches), 2),
         "elapsed_s": round(float(summary.get("elapsed_s", time.monotonic() - t0)), 2),
@@ -1613,17 +1564,13 @@ def _run_eval(
             "stochastic_candidates_total": stochastic_candidates_total,
             "overrides_total": overrides_total,
             "margin_kept_total": margin_kept_total,
-            "override_rate_pct": round(
-                100.0 * overrides_total / max(1, shop_decisions), 3
-            ),
+            "override_rate_pct": round(100.0 * overrides_total / max(1, shop_decisions), 3),
             "chosen_1ply_total": chosen_1ply_total,
             "chosen_2ply_total": chosen_2ply_total,
             "chosen_2ply_executed": chosen_2ply_executed,
             "chosen_2ply_cancelled": chosen_2ply_cancelled,
             "chosen_stochastic_total": chosen_stochastic_total,
-            "chosen_macro_counts": dict(
-                sorted(chosen_macro_counts.items(), key=lambda kv: kv[0])
-            ),
+            "chosen_macro_counts": dict(sorted(chosen_macro_counts.items(), key=lambda kv: kv[0])),
             "nan_found": bool(nan_found),
         }
     return result
@@ -1748,9 +1695,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    validate_eval_seed_window(
-        str(args.seed_prefix), int(args.seed_start), int(args.games)
-    )
+    validate_eval_seed_window(str(args.seed_prefix), int(args.seed_start), int(args.games))
     try:
         validate_postmortem_seed(str(args.seed_prefix))
     except ValueError as exc:
@@ -1785,22 +1730,18 @@ def main() -> None:
     results: dict[str, Any] = {}
     if args.mode in ("baseline", "both"):
         print("[shop-search] running baseline ...", flush=True)
-        results["baseline"] = _run_eval(
-            model=model, device=device, args=args, shop_search=False
-        )
+        results["baseline"] = _run_eval(model=model, device=device, args=args, shop_search=False)
     if args.mode in ("search", "both"):
         print(
             f"[shop-search] running search (tau={args.shop_tau}, margin={args.shop_margin}, "
             f"top_k={args.shop_top_k}, combat_la={args.combat_lookahead}) ...",
             flush=True,
         )
-        results["search"] = _run_eval(
-            model=model, device=device, args=args, shop_search=True
-        )
+        results["search"] = _run_eval(model=model, device=device, args=args, shop_search=True)
 
     report: dict[str, Any] = {
         "experiment": "symmetric_kl_shop_lookahead_ab",
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "checkpoint": _scrub_text(str(args.checkpoint)),
         "constraints": {
             "public_state_only": True,
@@ -1850,17 +1791,10 @@ def main() -> None:
         s = results["search"]
         report["delta"] = {
             "wins_delta": int(s["wins"]) - int(b["wins"]),
-            "win_rate_pct_delta": round(
-                float(s["win_rate_pct"]) - float(b["win_rate_pct"]), 2
-            ),
-            "mean_ante_delta": round(
-                float(s["mean_ante"]) - float(b["mean_ante"]), 3
-            ),
-            "mean_steps_delta": round(
-                float(s["mean_steps"]) - float(b["mean_steps"]), 1
-            ),
-            "refused_actions_delta": int(s["refused_actions"])
-            - int(b["refused_actions"]),
+            "win_rate_pct_delta": round(float(s["win_rate_pct"]) - float(b["win_rate_pct"]), 2),
+            "mean_ante_delta": round(float(s["mean_ante"]) - float(b["mean_ante"]), 3),
+            "mean_steps_delta": round(float(s["mean_steps"]) - float(b["mean_steps"]), 1),
+            "refused_actions_delta": int(s["refused_actions"]) - int(b["refused_actions"]),
             "softlocks_delta": int(s["softlocks"]) - int(b["softlocks"]),
         }
 

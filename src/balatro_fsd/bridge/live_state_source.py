@@ -17,6 +17,7 @@ is read.
 from __future__ import annotations
 
 import copy
+import logging
 import os
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -43,6 +44,8 @@ from balatro_fsd.bridge.phase_state_machine import (
     validate_snapshot_transition,
 )
 from balatro_fsd.bridge.player_view_adapter import PlayerViewAdapter, extract_fsd_meta
+
+_LOG = logging.getLogger(__name__)
 
 STATE_SOURCE_BALATROBOT = "balatrobot"
 STATE_SOURCE_EXPORTER = "exporter"
@@ -1765,8 +1768,8 @@ class LiveStateSource:
         if self._receiver is not None:
             try:
                 self._receiver.close()
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
+            except Exception as _exc:  # noqa: BLE001 - best-effort cleanup
+                _LOG.debug("suppressed non-fatal error at L1768: %s", _exc)
             self._receiver = None
 
     def __enter__(self) -> LiveStateSource:

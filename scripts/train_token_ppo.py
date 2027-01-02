@@ -18,6 +18,9 @@ _REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
 from balatro_fsd.cli_presets import (  # noqa: E402
     FIGHTING_SPIRIT_DEFAULTS,
     STANDARD_DEFAULTS,
@@ -26,47 +29,44 @@ from balatro_fsd.cli_presets import (  # noqa: E402
     effective_config_json,
     parse_args_with_preset,
 )
-from balatro_fsd.training.hardware import *  # noqa: F401,F403
-from balatro_fsd.training.hardware import _probe_cuda_microbatch, _read_sysctl_int
-from balatro_fsd.training.native_collector import *  # noqa: F401,F403
-from balatro_fsd.training.native_collector import (
-    _STAKE_BUCKET_KEYS,
-    _empty_stake_bucket_totals,
-    _stake_bucket_totals,
-    _stake_cycle_telemetry,
-)
-from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
+from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX  # noqa: E402
 from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
+from balatro_fsd.training.hardware import *  # noqa: E402,F401,F403
+from balatro_fsd.training.hardware import finalize_hardware_args  # noqa: E402
+from balatro_fsd.training.native_collector import *  # noqa: E402,F401,F403
+from balatro_fsd.training.native_collector import load_config_file  # noqa: E402
 from balatro_fsd.training.obs_versions import (  # noqa: E402
     DEFAULT_OBS_VERSION,
     OBS_VERSION_CHOICES,
 )
-from balatro_fsd.training.token_encoder import (
-    PHYSICS_SUMMARY_DIM,
-    PHYSICS_SUMMARY_VERSION_H3,
-    PHYSICS_SUMMARY_VERSION_LEGACY,
+from balatro_fsd.training.policy_math import (  # noqa: E402
+    _score_and_select_active_subsets,  # noqa: F401
+    _sparse_subset_log_prob_and_entropy,  # noqa: F401
 )
-from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
-from balatro_fsd.training.ppo_trainer import (
+from balatro_fsd.training.ppo_trainer import *  # noqa: E402,F401,F403
+from balatro_fsd.training.ppo_trainer import (  # noqa: E402
     ASYNC_PREFETCH_MODES,
     DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
     DEFAULT_ASYNC_PREFETCH_MODE,
     DEFAULT_PUBLIC_BASELINE_SOURCE,
     PUBLIC_BASELINE_SOURCES,
-    _checkpoint_stats_scale_bits,
-    _save_cycle_checkpoint,
-    _score_and_select_active_subsets,
-    _sparse_subset_log_prob_and_entropy,
+    _save_cycle_checkpoint,  # noqa: F401
+    run_ppo,
     validate_async_prefetch_args,
-    validate_run_foresight_args,
     validate_l2_init_coef_arg,
     validate_macro_gate_lr_mult_arg,
     validate_public_baseline_source_args,
     validate_query_readout_cov_coef_arg,
     validate_readout_cov_coef_arg,
+    validate_run_foresight_args,
     validate_v42_gate_lr_arg,
     validate_weight_decay_arg,
     validate_wth_cli_args,
+)
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_VERSION_H3,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
 )
 
 
@@ -123,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         type=Path,
         default=Path("artifacts/entity_token_2l_online.pt"),
-        help="Checkpoint output for critic/ppo stages (summary JSON path for dryrun if --summary-out unset).",
+        help="Checkpoint output for critic/ppo stages (summary JSON path for dryrun if --summary-out unset).",  # noqa: E501
     )
     parser.add_argument("--summary-out", type=Path, default=None)
     parser.add_argument(
@@ -251,14 +251,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(default 0.0 = OFF; v36b uses 0.08)."
         ),
     )
-    parser.add_argument("--aux-econ-coef", type=float, default=0.0,
-                        help="Training-only aux econ head coef (0=OFF).")
+    parser.add_argument(
+        "--aux-econ-coef", type=float, default=0.0, help="Training-only aux econ head coef (0=OFF)."
+    )
     parser.add_argument(
         "--run-foresight-coef",
         "--katago-aux-coef",  # DEPRECATED alias (24h Phase B compat)
         type=float,
         default=0.0,
-        help="Standalone training-only RunForesightHead loss coef (default 0.0 = exact 0-ULP no-op; 0 model keys).",
+        help="Standalone training-only RunForesightHead loss coef (default 0.0 = exact 0-ULP no-op; 0 model keys).",  # noqa: E501
     )
     parser.add_argument(
         "--run-foresight-trunk-grad-scale",
@@ -270,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pwin-game-weighted",
         action="store_true",
-        help="Weight online p_win_calib_head BCE and ECE by 1/ep_len per completed episode (default off = 0-ULP no-op).",
+        help="Weight online p_win_calib_head BCE and ECE by 1/ep_len per completed episode (default off = 0-ULP no-op).",  # noqa: E501
     )
     parser.add_argument(
         "--use-p-win-head",
@@ -317,10 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--use-v41-cls-readout",
         action="store_true",
-        help=(
-            "Enable v41-1 multi-level CLS+mean_pool readout residual head "
-            "(default OFF)."
-        ),
+        help=("Enable v41-1 multi-level CLS+mean_pool readout residual head (default OFF)."),
     )
     parser.add_argument(
         "--v41-cls-readout-init-std",
@@ -699,19 +697,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--exit-coef",
         type=float,
         default=0.0,
-        help=(
-            "Peak ExIt CE coefficient beta_0 after warmup (default 0.0 = OFF; "
-            "v38a uses 0.15)."
-        ),
+        help=("Peak ExIt CE coefficient beta_0 after warmup (default 0.0 = OFF; v38a uses 0.15)."),
     )
     parser.add_argument(
         "--exit-coef-final",
         type=float,
         default=0.04,
-        help=(
-            "Final cosine-annealed ExIt CE coefficient beta_min "
-            "(default 0.04 for v38a)."
-        ),
+        help=("Final cosine-annealed ExIt CE coefficient beta_min (default 0.04 for v38a)."),
     )
     parser.add_argument(
         "--exit-warmup-cycles",
@@ -1004,10 +996,18 @@ def build_parser() -> argparse.ArgumentParser:
             "(default 0.0 = exact 0-ULP no-op; 0 new state_dict keys)."
         ),
     )
-    parser.add_argument("--macro-gate-lr-mult", type=float, default=1.0,
-                        help="LR mult for macro gate/combat skip MLP params (1.0=OFF).")
-    parser.add_argument("--query-readout-cov-coef", type=float, default=0.0,
-                        help="VICReg coef on query_readout (0.0=OFF).")
+    parser.add_argument(
+        "--macro-gate-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR mult for macro gate/combat skip MLP params (1.0=OFF).",
+    )
+    parser.add_argument(
+        "--query-readout-cov-coef",
+        type=float,
+        default=0.0,
+        help="VICReg coef on query_readout (0.0=OFF).",
+    )
     parser.add_argument(
         "--l2-init-anchor-checkpoint",
         type=str,
@@ -1034,7 +1034,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--torch-threads",
         type=int,
         default=None,
-        help="PyTorch intra-op threads (legacy default: 2; --auto-hw proposes 2 unless set explicitly).",
+        help="PyTorch intra-op threads (legacy default: 2; --auto-hw proposes 2 unless set explicitly).",  # noqa: E501
     )
     parser.add_argument(
         "--auto-hw",
@@ -1414,37 +1414,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--num-readout-queries",
         type=int,
         default=4,
-        help="Number of learned readout queries when --use-post-readout-queries is set (default 4).",
+        help="Number of learned readout queries when --use-post-readout-queries is set (default 4).",  # noqa: E501
     )
     parser.add_argument(
         "--use-split-phase-heads",
         action="store_true",
         default=False,
-        help="Split pointer_type_head and value_head into Combat vs Shop/Pack heads (copy-init warm-start).",
+        help="Split pointer_type_head and value_head into Combat vs Shop/Pack heads (copy-init warm-start).",  # noqa: E501
     )
     parser.add_argument(
         "--readout-fuse-mode",
         choices=["add", "concat"],
         default=None,
-        help="Post-encoder query readout fusion: 'add' (residual to cls) or 'concat' (512d head input bypass).",
+        help="Post-encoder query readout fusion: 'add' (residual to cls) or 'concat' (512d head input bypass).",  # noqa: E501
     )
     parser.add_argument(
         "--ema-decay",
         type=float,
         default=0.0,
-        help="If > 0, maintain eval-only shadow EMA weights updated after each optimizer step (0.0 = OFF).",
+        help="If > 0, maintain eval-only shadow EMA weights updated after each optimizer step (0.0 = OFF).",  # noqa: E501
     )
     parser.add_argument(
         "--sub-ent-target-floor",
         type=float,
         default=0.0,
-        help="If > 0, adaptively adjust subset entropy coefficient to keep sub_ent >= floor (0.0 = OFF).",
+        help="If > 0, adaptively adjust subset entropy coefficient to keep sub_ent >= floor (0.0 = OFF).",  # noqa: E501
     )
     parser.add_argument(
         "--sub-ent-target-ceil",
         type=float,
         default=0.0,
-        help="If > 0, adaptively lower subset entropy coefficient when sub_ent > ceil (0.0 = OFF; clamps 0.05x..3.0x).",
+        help="If > 0, adaptively lower subset entropy coefficient when sub_ent > ceil (0.0 = OFF; clamps 0.05x..3.0x).",  # noqa: E501
     )
     parser.add_argument(
         "--sub-ent-lr",
@@ -1468,7 +1468,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--fix-trailing-microbatch-weight",
         action="store_true",
         default=False,
-        help="Normalize trailing partial microbatch grad weight by minibatch_size and avoid scaling raw ent sums.",
+        help="Normalize trailing partial microbatch grad weight by minibatch_size and avoid scaling raw ent sums.",  # noqa: E501
     )
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
 
@@ -1548,13 +1548,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--resource-guard-max-swap-delta-gb",
         type=float,
         default=2.0,
-        help="Swap growth threshold in GB from run start for --resource-guard-mode (AGENTS.md §4: 2.0).",
+        help="Swap growth threshold in GB from run start for --resource-guard-mode (AGENTS.md §4: 2.0).",  # noqa: E501
     )
     parser.add_argument(
         "--tb-log-dir",
         type=str,
         default=None,
-        help="Opt-in TensorBoard log directory (falls back to metrics.jsonl if tensorboard missing; default None = 0-ULP no-op).",
+        help="Opt-in TensorBoard log directory (falls back to metrics.jsonl if tensorboard missing; default None = 0-ULP no-op).",  # noqa: E501
     )
     parser.add_argument(
         "--preset",
@@ -1632,13 +1632,9 @@ def main(argv: list[str] | None = None) -> int:
             "(to prevent Endless deaths from mislabeling Ante-8 wins as 0); "
             "pass --allow-endless-pwin-label to override explicitly."
         )
-    if bool(getattr(args, "init_from_ema", False)) and bool(
-        getattr(args, "resume_partial", False)
-    ):
+    if bool(getattr(args, "init_from_ema", False)) and bool(getattr(args, "resume_partial", False)):
         raise ValueError("--init-from-ema and --resume-partial cannot be used together.")
-    loss_terminal_score_coef = float(
-        getattr(args, "loss_terminal_score_coef", 0.0) or 0.0
-    )
+    loss_terminal_score_coef = float(getattr(args, "loss_terminal_score_coef", 0.0) or 0.0)
     if (
         not math.isfinite(loss_terminal_score_coef)
         or loss_terminal_score_coef < 0.0
@@ -1651,25 +1647,15 @@ def main(argv: list[str] | None = None) -> int:
     value_v_min_arg = getattr(args, "value_v_min", None)
     if value_v_min_arg is not None:
         if not math.isfinite(float(value_v_min_arg)) or float(value_v_min_arg) >= 1.0:
-            raise ValueError(
-                "--value-v-min must be finite and < 1.0, got "
-                f"{value_v_min_arg}"
-            )
+            raise ValueError(f"--value-v-min must be finite and < 1.0, got {value_v_min_arg}")
     critic_warmup_updates = int(getattr(args, "critic_warmup_updates", 0) or 0)
     if critic_warmup_updates < 0:
-        raise ValueError(
-            "--critic-warmup-updates must be >= 0, got "
-            f"{critic_warmup_updates}"
-        )
+        raise ValueError(f"--critic-warmup-updates must be >= 0, got {critic_warmup_updates}")
     score_ratio_tie_tau = getattr(args, "score_ratio_tie_tau", None)
     if score_ratio_tie_tau is not None:
-        if (
-            not math.isfinite(float(score_ratio_tie_tau))
-            or float(score_ratio_tie_tau) <= 0.0
-        ):
+        if not math.isfinite(float(score_ratio_tie_tau)) or float(score_ratio_tie_tau) <= 0.0:
             raise ValueError(
-                "--score-ratio-tie-tau must be finite and > 0, "
-                f"got {score_ratio_tie_tau}"
+                f"--score-ratio-tie-tau must be finite and > 0, got {score_ratio_tie_tau}"
             )
     validate_wth_cli_args(args)
     auto_hw_record = finalize_hardware_args(args)
@@ -1707,4 +1693,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

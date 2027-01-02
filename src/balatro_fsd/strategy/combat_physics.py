@@ -20,15 +20,15 @@ import struct
 from typing import Any
 
 from balatro_fsd.strategy.mask_math import indices_to_bitmask as _subset_mask
+from balatro_fsd.strategy.physics_formulas import HAND_NAME_TO_ID as _HAND_NAME_TO_ID
 from balatro_fsd.strategy.physics_formulas import (
-    HAND_NAME_TO_ID as _HAND_NAME_TO_ID,
     POKER_HAND_NAMES,
-    RANK_NOMINAL_CHIPS as _RANK_NOMINAL_CHIPS,
     blue_joker_chips_per_card,
     half_joker_extra,
     mystic_summit_extra,
     odd_todd_chips_per_card,
 )
+from balatro_fsd.strategy.physics_formulas import RANK_NOMINAL_CHIPS as _RANK_NOMINAL_CHIPS
 
 SUBSET_MAX: int = 256
 SUBSET_FEAT_DIM: int = 10
@@ -176,9 +176,7 @@ _HACK_RANKS: frozenset[str] = frozenset({"2", "3", "4", "5"})
 def _is_joker_active(joker: dict[str, Any]) -> bool:
     if joker.get("debuffed"):
         return False
-    return not (
-        joker.get("perishable") and float(joker.get("perish_tally", 1.0)) <= 0.0
-    )
+    return not (joker.get("perishable") and float(joker.get("perish_tally", 1.0)) <= 0.0)
 
 
 def _split_joker_edition_stats(
@@ -254,7 +252,7 @@ def _lucky_card_expected_mult(
     if raw is not None and not isinstance(raw, bool):
         try:
             prob_normal = float(raw)
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             prob_normal = float("nan")
         if math.isfinite(prob_normal) and prob_normal >= 0.0:
             return _LUCKY_CARD_MULT * min(1.0, prob_normal / _LUCKY_CARD_DENOM)
@@ -279,7 +277,7 @@ def _retrigger_count(extra: Any, default: int) -> int:
         return default
     try:
         val = float(raw)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return default
     if not math.isfinite(val):
         return default
@@ -296,7 +294,7 @@ def _selzer_is_active(extra: Any) -> bool:
         return True
     try:
         val = float(raw)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return True
     if not math.isfinite(val):
         return True
@@ -362,9 +360,7 @@ def _apply_joker_main_effect(
     if key == "j_blue_joker":
         dynamic_chips = blue_joker_chips_per_card(extra) * deck_remaining
         base_chips = (
-            stored_chips - dynamic_chips
-            if stored_chips + 1e-9 >= dynamic_chips
-            else stored_chips
+            stored_chips - dynamic_chips if stored_chips + 1e-9 >= dynamic_chips else stored_chips
         )
         out_chips = max(0.0, base_chips) + dynamic_chips
         out_mult = stored_mult
@@ -372,20 +368,14 @@ def _apply_joker_main_effect(
         nominal_mult, size = half_joker_extra(extra)
         active_mult = nominal_mult if float(played_len) <= size else 0.0
         base_mult = (
-            stored_mult - nominal_mult
-            if stored_mult + 1e-9 >= nominal_mult
-            else stored_mult
+            stored_mult - nominal_mult if stored_mult + 1e-9 >= nominal_mult else stored_mult
         )
         out_chips = stored_chips
         out_mult = max(0.0, base_mult) + active_mult
     elif key == "j_mystic_summit":
         d_remaining, summit_mult = mystic_summit_extra(extra)
         active_mult = summit_mult if discards_left == int(d_remaining) else 0.0
-        base_mult = (
-            stored_mult - summit_mult
-            if stored_mult + 1e-9 >= summit_mult
-            else stored_mult
-        )
+        base_mult = stored_mult - summit_mult if stored_mult + 1e-9 >= summit_mult else stored_mult
         out_chips = stored_chips
         out_mult = max(0.0, base_mult) + active_mult
     else:
@@ -402,7 +392,7 @@ def _baseball_card_xmult(extra: Any) -> float:
         return _BASEBALL_CARD_DEFAULT_XMULT
     try:
         val = float(raw)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return _BASEBALL_CARD_DEFAULT_XMULT
     if not math.isfinite(val) or val <= 0.0:
         return _BASEBALL_CARD_DEFAULT_XMULT
@@ -699,9 +689,7 @@ def evaluate_hand_subset(
         for j, ok in zip(all_jokers, active_joker_flags, strict=True)
     )
     hands_left_val = int(snapshot.get("hands_left", 0) or 0)
-    lucky_expected_mult = _lucky_card_expected_mult(
-        snapshot, all_jokers, active_joker_flags
-    )
+    lucky_expected_mult = _lucky_card_expected_mult(snapshot, all_jokers, active_joker_flags)
 
     baseball_triggers: list[tuple[int, float]] = []
     odd_todd_chips = 0.0
@@ -1067,7 +1055,9 @@ def build_play_subsets_py(
     }
     combat = {
         "expected_score": float(best[0]),
-        "clears_blind": bool(cur_chips + float(best[0]) >= blind_chips) if blind_chips > 0.0 else True,
+        "clears_blind": bool(cur_chips + float(best[0]) >= blind_chips)
+        if blind_chips > 0.0
+        else True,
         "hand_type": str(best[7]),
         "best_chips": float(best[5]),
         "best_mult": float(best[6]),
@@ -1098,9 +1088,9 @@ def build_play_subsets_py(
             required[min_one_idx] = True
         selected_count = sum(1 for r in required if r)
         if selected_count > SUBSET_MAX:
-            selected_items = [
-                (e[2], e[9]) for i, e in enumerate(entries) if required[i]
-            ][:SUBSET_MAX]
+            selected_items = [(e[2], e[9]) for i, e in enumerate(entries) if required[i]][
+                :SUBSET_MAX
+            ]
         else:
             for i in range(len(entries)):
                 if selected_count >= SUBSET_MAX:
@@ -1383,73 +1373,256 @@ def _best_proxy_score(
 
 _BLIND_AMOUNT_BITS: tuple[tuple[int, ...], ...] = (
     (
-        0x4059000000000000, 0x4059000000000000, 0x4072c00000000000, 0x4089000000000000,
-        0x409f400000000000, 0x40b3880000000000, 0x40c57c0000000000, 0x40d3880000000000,
-        0x40e1170000000000, 0x40e86a0000000000, 0x40fadb0000000000, 0x4121170000000000,
-        0x415b774000000000, 0x41b1e1a300000000, 0x4225e2d62c000000, 0x42ba6016b2d00000,
-        0x437118f178fb4800, 0x44474f72e1c329f8, 0x45415eec47f6cf7e, 0x465d07b368abd53f,
-        0x479baf6c14fe7f6b, 0x48fed9da488dd782, 0x4a84bd9b82a94060, 0x4c2fdca16e04b86d,
-        0x4e0135f184e48bb8, 0x4ff61bcca7119916, 0x52134da7c0d0e81c, 0x54563ceb1f5cd524,
-        0x56c1e2288e362b3c, 0x59535ceaeb2d28c1, 0x5c0db7bd6d5c451f, 0x5ef06c5fdf397456,
-        0x61fb81b320be3616, 0x6530a849252d9a4e, 0x688e232b3d968ca8, 0x6c14e9794e475495,
-        0x6fc715c79e65b322, 0x73a3aa61f30e9a19, 0x77aa2acf06cc36e6, 0x7bdd8d7b7390feef,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000,
+        0x4059000000000000,
+        0x4059000000000000,
+        0x4072C00000000000,
+        0x4089000000000000,
+        0x409F400000000000,
+        0x40B3880000000000,
+        0x40C57C0000000000,
+        0x40D3880000000000,
+        0x40E1170000000000,
+        0x40E86A0000000000,
+        0x40FADB0000000000,
+        0x4121170000000000,
+        0x415B774000000000,
+        0x41B1E1A300000000,
+        0x4225E2D62C000000,
+        0x42BA6016B2D00000,
+        0x437118F178FB4800,
+        0x44474F72E1C329F8,
+        0x45415EEC47F6CF7E,
+        0x465D07B368ABD53F,
+        0x479BAF6C14FE7F6B,
+        0x48FED9DA488DD782,
+        0x4A84BD9B82A94060,
+        0x4C2FDCA16E04B86D,
+        0x4E0135F184E48BB8,
+        0x4FF61BCCA7119916,
+        0x52134DA7C0D0E81C,
+        0x54563CEB1F5CD524,
+        0x56C1E2288E362B3C,
+        0x59535CEAEB2D28C1,
+        0x5C0DB7BD6D5C451F,
+        0x5EF06C5FDF397456,
+        0x61FB81B320BE3616,
+        0x6530A849252D9A4E,
+        0x688E232B3D968CA8,
+        0x6C14E9794E475495,
+        0x6FC715C79E65B322,
+        0x73A3AA61F30E9A19,
+        0x77AA2ACF06CC36E6,
+        0x7BDD8D7B7390FEEF,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
     ),
     (
-        0x4059000000000000, 0x4059000000000000, 0x4072c00000000000, 0x408c200000000000,
-        0x40a4500000000000, 0x40bf400000000000, 0x40d3880000000000, 0x40e1940000000000,
-        0x40ed4c0000000000, 0x40f86a0000000000, 0x410c138000000000, 0x4130c8e000000000,
-        0x416ab3f000000000, 0x41c1e1a300000000, 0x4235e2d62c000000, 0x42ca6016b2d00000,
-        0x4380a741a4627800, 0x44570a0f5040e504, 0x45515eec47f6cf7e, 0x466c662460d49e87,
-        0x47ab1559096844ff, 0x490ed9da488dd782, 0x4a9450218a861777, 0x4c40ba3b268f4739,
-        0x4e10520cc039d3f1, 0x5006ccab0c4a25df, 0x5223b49b3f7fecf1, 0x5466d2bb6a4b10a5,
-        0x56d108269fd210cb, 0x59635ceaeb2d28c1, 0x5c1e449fbffa6c54, 0x5f00d07a891c58a1,
-        0x620a652fc4ea3e3e, 0x6540a849252d9a4e, 0x689e7ad75e49b6fb, 0x6c25264f0c4252a2,
-        0x6fd715c79e65b322, 0x73b3aa61f30e9a19, 0x77baa6dc578424f4, 0x7bed8d7b7390feef,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000,
+        0x4059000000000000,
+        0x4059000000000000,
+        0x4072C00000000000,
+        0x408C200000000000,
+        0x40A4500000000000,
+        0x40BF400000000000,
+        0x40D3880000000000,
+        0x40E1940000000000,
+        0x40ED4C0000000000,
+        0x40F86A0000000000,
+        0x410C138000000000,
+        0x4130C8E000000000,
+        0x416AB3F000000000,
+        0x41C1E1A300000000,
+        0x4235E2D62C000000,
+        0x42CA6016B2D00000,
+        0x4380A741A4627800,
+        0x44570A0F5040E504,
+        0x45515EEC47F6CF7E,
+        0x466C662460D49E87,
+        0x47AB1559096844FF,
+        0x490ED9DA488DD782,
+        0x4A9450218A861777,
+        0x4C40BA3B268F4739,
+        0x4E10520CC039D3F1,
+        0x5006CCAB0C4A25DF,
+        0x5223B49B3F7FECF1,
+        0x5466D2BB6A4B10A5,
+        0x56D108269FD210CB,
+        0x59635CEAEB2D28C1,
+        0x5C1E449FBFFA6C54,
+        0x5F00D07A891C58A1,
+        0x620A652FC4EA3E3E,
+        0x6540A849252D9A4E,
+        0x689E7AD75E49B6FB,
+        0x6C25264F0C4252A2,
+        0x6FD715C79E65B322,
+        0x73B3AA61F30E9A19,
+        0x77BAA6DC578424F4,
+        0x7BED8D7B7390FEEF,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
     ),
     (
-        0x4059000000000000, 0x4059000000000000, 0x4072c00000000000, 0x408f400000000000,
-        0x40a9000000000000, 0x40c1940000000000, 0x40d86a0000000000, 0x40ed4c0000000000,
-        0x40fadb0000000000, 0x41086a0000000000, 0x411c138000000000, 0x4140c8e000000000,
-        0x417ba81400000000, 0x41d1e1a300000000, 0x4244f46b04000000, 0x42d902d7bb380000,
-        0x4390a741a4627800, 0x44670a0f5040e504, 0x45608b2a2c280291, 0x467d30172aa1a2ef,
-        0x47bbd5f0d7e40e06, 0x491e7e04657a5501, 0x4aa450218a861777, 0x4c50ba3b268f4739,
-        0x4e210ff60ec817c2, 0x5016ccab0c4a25df, 0x5233b49b3f7fecf1, 0x5476d2bb6a4b10a5,
-        0x56e19067d4d0a151, 0x59739ae10e1db944, 0x5c2e449fbffa6c54, 0x5f10d07a891c58a1,
-        0x621b1701de4eb925, 0x654ed8d34e547314, 0x68ad1c26db7d0dae, 0x6c3432f814565a6d,
-        0x6fe6ac3f7b919914, 0x73c3aa61f30e9a19, 0x77caa6dc578424f4, 0x7bfd8d7b7390feef,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
-        0xfff8000000000000, 0xfff8000000000000,
+        0x4059000000000000,
+        0x4059000000000000,
+        0x4072C00000000000,
+        0x408F400000000000,
+        0x40A9000000000000,
+        0x40C1940000000000,
+        0x40D86A0000000000,
+        0x40ED4C0000000000,
+        0x40FADB0000000000,
+        0x41086A0000000000,
+        0x411C138000000000,
+        0x4140C8E000000000,
+        0x417BA81400000000,
+        0x41D1E1A300000000,
+        0x4244F46B04000000,
+        0x42D902D7BB380000,
+        0x4390A741A4627800,
+        0x44670A0F5040E504,
+        0x45608B2A2C280291,
+        0x467D30172AA1A2EF,
+        0x47BBD5F0D7E40E06,
+        0x491E7E04657A5501,
+        0x4AA450218A861777,
+        0x4C50BA3B268F4739,
+        0x4E210FF60EC817C2,
+        0x5016CCAB0C4A25DF,
+        0x5233B49B3F7FECF1,
+        0x5476D2BB6A4B10A5,
+        0x56E19067D4D0A151,
+        0x59739AE10E1DB944,
+        0x5C2E449FBFFA6C54,
+        0x5F10D07A891C58A1,
+        0x621B1701DE4EB925,
+        0x654ED8D34E547314,
+        0x68AD1C26DB7D0DAE,
+        0x6C3432F814565A6D,
+        0x6FE6AC3F7B919914,
+        0x73C3AA61F30E9A19,
+        0x77CAA6DC578424F4,
+        0x7BFD8D7B7390FEEF,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
+        0xFFF8000000000000,
     ),
 )
 
@@ -1485,9 +1658,7 @@ def _boss_chip_mult(key: str | None) -> float:
     return 2.0
 
 
-def _upcoming_boss_target_chips(
-    snapshot: dict[str, Any], ante: int, key: str | None
-) -> float:
+def _upcoming_boss_target_chips(snapshot: dict[str, Any], ante: int, key: str | None) -> float:
     """F1 public-state boss target chips matching `balatro_core::rules::boss_target_chips`."""
     scaling = _stake_scaling_level(int(snapshot.get("stake", 1) or 1))
     base = _blind_amount(scaling, max(1, int(ante)))
@@ -1534,9 +1705,7 @@ def estimate_boss_impact_py(
         )
 
     crimson_active = active and key == "bl_final_heart"
-    j_chips, j_mult, j_xmult, j_count = _joker_aggregate(
-        snapshot, include_debuffed=crimson_active
-    )
+    j_chips, j_mult, j_xmult, j_count = _joker_aggregate(snapshot, include_debuffed=crimson_active)
     rounds_until = _rounds_until_boss(snapshot)
     bj_c, bj_m, bj_x, bj_cnt = _joker_aggregate(snapshot, rounds_until=rounds_until)
     avg = _average_card_chips(snapshot)
@@ -1561,8 +1730,10 @@ def estimate_boss_impact_py(
             if s > best_flint:
                 best_flint = s
         under_boss = best_flint
-    elif key == "bl_final_heart" and bj_cnt > 0 and not (
-        active and any(j.get("debuffed") for j in (snapshot.get("jokers") or ()))
+    elif (
+        key == "bl_final_heart"
+        and bj_cnt > 0
+        and not (active and any(j.get("debuffed") for j in (snapshot.get("jokers") or ())))
     ):
         keep = (bj_cnt - 1) / bj_cnt
         rx = 1.0 + (bj_x - 1.0) * keep if bj_x > 1.0 else bj_x
@@ -1579,7 +1750,9 @@ def estimate_boss_impact_py(
     else:
         under_boss = _best_proxy_score(snapshot, bj_c, bj_m, bj_x, avg)
 
-    score_ratio = 1.0 if disabled or unrestricted <= 0.0 else _clamp(under_boss / unrestricted, 0.0, 2.0)
+    score_ratio = (
+        1.0 if disabled or unrestricted <= 0.0 else _clamp(under_boss / unrestricted, 0.0, 2.0)
+    )
 
     ante = max(1, int(snapshot.get("ante", 1) or 1))
     if active and active_blind is not None:
@@ -1596,7 +1769,7 @@ def estimate_boss_impact_py(
     hands_left_raw = snapshot.get("hands_left", 0)
     try:
         hands_left_i = int(hands_left_raw or 0)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         hands_left_i = 0
     if active:
         # Snapshot already reflects The Needle, Burglar, Blueprint/Brainstorm, Black Deck, etc.
@@ -1719,15 +1892,13 @@ def _reconstruct_probe_deck(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         ds = {}
     rank_counts_raw = ds.get("full_deck_rank_counts") or []
     rank_counts = [
-        max(0, int(rank_counts_raw[i])) if i < len(rank_counts_raw) else 4
-        for i in range(13)
+        max(0, int(rank_counts_raw[i])) if i < len(rank_counts_raw) else 4 for i in range(13)
     ]
     if not any(rank_counts):
         rank_counts = [4] * 13
     suit_counts_raw = ds.get("suit_counts") or []
     suit_counts = [
-        max(0, int(suit_counts_raw[i])) if i < len(suit_counts_raw) else 13
-        for i in range(4)
+        max(0, int(suit_counts_raw[i])) if i < len(suit_counts_raw) else 13 for i in range(4)
     ]
     if not any(suit_counts):
         suit_counts = [13] * 4
@@ -1815,7 +1986,7 @@ def _probe_baseline_hands(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     hand_size_raw = snapshot.get("hand_size")
     try:
         hand_size = int(hand_size_raw) if hand_size_raw is not None else 8
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         hand_size = 8
     hand_len = max(1, min(hand_size, len(deck)))
     order = list(range(len(deck)))
@@ -1884,9 +2055,7 @@ def _probe_delta(
             continue
         probe_snap = _probe_snapshot_for_hand(snapshot, entry["hand"])
         probe_snap["jokers"] = edited
-        score, _ht, _cnt, chips, mult = evaluate_hand_subset(
-            probe_snap, entry["play_indices"]
-        )
+        score, _ht, _cnt, chips, mult = evaluate_hand_subset(probe_snap, entry["play_indices"])
         ds = _log_ratio_norm(score, entry["base_score"])
         dc = _log_ratio_norm(chips, entry["base_chips"])
         dm = _log_ratio_norm(mult, entry["base_mult"])
@@ -2149,7 +2318,10 @@ def build_physics_summary_py(
             out,
             16,
             1.0
-            if (bool(combat.get("clears_blind")) or (blind_chips > 0.0 and cur_chips + best_score >= blind_chips))
+            if (
+                bool(combat.get("clears_blind"))
+                or (blind_chips > 0.0 and cur_chips + best_score >= blind_chips)
+            )
             else 0.0,
         )
 

@@ -11,6 +11,7 @@ import collections
 import contextlib
 import copy
 import json
+import logging
 import math
 import os
 import signal
@@ -29,6 +30,9 @@ from balatro_fsd.training.resource_monitor import (
     cleanup_segment_boundary,
     format_resource_progress_entry,
 )
+
+_LOG = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
 # Atomic JSON / process supervision
@@ -1261,7 +1265,8 @@ def extract_segment_resource_summary(
             for line in reversed(lines):
                 try:
                     row = json.loads(line)
-                except Exception:
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L1265: %s", _exc)
                     continue
                 if isinstance(row, Mapping):
                     res = row.get("resource")

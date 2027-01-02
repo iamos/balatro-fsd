@@ -368,7 +368,7 @@ def group_slot_off(group: str, slot: int = 0) -> int:
 
 def check_item_1() -> tuple[bool, str]:
     baseline = load_fixture_snapshot("shop")
-    template = baseline["shop_items"][0]
+    _template = baseline["shop_items"][0]
     # White/Gold no_interest=False progress cases.
     cases = [
         (25, 25, 1.0),
@@ -394,9 +394,7 @@ def check_item_1() -> tuple[bool, str]:
         py, rs, diff = encode_pair(snap)
         py_prog = float(py["global_arr"][188])
         rs_prog = float(rs["global"][188])
-        observed.append(
-            f"${dollars}/cap${cap}: py={py_prog:.6f} rs={rs_prog:.6f} diff={diff:.2e}"
-        )
+        observed.append(f"${dollars}/cap${cap}: py={py_prog:.6f} rs={rs_prog:.6f} diff={diff:.2e}")
         if abs(py_prog - expected) > 1e-6 or abs(rs_prog - expected) > 1e-6:
             raise AssertionError(
                 f"interest_progress mismatch ${dollars}/${cap}: expected {expected}, "
@@ -465,7 +463,7 @@ def check_item_1() -> tuple[bool, str]:
 
     metric = (
         f"White/Gold progress: {'; '.join(observed)}; "
-        f"Green: held/loss/prog(py/rs)={py_held:.1f}/{py_loss_green:.1f}/{py_prog_g:.1f}/{rs_prog_g:.1f}, "
+        f"Green: held/loss/prog(py/rs)={py_held:.1f}/{py_loss_green:.1f}/{py_prog_g:.1f}/{rs_prog_g:.1f}, "  # noqa: E501
         f"Rust loss feat={rs_loss_feat_g:.1f}; cap boundary: {'; '.join(cap_obs)}"
     )
     return True, metric
@@ -510,7 +508,7 @@ def check_item_2() -> tuple[bool, str]:
     metric = (
         f"$27,cost=$1,cap=$25,rental_rate=$3: rental=False py/rs={py_non:.6f}/{rs_non_feat:.6f}; "
         f"rental=True py/rs={py_rent:.6f}/{rs_rent_feat:.6f}; "
-        f"feature diff py_non/rent={abs(py_non_feat-rs_non_feat):.2e}/{abs(py_rent_feat-rs_rent_feat):.2e}"
+        f"feature diff py_non/rent={abs(py_non_feat - rs_non_feat):.2e}/{abs(py_rent_feat - rs_rent_feat):.2e}"  # noqa: E501
     )
     return True, metric
 
@@ -530,15 +528,9 @@ def _fresh_rollout_buffers() -> dict[str, np.ndarray]:
 
 def _native_physics_from_buffer(group_flat: np.ndarray) -> dict[str, list[float]]:
     """Recover the v8 physics hint carried in native token rows for exact parity."""
-    joker_drop_score = [
-        float(group_slice(group_flat, "jokers", s)[11]) for s in range(10)
-    ]
-    joker_drop_chips = [
-        float(group_slice(group_flat, "jokers", s)[12]) for s in range(10)
-    ]
-    joker_drop_mult = [
-        float(group_slice(group_flat, "jokers", s)[13]) for s in range(10)
-    ]
+    joker_drop_score = [float(group_slice(group_flat, "jokers", s)[11]) for s in range(10)]
+    joker_drop_chips = [float(group_slice(group_flat, "jokers", s)[12]) for s in range(10)]
+    joker_drop_mult = [float(group_slice(group_flat, "jokers", s)[13]) for s in range(10)]
     shop_score = [float(group_slice(group_flat, "shop", s)[12]) for s in range(8)]
     shop_chips = [float(group_slice(group_flat, "shop", s)[13]) for s in range(8)]
     shop_mult = [float(group_slice(group_flat, "shop", s)[14]) for s in range(8)]
@@ -561,9 +553,7 @@ def _native_physics_from_buffer(group_flat: np.ndarray) -> dict[str, list[float]
 def check_item_3() -> tuple[bool, str]:
     # Actual native rollout lockstepped with the stdio engine to guarantee the
     # exact snapshot corresponding to native token buffers.
-    sidecar = BalatroHybridEnv(
-        seed_prefix="BATCH_A_PACK_W0_", reward_mode="v2", max_steps=1500
-    )
+    sidecar = BalatroHybridEnv(seed_prefix="BATCH_A_PACK_W0_", reward_mode="v2", max_steps=1500)
     native = NativeHybridVecEnv(
         n_envs=1,
         n_threads=1,
@@ -607,9 +597,13 @@ def check_item_3() -> tuple[bool, str]:
                 found_playing = playing
                 pack_gi = TOKEN_GROUPS.index("pack")
                 pack_off = GROUP_FLAT_OFFSETS_V8[pack_gi]
-                found_native_pack = bufs["group"][0][
-                    pack_off : pack_off + GROUP_MAX_SLOTS["pack"] * GROUP_DIMS_V8["pack"]
-                ].reshape(GROUP_MAX_SLOTS["pack"], GROUP_DIMS_V8["pack"]).copy()
+                found_native_pack = (
+                    bufs["group"][0][
+                        pack_off : pack_off + GROUP_MAX_SLOTS["pack"] * GROUP_DIMS_V8["pack"]
+                    ]
+                    .reshape(GROUP_MAX_SLOTS["pack"], GROUP_DIMS_V8["pack"])
+                    .copy()
+                )
                 break
             legal = np.flatnonzero(np.asarray(sidecar._action_mask, dtype=bool))
             if len(legal) == 0:
@@ -641,7 +635,9 @@ def check_item_3() -> tuple[bool, str]:
     for slot in range(GROUP_MAX_SLOTS["pack"]):
         row = found_native_pack[slot]
         cats = bufs["cat"][0].reshape(ENTITY_SLOTS, NUM_CAT_FIELDS)
-        pack_cat_off = sum(GROUP_MAX_SLOTS[g] for g in TOKEN_GROUPS[: TOKEN_GROUPS.index("pack")]) + slot
+        pack_cat_off = (
+            sum(GROUP_MAX_SLOTS[g] for g in TOKEN_GROUPS[: TOKEN_GROUPS.index("pack")]) + slot
+        )
         cats_row = cats[pack_cat_off]
         if np.any(row != 0.0):
             is_play = 1.0 if int(cats_row[1]) == SUBTYPE_PLAYING_CARD else 0.0
@@ -674,7 +670,7 @@ def check_item_3() -> tuple[bool, str]:
     py = python_encode(found_snap, boss_impact=boss)
     rs = native_encode(found_snap, boss_impact=boss)
     py_pack = np.asarray(py["groups"]["pack"], dtype=np.float32)
-    rs_pack = group_slice(rs["group"], "pack", 0)
+    _rs_pack = group_slice(rs["group"], "pack", 0)
     # group_slice only gets one row; take full pack block.
     pack_gi = TOKEN_GROUPS.index("pack")
     pack_off = GROUP_FLAT_OFFSETS_V8[pack_gi]
@@ -691,7 +687,7 @@ def check_item_3() -> tuple[bool, str]:
         for r in qualifying
     )
     metric = (
-        f"actual_engine_step={found_step}, pack_choices_left={found_snap.get('pack_choices_left')}, "
+        f"actual_engine_step={found_step}, pack_choices_left={found_snap.get('pack_choices_left')}, "  # noqa: E501
         f"playing_cards={len(found_playing)}, native_tokens=[{playing_desc}], "
         f"Rust/Python pack max_abs_diff={max_diff:.2e}, dims(pack={GROUP_DIMS_V8['pack']})"
     )
@@ -924,14 +920,12 @@ def check_item_5() -> tuple[bool, str]:
     if not (score_tally2 < score_tally3):
         raise AssertionError(f"tally2={score_tally2} not < tally3={score_tally3}")
     if abs(score_tally3 - score_nonperish) > 1e-6 * max(1.0, abs(score_nonperish)):
-        raise AssertionError(
-            f"tally3={score_tally3} != non-perishable={score_nonperish}"
-        )
+        raise AssertionError(f"tally3={score_tally3} != non-perishable={score_nonperish}")
     metric = (
         f"Small(rounds=2): score(tally=2)={score_tally2:.4f} (hands_ratio={ratio2:.8f}) < "
         f"score(tally=3)={score_tally3:.4f} (ratio={ratio3:.8f}); "
         f"score(non_perishable)={score_nonperish:.4f} (ratio={ratio_np:.8f}); "
-        f"delta(tally3-nonperish)={abs(score_tally3-score_nonperish):.3e}"
+        f"delta(tally3-nonperish)={abs(score_tally3 - score_nonperish):.3e}"
     )
     return True, metric
 
@@ -1016,12 +1010,8 @@ def check_item_6() -> tuple[bool, str]:
     ratio_py = plasma_target_py / red_target_py
 
     # Rust token boss feature 69 = log1p(curr_boss_target)/16.
-    rs_red_tok = native_encode(
-        red_snap, boss_impact=estimate_boss_impact(red_snap)
-    )
-    rs_pl_tok = native_encode(
-        plasma_snap, boss_impact=estimate_boss_impact(plasma_snap)
-    )
+    rs_red_tok = native_encode(red_snap, boss_impact=estimate_boss_impact(red_snap))
+    rs_pl_tok = native_encode(plasma_snap, boss_impact=estimate_boss_impact(plasma_snap))
     boss_off = group_slot_off("boss")
     red_feat69 = float(rs_red_tok["group"][boss_off + 69])
     pl_feat69 = float(rs_pl_tok["group"][boss_off + 69])
@@ -1096,14 +1086,14 @@ def check_item_6() -> tuple[bool, str]:
         )
     if not (plasma_ratio < red_ratio):
         raise AssertionError(
-            f"Plasma boss expected-hands ratio should be lower: red={red_ratio} plasma={plasma_ratio}"
+            f"Plasma boss expected-hands ratio should be lower: red={red_ratio} plasma={plasma_ratio}"  # noqa: E501
         )
     metric = (
-        f"engine Plasma ante_scaling={plasma_cfg['ante_scaling']} vs Red={red_cfg['ante_scaling']}; "
-        f"boss_target Plasma/Red py={plasma_target_py:.1f}/{red_target_py:.1f} ratio={ratio_py:.6f} "
+        f"engine Plasma ante_scaling={plasma_cfg['ante_scaling']} vs Red={red_cfg['ante_scaling']}; "  # noqa: E501
+        f"boss_target Plasma/Red py={plasma_target_py:.1f}/{red_target_py:.1f} ratio={ratio_py:.6f} "  # noqa: E501
         f"(Rust log-feature ratio={ratio_rs:.6f}); asymmetric hand (1000 chips, 2 mult): "
         f"Red score={red_score:.2f} ratio={red_ratio:.6f} -> Plasma score={plasma_score:.2f} "
-        f"ratio={plasma_ratio:.6f} (Plasma/Red={plasma_score/red_score:.1f}x)"
+        f"ratio={plasma_ratio:.6f} (Plasma/Red={plasma_score / red_score:.1f}x)"
     )
     return True, metric
 
@@ -1126,9 +1116,7 @@ def check_item_7() -> tuple[bool, str]:
             rs_subtype = int(rs["cat"][shop_cat_off][1])
             max_diff_all = max(max_diff_all, diff)
             if py_subtype != SUBTYPE_SPECTRAL or rs_subtype != SUBTYPE_SPECTRAL:
-                mismatches.append(
-                    f"{key} set={set_value!r}: py={py_subtype} rs={rs_subtype}"
-                )
+                mismatches.append(f"{key} set={set_value!r}: py={py_subtype} rs={rs_subtype}")
     if mismatches:
         raise AssertionError("Ghost spectral fallback mismatches: " + "; ".join(mismatches[:5]))
     if max_diff_all != 0.0:
@@ -1200,7 +1188,11 @@ def check_item_8() -> tuple[bool, str]:
                     raise AssertionError(f"{label} global shape {bufs['global'].shape}")
                 if bufs["group"].shape != (1, GROUP_FLAT_DIM_V8):
                     raise AssertionError(f"{label} group shape {bufs['group'].shape}")
-                if GROUP_DIMS_V8["jokers"] != 15 or GROUP_DIMS_V8["shop"] != 16 or GROUP_DIMS_V8["pack"] != 15:
+                if (
+                    GROUP_DIMS_V8["jokers"] != 15
+                    or GROUP_DIMS_V8["shop"] != 16
+                    or GROUP_DIMS_V8["pack"] != 15
+                ):
                     raise AssertionError(f"dimension constants changed: {GROUP_DIMS_V8}")
                 native_global = bufs["global"][0]
                 native_group = bufs["group"][0]
@@ -1235,10 +1227,17 @@ def check_item_8() -> tuple[bool, str]:
                     float(np.max(np.abs(py_ov["group_flat"] - rs_ov["group"]))),
                 )
                 if rs_ov["global"].shape != (GLOBAL_TOKEN_DIM_V8,):
-                    raise AssertionError(f"{label} overlay Rust global shape {rs_ov['global'].shape}")
+                    raise AssertionError(
+                        f"{label} overlay Rust global shape {rs_ov['global'].shape}"
+                    )
                 if rs_ov["group"].shape != (GROUP_FLAT_DIM_V8,):
                     raise AssertionError(f"{label} overlay Rust group shape {rs_ov['group'].shape}")
-                for arr in (rs_ov["global"], rs_ov["group"], py_ov["global_arr"], py_ov["group_flat"]):
+                for arr in (
+                    rs_ov["global"],
+                    rs_ov["group"],
+                    py_ov["global_arr"],
+                    py_ov["group_flat"],
+                ):
                     if np.isnan(arr).any():
                         total_nan += int(np.isnan(arr).sum())
                     if np.isinf(arr).any():
@@ -1287,7 +1286,9 @@ def check_item_8() -> tuple[bool, str]:
         raise AssertionError(f"NaN/Inf in multi-deck rollout: NaN={total_nan}, Inf={total_inf}")
 
     # Read Seg 12 / Seg 13 scores from existing report/progress (no writes).
-    progress = json.loads((REPO / "artifacts" / "v29_main_progress.json").read_text(encoding="utf-8"))
+    progress = json.loads(
+        (REPO / "artifacts" / "v29_main_progress.json").read_text(encoding="utf-8")
+    )
     seg12 = progress["segments"]["seg12"]
     seg13 = progress["segments"]["seg13"]
     report_md = (REPO / "artifacts" / "v29_main_report.md").read_text(encoding="utf-8")
@@ -1313,11 +1314,11 @@ def check_item_8() -> tuple[bool, str]:
     s13 = seg_summary(seg13)
     seg_metric = (
         f"4 decks x 20 steps: {'; '.join(per_deck)}; parity max_abs_diff={max_diff_all:.2e}; "
-        f"NaN={total_nan}, Inf={total_inf}; Seg12: White100={s12['white100']}%/ante={s12['white_ante']}, "
-        f"Gold500={s12['gold500']}%/ante={s12['gold_mean_ante']}, audit={s12['audit_win']}%/ante={s12['audit_mean_ante']}, "
+        f"NaN={total_nan}, Inf={total_inf}; Seg12: White100={s12['white100']}%/ante={s12['white_ante']}, "  # noqa: E501
+        f"Gold500={s12['gold500']}%/ante={s12['gold_mean_ante']}, audit={s12['audit_win']}%/ante={s12['audit_mean_ante']}, "  # noqa: E501
         f"xMult0={s12['xmult_zero_pct']}%, $@death={s12['mean_dollars_death']}; "
         f"Seg13: White100={s13['white100']}%/ante={s13['white_ante']}, "
-        f"Gold500={s13['gold500']}%/ante={s13['gold_mean_ante']}, audit={s13['audit_win']}%/ante={s13['audit_mean_ante']}, "
+        f"Gold500={s13['gold500']}%/ante={s13['gold_mean_ante']}, audit={s13['audit_win']}%/ante={s13['audit_mean_ante']}, "  # noqa: E501
         f"xMult0={s13['xmult_zero_pct']}%, $@death={s13['mean_dollars_death']}; "
         f"best={s13['checkpoint']} | {best_line}"
     )
@@ -1356,7 +1357,9 @@ def main() -> int:
         print(f"| {name} | {safe} | {'PASS' if passed else 'FAIL'} |")
 
     # Explicit Seg 12 vs Seg 13 final comparison.
-    progress = json.loads((REPO / "artifacts" / "v29_main_progress.json").read_text(encoding="utf-8"))
+    progress = json.loads(
+        (REPO / "artifacts" / "v29_main_progress.json").read_text(encoding="utf-8")
+    )
     seg12 = progress["segments"]["seg12"]
     seg13 = progress["segments"]["seg13"]
 

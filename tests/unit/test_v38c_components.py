@@ -211,12 +211,8 @@ class TestGRVC(unittest.TestCase):
             )
             self.assertEqual((s_train["seeds_start"], s_train["num_seeds"]), (18000, 2))
             self.assertEqual((s_val["seeds_start"], s_val["num_seeds"]), (19600, 2))
-            train_data = load_grvc_dataset(
-                train_npz, exit_seed_max_index=19999, v39c_guard=True
-            )
-            val_data = load_grvc_dataset(
-                val_npz, exit_seed_max_index=19999, v39c_guard=True
-            )
+            train_data = load_grvc_dataset(train_npz, exit_seed_max_index=19999, v39c_guard=True)
+            val_data = load_grvc_dataset(val_npz, exit_seed_max_index=19999, v39c_guard=True)
             self.assertTrue(
                 set(str(x) for x in train_data["seed_ids"])
                 <= {"EXIT_TRAIN_18000", "EXIT_TRAIN_18001"}
@@ -304,10 +300,7 @@ class TestGRVC(unittest.TestCase):
                     set(str(x) for x in val_data["seed_ids"])
                 )
             )
-            self.assertTrue(
-                set(int(x) for x in np.unique(train_data["terminal_win"]))
-                <= {0, 1}
-            )
+            self.assertTrue(set(int(x) for x in np.unique(train_data["terminal_win"])) <= {0, 1})
             out_ckpt = tmp / "calibrated.pt"
             report = calibrate_pwin_head(
                 checkpoint=ckpt,
@@ -324,9 +317,7 @@ class TestGRVC(unittest.TestCase):
             )
             self.assertTrue(out_ckpt.exists())
             self.assertEqual(report["policy_logits_max_abs_diff"], 0.0)
-            self.assertLessEqual(
-                report["val"]["after"]["brier"], report["val"]["before"]["brier"]
-            )
+            self.assertLessEqual(report["val"]["after"]["brier"], report["val"]["before"]["brier"])
             self.assertLessEqual(
                 report["val"]["after"]["valECE"],
                 report["val"]["before"]["valECE"],
@@ -366,9 +357,7 @@ class TestGISEAndPlasticity(unittest.TestCase):
             tmp = Path(td)
             ckpt = _tiny_checkpoint(tmp / "tiny.pt")
             accepted = _make_review(accepted=True, seed_id="EXIT_TRAIN_0")
-            rejected = _make_review(
-                accepted=False, seed_id="EXIT_TRAIN_1", z=0.5, seed_offset=1
-            )
+            rejected = _make_review(accepted=False, seed_id="EXIT_TRAIN_1", z=0.5, seed_offset=1)
             # GISE all-candidate dataset
             gise_path = tmp / "gise.jsonl"
             write_exit_dataset(
@@ -409,7 +398,9 @@ class TestGISEAndPlasticity(unittest.TestCase):
                 ckpt, device="cpu", dropout=0.0, use_p_win_head=True
             )
             model.eval()
-            batch = ds.sample_batch(2, device=torch.device("cpu"), rng=np.random.default_rng(0), model=model)
+            batch = ds.sample_batch(
+                2, device=torch.device("cpu"), rng=np.random.default_rng(0), model=model
+            )
             pi_imp, log_imp, _q, _v = compute_gise_soft_target(
                 batch, device=torch.device("cpu"), gise_tau=0.15
             )
@@ -435,9 +426,7 @@ class TestGISEAndPlasticity(unittest.TestCase):
             self.assertTrue(loss.requires_grad)
             loss.backward()
             grads = [
-                p.grad.detach().abs().sum().item()
-                for p in model.parameters()
-                if p.grad is not None
+                p.grad.detach().abs().sum().item() for p in model.parameters() if p.grad is not None
             ]
             self.assertTrue(grads and max(grads) > 0.0)
             self.assertTrue(bool(torch.isfinite(acc)))
@@ -472,26 +461,18 @@ class TestGISEAndPlasticity(unittest.TestCase):
             ckpt = _tiny_checkpoint(tmp / "tiny.pt")
             model, *_ = load_review_model(ckpt, use_ema=False, device="cpu")
             before = {k: v.detach().clone() for k, v in model.state_dict().items()}
-            info_off = apply_warmstart_shrink_perturb(
-                model, alpha=1.0, perturb_std=0.0, seed=123
-            )
+            info_off = apply_warmstart_shrink_perturb(model, alpha=1.0, perturb_std=0.0, seed=123)
             self.assertEqual(info_off["modified_weights"], 0)
             for k, v in model.state_dict().items():
                 self.assertTrue(torch.equal(v, before[k]), f"default changed {k}")
-            info_on = apply_warmstart_shrink_perturb(
-                model, alpha=0.95, perturb_std=0.01, seed=7
-            )
+            info_on = apply_warmstart_shrink_perturb(model, alpha=0.95, perturb_std=0.01, seed=7)
             self.assertGreater(info_on["modified_weights"], 0)
             self.assertGreater(info_on["protected_weights"], 0)
             after = {k: v.detach().clone() for k, v in model.state_dict().items()}
             for k, v in after.items():
                 if "embed" in k.lower() or k.startswith("p_win_calib_head."):
                     self.assertTrue(torch.equal(v, before[k]), f"protected changed {k}")
-            changed = [
-                k
-                for k, v in after.items()
-                if not torch.equal(v, before[k])
-            ]
+            changed = [k for k, v in after.items() if not torch.equal(v, before[k])]
             self.assertTrue(changed)
             self.assertTrue(all(k.endswith(".weight") for k in changed))
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 import atexit
 import faulthandler
 import json
+import logging
 import math
 import os
 import queue
@@ -46,6 +47,8 @@ from typing import Any
 
 import balatro_fsd.bridge.live_log_rotator as _rotator_mod
 from balatro_fsd.bridge.live_log_rotator import LiveLogRotator
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_LIVE_LOG_DIR = _rotator_mod.DEFAULT_LIVE_LOG_DIR
 FAULTHANDLER_LOG_NAME = "fsd_crash_fault.log"
@@ -295,15 +298,15 @@ def _warn(callback: Callable[[str], None] | None, message: str) -> None:
         try:
             callback(message)
             return
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L298: %s", _exc)
     try:
         stream = sys.stderr
         if stream is not None:
             stream.write(f"[live_anomaly] warning: {message}\n")
             stream.flush()
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L305: %s", _exc)
 
 
 class AsyncRunLogger:
@@ -428,8 +431,8 @@ class AsyncRunLogger:
         if callable(setter):
             try:
                 setter(self)
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L431: %s", _exc)
 
     def _warn(self, message: str) -> None:
         _warn(self._warn_cb, message)
@@ -502,8 +505,8 @@ class AsyncRunLogger:
             if job is self._stop_sentinel:
                 try:
                     self._queue.task_done()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L505: %s", _exc)
                 return
             try:
                 kind, payload = job
@@ -516,8 +519,8 @@ class AsyncRunLogger:
             finally:
                 try:
                     self._queue.task_done()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L519: %s", _exc)
                 with self._cond:
                     self._pending = max(0, self._pending - 1)
                     if self._pending <= 0:
@@ -751,8 +754,8 @@ class AsyncRunLogger:
             if not clean and detector is not None:
                 try:
                     detector.record_unclean_exit("session ended with clean_exit=False")
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L754: %s", _exc)
             if summary is None and detector is not None:
                 try:
                     summary_data = dict(detector.build_session_end(clean_exit=clean))
@@ -807,8 +810,8 @@ class AsyncRunLogger:
                 self._last_public_state = dict(_json_safe(snapshot))
             elif snapshot is None:
                 self._last_public_state = None
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L810: %s", _exc)
 
     def mark_clean_exit(self, clean: bool = True) -> None:
         self._clean_exit = bool(clean)
@@ -850,8 +853,8 @@ class AsyncRunLogger:
                 handle = self._fault_handle
                 if handle is not None:
                     handle.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L853: %s", _exc)
             self._fault_handle = None
             self._fault_path_active = None
 
@@ -878,15 +881,15 @@ class AsyncRunLogger:
         try:
             if faulthandler.is_enabled():
                 faulthandler.disable()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L881: %s", _exc)
         handle = self._fault_handle
         self._fault_handle = None
         if handle is not None:
             try:
                 handle.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L888: %s", _exc)
 
     def _close_faulthandler_locked(self) -> None:
         self._close_faulthandler_handle_only()
@@ -894,8 +897,8 @@ class AsyncRunLogger:
         try:
             if self._fault_prev_enabled and not faulthandler.is_enabled():
                 faulthandler.enable()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L897: %s", _exc)
         self._fault_prev_enabled = False
 
     def rotate_faulthandler_log(self) -> bool:
@@ -966,8 +969,8 @@ class AsyncRunLogger:
         try:
             if self._installed_sys_hook is not None and sys.excepthook is self._installed_sys_hook:
                 sys.excepthook = self._orig_sys_excepthook or sys.__excepthook__
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L969: %s", _exc)
         try:
             if (
                 self._installed_threading_hook is not None
@@ -976,13 +979,13 @@ class AsyncRunLogger:
                 threading.excepthook = (
                     self._orig_threading_excepthook or threading.__excepthook__
                 )
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L979: %s", _exc)
         try:
             if self._installed_atexit is not None:
                 atexit.unregister(self._installed_atexit)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L984: %s", _exc)
         self._installed_atexit = None
         handler = self._installed_signal_handler
         if handler is not None:
@@ -991,7 +994,8 @@ class AsyncRunLogger:
                     sig = signal.Signals(sig_num)
                     if signal.getsignal(sig) is handler:
                         signal.signal(sig, prev)
-                except Exception:
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L994: %s", _exc)
                     continue
             self._prev_signal_handlers.clear()
         self._installed_signal_handler = None
@@ -1068,8 +1072,8 @@ class AsyncRunLogger:
             self.handle_unhandled_exception(exc_type, exc_value, exc_tb)
             self.drain(timeout=None)
             self.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1071: %s", _exc)
         original = self._orig_sys_excepthook
         try:
             if callable(original):
@@ -1079,8 +1083,8 @@ class AsyncRunLogger:
         except Exception:
             try:
                 sys.__excepthook__(exc_type, exc_value, exc_tb)
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L1082: %s", _exc)
 
     def _threading_excepthook(self, args: Any) -> None:
         try:
@@ -1093,14 +1097,14 @@ class AsyncRunLogger:
                 thread_name=str(thread_name) if thread_name else None,
             )
             self.drain(timeout=None)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1096: %s", _exc)
         original = self._orig_threading_excepthook
         try:
             if callable(original):
                 original(args)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1102: %s", _exc)
 
     def _atexit_handler(self) -> None:
         if self._atexit_fired or self._closed:
@@ -1117,12 +1121,12 @@ class AsyncRunLogger:
                         "process exited without clean-exit flag"
                     )
                 self.drain(timeout=None)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1120: %s", _exc)
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1124: %s", _exc)
 
     def _write_unclean_exit_fallback(
         self,
@@ -1181,8 +1185,8 @@ class AsyncRunLogger:
                     )
                 self.drain(timeout=None)
                 self.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L1184: %s", _exc)
         finally:
             self._signal_in_progress = False
         if callable(prev):
@@ -1244,8 +1248,8 @@ class AsyncRunLogger:
                         finally:
                             try:
                                 self._queue.task_done()
-                            except Exception:
-                                pass
+                            except Exception as _exc:
+                                _LOG.debug("suppressed non-fatal error at L1247: %s", _exc)
                 with self._cond:
                     self._pending = 0
                     self._cond.notify_all()
@@ -1262,8 +1266,8 @@ class AsyncRunLogger:
             self._warn(f"close failed: {type(exc).__name__}: {exc}")
             try:
                 self._closed = True
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L1265: %s", _exc)
 
     def __enter__(self) -> AsyncRunLogger:
         return self
@@ -1274,8 +1278,8 @@ class AsyncRunLogger:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1277: %s", _exc)
 
 
 class LiveAnomalyDetector:
@@ -1322,8 +1326,8 @@ class LiveAnomalyDetector:
         if callable(setter):
             try:
                 setter(self)
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L1325: %s", _exc)
 
     def set_logger(self, logger: Any) -> None:
         self.logger = logger
@@ -1559,8 +1563,8 @@ class LiveAnomalyDetector:
             if callable(setter):
                 try:
                     setter(existing)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L1562: %s", _exc)
         if ante is not None:
             self.current_ante = _safe_int(ante) if _safe_int(ante) is not None else ante
         elif isinstance(snapshot, Mapping) and snapshot.get("ante") is not None:
@@ -2494,8 +2498,8 @@ class LiveAnomalyDetector:
         if exc_type is None and exc_value is None:
             try:
                 exc_type, exc_value, exc_tb = sys.exc_info()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L2497: %s", _exc)
         if traceback_text is None:
             if exc_type is not None:
                 try:

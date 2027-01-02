@@ -26,7 +26,7 @@ HAS_TORCH = torch is not None
 DEVICE = "cpu"
 
 
-def _mask(rows: int, cols: int) -> "torch.Tensor":
+def _mask(rows: int, cols: int) -> torch.Tensor:
     mask = torch.zeros((rows, cols), dtype=torch.bool)
     for row in range(rows):
         mask[row, row % cols] = True

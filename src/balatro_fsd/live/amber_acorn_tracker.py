@@ -29,6 +29,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+_LOG = logging.getLogger(__name__)
+
 _LOGGER = logging.getLogger(__name__)
 
 AMBER_ACORN_BOSS_KEY = "bl_final_acorn"
@@ -111,25 +113,13 @@ class _TriggerProfile:
 # itself (joker_main / before / after / repetition) are listed. Others stay
 # wildcard ("unknown") so the tracker conservatively declines to prune them.
 _TRIGGER_PROFILES: dict[str, _TriggerProfile] = {
-    "j_banner": _TriggerProfile(
-        "discards_positive", (EFFECT_CHIPS,), EFFECT_CHIPS
-    ),
-    "j_ice_cream": _TriggerProfile(
-        "always", (EFFECT_CHIPS, EFFECT_OTHER), EFFECT_CHIPS
-    ),
+    "j_banner": _TriggerProfile("discards_positive", (EFFECT_CHIPS,), EFFECT_CHIPS),
+    "j_ice_cream": _TriggerProfile("always", (EFFECT_CHIPS, EFFECT_OTHER), EFFECT_CHIPS),
     "j_jolly": _TriggerProfile("pair", (EFFECT_MULT,), EFFECT_MULT),
-    "j_green_joker": _TriggerProfile(
-        "always", (EFFECT_MULT, EFFECT_OTHER), EFFECT_MULT
-    ),
-    "j_acrobat": _TriggerProfile(
-        "last_hand", (EFFECT_XMULT,), EFFECT_XMULT
-    ),
-    "j_hanging_chad": _TriggerProfile(
-        "scoring_card_exists", (EFFECT_AGAIN,), EFFECT_AGAIN
-    ),
-    "j_sock_and_buskin": _TriggerProfile(
-        "face_card_scoring", (EFFECT_AGAIN,), EFFECT_AGAIN
-    ),
+    "j_green_joker": _TriggerProfile("always", (EFFECT_MULT, EFFECT_OTHER), EFFECT_MULT),
+    "j_acrobat": _TriggerProfile("last_hand", (EFFECT_XMULT,), EFFECT_XMULT),
+    "j_hanging_chad": _TriggerProfile("scoring_card_exists", (EFFECT_AGAIN,), EFFECT_AGAIN),
+    "j_sock_and_buskin": _TriggerProfile("face_card_scoring", (EFFECT_AGAIN,), EFFECT_AGAIN),
     "j_abstract": _TriggerProfile("always", (EFFECT_MULT,), EFFECT_MULT),
     "j_blue_joker": _TriggerProfile("always", (EFFECT_CHIPS,), EFFECT_CHIPS),
     "j_cavendish": _TriggerProfile("always", (EFFECT_XMULT,), EFFECT_XMULT),
@@ -193,7 +183,7 @@ def _to_int(value: Any, default: int | None = None) -> int | None:
             return default
         try:
             return int(float(text))
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             return default
     return default
 
@@ -203,7 +193,7 @@ def _to_float(value: Any, default: float = 0.0) -> float:
         return default
     try:
         out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return default
     return out if math.isfinite(out) else default
 
@@ -389,9 +379,7 @@ class AmberAcornTracker:
             "last_error": self._last_error,
             "reorder_proposals_this_round": int(self._proposal_count_this_round),
             "last_reorder_target": (
-                list(self._last_reorder_target)
-                if self._last_reorder_target is not None
-                else None
+                list(self._last_reorder_target) if self._last_reorder_target is not None else None
             ),
         }
 
@@ -448,9 +436,7 @@ class AmberAcornTracker:
             return self.status()
 
         active_blind = self._extract_active_blind(snapshot, pv)
-        amber_active = self._is_amber_blind(active_blind) and not bool(
-            active_blind.get("disabled")
-        )
+        amber_active = self._is_amber_blind(active_blind) and not bool(active_blind.get("disabled"))
         upcoming_boss_key = self._extract_upcoming_boss_key(snapshot, pv)
         amber_upcoming = upcoming_boss_key == AMBER_ACORN_BOSS_KEY
 
@@ -501,16 +487,12 @@ class AmberAcornTracker:
             self._last_status = "active_initialized"
 
         # 1) Exporter trigger feedback (preferred).
-        trigger_events, trigger_sig, has_trigger_field = self._extract_triggers(
-            pv, hidden_count
-        )
+        trigger_events, trigger_sig, has_trigger_field = self._extract_triggers(pv, hidden_count)
         context = self._build_hand_context(snapshot, pv, hand_context)
         updated_feedback = False
         if has_trigger_field and trigger_events is not None:
             token = self._trigger_token(snapshot, pv, trigger_sig)
-            evidence = self._has_hand_evidence(
-                snapshot, pv, trigger_sig, hand_context
-            )
+            evidence = self._has_hand_evidence(snapshot, pv, trigger_sig, hand_context)
             if token != self._last_feedback_token and evidence:
                 self._apply_trigger_observation(trigger_events, context)
                 self._last_feedback_token = token
@@ -548,9 +530,7 @@ class AmberAcornTracker:
         return (ante, round_num)
 
     @staticmethod
-    def _extract_active_blind(
-        snapshot: Mapping[str, Any], pv: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    def _extract_active_blind(snapshot: Mapping[str, Any], pv: Mapping[str, Any]) -> dict[str, Any]:
         blind = _as_mapping(snapshot.get("blind"))
         if blind:
             return {
@@ -570,14 +550,11 @@ class AmberAcornTracker:
     @staticmethod
     def _is_amber_blind(blind: Mapping[str, Any]) -> bool:
         return (
-            blind.get("key") == AMBER_ACORN_BOSS_KEY
-            or blind.get("name") == AMBER_ACORN_BOSS_NAME
+            blind.get("key") == AMBER_ACORN_BOSS_KEY or blind.get("name") == AMBER_ACORN_BOSS_NAME
         )
 
     @staticmethod
-    def _extract_upcoming_boss_key(
-        snapshot: Mapping[str, Any], pv: Mapping[str, Any]
-    ) -> str:
+    def _extract_upcoming_boss_key(snapshot: Mapping[str, Any], pv: Mapping[str, Any]) -> str:
         key = _to_str(snapshot.get("upcoming_boss_key"))
         if key:
             return key
@@ -586,9 +563,7 @@ class AmberAcornTracker:
         return _to_str(boss.get("key"))
 
     @staticmethod
-    def _hidden_slot_count(
-        snapshot: Mapping[str, Any], pv: Mapping[str, Any]
-    ) -> int:
+    def _hidden_slot_count(snapshot: Mapping[str, Any], pv: Mapping[str, Any]) -> int:
         # While Amber Acorn is active we only need the slot count; never inspect
         # hidden Joker identity/ability fields here.
         jokers = snapshot.get("jokers")
@@ -679,9 +654,7 @@ class AmberAcornTracker:
 
         records: list[_RememberedJoker] = []
         for idx in range(count):
-            snap_j = (
-                _as_mapping(snap_jokers[idx]) if idx < len(snap_jokers) else {}
-            )
+            snap_j = _as_mapping(snap_jokers[idx]) if idx < len(snap_jokers) else {}
             pv_j = _as_mapping(pv_jokers[idx]) if idx < len(pv_jokers) else {}
             if pv_j:
                 if pv_j.get("face_down") is True or pv_j.get("key") is None:
@@ -702,9 +675,7 @@ class AmberAcornTracker:
                 return []
             public_card: dict[str, Any] = {
                 "key": key,
-                "name": _to_str(snap_j.get("name"))
-                or _to_str(pv_j.get("name"))
-                or key,
+                "name": _to_str(snap_j.get("name")) or _to_str(pv_j.get("name")) or key,
                 "edition": snap_j.get("edition")
                 if isinstance(snap_j.get("edition"), str)
                 else pv_j.get("edition"),
@@ -727,9 +698,7 @@ class AmberAcornTracker:
             eval_category = _to_str(eval_res.get("category")) or _CATEGORY_NEUTRAL
             ordering = _ORDERING_CATEGORY_OVERRIDE.get(
                 key,
-                eval_category
-                if eval_category in _CATEGORY_RANK
-                else _CATEGORY_NEUTRAL,
+                eval_category if eval_category in _CATEGORY_RANK else _CATEGORY_NEUTRAL,
             )
             if key == "j_acrobat":
                 ordering = _CATEGORY_XMULT
@@ -777,11 +746,7 @@ class AmberAcornTracker:
                     x_mult_value=x_mult_value,
                     public_card=public_card,
                     profile=_TRIGGER_PROFILES.get(key),
-                    shape=(
-                        pv_j.get("shape")
-                        if isinstance(pv_j.get("shape"), str)
-                        else None
-                    ),
+                    shape=(pv_j.get("shape") if isinstance(pv_j.get("shape"), str) else None),
                     sellable=(
                         bool(pv_j.get("sellable"))
                         if isinstance(pv_j.get("sellable"), bool)
@@ -808,13 +773,9 @@ class AmberAcornTracker:
                 self._weights = [w] * len(perms)
         else:
             w = 1.0 / float(max(1, n))
-            self._fallback_candidates = [
-                {idx: w for idx in range(n)} for _ in range(n)
-            ]
+            self._fallback_candidates = [{idx: w for idx in range(n)} for _ in range(n)]
 
-    def _remember_pre_hand(
-        self, snapshot: Mapping[str, Any], pv: Mapping[str, Any]
-    ) -> None:
+    def _remember_pre_hand(self, snapshot: Mapping[str, Any], pv: Mapping[str, Any]) -> None:
         phase = _to_str(snapshot.get("phase") or pv.get("phase"))
         if phase != "selecting_hand":
             return
@@ -833,9 +794,7 @@ class AmberAcornTracker:
                 }
             )
         self._pending_pre_hand = {
-            "hands_left": _to_int(
-                snapshot.get("hands_left"), _to_int(cr.get("hands_left"))
-            ),
+            "hands_left": _to_int(snapshot.get("hands_left"), _to_int(cr.get("hands_left"))),
             "discards_left": _to_int(
                 snapshot.get("discards_left"), _to_int(cr.get("discards_left"))
             ),
@@ -912,16 +871,11 @@ class AmberAcornTracker:
         if hands_left is None:
             hands_left = pre.get("hands_left")
         if hands_left is None:
-            current_hands_left = _to_int(
-                snapshot.get("hands_left"), _to_int(cr.get("hands_left"))
-            )
+            current_hands_left = _to_int(snapshot.get("hands_left"), _to_int(cr.get("hands_left")))
             if (
                 current_hands_left is not None
                 and phase == "selecting_hand"
-                and (
-                    bool(last_play)
-                    or (_to_int(cr.get("hands_played"), 0) or 0) > 0
-                )
+                and (bool(last_play) or (_to_int(cr.get("hands_played"), 0) or 0) > 0)
             ):
                 hands_left = current_hands_left + 1
         hands_left_int = _to_int(hands_left)
@@ -930,9 +884,7 @@ class AmberAcornTracker:
         if discards_left is None:
             discards_left = pre.get("discards_left")
         if discards_left is None:
-            discards_left = snapshot.get(
-                "discards_left", _to_int(cr.get("discards_left"))
-            )
+            discards_left = snapshot.get("discards_left", _to_int(cr.get("discards_left")))
         discards_left_int = _to_int(discards_left)
 
         played_count = explicit.get("played_count")
@@ -953,9 +905,7 @@ class AmberAcornTracker:
                 has_scoring = True
             elif hand_type is not None:
                 has_scoring = True
-        has_scoring_bool = (
-            bool(has_scoring) if isinstance(has_scoring, bool) else None
-        )
+        has_scoring_bool = bool(has_scoring) if isinstance(has_scoring, bool) else None
 
         hand_has_pair = explicit.get("hand_has_pair", explicit.get("pair"))
         if hand_has_pair is None:
@@ -970,18 +920,12 @@ class AmberAcornTracker:
                     else None
                 )
                 if isinstance(selected, list) and selected:
-                    ranks = [
-                        card.get("rank")
-                        for card in selected
-                        if isinstance(card, Mapping)
-                    ]
+                    ranks = [card.get("rank") for card in selected if isinstance(card, Mapping)]
             if isinstance(ranks, (list, tuple)) and ranks:
                 counts = Counter(str(r) for r in ranks if r is not None)
                 if counts:
                     hand_has_pair = any(c >= 2 for c in counts.values())
-        hand_has_pair_bool = (
-            bool(hand_has_pair) if isinstance(hand_has_pair, bool) else None
-        )
+        hand_has_pair_bool = bool(hand_has_pair) if isinstance(hand_has_pair, bool) else None
 
         has_face = explicit.get("has_face_scoring")
         if has_face is None and hand_type is None:
@@ -1110,9 +1054,7 @@ class AmberAcornTracker:
                 if not filtered:
                     filtered = dict(current)
                 total = sum(filtered.values()) or 1.0
-                new_candidates.append(
-                    {idx: w / total for idx, w in filtered.items()}
-                )
+                new_candidates.append({idx: w / total for idx, w in filtered.items()})
             self._fallback_candidates = new_candidates
             self._last_status = "updated_from_triggers"
 
@@ -1140,17 +1082,12 @@ class AmberAcornTracker:
             if total > 0.0:
                 observed_total = total
         if observed_total <= 0.0:
-            observed_total = (
-                _to_float(snapshot.get("chips"), 0.0)
-                - _to_float(pending.get("pre_chips"), 0.0)
+            observed_total = _to_float(snapshot.get("chips"), 0.0) - _to_float(
+                pending.get("pre_chips"), 0.0
             )
         if observed_total <= 0.0:
             return "degraded_no_triggers_insufficient_info"
-        indices = [
-            int(i)
-            for i in (pending.get("indices") or [])
-            if isinstance(i, int)
-        ]
+        indices = [int(i) for i in (pending.get("indices") or []) if isinstance(i, int)]
         if not indices:
             return "degraded_no_triggers_insufficient_info"
         base = self._base_hand_stats_for_indices(pre_snapshot, indices)
@@ -1167,16 +1104,10 @@ class AmberAcornTracker:
         local_ctx = _HandContext(
             hand_type=hand_type,
             hand_has_pair=(
-                hand_type in _PAIR_HAND_TYPES
-                if hand_type
-                else _ranks_have_pair(selected_ranks)
+                hand_type in _PAIR_HAND_TYPES if hand_type else _ranks_have_pair(selected_ranks)
             ),
-            hands_left_before=_to_int(
-                pending.get("pre_hands_left"), ctx.hands_left_before
-            ),
-            discards_left=_to_int(
-                pending.get("pre_discards_left"), ctx.discards_left
-            ),
+            hands_left_before=_to_int(pending.get("pre_hands_left"), ctx.hands_left_before),
+            discards_left=_to_int(pending.get("pre_discards_left"), ctx.discards_left),
             played_count=len(indices),
             has_scoring_card=True,
             deck_remaining=ctx.deck_remaining,
@@ -1211,9 +1142,7 @@ class AmberAcornTracker:
             if callable(score_fn):
                 try:
                     pv_json = (
-                        player_view
-                        if isinstance(player_view, str)
-                        else json.dumps(player_view)
+                        player_view if isinstance(player_view, str) else json.dumps(player_view)
                     )
                     res = json.loads(
                         score_fn(
@@ -1234,13 +1163,13 @@ class AmberAcornTracker:
                         )
                 except Exception as exc:
                     _LOGGER.warning(
-                        "AmberAcornTracker: Rust _native base_hand_stats_for_indices failed (%s: %s); falling back to Python",
+                        "AmberAcornTracker: Rust _native base_hand_stats_for_indices failed (%s: %s); falling back to Python",  # noqa: E501
                         type(exc).__name__,
                         exc,
                     )
             elif _native is not None:
                 _LOGGER.warning(
-                    "AmberAcornTracker: Rust _native missing score_hand_subset_from_player_view_json; falling back to Python"
+                    "AmberAcornTracker: Rust _native missing score_hand_subset_from_player_view_json; falling back to Python"  # noqa: E501
                 )
         try:
             from balatro_fsd.strategy.combat_physics import evaluate_hand_subset
@@ -1252,8 +1181,8 @@ class AmberAcornTracker:
             )
             if score > 0.0 and chips > 0.0 and mult > 0.0:
                 return float(chips), float(mult), str(hand_type), int(scoring_count)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1182: %s", _exc)
         return None
 
     def _apply_score_delta_filter(
@@ -1314,16 +1243,10 @@ class AmberAcornTracker:
                 continue
             contrib = self._record_contribution(rec, snapshot, ctx, active=True)
             if triggers is True:
-                min_chips, min_mult = _apply_contribution(
-                    min_chips, min_mult, contrib
-                )
-                max_chips, max_mult = _apply_contribution(
-                    max_chips, max_mult, contrib
-                )
+                min_chips, min_mult = _apply_contribution(min_chips, min_mult, contrib)
+                max_chips, max_mult = _apply_contribution(max_chips, max_mult, contrib)
             else:
-                max_chips, max_mult = _apply_contribution(
-                    max_chips, max_mult, contrib
-                )
+                max_chips, max_mult = _apply_contribution(max_chips, max_mult, contrib)
         min_total = math.floor(min_chips * min_mult)
         max_total = math.floor(max_chips * max_mult)
         if unmodeled_retrigger and scoring_count > 0:
@@ -1369,9 +1292,7 @@ class AmberAcornTracker:
         marginals = self._marginals()
         if slot < 0 or slot >= len(marginals) or not marginals[slot]:
             return None, 0.0
-        rec_idx, prob = max(
-            marginals[slot].items(), key=lambda item: (item[1], -item[0])
-        )
+        rec_idx, prob = max(marginals[slot].items(), key=lambda item: (item[1], -item[0]))
         if 0 <= rec_idx < len(self._prior):
             return self._prior[rec_idx], float(prob)
         return None, 0.0
@@ -1393,9 +1314,7 @@ class AmberAcornTracker:
             out.append(by_cat)
         return out
 
-    def propose_reorder(
-        self, snapshot: Mapping[str, Any] | None = None
-    ) -> dict[str, Any]:
+    def propose_reorder(self, snapshot: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Return a public-only Joker reorder plan (never raises)."""
         try:
             return self._propose_reorder(snapshot)
@@ -1414,9 +1333,7 @@ class AmberAcornTracker:
                 error=self._last_error,
             )
 
-    def _propose_reorder(
-        self, snapshot: Mapping[str, Any] | None
-    ) -> dict[str, Any]:
+    def _propose_reorder(self, snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
         n = self._slot_count
         identity = list(range(n))
         before_names = [self._display_name_for_slot(i) for i in range(n)]
@@ -1456,9 +1373,7 @@ class AmberAcornTracker:
             best_cat.append(cat)
             best_conf.append(float(conf))
 
-        all_confident = all(
-            conf >= self.min_reorder_confidence for conf in best_conf
-        )
+        all_confident = all(conf >= self.min_reorder_confidence for conf in best_conf)
         target_order = list(identity)
         if all_confident:
             target_order = sorted(
@@ -1469,22 +1384,16 @@ class AmberAcornTracker:
             xmult_slots = [
                 i
                 for i in range(n)
-                if best_cat[i] == _CATEGORY_XMULT
-                and best_conf[i] >= self.min_reorder_confidence
+                if best_cat[i] == _CATEGORY_XMULT and best_conf[i] >= self.min_reorder_confidence
             ]
             mult_slots = [
                 i
                 for i in range(n)
-                if best_cat[i] == _CATEGORY_MULT
-                and best_conf[i] >= self.min_reorder_confidence
+                if best_cat[i] == _CATEGORY_MULT and best_conf[i] >= self.min_reorder_confidence
             ]
-            if xmult_slots and mult_slots and any(
-                x < m for x in xmult_slots for m in mult_slots
-            ):
+            if xmult_slots and mult_slots and any(x < m for x in xmult_slots for m in mult_slots):
                 move = set(xmult_slots)
-                target_order = [i for i in identity if i not in move] + sorted(
-                    move
-                )
+                target_order = [i for i in identity if i not in move] + sorted(move)
 
         if target_order == identity:
             score = self._order_score(snapshot, identity)[0]
@@ -1496,11 +1405,7 @@ class AmberAcornTracker:
                 before_score=score,
                 after_score=score,
                 should_rearrange=False,
-                reason=(
-                    "noop_optimal"
-                    if all_confident
-                    else "insufficient_confidence"
-                ),
+                reason=("noop_optimal" if all_confident else "insufficient_confidence"),
                 slot_beliefs=self.slot_key_probabilities(),
             )
 
@@ -1536,9 +1441,7 @@ class AmberAcornTracker:
                 reason="noop_optimal",
                 slot_beliefs=self.slot_key_probabilities(),
             )
-        before_score, after_score = self._order_pair_scores(
-            snapshot, identity, target_order
-        )
+        before_score, after_score = self._order_pair_scores(snapshot, identity, target_order)
         self._proposal_round_key = round_key
         self._proposal_count_this_round += 1
         self._last_status = "reorder_proposed"
@@ -1577,9 +1480,7 @@ class AmberAcornTracker:
             if n <= 0 or len(order) != n or sorted(order) != list(range(n)):
                 return False
             if self._hypotheses:
-                self._hypotheses = [
-                    tuple(hyp[i] for i in order) for hyp in self._hypotheses
-                ]
+                self._hypotheses = [tuple(hyp[i] for i in order) for hyp in self._hypotheses]
             if self._fallback_candidates:
                 old = self._fallback_candidates
                 self._fallback_candidates = [old[i] for i in order]
@@ -1651,9 +1552,7 @@ class AmberAcornTracker:
             if callable(fn):
                 try:
                     pv_json = (
-                        player_view
-                        if isinstance(player_view, str)
-                        else json.dumps(player_view)
+                        player_view if isinstance(player_view, str) else json.dumps(player_view)
                     )
                     out = json.loads(fn(pv_json, strip_jokers=True))
                     combat = out.get("combat") if isinstance(out, Mapping) else None
@@ -1669,13 +1568,13 @@ class AmberAcornTracker:
                             )
                 except Exception as exc:
                     _LOGGER.warning(
-                        "AmberAcornTracker: Rust _native build_play_subsets_from_player_view_json failed (%s: %s); falling back to Python",
+                        "AmberAcornTracker: Rust _native build_play_subsets_from_player_view_json failed (%s: %s); falling back to Python",  # noqa: E501
                         type(exc).__name__,
                         exc,
                     )
             elif _native is not None:
                 _LOGGER.warning(
-                    "AmberAcornTracker: Rust _native missing build_play_subsets_from_player_view_json; falling back to Python"
+                    "AmberAcornTracker: Rust _native missing build_play_subsets_from_player_view_json; falling back to Python"  # noqa: E501
                 )
         try:
             from balatro_fsd.strategy.combat_physics import build_play_subsets_py
@@ -1694,8 +1593,8 @@ class AmberAcornTracker:
                         _to_str(combat.get("hand_type")) or "High Card",
                         1,
                     )
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1594: %s", _exc)
         best_score = 0.0
         best_chips = 0.0
         best_mult = 0.0
@@ -1714,9 +1613,7 @@ class AmberAcornTracker:
             return best_chips, best_mult, best_name, 1
         return 1.0, 1.0, "High Card", 1
 
-    def _context_for_snapshot(
-        self, snapshot: Mapping[str, Any]
-    ) -> _HandContext:
+    def _context_for_snapshot(self, snapshot: Mapping[str, Any]) -> _HandContext:
         chips, mult, hand_type, _ = self._base_hand_stats(snapshot)
         del chips, mult
         hands_left = _to_int(snapshot.get("hands_left"))
@@ -1769,13 +1666,9 @@ class AmberAcornTracker:
         scores: list[float] = []
         if self._hypotheses:
             for hyp in self._hypotheses:
-                permuted = tuple(
-                    hyp[i] for i in order_list if 0 <= i < len(hyp)
-                )
+                permuted = tuple(hyp[i] for i in order_list if 0 <= i < len(hyp))
                 scores.append(
-                    self._score_hypothesis(
-                        permuted, base_chips, base_mult, snapshot, ctx
-                    )
+                    self._score_hypothesis(permuted, base_chips, base_mult, snapshot, ctx)
                 )
         elif self._fallback_candidates:
             # Approximate expected contribution order for large joker counts.
@@ -1790,9 +1683,7 @@ class AmberAcornTracker:
                     triggers, _allowed, _primary = self._predict_profile(rec, ctx)
                     if triggers is False:
                         continue
-                    contrib = self._record_contribution(
-                        rec, snapshot, ctx, active=True
-                    )
+                    contrib = self._record_contribution(rec, snapshot, ctx, active=True)
                     factor = weight / total
                     chips += contrib[0] * factor
                     mult += contrib[1] * factor
@@ -1827,9 +1718,7 @@ class AmberAcornTracker:
     ) -> dict[str, Any]:
         """Conservative public-only score estimate over remembered Jokers."""
         try:
-            if not self.has_hidden_jokers(snapshot) or not isinstance(
-                snapshot, Mapping
-            ):
+            if not self.has_hidden_jokers(snapshot) or not isinstance(snapshot, Mapping):
                 return {"active": False, "score": None, "mode": mode}
             base_chips, base_mult, hand_type, _ = self._base_hand_stats(snapshot)
             scores = self._order_scores(snapshot, list(range(self._slot_count)))
@@ -1880,17 +1769,11 @@ class AmberAcornTracker:
             return current_est_score, info
         target = float(estimate["score"])
         current = None
-        if isinstance(current_est_score, (int, float)) and not isinstance(
-            current_est_score, bool
-        ):
+        if isinstance(current_est_score, (int, float)) and not isinstance(current_est_score, bool):
             value = float(current_est_score)
             if math.isfinite(value):
                 current = value
-        collapsed = (
-            current is None
-            or current <= 0.0
-            or current < target - 1e-9
-        )
+        collapsed = current is None or current <= 0.0 or current < target - 1e-9
         if not collapsed:
             return current_est_score, info
         info["applied"] = True

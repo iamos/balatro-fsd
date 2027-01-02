@@ -49,7 +49,6 @@ from balatro_fsd.bridge.action_dispatcher import (
     build_action_result_envelope,
     decode_action_envelope,
     encode_action_envelope,
-    validate_action_command,
 )
 from balatro_fsd.bridge.live_runner import (
     BACKEND_BALATROBOT,
@@ -384,7 +383,9 @@ class TestActionDispatcherProtocol(unittest.TestCase):
         with self.assertRaises(ActionProtocolError):
             decode_action_envelope(b'{"type":"unknown","seq":1}\n')
         with self.assertRaises(ActionProtocolError):
-            decode_action_envelope(b'{"type":"action_result","x":"' + b"a" * 100 + b'"}\n', max_line_bytes=64)
+            decode_action_envelope(
+                b'{"type":"action_result","x":"' + b"a" * 100 + b'"}\n', max_line_bytes=64
+            )
 
     def test_non_loopback_host_rejected_by_default(self) -> None:
         with self.assertRaises(ValueError):
@@ -642,7 +643,9 @@ class TestLiveRunnerAndAgentParser(unittest.TestCase):
 
         fake_adapter_mod = mock.MagicMock()
         fake_adapter_mod.BalatroBotRPCClient.return_value = fake_client
-        with mock.patch("balatro_fsd.bridge.live_runner.importlib.import_module", return_value=fake_adapter_mod):
+        with mock.patch(
+            "balatro_fsd.bridge.live_runner.importlib.import_module", return_value=fake_adapter_mod
+        ):
             bb_backend = create_action_backend(
                 BACKEND_BALATROBOT,
                 url="http://127.0.0.1:12346",
@@ -695,7 +698,9 @@ class TestLiveRunnerAndAgentParser(unittest.TestCase):
 
     def test_run_balatrobot_agent_parser_flags(self) -> None:
         # Static AST verification first (always safe without importing torch/deps).
-        tree = ast.parse(AGENT_SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(AGENT_SCRIPT_PATH))
+        tree = ast.parse(
+            AGENT_SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(AGENT_SCRIPT_PATH)
+        )
         source = AGENT_SCRIPT_PATH.read_text(encoding="utf-8")
         self.assertIn("--action-backend", source)
         self.assertIn("--action-dispatcher-host", source)

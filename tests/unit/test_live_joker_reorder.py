@@ -29,10 +29,10 @@ from balatro_fsd.strategy.joker_reorder import (
 )
 from tests.unit.test_balatrobot_adapter import (
     MockBalatrobotServer,
-    _MockRPCError,
     _base_gamestate,
     _bcard,
     _hand_cards_from_fixture,
+    _MockRPCError,
 )
 
 try:

@@ -180,16 +180,10 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         # combat strips the nominal conditional mult so 4-card stays unbuffed.
         legacy = copy.deepcopy(snap)
         legacy["jokers"][0]["mult_val"] = 20.0
-        self.assertAlmostEqual(
-            evaluate_hand_subset(legacy, [0, 1, 2, 3])[4], mult4, places=9
-        )
-        self.assertAlmostEqual(
-            evaluate_hand_subset(legacy, [0, 1, 2])[4], mult3, places=9
-        )
+        self.assertAlmostEqual(evaluate_hand_subset(legacy, [0, 1, 2, 3])[4], mult4, places=9)
+        self.assertAlmostEqual(evaluate_hand_subset(legacy, [0, 1, 2])[4], mult3, places=9)
 
-        pv_view = _player_view_with_joker(
-            "j_half", ability_extra={"mult": 20, "size": 3}
-        )
+        pv_view = _player_view_with_joker("j_half", ability_extra={"mult": 20, "size": 3})
         pv_snap, _pv_mask = PlayerViewAdapter().translate(pv_view)
         self.assertEqual(pv_snap["jokers"][0]["mult_val"], 0.0)
         self.assertAlmostEqual(
@@ -228,18 +222,12 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         baseline = copy.deepcopy(snap0)
         baseline["jokers"] = []
         base_mult = evaluate_hand_subset(baseline, [0])[4]
-        self.assertAlmostEqual(
-            evaluate_hand_subset(snap0, [0])[4] - base_mult, 15.0, places=9
-        )
-        self.assertAlmostEqual(
-            evaluate_hand_subset(snap2, [0])[4], base_mult, places=9
-        )
+        self.assertAlmostEqual(evaluate_hand_subset(snap0, [0])[4] - base_mult, 15.0, places=9)
+        self.assertAlmostEqual(evaluate_hand_subset(snap2, [0])[4], base_mult, places=9)
         # Legacy unconditional mult_val=15 with discards_left=2 must not grant +15.
         legacy = copy.deepcopy(snap2)
         legacy["jokers"][0]["mult_val"] = 15.0
-        self.assertAlmostEqual(
-            evaluate_hand_subset(legacy, [0])[4], base_mult, places=9
-        )
+        self.assertAlmostEqual(evaluate_hand_subset(legacy, [0])[4], base_mult, places=9)
         # Arithmetic reorder classifies inactive Mystic Summit as neutral.
         self.assertEqual(
             evaluate_joker_arithmetic(snap2["jokers"][0], snap2)["category"],
@@ -269,12 +257,8 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         pv_base = copy.deepcopy(pv0)
         pv_base["jokers"] = []
         pv_base_mult = evaluate_hand_subset(pv_base, [0])[4]
-        self.assertAlmostEqual(
-            evaluate_hand_subset(pv0, [0])[4] - pv_base_mult, 15.0, places=9
-        )
-        self.assertAlmostEqual(
-            evaluate_hand_subset(pv2, [0])[4], pv_base_mult, places=9
-        )
+        self.assertAlmostEqual(evaluate_hand_subset(pv0, [0])[4] - pv_base_mult, 15.0, places=9)
+        self.assertAlmostEqual(evaluate_hand_subset(pv2, [0])[4], pv_base_mult, places=9)
 
     def _balatrobot_with_ability(
         self,
@@ -316,9 +300,7 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         return StateTranslator().translate(gs)
 
     @staticmethod
-    def _combat_delta(
-        snapshot: dict[str, Any], indices: list[int]
-    ) -> tuple[float, float]:
+    def _combat_delta(snapshot: dict[str, Any], indices: list[int]) -> tuple[float, float]:
         base = copy.deepcopy(snapshot)
         base["jokers"] = []
         with_j = evaluate_hand_subset(snapshot, indices)
@@ -336,27 +318,19 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
 
         # Mapping-form extra {"chips": 2} is folded once, not twice.
         pv_blue_map, _ = PlayerViewAdapter().translate(
-            _player_view_with_joker(
-                "j_blue_joker", ability_extra={"chips": 2}, deck_size=40
-            )
+            _player_view_with_joker("j_blue_joker", ability_extra={"chips": 2}, deck_size=40)
         )
         self.assertEqual(pv_blue_map["jokers"][0]["extra"], {"chips": 2})
         self.assertEqual(pv_blue_map["jokers"][0]["chips_val"], 80.0)
-        self.assertEqual(
-            self._combat_delta(pv_blue_map, [0])[0], 80.0
-        )
+        self.assertEqual(self._combat_delta(pv_blue_map, [0])[0], 80.0)
 
         # Half Joker configured {mult:30,size:4}: 4-card hand gets +30.
         pv_half, _ = PlayerViewAdapter().translate(
-            _player_view_with_joker(
-                "j_half", ability_extra={"mult": 30, "size": 4}
-            )
+            _player_view_with_joker("j_half", ability_extra={"mult": 30, "size": 4})
         )
         self.assertEqual(pv_half["jokers"][0]["extra"], {"mult": 30, "size": 4})
         self.assertEqual(pv_half["jokers"][0]["mult_val"], 0.0)
-        self.assertAlmostEqual(
-            self._combat_delta(pv_half, [0, 1, 2, 3])[1], 30.0, places=9
-        )
+        self.assertAlmostEqual(self._combat_delta(pv_half, [0, 1, 2, 3])[1], 30.0, places=9)
 
         # Mystic Summit configured d_remaining=1/mult=20: inactive at discards 0.
         pv_mys0, _ = PlayerViewAdapter().translate(
@@ -366,9 +340,7 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
                 discards_left=0,
             )
         )
-        self.assertEqual(
-            pv_mys0["jokers"][0]["extra"], {"d_remaining": 1, "mult": 20}
-        )
+        self.assertEqual(pv_mys0["jokers"][0]["extra"], {"d_remaining": 1, "mult": 20})
         self.assertEqual(pv_mys0["jokers"][0]["mult_val"], 0.0)
         self.assertAlmostEqual(self._combat_delta(pv_mys0, [0])[1], 0.0, places=9)
         pv_mys1, _ = PlayerViewAdapter().translate(
@@ -392,21 +364,15 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
             )
             self.assertEqual(pv_odd["jokers"][0]["extra"], extra)
             self.assertEqual(pv_odd["jokers"][0]["chips_val"], 0.0)
-            self.assertAlmostEqual(
-                self._combat_delta(pv_odd, [0])[0], 40.0, places=9
-            )
+            self.assertAlmostEqual(self._combat_delta(pv_odd, [0])[0], 40.0, places=9)
 
     def test_configured_extras_balatrobot_blue_half_mystic_odd_and_mapping(self) -> None:
         # Blue scalar extra=1 over 40 deck cards -> 40.
-        snap_blue1, _ = self._balatrobot_with_ability(
-            "j_blue_joker", 1, deck_count=40
-        )
+        snap_blue1, _ = self._balatrobot_with_ability("j_blue_joker", 1, deck_count=40)
         self.assertEqual(snap_blue1["deck_remaining"], 40)
         self.assertEqual(snap_blue1["jokers"][0]["extra"], 1)
         self.assertEqual(snap_blue1["jokers"][0]["chips_val"], 40.0)
-        self.assertAlmostEqual(
-            self._combat_delta(snap_blue1, [0])[0], 40.0, places=9
-        )
+        self.assertAlmostEqual(self._combat_delta(snap_blue1, [0])[0], 40.0, places=9)
 
         # Blue mapping extra {"chips": 2} over 52 -> 104 (was 106 double count).
         snap_blue_map, _ = self._balatrobot_with_ability(
@@ -414,9 +380,7 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         )
         self.assertEqual(snap_blue_map["deck_remaining"], 52)
         self.assertEqual(snap_blue_map["jokers"][0]["chips_val"], 104.0)
-        self.assertAlmostEqual(
-            self._combat_delta(snap_blue_map, [0])[0], 104.0, places=9
-        )
+        self.assertAlmostEqual(self._combat_delta(snap_blue_map, [0])[0], 104.0, places=9)
 
         # Half configured {mult:30,size:4} grants +30 on 4-card subset.
         snap_half, _ = self._balatrobot_with_ability(
@@ -424,13 +388,9 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
             {"mult": 30, "size": 4},
             hand_ranks=("5", "4", "3", "2"),
         )
-        self.assertEqual(
-            snap_half["jokers"][0]["extra"], {"mult": 30, "size": 4}
-        )
+        self.assertEqual(snap_half["jokers"][0]["extra"], {"mult": 30, "size": 4})
         self.assertEqual(snap_half["jokers"][0]["mult_val"], 0.0)
-        self.assertAlmostEqual(
-            self._combat_delta(snap_half, [0, 1, 2, 3])[1], 30.0, places=9
-        )
+        self.assertAlmostEqual(self._combat_delta(snap_half, [0, 1, 2, 3])[1], 30.0, places=9)
 
         # Mystic configured d_remaining=1/mult=20 at discards 0 vs 1.
         snap_mys0, _ = self._balatrobot_with_ability(
@@ -450,14 +410,10 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
 
         # Odd Todd configured extra=40 scalar and mapping (no flat double count).
         for extra in (40, {"chips": 40}):
-            snap_odd, _ = self._balatrobot_with_ability(
-                "j_odd_todd", extra
-            )
+            snap_odd, _ = self._balatrobot_with_ability("j_odd_todd", extra)
             self.assertEqual(snap_odd["jokers"][0]["extra"], extra)
             self.assertEqual(snap_odd["jokers"][0]["chips_val"], 0.0)
-            self.assertAlmostEqual(
-                self._combat_delta(snap_odd, [0])[0], 40.0, places=9
-            )
+            self.assertAlmostEqual(self._combat_delta(snap_odd, [0])[0], 40.0, places=9)
 
         # Arithmetic helpers respect configured extras when canonical values are 0.
         self.assertEqual(
@@ -527,9 +483,7 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         self.assertAlmostEqual(odd_chips, 5.0 + 5.0 + 31.0, places=9)
         self.assertAlmostEqual(even_chips, 5.0 + 4.0, places=9)
         snap_odd["jokers"][0].pop("extra")  # public default extra=31
-        self.assertAlmostEqual(
-            evaluate_hand_subset(snap_odd, [0])[3], 5.0 + 5.0 + 31.0, places=9
-        )
+        self.assertAlmostEqual(evaluate_hand_subset(snap_odd, [0])[3], 5.0 + 5.0 + 31.0, places=9)
 
         # Blue Joker: +2 Chips per remaining deck card, never double counted.
         snap_blue: dict[str, Any] = {
@@ -552,13 +506,9 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
                 }
             ],
         }
-        self.assertAlmostEqual(
-            evaluate_hand_subset(snap_blue, [0])[3], 5.0 + 5.0 + 88.0, places=9
-        )
+        self.assertAlmostEqual(evaluate_hand_subset(snap_blue, [0])[3], 5.0 + 5.0 + 88.0, places=9)
         snap_blue["jokers"][0]["chips_val"] = 88.0  # translator-style folded field
-        self.assertAlmostEqual(
-            evaluate_hand_subset(snap_blue, [0])[3], 5.0 + 5.0 + 88.0, places=9
-        )
+        self.assertAlmostEqual(evaluate_hand_subset(snap_blue, [0])[3], 5.0 + 5.0 + 88.0, places=9)
 
         snap_b, _ = _balatrobot_snapshot([_joker("j_blue_joker")])
         blue = snap_b["jokers"][0]
@@ -576,9 +526,7 @@ class ConditionalJokerCombatPhysicsTest(unittest.TestCase):
         cert_combat = evaluate_hand_subset(cert_snap, [0])
         no_joker = copy.deepcopy(cert_snap)
         no_joker["jokers"] = []
-        self.assertAlmostEqual(
-            cert_combat[0], evaluate_hand_subset(no_joker, [0])[0], places=9
-        )
+        self.assertAlmostEqual(cert_combat[0], evaluate_hand_subset(no_joker, [0])[0], places=9)
 
 
 class ScoreDriftSemanticsTest(unittest.TestCase):
@@ -613,11 +561,7 @@ class ScoreDriftSemanticsTest(unittest.TestCase):
                 step=2,
             )
         )
-        self.assertFalse(
-            detector.observe_followup_state(
-                snapshot=dict(snap, chips=10000), step=3
-            )
-        )
+        self.assertFalse(detector.observe_followup_state(snapshot=dict(snap, chips=10000), step=3))
         # A PlayHand pending is discarded when the next successful action is not PlayHand.
         self.assertTrue(
             detector.record_play_hand(
@@ -628,9 +572,7 @@ class ScoreDriftSemanticsTest(unittest.TestCase):
             )
         )
         detector.observe_action_success(["SellCard", "jokers", 0])
-        self.assertFalse(
-            detector.observe_followup_state(snapshot=dict(snap, chips=9000), step=5)
-        )
+        self.assertFalse(detector.observe_followup_state(snapshot=dict(snap, chips=9000), step=5))
         # Unchanged/stale snapshot repeat after PlayHand must not compare chips.
         self.assertTrue(
             detector.record_play_hand(
@@ -640,24 +582,16 @@ class ScoreDriftSemanticsTest(unittest.TestCase):
                 step=6,
             )
         )
-        self.assertFalse(
-            detector.observe_followup_state(snapshot=copy.deepcopy(snap), step=7)
-        )
+        self.assertFalse(detector.observe_followup_state(snapshot=copy.deepcopy(snap), step=7))
         # Pending cleared by unchanged repeat: later chip jumps cannot warn.
-        self.assertFalse(
-            detector.observe_followup_state(snapshot=dict(snap, chips=9999), step=8)
-        )
-        self.assertFalse(
-            any(r["code"] == CODE_SIM2LIVE_SCORE_DRIFT for r in logger.records)
-        )
+        self.assertFalse(detector.observe_followup_state(snapshot=dict(snap, chips=9999), step=8))
+        self.assertFalse(any(r["code"] == CODE_SIM2LIVE_SCORE_DRIFT for r in logger.records))
 
     def test_four_card_half_joker_chosen_estimate_no_false_drift(self) -> None:
         cli = _load_cli_module()
         snap, _mask = _balatrobot_snapshot([_joker("j_half")])
         snap["chips"] = 0
-        est4 = cli._chosen_play_hand_estimate(
-            snap, ["PlayHand", [0, 1, 2, 3]], fallback=336.0
-        )
+        est4 = cli._chosen_play_hand_estimate(snap, ["PlayHand", [0, 1, 2, 3]], fallback=336.0)
         self.assertAlmostEqual(est4, evaluate_hand_subset(snap, [0, 1, 2, 3])[0], places=9)
         self.assertLess(est4, 100.0)
         # Non-PlayHand keeps fallback (no chosen PlayHand prediction exists).
@@ -679,12 +613,8 @@ class ScoreDriftSemanticsTest(unittest.TestCase):
         follow["chips"] = float(est4)
         follow["hand"] = snap["hand"][4:]
         follow["hands_left"] = 2
-        self.assertFalse(
-            detector.observe_followup_state(snapshot=follow, step=2)
-        )
-        self.assertFalse(
-            any(r["code"] == CODE_SIM2LIVE_SCORE_DRIFT for r in logger.records)
-        )
+        self.assertFalse(detector.observe_followup_state(snapshot=follow, step=2))
+        self.assertFalse(any(r["code"] == CODE_SIM2LIVE_SCORE_DRIFT for r in logger.records))
 
 
 class NoBlindOnDeckTransitionTest(unittest.TestCase):
@@ -806,7 +736,8 @@ class NoBlindOnDeckTransitionTest(unittest.TestCase):
                             "2.0",
                             # blind_transition_error intentionally bypasses tight in-place
                             # ui_retry so the single action_barrier refusal breaker re-polls
-                            # gamestate before retrying on the next step (2 steps = refuse + recover).
+                            # gamestate before retrying on the next step (2 steps = refuse +
+                            # recover).
                             "--max-steps",
                             "2",
                             "--auto-log-rotate",
@@ -1113,16 +1044,12 @@ class TurboPacingBypassTest(unittest.TestCase):
         stderr = io.StringIO()
         stack = contextlib.ExitStack()
         stack.enter_context(
-            mock.patch.dict(
-                sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy}
-            )
+            mock.patch.dict(sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy})
         )
         stack.enter_context(contextlib.redirect_stdout(stdout))
         stack.enter_context(contextlib.redirect_stderr(stderr))
         stack.enter_context(
-            mock.patch.object(
-                cli.time, "sleep", side_effect=lambda s: sleeps.append(float(s))
-            )
+            mock.patch.object(cli.time, "sleep", side_effect=lambda s: sleeps.append(float(s)))
         )
         argv = [
             "--checkpoint",
@@ -1150,9 +1077,7 @@ class TurboPacingBypassTest(unittest.TestCase):
         return code, stdout.getvalue() + stderr.getvalue(), sleeps, methods
 
     def test_turbo_bypasses_fixed_delay_while_normal_keeps_it(self) -> None:
-        code_n, out_n, sleeps_n, methods_n = self._run_shop_agent(
-            extra_args=["--pacing", "normal"]
-        )
+        code_n, out_n, sleeps_n, methods_n = self._run_shop_agent(extra_args=["--pacing", "normal"])
         self.assertEqual(code_n, 0, out_n)
         self.assertIn("gamestate", methods_n)
         self.assertTrue(
@@ -1160,9 +1085,7 @@ class TurboPacingBypassTest(unittest.TestCase):
             sleeps_n,
         )
 
-        code_t, out_t, sleeps_t, methods_t = self._run_shop_agent(
-            extra_args=["--pacing", "turbo"]
-        )
+        code_t, out_t, sleeps_t, methods_t = self._run_shop_agent(extra_args=["--pacing", "turbo"])
         self.assertEqual(code_t, 0, out_t)
         self.assertIn("gamestate", methods_t)
         # Fixed --delay-ms=400 sleep is bypassed in Turbo (no 0.4s sleeps).
@@ -1185,9 +1108,7 @@ class TurboPacingBypassTest(unittest.TestCase):
             ["--checkpoint", "unused.pt", "--pacing", "normal"]
         )
         self.assertEqual(cli._resolve_cli_pacing(cli_args), "normal")
-        self.assertEqual(
-            cli.resolve_pacing_mode("turbo", "normal", "normal"), "turbo"
-        )
+        self.assertEqual(cli.resolve_pacing_mode("turbo", "normal", "normal"), "turbo")
 
 
 if __name__ == "__main__":

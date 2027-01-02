@@ -269,7 +269,7 @@ class TestPpgAuxPhase(unittest.TestCase):
         self.assertGreater(len(seen_l3_scales), 0)
         self.assertTrue(all(s == 1.0 for s in seen_l3_scales))
         for lr_vec in seen_lrs:
-            for got, base in zip(lr_vec, orig_lrs):
+            for got, base in zip(lr_vec, orig_lrs, strict=False):
                 self.assertAlmostEqual(got, base * 0.5, places=12)
 
         # Restored unconditionally after aux phase.

@@ -431,7 +431,9 @@ class TestJokerEditionNoDoubleCount(unittest.TestCase):
 
         # Unfolded Polychrome
         _s, _ht, _c, chips, mult = evaluate_hand_subset(
-            _make_snapshot(hand, [_make_joker("j_joker", mult_val=4.0, x_mult_val=1.0, edition="polychrome")]),
+            _make_snapshot(
+                hand, [_make_joker("j_joker", mult_val=4.0, x_mult_val=1.0, edition="polychrome")]
+            ),
             [0],
         )
         self.assertAlmostEqual(chips, base_chips, places=9)
@@ -485,9 +487,7 @@ class TestLuckyCardExpectedMult(unittest.TestCase):
             )
 
         # Debuffed j_oops does not double probability.
-        snap_debuffed_oops = _make_snapshot(
-            lucky_hand, [_make_joker("j_oops", debuffed=True)]
-        )
+        snap_debuffed_oops = _make_snapshot(lucky_hand, [_make_joker("j_oops", debuffed=True)])
         self.assertAlmostEqual(
             evaluate_hand_subset(snap_debuffed_oops, [0])[4] - base_mult,
             4.0,
@@ -756,7 +756,13 @@ class TestBlueprintAndBrainstormCopies(unittest.TestCase):
             ("j_hack", _make_card("3", "Hearts", enhancement="m_mult"), {}, 1, 3),
             ("j_dusk", _make_card("9", "Hearts", enhancement="m_mult"), {"hands_left": 1}, 1, 3),
             ("j_selzer", _make_card("9", "Hearts", enhancement="m_mult"), {"extra": 5}, 1, 3),
-            ("j_hanging_chad", _make_card("Ace", "Hearts", enhancement="m_mult"), {"extra": 2}, 1, 5),
+            (
+                "j_hanging_chad",
+                _make_card("Ace", "Hearts", enhancement="m_mult"),
+                {"extra": 2},
+                1,
+                5,
+            ),
         )
         for key, card, opts, _base_n, expected_triggers in cases:
             with self.subTest(joker=key):
@@ -776,12 +782,8 @@ class TestBlueprintAndBrainstormCopies(unittest.TestCase):
 
         # Mime copied by Blueprint on held Steel card => 1 + 1 + 1 = 3 triggers.
         steel_hand = [_make_card("Ace", "Hearts"), _make_card("2", "Clubs", enhancement="m_steel")]
-        snap_mime = _make_snapshot(
-            steel_hand, [_make_joker("j_blueprint"), _make_joker("j_mime")]
-        )
-        self.assertAlmostEqual(
-            evaluate_hand_subset(snap_mime, [0])[4], 10.0 * (1.5**3), places=9
-        )
+        snap_mime = _make_snapshot(steel_hand, [_make_joker("j_blueprint"), _make_joker("j_mime")])
+        self.assertAlmostEqual(evaluate_hand_subset(snap_mime, [0])[4], 10.0 * (1.5**3), places=9)
 
     def test_chaining_and_cycle_guard(self) -> None:
         hand = [_make_card("King", "Hearts", enhancement="m_mult")]

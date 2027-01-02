@@ -38,7 +38,9 @@ from balatro_fsd.live.overlap_scheduler import (  # noqa: E402
 
 
 class _TimedMockSession:
-    def __init__(self, *, elapsed_ms: float = 42.5, call_elapsed_ms: float = 45.0, delay_s: float = 0.0) -> None:
+    def __init__(
+        self, *, elapsed_ms: float = 42.5, call_elapsed_ms: float = 45.0, delay_s: float = 0.0
+    ) -> None:
         self._elapsed_ms = elapsed_ms
         self._call_elapsed_ms = call_elapsed_ms
         self._delay_s = delay_s
@@ -208,9 +210,7 @@ class TestActionBarrierTimingP2(unittest.TestCase):
 
 class TestRlPolicyTimingKeysP3(unittest.TestCase):
     def test_last_timing_info_contains_new_keys_static_ast(self) -> None:
-        source = (SRC / "balatro_fsd" / "strategy" / "rl_policy.py").read_text(
-            encoding="utf-8"
-        )
+        source = (SRC / "balatro_fsd" / "strategy" / "rl_policy.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         found_keys: set[str] = set()
         for node in ast.walk(tree):
@@ -338,9 +338,15 @@ class TestAgentRollupAndRotatorP5(unittest.TestCase):
         self.assertIn("class LatencyTierCollector:", source)
         # Extract pure-stdlib helpers without importing torch/_native.
         tree = ast.parse(source)
-        wanted = {"_opt_nonneg_ms", "_latency_percentile_ms", "_budget_status", "LatencyTierCollector"}
+        wanted = {
+            "_opt_nonneg_ms",
+            "_latency_percentile_ms",
+            "_budget_status",
+            "LatencyTierCollector",
+        }
         mod_nodes = [
-            node for node in tree.body
+            node
+            for node in tree.body
             if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
         ]
         self.assertEqual({n.name for n in mod_nodes}, wanted)
@@ -431,7 +437,8 @@ class TestEvalSyncDeviceBranchingP6(unittest.TestCase):
         source = (SCRIPTS / "eval_token_transformer.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         fn_node = next(
-            node for node in tree.body
+            node
+            for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "_sync_device"
         )
         fake_torch = types.SimpleNamespace(
@@ -474,7 +481,8 @@ class TestLuaExporterTimingContractP7(unittest.TestCase):
             "E.config.emit_timing_meta",
         ):
             self.assertIn(marker, lua)
-        # Ensure we didn't introduce SMODS.* calls inside export_document/deliver/build_fsd_meta additions.
+        # Ensure we didn't introduce SMODS.* calls inside export_document/deliver/build_fsd_meta
+        # additions.
         for snippet_start in ("local function export_document(", "function E.deliver("):
             idx = lua.index(snippet_start)
             chunk = lua[idx : idx + 600]

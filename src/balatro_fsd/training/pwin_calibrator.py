@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -273,7 +274,7 @@ class PerDeckPlattCalibrator:
         l2_reg: float = 1.0e-2,
         max_iter: int = 200,
         min_samples_per_deck: int = 1,
-    ) -> "PerDeckPlattCalibrator":
+    ) -> PerDeckPlattCalibrator:
         """Fit ``(a_d, b_d)`` per deck via game-weighted fp32 NLL minimization (L-BFGS).
 
         Regularizes toward identity ``(1.0, 0.0)`` so empty or single-class decks
@@ -376,7 +377,7 @@ class PerDeckPlattCalibrator:
         }
 
     @classmethod
-    def from_checkpoint_meta(cls, meta: Mapping[str, Any]) -> "PerDeckPlattCalibrator":
+    def from_checkpoint_meta(cls, meta: Mapping[str, Any]) -> PerDeckPlattCalibrator:
         """Restore calibrator from checkpoint metadata dict."""
         if not isinstance(meta, Mapping):
             raise ValueError(f"calibrator meta must be a mapping, got {type(meta).__name__}")
@@ -438,7 +439,7 @@ class PerDeckPlattCalibrator:
         return p
 
     @classmethod
-    def load_json(cls, path: str | Path) -> "PerDeckPlattCalibrator":
+    def load_json(cls, path: str | Path) -> PerDeckPlattCalibrator:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.from_checkpoint_meta(payload)
 

@@ -64,9 +64,7 @@ class TestV32ABucketPadding(unittest.TestCase):
         g_cpu = torch.Generator().manual_seed(77)
         g = torch.randn((bsz, GLOBAL_TOKEN_DIM_V9), generator=g_cpu).to(device)
         groups = [
-            torch.randn((bsz, GROUP_MAX_SLOTS[k], GROUP_DIMS_V8[k]), generator=g_cpu).to(
-                device
-            )
+            torch.randn((bsz, GROUP_MAX_SLOTS[k], GROUP_DIMS_V8[k]), generator=g_cpu).to(device)
             for k in TOKEN_GROUPS
         ]
         cats = torch.zeros((bsz, ENTITY_SLOTS, NUM_CAT_FIELDS), dtype=torch.long, device=device)
@@ -74,8 +72,12 @@ class TestV32ABucketPadding(unittest.TestCase):
         pad[:, :10] = False
 
         actions = torch.tensor([3, 3, 3, 4, 4, 5, 5, 8, 15, 15, 0], dtype=torch.long, device=device)
-        ent_slots = torch.tensor([0, 0, 0, 0, 0, 1, 2, 0, 27, 28, 0], dtype=torch.long, device=device)
-        tgt_hand = torch.tensor([0, 0, 0, 0, 0, 0, 0, 0, 0b0011, 0b0101, 0], dtype=torch.long, device=device)
+        ent_slots = torch.tensor(
+            [0, 0, 0, 0, 0, 1, 2, 0, 27, 28, 0], dtype=torch.long, device=device
+        )
+        tgt_hand = torch.tensor(
+            [0, 0, 0, 0, 0, 0, 0, 0, 0b0011, 0b0101, 0], dtype=torch.long, device=device
+        )
 
         ent_mask = torch.zeros(
             (bsz, POINTER_NUM_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN),
@@ -89,7 +91,9 @@ class TestV32ABucketPadding(unittest.TestCase):
         card_active = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
         card_min = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
         card_max = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
-        card_allowed = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
+        card_allowed = torch.zeros(
+            (bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device
+        )
         card_forced = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
         card_active[8, 0] = 1
         card_min[8, 0] = 1
@@ -100,22 +104,33 @@ class TestV32ABucketPadding(unittest.TestCase):
         card_max[9, 1] = 2
         card_allowed[9, 1] = 0b0111
 
-        sub_counts = torch.tensor([5, 4, 3, 6, 2, 0, 0, 0, 0, 0, 0], dtype=torch.long, device=device)
-        sub_chosen = torch.tensor([1, 2, 0, 3, 1, 0, 0, 0, 0, 0, 0], dtype=torch.long, device=device)
+        sub_counts = torch.tensor(
+            [5, 4, 3, 6, 2, 0, 0, 0, 0, 0, 0], dtype=torch.long, device=device
+        )
+        sub_chosen = torch.tensor(
+            [1, 2, 0, 3, 1, 0, 0, 0, 0, 0, 0], dtype=torch.long, device=device
+        )
         sub_masks = torch.randint(1, 31, (bsz, SUBSET_MAX), generator=g_cpu).to(device)
         sub_feats = torch.randn((bsz, SUBSET_MAX, SUBSET_FEAT_DIM), generator=g_cpu).to(device)
-        t_sub_lp = F.log_softmax(
-            torch.randn((bsz, SUBSET_MAX), generator=g_cpu), dim=-1
-        ).to(device=device, dtype=torch.float16)
+        t_sub_lp = F.log_softmax(torch.randn((bsz, SUBSET_MAX), generator=g_cpu), dim=-1).to(
+            device=device, dtype=torch.float16
+        )
 
         model.zero_grad(set_to_none=True)
-        ident = lambda k, buckets=(): int(k)
+
+        def ident(k, buckets=()):
+            return int(k)
+
         with (
             mock.patch.object(
-                token_model, "next_fixed_bucket", ident if unpadded else token_model.next_fixed_bucket
+                token_model,
+                "next_fixed_bucket",
+                ident if unpadded else token_model.next_fixed_bucket,
             ),
             mock.patch.object(
-                policy_math, "next_fixed_bucket", ident if unpadded else policy_math.next_fixed_bucket
+                policy_math,
+                "next_fixed_bucket",
+                ident if unpadded else policy_math.next_fixed_bucket,
             ),
         ):
             out = model(
@@ -245,14 +260,18 @@ class TestV32ABucketPadding(unittest.TestCase):
         hand_pad = torch.zeros(bsz, 16, dtype=torch.bool, device=device)
         actions = torch.tensor([3, 3, 3, 4, 4, 0, 3, 3, 4, 0], dtype=torch.long)
         pm = np.ones((bsz, SUBSET_MAX), dtype=np.uint16)
-        pf = np.random.default_rng(0).standard_normal(
-            (bsz, SUBSET_MAX, SUBSET_FEAT_DIM)
-        ).astype(np.float32)
+        pf = (
+            np.random.default_rng(0)
+            .standard_normal((bsz, SUBSET_MAX, SUBSET_FEAT_DIM))
+            .astype(np.float32)
+        )
         pc = np.full(bsz, 5, dtype=np.int32)
         dm = np.ones((bsz, SUBSET_MAX), dtype=np.uint16)
-        df = np.random.default_rng(1).standard_normal(
-            (bsz, SUBSET_MAX, SUBSET_FEAT_DIM)
-        ).astype(np.float32)
+        df = (
+            np.random.default_rng(1)
+            .standard_normal((bsz, SUBSET_MAX, SUBSET_FEAT_DIM))
+            .astype(np.float32)
+        )
         dc = np.full(bsz, 4, dtype=np.int32)
         with torch.inference_mode():
             i0, lp0 = _score_and_select_active_subsets(

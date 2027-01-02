@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import resource
 import sys
@@ -21,6 +22,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 # Keep CUDA hidden unless explicitly requested (same policy as review_lost_games.py).
 if "cuda" not in " ".join(sys.argv).lower():
@@ -147,8 +150,8 @@ def _reset_device_peak_stats(device_str: str) -> None:
 
         if device_str == "cuda" and torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L150: %s", _exc)
 
 
 def _device_memory_report(device_str: str) -> dict[str, Any]:

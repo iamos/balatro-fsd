@@ -211,9 +211,9 @@ class MissedOneshotBreakdownTracker:
 
     def __init__(self) -> None:
         # seed -> list of (miss_kind, action_type, ante, hands_left, blind_type)
-        self._by_seed: dict[
-            str, list[tuple[str, int, int | None, int | None, str]]
-        ] = defaultdict(list)
+        self._by_seed: dict[str, list[tuple[str, int, int | None, int | None, str]]] = defaultdict(
+            list
+        )
 
     def record_miss(
         self,
@@ -245,13 +245,9 @@ class MissedOneshotBreakdownTracker:
         lost_seeds = {
             str(item["seed"])
             for item in outcomes
-            if isinstance(item, Mapping)
-            and "seed" in item
-            and not bool(item.get("won", False))
+            if isinstance(item, Mapping) and "seed" in item and not bool(item.get("won", False))
         }
-        by_ante: dict[str, dict[str, int]] = {
-            k: _empty_miss_counts() for k in BASE_ANTE_KEYS
-        }
+        by_ante: dict[str, dict[str, int]] = {k: _empty_miss_counts() for k in BASE_ANTE_KEYS}
         by_hands_left: dict[str, dict[str, int]] = {
             k: _empty_miss_counts() for k in HANDS_LEFT_BUCKET_KEYS
         }
@@ -261,12 +257,8 @@ class MissedOneshotBreakdownTracker:
         macro_other_counts: Counter[str] = Counter()
 
         for seed in lost_seeds:
-            for miss_kind, action_type, ante_i, hl_i, btype in self._by_seed.get(
-                seed, ()
-            ):
-                ante_key = (
-                    str(ante_i) if ante_i is not None and ante_i > 0 else "unknown"
-                )
+            for miss_kind, action_type, ante_i, hl_i, btype in self._by_seed.get(seed, ()):
+                ante_key = str(ante_i) if ante_i is not None and ante_i > 0 else "unknown"
                 if ante_key not in by_ante:
                     by_ante[ante_key] = _empty_miss_counts()
                 _bump_miss_counts(by_ante[ante_key], miss_kind)
@@ -285,9 +277,7 @@ class MissedOneshotBreakdownTracker:
 
         # Sort numeric ante keys ascending, keeping "unknown" last if present.
         ordered_ante: dict[str, dict[str, int]] = {}
-        numeric_keys = sorted(
-            (k for k in by_ante if k.isdigit()), key=lambda s: int(s)
-        )
+        numeric_keys = sorted((k for k in by_ante if k.isdigit()), key=lambda s: int(s))
         for k in numeric_keys:
             ordered_ante[k] = by_ante[k]
         if "unknown" in by_ante:
@@ -297,9 +287,7 @@ class MissedOneshotBreakdownTracker:
             "by_ante": ordered_ante,
             "by_hands_left": by_hands_left,
             "by_blind_type": by_blind_type,
-            "macro_other_breakdown": {
-                k: int(v) for k, v in sorted(macro_other_counts.items())
-            },
+            "macro_other_breakdown": {k: int(v) for k, v in sorted(macro_other_counts.items())},
         }
 
 
@@ -331,9 +319,7 @@ def _build_pwin_bins_from_sums(
             }
         )
     return {
-        "mean_p_win": (
-            round(total_pred_sum / float(total_n), 6) if total_n > 0 else None
-        ),
+        "mean_p_win": (round(total_pred_sum / float(total_n), 6) if total_n > 0 else None),
         "pwin_reliability_bins": rows,
     }
 
@@ -471,9 +457,7 @@ def _determine_reroll_boss_availability(
     if vouchers is not None:
         has_retcon = "v_retcon" in vouchers
         has_directors_cut = "v_directors_cut" in vouchers
-        boss_rerolled = bool(
-            rec.get("boss_rerolled", snap.get("boss_rerolled", False))
-        )
+        boss_rerolled = bool(rec.get("boss_rerolled", snap.get("boss_rerolled", False)))
         if has_retcon or (has_directors_cut and not boss_rerolled):
             dollars = _finite_float(rec.get("dollars", snap.get("dollars")))
             if dollars is not None:
@@ -524,27 +508,20 @@ def compute_reroll_boss_audit(
         if is_boss:
             boss_losing += 1
         raw_boss_key = str(
-            snap.get("blind_key")
-            or rec.get("blind_key")
-            or snap.get("blind_name")
-            or ""
+            snap.get("blind_key") or rec.get("blind_key") or snap.get("blind_name") or ""
         ).strip()
-        boss_key = raw_boss_key if (is_boss and raw_boss_key) else (
-            "unknown" if is_boss else "non_boss"
+        boss_key = (
+            raw_boss_key if (is_boss and raw_boss_key) else ("unknown" if is_boss else "non_boss")
         )
         act_used_count = sum(
-            1
-            for a in actions
-            if _safe_int(a.get("action_type")) == POINTER_ACT_REROLL_BOSS
+            1 for a in actions if _safe_int(a.get("action_type")) == POINTER_ACT_REROLL_BOSS
         )
         explicit_used = bool(rec.get("reroll_boss_used", False))
         used = explicit_used or act_used_count > 0
         if used:
             used_events += max(act_used_count, 1)
 
-        available, source = _determine_reroll_boss_availability(
-            rec, snap, actions, used=used
-        )
+        available, source = _determine_reroll_boss_availability(rec, snap, actions, used=used)
         availability_sources[source] += 1
 
         if available is None:
@@ -580,9 +557,7 @@ def compute_reroll_boss_audit(
         avail = b["available_runs"]
         by_boss[key] = {
             **b,
-            "unused_rate": round(b["unused_runs"] / float(avail), 6)
-            if avail > 0
-            else None,
+            "unused_rate": round(b["unused_runs"] / float(avail), 6) if avail > 0 else None,
         }
 
     schema_note = (
@@ -605,18 +580,10 @@ def compute_reroll_boss_audit(
         "used_events": int(used_events),
         "unused_runs": int(unused_runs),
         "unused_rate": (
-            round(unused_runs / float(available_runs), 6)
-            if available_runs > 0
-            else None
+            round(unused_runs / float(available_runs), 6) if available_runs > 0 else None
         ),
-        "used_rate": (
-            round(used_runs / float(available_runs), 6)
-            if available_runs > 0
-            else None
-        ),
-        "availability_sources": {
-            k: int(v) for k, v in sorted(availability_sources.items())
-        },
+        "used_rate": (round(used_runs / float(available_runs), 6) if available_runs > 0 else None),
+        "availability_sources": {k: int(v) for k, v in sorted(availability_sources.items())},
         "by_boss": by_boss,
         "schema_note": schema_note,
     }
@@ -655,11 +622,7 @@ def _extract_final_combat_actions(
     if not actions:
         return []
     if any("phase" in a for a in actions):
-        return [
-            (i, a)
-            for i, a in enumerate(actions)
-            if _is_combat_phase_label(a.get("phase"))
-        ]
+        return [(i, a) for i, a in enumerate(actions) if _is_combat_phase_label(a.get("phase"))]
     last_select_idx = -1
     for i, act in enumerate(actions):
         if _safe_int(act.get("action_type")) == POINTER_ACT_SELECT_BLIND:
@@ -673,8 +636,7 @@ def _extract_final_combat_actions(
             seg.append((offset, act))
         return seg
     if snap.get("blind_key") and all(
-        _safe_int(a.get("action_type")) in _COMBAT_ONLY_ALLOWED_ACTIONS
-        for a in actions
+        _safe_int(a.get("action_type")) in _COMBAT_ONLY_ALLOWED_ACTIONS for a in actions
     ):
         return list(enumerate(actions))
     return []
@@ -728,9 +690,7 @@ def _build_joint_effort_summary(
         if r.get("final_hand_effort_retained") is not None
     ]
     drops = [
-        float(r["joker_count_drop"])
-        for r in run_rows
-        if r.get("joker_count_drop") is not None
+        float(r["joker_count_drop"]) for r in run_rows if r.get("joker_count_drop") is not None
     ]
     drop_summary = _summarize_numeric_values(drops)
     drop_summary["gt_0_count"] = int(sum(1 for d in drops if d > 0.0))
@@ -873,7 +833,8 @@ def compute_combat_sell_attribution(
                         sticker_cls, sticker_flags = _classify_joker_flags(j_entry)
                         used_be_for_event = True
 
-            # hands_left bucket: explicit action field -> inferred from final snapshot + plays_after.
+            # hands_left bucket: explicit action field -> inferred from final snapshot +
+            # plays_after.
             hl_val: int | None = None
             hl_source = "unknown"
             if "hands_left" in act:
@@ -933,13 +894,10 @@ def compute_combat_sell_attribution(
         "by_ante_bucket": by_ante,
         "by_sticker_x_hands_left": by_sticker_x_hl,
         "by_sticker_x_ante": by_sticker_x_ante,
-        "hands_left_sources": {
-            k: int(v) for k, v in sorted(hands_left_sources.items())
-        },
+        "hands_left_sources": {k: int(v) for k, v in sorted(hands_left_sources.items())},
         "joint_effort_summary": _build_joint_effort_summary(run_efforts),
         "joint_effort_by_sticker_class": {
-            cls: _build_joint_effort_summary(rows)
-            for cls, rows in class_run_efforts.items()
+            cls: _build_joint_effort_summary(rows) for cls, rows in class_run_efforts.items()
         },
     }
 
@@ -982,15 +940,9 @@ def format_postmortem_audits_text(
         f"verdant_excluded={combat_sell_attribution.get('verdant_leaf_excluded', 0)} "
         f"with_blind_entry={combat_sell_attribution.get('events_with_blind_entry', 0)}"
     )
-    lines.append(
-        f"  by_sticker_class={combat_sell_attribution.get('by_sticker_class', {})}"
-    )
-    lines.append(
-        f"  by_hands_left={combat_sell_attribution.get('by_hands_left', {})}"
-    )
-    lines.append(
-        f"  by_ante_bucket={combat_sell_attribution.get('by_ante_bucket', {})}"
-    )
+    lines.append(f"  by_sticker_class={combat_sell_attribution.get('by_sticker_class', {})}")
+    lines.append(f"  by_hands_left={combat_sell_attribution.get('by_hands_left', {})}")
+    lines.append(f"  by_ante_bucket={combat_sell_attribution.get('by_ante_bucket', {})}")
     je = combat_sell_attribution.get("joint_effort_summary") or {}
     if isinstance(je, Mapping):
         lines.append(

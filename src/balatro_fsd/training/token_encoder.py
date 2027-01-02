@@ -20,14 +20,14 @@ import struct
 from typing import Any
 
 from balatro_fsd.training.encoder import (
+    _RANK_VALUE,
+    _SUIT_INDEX,
     BOSS_BLIND_KEYS,
     GLOBAL_DIM,
     ITEM_KEY_TO_ID,
     NUM_ITEM_IDS,
     TAG_KEYS,
     VOUCHER_KEYS,
-    _RANK_VALUE,
-    _SUIT_INDEX,
     encode_solver_feats,
     encode_state,
 )

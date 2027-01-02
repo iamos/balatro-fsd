@@ -1,16 +1,10 @@
 """Native Rust rollout collection, stake-bucket telemetry, and GAE finalization."""
 
 import argparse
-import collections
 import json
 import math
-import multiprocessing
 import os
-import platform
-import subprocess
-import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +13,6 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from balatro_fsd._native import NativeHybridVecEnv
 from balatro_fsd.env.hybrid_env import DEFAULT_REWARD_CONFIG
@@ -52,16 +45,12 @@ from balatro_fsd.training.token_model import (
     PRIV_DIM,
     SUBSET_FEAT_DIM,
     SUBSET_MAX,
-    BalatroEntityTokenTransformer,
-    model_kwargs_from_config,
     model_uses_privileged_inputs,
 )
 
 # Pointer action types that select an entity slot (used for O(1) count rollup).
 _POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
-_CARD_HAND_BIT_WEIGHTS: np.ndarray = (
-    np.uint32(1) << np.arange(16, dtype=np.uint32)
-)
+_CARD_HAND_BIT_WEIGHTS: np.ndarray = np.uint32(1) << np.arange(16, dtype=np.uint32)
 _CARD_ENTITY_ACTION_TYPES: tuple[int, ...] = tuple(
     POINTER_ACT_USE_CONSUMABLE if idx < 4 else POINTER_ACT_PICK_PACK_ITEM
     for idx in range(POINTER_NUM_CARD_ENTITIES)
@@ -104,9 +93,9 @@ def _sanitize_unsatisfiable_card_entity_masks(
 
     if pad_buf is not None and pad_buf.ndim == 2 and pad_buf.shape[1] >= 17:
         hv_bool = pad_buf[:, 1:17] == 0
-        hand_valid = (
-            hv_bool.astype(np.uint32) * _CARD_HAND_BIT_WEIGHTS[None, :]
-        ).sum(axis=1, dtype=np.uint32)
+        hand_valid = (hv_bool.astype(np.uint32) * _CARD_HAND_BIT_WEIGHTS[None, :]).sum(
+            axis=1, dtype=np.uint32
+        )
     else:
         hand_valid = np.full(n_envs, 0xFFFF, dtype=np.uint32)
 
@@ -144,69 +133,22 @@ def _sanitize_unsatisfiable_card_entity_masks(
             action_type_mask_buf[row_i] = new_at
         masked_count += 1
     return masked_count
-from balatro_fsd.training.shared_ring import (
-    AsyncRingSession,
-    RolloutRingStorage,
-    async_producer_process,
-    build_weight_layout,
-    recv_async_message,
-    write_state_dict_to_shared,
-)
-from balatro_fsd.training.segment_runner import atomic_write_json
-from balatro_fsd.training.token_online import (
-    GROUP_FLAT_DIM,
-    PHASE_NAMES,
-    SOLVER_START,
-    PhaseMetrics,
-    TeacherKlSchedule,
-    TokenRolloutBuffer,
-    actor_hash,
-    capture_rng_state,
-    clipped_value_loss,
-    compute_gae,
-    critic_hash,
-    ensure_obs_version_match,
-    entropy_phase_weights,
-    evaluate_buffer,
-    fill_anchor_logits,
-    linear_lr_factor,
-    load_token_checkpoint,
-    load_training_resume_state,
-    macro_teacher_to_pointer_log_probs,
-    masked_distribution,
-    masked_entropy,
-    masked_teacher_kl,
-    masked_type_teacher_kl,
-    milestone_checkpoint_path,
-    model_weight_hashes,
-    native_token_tensors,
-    phase_index_from_global,
-    phase_macro_mean,
-    pointer_entity_log_prob_and_entropy,
-    prune_milestone_checkpoints,
-    restore_rng_state,
-    sample_pointer_policy,
-    sample_subset_selection,
-    save_token_checkpoint,
-    subset_entropy,
-    subset_select_log_prob,
-    teacher_logits_and_value,
-    update_running_std,
-    weights_hash,
-)
 
 
-
-from balatro_fsd.training.policy_math import (
+from balatro_fsd.training.policy_math import (  # noqa: E402
     _score_and_select_active_subsets,
     compute_gae_2d,
 )
-from balatro_fsd.training.hardware import (
-    apply_auto_hw_profile,
-    detect_hardware_profile,
-    finalize_hardware_args,
-    resolve_auto_hw_profile,
+from balatro_fsd.training.token_online import (  # noqa: E402
+    TokenRolloutBuffer,
+    macro_teacher_to_pointer_log_probs,
+    masked_distribution,
+    native_token_tensors,
+    sample_pointer_policy,
+    teacher_logits_and_value,
+    update_running_std,
 )
+
 
 def parse_stake_mixture(spec: str | None) -> list[tuple[int, float]] | None:
     """Parse ``--stake-mixture`` like ``"1:0.30,2-7:0.50,8:0.20"``.
@@ -255,10 +197,7 @@ _STAKE_BUCKET_KEYS = ("white_1", "mid_2_7", "gold_8")
 
 
 def _empty_stake_bucket_totals() -> dict[str, dict[str, float]]:
-    return {
-        key: {"episodes": 0.0, "wins": 0.0, "ante_sum": 0.0}
-        for key in _STAKE_BUCKET_KEYS
-    }
+    return {key: {"episodes": 0.0, "wins": 0.0, "ante_sum": 0.0} for key in _STAKE_BUCKET_KEYS}
 
 
 def _stake_bucket_totals(steering: dict[str, Any]) -> dict[str, dict[str, float]]:
@@ -314,13 +253,10 @@ def load_config_file(path: Path | None) -> tuple[dict[str, float], dict[str, Any
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise ValueError(
-            f"invalid config JSON {p.name}: {type(exc).__name__}: {exc}"
-        ) from exc
+        raise ValueError(f"invalid config JSON {p.name}: {type(exc).__name__}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(
-            f"invalid config JSON {p.name}: root must be an object, "
-            f"got {type(raw).__name__}"
+            f"invalid config JSON {p.name}: root must be an object, got {type(raw).__name__}"
         )
     if "reward_config" in raw and raw["reward_config"] is not None:
         reward = raw["reward_config"]
@@ -340,8 +276,7 @@ def load_config_file(path: Path | None) -> tuple[dict[str, float], dict[str, Any
         ppo = ppo_raw
     else:
         raise ValueError(
-            f"invalid config JSON {p.name}: 'ppo' must be an object, "
-            f"got {type(ppo_raw).__name__}"
+            f"invalid config JSON {p.name}: 'ppo' must be an object, got {type(ppo_raw).__name__}"
         )
     reward_out: dict[str, float] = {}
     for key, value in reward.items():
@@ -359,11 +294,7 @@ def load_config_file(path: Path | None) -> tuple[dict[str, float], dict[str, Any
 def load_hard_seeds(path: Path | None) -> list[str] | None:
     if path is None or not Path(path).exists():
         return None
-    seeds = [
-        ln.strip()
-        for ln in Path(path).read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
+    seeds = [ln.strip() for ln in Path(path).read_text(encoding="utf-8").splitlines() if ln.strip()]
     return seeds or None
 
 
@@ -407,7 +338,9 @@ def native_outcome_seed(
 def make_teacher(args: argparse.Namespace, device: torch.device) -> Any:
     from sb3_contrib import MaskablePPO
 
-    teacher = MaskablePPO.load(str(getattr(args, "teacher", "artifacts/mlp_v2_pbt_champion.zip")), device=device)
+    teacher = MaskablePPO.load(
+        str(getattr(args, "teacher", "artifacts/mlp_v2_pbt_champion.zip")), device=device
+    )
     teacher.policy.eval()
     for p in teacher.policy.parameters():
         p.requires_grad_(False)
@@ -454,9 +387,7 @@ class NativeTokenRolloutState:
     ) -> None:
         self.obs_version = normalize_obs_version(obs_version)
         self.use_physics_skip = bool(use_physics_skip)
-        self.physics_skip_dim = (
-            int(physics_skip_dim) if self.use_physics_skip else 0
-        )
+        self.physics_skip_dim = int(physics_skip_dim) if self.use_physics_skip else 0
         if self.use_physics_skip and self.physics_skip_dim != PHYSICS_SUMMARY_DIM:
             raise ValueError(
                 f"NativeHybridVecEnv physics_summary requires physics_skip_dim=="
@@ -469,9 +400,7 @@ class NativeTokenRolloutState:
         self.fdr_max_ante = int(fdr_max_ante)
         self.fdr_ring_cap = int(fdr_ring_cap)
         self.fdr_max_replays = int(fdr_max_replays)
-        self.deck_mixture = (
-            [(str(k), float(w)) for k, w in deck_mixture] if deck_mixture else None
-        )
+        self.deck_mixture = [(str(k), float(w)) for k, w in deck_mixture] if deck_mixture else None
         self.fdr_weighted_selection = bool(fdr_weighted_selection)
         self.global_token_dim = global_token_dim_for_version(self.obs_version)
         self.group_dims = group_dims_for_version(self.obs_version)
@@ -492,9 +421,7 @@ class NativeTokenRolloutState:
         self.dones = np.empty((self.n_envs,), dtype=np.uint8)
         self.global_buf = np.empty((self.n_envs, self.global_token_dim), dtype=np.float32)
         self.group_buf = np.empty((self.n_envs, self.group_flat_dim), dtype=np.float32)
-        self.cat_buf = np.empty(
-            (self.n_envs, ENTITY_SLOTS, NUM_CAT_FIELDS), dtype=np.int64
-        )
+        self.cat_buf = np.empty((self.n_envs, ENTITY_SLOTS, NUM_CAT_FIELDS), dtype=np.int64)
         self.pad_buf = np.empty((self.n_envs, TOKEN_SEQ_LEN), dtype=np.uint8)
         # Training-only asymmetric critic buffer (never fed to the actor).
         self.priv_buf = np.empty((self.n_envs, PRIV_DIM), dtype=np.float32)
@@ -504,14 +431,10 @@ class NativeTokenRolloutState:
             )
         if self.enable_subset_scorer:
             self.play_masks = np.empty((self.n_envs, SUBSET_MAX), dtype=np.uint16)
-            self.play_feats = np.empty(
-                (self.n_envs, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
-            )
+            self.play_feats = np.empty((self.n_envs, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
             self.play_counts = np.empty((self.n_envs,), dtype=np.int32)
             self.disc_masks = np.empty((self.n_envs, SUBSET_MAX), dtype=np.uint16)
-            self.disc_feats = np.empty(
-                (self.n_envs, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
-            )
+            self.disc_feats = np.empty((self.n_envs, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
             self.disc_counts = np.empty((self.n_envs,), dtype=np.int32)
         if self.pointer_mode:
             self.action_type_mask_buf = np.empty((self.n_envs,), dtype=np.uint32)
@@ -521,12 +444,8 @@ class NativeTokenRolloutState:
             self.card_active_buf = np.zeros(
                 (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8
             )
-            self.card_min_buf = np.zeros(
-                (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8
-            )
-            self.card_max_buf = np.zeros(
-                (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8
-            )
+            self.card_min_buf = np.zeros((self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8)
+            self.card_max_buf = np.zeros((self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8)
             self.card_allowed_buf = np.zeros(
                 (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint32
             )
@@ -602,14 +521,10 @@ def finalize_rollout_gae(
     steps = int(steps_per_env)
     n = int(buffer.size)
     if env_n <= 0 or steps <= 0 or n != env_n * steps:
-        raise ValueError(
-            f"GAE layout mismatch: size={n} n_envs={env_n} steps_per_env={steps}"
-        )
+        raise ValueError(f"GAE layout mismatch: size={n} n_envs={env_n} steps_per_env={steps}")
     boot = np.asarray(bootstrap, dtype=np.float32).reshape(-1)
     if boot.shape[0] != env_n:
-        raise ValueError(
-            f"bootstrap length mismatch: got {boot.shape[0]}, expected {env_n}"
-        )
+        raise ValueError(f"bootstrap length mismatch: got {boot.shape[0]}, expected {env_n}")
     values = buffer.values[:n].astype(np.float32)
     dones_bool = buffer.dones[:n].astype(bool, copy=False)
     truncated_attr = getattr(buffer, "truncated", None)
@@ -617,8 +532,7 @@ def finalize_rollout_gae(
         truncated_bool = np.asarray(truncated_attr[:n], dtype=bool)
         if truncated_bool.shape != dones_bool.shape:
             raise ValueError(
-                f"truncated mask shape {truncated_bool.shape} != dones shape "
-                f"{dones_bool.shape}"
+                f"truncated mask shape {truncated_bool.shape} != dones shape {dones_bool.shape}"
             )
     else:
         # Backward compatibility for legacy buffers without per-step truncation.
@@ -641,8 +555,7 @@ def finalize_rollout_gae(
             trunc_vals = np.asarray(trunc_vals_attr[:n], dtype=np.float32)
             if trunc_vals.shape != dones_bool.shape:
                 raise ValueError(
-                    f"truncated_values shape {trunc_vals.shape} != dones shape "
-                    f"{dones_bool.shape}"
+                    f"truncated_values shape {trunc_vals.shape} != dones shape {dones_bool.shape}"
                 )
             trunc_vals_2d = trunc_vals.reshape(env_n, steps)
             use_trunc_val = truncated_2d & np.isfinite(trunc_vals_2d)
@@ -671,9 +584,7 @@ def finalize_rollout_gae(
         env_rows = np.arange(env_n, dtype=np.int64) * steps
         for t in range(steps - 1, -1, -1):
             idx_t = env_rows + t
-            g_t = raw_rewards[idx_t] + np.where(
-                dones_2d[:, t], 0.0, float(gamma) * future
-            )
+            g_t = raw_rewards[idx_t] + np.where(dones_2d[:, t], 0.0, float(gamma) * future)
             mc_returns[idx_t] = g_t
             future = g_t.astype(np.float32, copy=False)
         mc_return_std = float(np.std(mc_returns))
@@ -703,9 +614,7 @@ def finalize_rollout_gae(
         "returns_mean_norm": round(float(np.mean(returns)), 6) if n else 0.0,
         "returns_std_norm": round(float(np.std(returns)), 6) if n else 0.0,
         "value_std_used": round(float(value_std_used), 9),
-        "mc_return_std": (
-            round(float(mc_return_std), 9) if mc_return_std is not None else None
-        ),
+        "mc_return_std": (round(float(mc_return_std), 9) if mc_return_std is not None else None),
         "value_std_state": (
             {k: float(v) for k, v in value_std_state.items()}
             if value_std_state is not None
@@ -810,7 +719,9 @@ def _decode_terminal_token_batch(
         np.stack(cats_list, axis=0),
         np.stack(pads_list, axis=0),
         np.stack(phys_list, axis=0),
-        np.stack(priv_list, axis=0) if (all_have_priv and len(priv_list) == len(payloads)) else None,
+        np.stack(priv_list, axis=0)
+        if (all_have_priv and len(priv_list) == len(payloads))
+        else None,
         first_ver,
     )
 
@@ -848,8 +759,8 @@ def _evaluate_truncated_token_values(
         count=len(valid_captures),
     )
     payloads = [payload for _, payload in valid_captures]
-    g_np, grp_np, cat_np, pad_np, phys_np, priv_np, tok_ver = (
-        _decode_terminal_token_batch(payloads, obs_version=obs_version)
+    g_np, grp_np, cat_np, pad_np, phys_np, priv_np, tok_ver = _decode_terminal_token_batch(
+        payloads, obs_version=obs_version
     )
     g_t, groups_t, cats_t, pad_t = native_token_tensors(
         g_np,
@@ -883,11 +794,7 @@ def _evaluate_truncated_token_values(
     try:
         with torch.no_grad():
             out = model(g_t, groups_t, cats_t, pad_t, **kwargs)
-            val_t = (
-                out.get("value_pub", out["value"])
-                if public_value_bootstrap
-                else out["value"]
-            )
+            val_t = out.get("value_pub", out["value"]) if public_value_bootstrap else out["value"]
             vals_np = (
                 val_t.reshape(-1).float().detach().cpu().numpy().astype(np.float32, copy=False)
             )
@@ -1002,13 +909,9 @@ def collect_rollout_native(
     """
     model_use_skip = bool(getattr(model, "use_physics_skip", False))
     if use_physics_skip is not None and bool(use_physics_skip) != model_use_skip:
-        raise ValueError(
-            "use_physics_skip does not match model.use_physics_skip"
-        )
+        raise ValueError("use_physics_skip does not match model.use_physics_skip")
     model_skip_dim = (
-        int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
-        if model_use_skip
-        else 0
+        int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)) if model_use_skip else 0
     )
     if physics_skip_dim is not None and model_use_skip and int(physics_skip_dim) != model_skip_dim:
         raise ValueError(
@@ -1048,13 +951,9 @@ def collect_rollout_native(
             f"collector requested {normalize_obs_version(obs_version)!r}"
         )
     if bool(getattr(state, "use_physics_skip", False)) != model_use_skip:
-        raise RuntimeError(
-            "rollout state use_physics_skip does not match model.use_physics_skip"
-        )
+        raise RuntimeError("rollout state use_physics_skip does not match model.use_physics_skip")
     if model_use_skip and int(getattr(state, "physics_skip_dim", 0)) != model_skip_dim:
-        raise RuntimeError(
-            "rollout state physics_skip_dim does not match model.physics_skip_dim"
-        )
+        raise RuntimeError("rollout state physics_skip_dim does not match model.physics_skip_dim")
     use_subset = bool(enable_subset_scorer or state.enable_subset_scorer)
     use_pointer = bool(pointer_mode or getattr(state, "pointer_mode", False))
     if use_pointer and not use_subset:
@@ -1073,8 +972,7 @@ def collect_rollout_native(
         if (
             bool(buffer.enable_subset_scorer) != bool(use_subset)
             or bool(buffer.pointer_mode) != bool(use_pointer)
-            or normalize_obs_version(buffer.obs_version)
-            != normalize_obs_version(obs_version)
+            or normalize_obs_version(buffer.obs_version) != normalize_obs_version(obs_version)
             or bool(getattr(buffer, "use_physics_skip", False)) != model_use_skip
             or (model_use_skip and int(getattr(buffer, "physics_skip_dim", 0)) != model_skip_dim)
         ):
@@ -1101,17 +999,16 @@ def collect_rollout_native(
     cat_buf = state.cat_buf
     pad_buf = state.pad_buf
     priv_buf = state.priv_buf
-    phys_summary_buf = (
-        getattr(state, "physics_summary_buf", None) if model_use_skip else None
-    )
+    phys_summary_buf = getattr(state, "physics_summary_buf", None) if model_use_skip else None
     use_priv = model_uses_privileged_inputs(model)
     has_priv_env = hasattr(env, "step_batch_priv_into")
     episode_counters = state.episode_counters
     env_prefix = state.env_prefix
     run_hard_seeds = state.hard_seeds
-    idx_grid = np.arange(n_envs, dtype=np.int64)[:, None] * steps_per_env + np.arange(
-        steps_per_env, dtype=np.int64
-    )[None, :]
+    idx_grid = (
+        np.arange(n_envs, dtype=np.int64)[:, None] * steps_per_env
+        + np.arange(steps_per_env, dtype=np.int64)[None, :]
+    )
     outcomes: list[dict[str, Any]] = []
     truncated_captures: list[tuple[int, dict[str, Any]]] = []
     latencies_ms: list[float] = []
@@ -1138,12 +1035,8 @@ def collect_rollout_native(
         disc_m = state.disc_masks
         disc_f = state.disc_feats
         disc_c = state.disc_counts
-    at_bits = (
-        np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32) if use_pointer else None
-    )
-    ent_shifts = (
-        np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64) if use_pointer else None
-    )
+    at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32) if use_pointer else None
+    ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64) if use_pointer else None
     actions_u8_buf = np.empty(n_envs, dtype=np.uint8) if use_pointer else None
     entity_slots_u8_buf = np.empty(n_envs, dtype=np.uint8) if use_pointer else None
     card_targets_u32_buf = np.empty(n_envs, dtype=np.uint32) if use_pointer else None
@@ -1159,12 +1052,8 @@ def collect_rollout_native(
     else:
         ent_u64_tmp_buf = None
         ent_bool_buf = None
-    use_fused_pointer = bool(
-        use_pointer and hasattr(env, "step_batch_pointer_full_zero_copy")
-    )
-    need_full_infos = bool(
-        reward_mode == "v2" and reward_cfg.get("ante_advance") is not None
-    )
+    use_fused_pointer = bool(use_pointer and hasattr(env, "step_batch_pointer_full_zero_copy"))
+    need_full_infos = bool(reward_mode == "v2" and reward_cfg.get("ante_advance") is not None)
     prof_on = bool(profile_collector)
     prof_rust = 0.0
     prof_h2d = 0.0
@@ -1204,9 +1093,7 @@ def collect_rollout_native(
             else None
         )
         phys_t = (
-            torch.from_numpy(
-                np.ascontiguousarray(phys_summary_buf, dtype=np.float32)
-            ).to(device)
+            torch.from_numpy(np.ascontiguousarray(phys_summary_buf, dtype=np.float32)).to(device)
             if model_use_skip
             else None
         )
@@ -1218,9 +1105,7 @@ def collect_rollout_native(
         if use_subset and (not use_fused_pointer or step == 0):
             if prof_on:
                 _t_init0 = time.perf_counter()
-            env.write_combat_subsets_into(
-                play_m, play_f, play_c, disc_m, disc_f, disc_c
-            )
+            env.write_combat_subsets_into(play_m, play_f, play_c, disc_m, disc_f, disc_c)
             if prof_on:
                 prof_rust += time.perf_counter() - _t_init0
         pointer_tensors: dict[str, Any] = {}
@@ -1276,9 +1161,7 @@ def collect_rollout_native(
                 forward_kwargs["compute_pointer_entity"] = False
             if model_use_skip:
                 forward_kwargs["physics_summary"] = phys_t
-            out = model(
-                g, groups, cats, pad, privileged=priv_t, **forward_kwargs
-            )
+            out = model(g, groups, cats, pad, privileged=priv_t, **forward_kwargs)
             pointer_sample: dict[str, torch.Tensor] | None = None
             if use_pointer:
                 pointer_sample = sample_pointer_policy(
@@ -1376,7 +1259,11 @@ def collect_rollout_native(
             card_row = len(int_parts)
             int_parts.append(pointer_sample["card_targets"].long())
             subset_row: int | None = None
-            if use_subset and isinstance(subset_idx_dev, torch.Tensor) and isinstance(subset_logp_dev, torch.Tensor):
+            if (
+                use_subset
+                and isinstance(subset_idx_dev, torch.Tensor)
+                and isinstance(subset_logp_dev, torch.Tensor)
+            ):
                 subset_row = len(int_parts)
                 int_parts.append(subset_idx_dev.long())
                 total_lp_dev = base_lp_dev + subset_logp_dev.float()
@@ -1395,9 +1282,7 @@ def collect_rollout_native(
                 entity_slots_np = int_np[slot_row]
             else:
                 assert cached_ent_cpu is not None
-                entity_slots_np = (
-                    cached_ent_cpu.numpy().astype(np.int64, copy=False).reshape(-1)
-                )
+                entity_slots_np = cached_ent_cpu.numpy().astype(np.int64, copy=False).reshape(-1)
             card_targets_np = int_np[card_row]
             if subset_row is not None:
                 subset_idx_np = int_np[subset_row]
@@ -1408,23 +1293,36 @@ def collect_rollout_native(
         else:
             if pointer_sample is not None:
                 entity_slots_np = (
-                    pointer_sample["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
+                    pointer_sample["entity_slots"]
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.int64, copy=False)
                 )
                 card_targets_np = (
-                    pointer_sample["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
+                    pointer_sample["card_targets"]
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.int64, copy=False)
                 )
                 logp_np = (
-                    pointer_sample["type_logp"]
-                    + pointer_sample["entity_logp"]
-                    + pointer_sample["card_logp"]
-                ).detach().cpu().float().numpy().astype(np.float32, copy=False)
+                    (
+                        pointer_sample["type_logp"]
+                        + pointer_sample["entity_logp"]
+                        + pointer_sample["card_logp"]
+                    )
+                    .detach()
+                    .cpu()
+                    .float()
+                    .numpy()
+                    .astype(np.float32, copy=False)
+                )
             else:
                 entity_slots_np = np.zeros(n_envs, dtype=np.int64)
                 card_targets_np = np.zeros(n_envs, dtype=np.int64)
                 assert logp_act is not None
-                logp_np = (
-                    logp_act.detach().cpu().float().numpy().astype(np.float32, copy=False)
-                )
+                logp_np = logp_act.detach().cpu().float().numpy().astype(np.float32, copy=False)
             if use_subset:
                 assert subset_idx_dev is not None and subset_logp_dev is not None
                 subset_idx_np = (
@@ -1451,9 +1349,7 @@ def collect_rollout_native(
             if card_rows.any():
                 counts = np.bitwise_count(card_target_bits[card_rows].astype(np.uint32))
                 pointer_card_selected_total += int(counts.sum())
-                pointer_card_max_selected = max(
-                    pointer_card_max_selected, int(counts.max())
-                )
+                pointer_card_max_selected = max(pointer_card_max_selected, int(counts.max()))
         card_masks_np.fill(0)
         if use_subset:
             play_rows = np.nonzero(actions_np == 3)[0]
@@ -1517,9 +1413,7 @@ def collect_rollout_native(
         if use_pointer:
             ent_u64 = state.entity_mask_buf
             assert ent_u64_tmp_buf is not None and ent_bool_buf is not None
-            np.right_shift(
-                ent_u64[:, :, None], ent_shifts[None, None, :], out=ent_u64_tmp_buf
-            )
+            np.right_shift(ent_u64[:, :, None], ent_shifts[None, None, :], out=ent_u64_tmp_buf)
             np.bitwise_and(ent_u64_tmp_buf, np.uint64(1), out=ent_u64_tmp_buf)
             np.not_equal(ent_u64_tmp_buf, np.uint64(0), out=ent_bool_buf)
             buffer.write_native_pointer_at(
@@ -1651,9 +1545,7 @@ def collect_rollout_native(
             if prof_on:
                 prof_rust += time.perf_counter() - _t_rust0
         elif (
-            use_subset
-            and use_priv
-            and hasattr(env, "step_batch_zero_copy_tokens_priv_with_cards")
+            use_subset and use_priv and hasattr(env, "step_batch_zero_copy_tokens_priv_with_cards")
         ):
             infos = env.step_batch_zero_copy_tokens_priv_with_cards(
                 actions_np,
@@ -1669,10 +1561,7 @@ def collect_rollout_native(
                 priv_buf,
                 full_infos=True,
             )
-        elif (
-            use_subset
-            and hasattr(env, "step_batch_zero_copy_tokens_with_cards")
-        ):
+        elif use_subset and hasattr(env, "step_batch_zero_copy_tokens_with_cards"):
             infos = env.step_batch_zero_copy_tokens_with_cards(
                 actions_np,
                 card_masks_np,
@@ -1687,9 +1576,7 @@ def collect_rollout_native(
                 full_infos=True,
             )
         elif use_subset:
-            raise RuntimeError(
-                "subset scorer PPO requires a native env binding with card masks"
-            )
+            raise RuntimeError("subset scorer PPO requires a native env binding with card masks")
         elif has_priv_env:
             infos = env.step_batch_priv_into(
                 actions_np,
@@ -1730,9 +1617,7 @@ def collect_rollout_native(
             )
             d_ante = post_ante - pre_ante
             if np.any(d_ante > 0):
-                rewards += (
-                    (float(ante_advance) - 2.5) * post_ante * d_ante
-                ).astype(np.float32)
+                rewards += ((float(ante_advance) - 2.5) * post_ante * d_ante).astype(np.float32)
         buffer.rewards[idx] = rewards
         buffer.dones[idx] = dones.astype(bool, copy=False)
         truncated_step = np.zeros(n_envs, dtype=bool)
@@ -1844,9 +1729,9 @@ def collect_rollout_native(
             with torch.no_grad():
                 public_out = model(g, groups, cats, pad, **public_bootstrap_kwargs)
                 public_value = public_out.get("value_pub", public_out["value"])
-                bootstrap_public = (
-                    public_value.reshape(-1).float().detach().cpu().numpy()
-                ).astype(np.float32, copy=False)
+                bootstrap_public = (public_value.reshape(-1).float().detach().cpu().numpy()).astype(
+                    np.float32, copy=False
+                )
         finally:
             if has_bf16_attr:
                 model.use_bf16_autocast = prev_bf16
@@ -1873,9 +1758,7 @@ def collect_rollout_native(
         )
         if has_shm_trunc_vals:
             tv_valid = np.isfinite(trunc_values_arr)
-            buffer.truncated_values[:n] = np.where(
-                tv_valid, trunc_values_arr, np.float32(0.0)
-            )
+            buffer.truncated_values[:n] = np.where(tv_valid, trunc_values_arr, np.float32(0.0))
             buffer.truncated_values_valid[:n] = tv_valid
         else:
             buffer.truncated_values = trunc_values_arr
@@ -1900,9 +1783,7 @@ def collect_rollout_native(
             buffer,
             n_envs=n_envs,
             steps_per_env=steps_per_env,
-            bootstrap=(
-                bootstrap_public if bootstrap_public is not None else bootstrap
-            ),
+            bootstrap=(bootstrap_public if bootstrap_public is not None else bootstrap),
             gamma=gamma,
             gae_lambda=gae_lambda,
             gae_lambda_combat=gae_lambda_combat,
@@ -1930,9 +1811,7 @@ def collect_rollout_native(
         "truncated_games": truncated,
         "stop_on_win": bool(state.stop_on_win),
         "unfinished_at_cycle_end": bool(not bool(dones_bool[-1]) if n else False),
-        "unfinished_envs_at_cycle_end": int(
-            n_envs - int(dones.astype(bool, copy=False).sum())
-        ),
+        "unfinished_envs_at_cycle_end": int(n_envs - int(dones.astype(bool, copy=False).sum())),
         "latency_p50_ms": round(float(np.percentile(latencies_ms, 50)), 4) if latencies_ms else 0.0,
         "latency_p95_ms": round(float(np.percentile(latencies_ms, 95)), 4) if latencies_ms else 0.0,
         "rollout_reward_mean": round(float(np.mean(buffer.rewards[:n])), 6) if n else 0.0,
@@ -1983,4 +1862,3 @@ def collect_rollout_native(
     if float(getattr(state, "fdr_mix_ratio", 0.0)) > 0.0 and hasattr(env, "fdr_stats_json"):
         info["fdr"] = json.loads(env.fdr_stats_json())
     return buffer, advantages, returns, info
-

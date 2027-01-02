@@ -10,6 +10,7 @@ HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 if HAS_NUMPY:
     import numpy as np
     from balatro_fsd._native import NativeEvalArena, NativeHybridVecEnv, hybrid_obs_dim
+
     from balatro_fsd.training.token_encoder import (
         ENTITY_SLOTS,
         NUM_CAT_FIELDS,

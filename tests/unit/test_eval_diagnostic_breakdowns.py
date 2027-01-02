@@ -310,7 +310,12 @@ class TestRerollBossAudit(unittest.TestCase):
                 blind_key="bl_wall",
                 blind_name="The Wall",
                 action_history=[
-                    {"action_type": POINTER_ACT_REROLL_BOSS, "entity_slot": 0, "card_mask": 0, "target_mask": 0}
+                    {
+                        "action_type": POINTER_ACT_REROLL_BOSS,
+                        "entity_slot": 0,
+                        "card_mask": 0,
+                        "target_mask": 0,
+                    }
                 ],
                 extra={"reroll_boss_available": True},
             ),
@@ -373,11 +378,36 @@ class TestCombatSellAttribution(unittest.TestCase):
             effort_current=0.90,
             effort_retained=0.35,
             action_history=[
-                {"action_type": POINTER_ACT_SELECT_BLIND, "entity_slot": 0, "card_mask": 0, "target_mask": 0},
-                {"action_type": POINTER_ACT_SELL_JOKER, "entity_slot": POINTER_JOKER_TOKEN_START, "card_mask": 0, "target_mask": 0},
-                {"action_type": POINTER_ACT_PLAY, "entity_slot": 0, "card_mask": 1, "target_mask": 0},
-                {"action_type": POINTER_ACT_SELL_JOKER, "entity_slot": POINTER_JOKER_TOKEN_START, "card_mask": 0, "target_mask": 0},
-                {"action_type": POINTER_ACT_PLAY, "entity_slot": 0, "card_mask": 1, "target_mask": 0},
+                {
+                    "action_type": POINTER_ACT_SELECT_BLIND,
+                    "entity_slot": 0,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_SELL_JOKER,
+                    "entity_slot": POINTER_JOKER_TOKEN_START,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_PLAY,
+                    "entity_slot": 0,
+                    "card_mask": 1,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_SELL_JOKER,
+                    "entity_slot": POINTER_JOKER_TOKEN_START,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_PLAY,
+                    "entity_slot": 0,
+                    "card_mask": 1,
+                    "target_mask": 0,
+                },
             ],
         )
         # Verdant Leaf combat sell MUST be excluded
@@ -387,11 +417,23 @@ class TestCombatSellAttribution(unittest.TestCase):
             blind_key="bl_final_leaf",
             blind_name="Verdant Leaf",
             hands_left=1,
-            blind_entry_jokers=[{"key": "j_joker", "eternal": False, "perishable": False, "rental": False}],
+            blind_entry_jokers=[
+                {"key": "j_joker", "eternal": False, "perishable": False, "rental": False}
+            ],
             final_jokers=[],
             action_history=[
-                {"action_type": POINTER_ACT_SELECT_BLIND, "entity_slot": 0, "card_mask": 0, "target_mask": 0},
-                {"action_type": POINTER_ACT_SELL_JOKER, "entity_slot": POINTER_JOKER_TOKEN_START, "card_mask": 0, "target_mask": 0},
+                {
+                    "action_type": POINTER_ACT_SELECT_BLIND,
+                    "entity_slot": 0,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_SELL_JOKER,
+                    "entity_slot": POINTER_JOKER_TOKEN_START,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
             ],
         )
         # Older record without blind_entry -> classified as unknown, ante 1-3
@@ -404,9 +446,24 @@ class TestCombatSellAttribution(unittest.TestCase):
             hands_left=0,
             blind_entry_jokers=None,
             action_history=[
-                {"action_type": POINTER_ACT_SELECT_BLIND, "entity_slot": 0, "card_mask": 0, "target_mask": 0},
-                {"action_type": POINTER_ACT_SELL_JOKER, "entity_slot": POINTER_JOKER_TOKEN_START, "card_mask": 0, "target_mask": 0},
-                {"action_type": POINTER_ACT_PLAY, "entity_slot": 0, "card_mask": 1, "target_mask": 0},
+                {
+                    "action_type": POINTER_ACT_SELECT_BLIND,
+                    "entity_slot": 0,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_SELL_JOKER,
+                    "entity_slot": POINTER_JOKER_TOKEN_START,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_PLAY,
+                    "entity_slot": 0,
+                    "card_mask": 1,
+                    "target_mask": 0,
+                },
             ],
         )
 
@@ -444,10 +501,22 @@ class TestInspectPostmortemBackwardCompat(unittest.TestCase):
             blind_key="bl_wall",
             blind_name="The Wall",
             extra={"used_vouchers": ["v_directors_cut"]},
-            blind_entry_jokers=[{"key": "j_joker", "eternal": False, "perishable": False, "rental": False}],
+            blind_entry_jokers=[
+                {"key": "j_joker", "eternal": False, "perishable": False, "rental": False}
+            ],
             action_history=[
-                {"action_type": POINTER_ACT_SELECT_BLIND, "entity_slot": 0, "card_mask": 0, "target_mask": 0},
-                {"action_type": POINTER_ACT_SELL_JOKER, "entity_slot": POINTER_JOKER_TOKEN_START, "card_mask": 0, "target_mask": 0},
+                {
+                    "action_type": POINTER_ACT_SELECT_BLIND,
+                    "entity_slot": 0,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
+                {
+                    "action_type": POINTER_ACT_SELL_JOKER,
+                    "entity_slot": POINTER_JOKER_TOKEN_START,
+                    "card_mask": 0,
+                    "target_mask": 0,
+                },
             ],
         )
         base_keys = set(summarize_postmortem([rec]).keys())

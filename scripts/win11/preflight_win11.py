@@ -26,6 +26,7 @@ import importlib.metadata
 import importlib.util
 import ipaddress
 import json
+import logging
 import math
 import os
 import platform
@@ -37,6 +38,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+_LOG = logging.getLogger(__name__)
 
 _SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC_DIR) not in sys.path:
@@ -58,9 +61,7 @@ CONFLICTING_LOVELY_LOADER_DLLS = ("winmm.dll", "version.dll", "dinput8.dll")
 DEFAULT_ANCHOR_MANIFEST = Path(__file__).resolve().with_name("steam_1_0_1_anchors.json")
 
 PINNED_LOVELY_TAG = "v0.10.0"
-PINNED_LOVELY_DLL_SHA256 = (
-    "6f707d32ff022f155584340bfb19cd93205cb47234e8bec80ccfc747222dfea2"
-)
+PINNED_LOVELY_DLL_SHA256 = "6f707d32ff022f155584340bfb19cd93205cb47234e8bec80ccfc747222dfea2"
 PINNED_STEAMODDED_TAG = "26.1223.0"
 PINNED_STEAMODDED_COMMIT = "980e5264ca22200bc219856d082e51656c1230be"
 PINNED_BALATROBOT_TAG = "v1.5.2"
@@ -115,12 +116,10 @@ def validate_lovely_loader_dll_name(name: str) -> str:
         raise ValueError("Lovely loader DLL name must not be empty")
     if "/" in cleaned or "\\" in cleaned or ".." in cleaned or Path(cleaned).name != cleaned:
         raise ValueError(
-            f"invalid Lovely loader DLL name {cleaned!r}: must be a bare filename without path separators"
+            f"invalid Lovely loader DLL name {cleaned!r}: must be a bare filename without path separators"  # noqa: E501
         )
     if not cleaned.lower().endswith(".dll"):
-        raise ValueError(
-            f"invalid Lovely loader DLL name {cleaned!r}: filename must end with .dll"
-        )
+        raise ValueError(f"invalid Lovely loader DLL name {cleaned!r}: filename must end with .dll")
     return cleaned
 
 
@@ -197,10 +196,7 @@ def _sanitize_value(value: Any, repo_root: Path | None) -> Any:
     if isinstance(value, Path):
         return _display_path(value, repo_root)
     if isinstance(value, Mapping):
-        return {
-            str(key): _sanitize_value(item, repo_root)
-            for key, item in value.items()
-        }
+        return {str(key): _sanitize_value(item, repo_root) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_sanitize_value(item, repo_root) for item in value]
     return value
@@ -217,7 +213,7 @@ def _display_path(path: Path, repo_root: Path | None) -> str:
         target = path.resolve()
         root = (repo_root or DEFAULT_REPO_ROOT).resolve()
         return target.relative_to(root).as_posix()
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return str(path)
 
 
@@ -312,9 +308,7 @@ def default_native_importer(path: Path) -> dict[str, Any]:
     module = importlib.import_module("balatro_fsd._native")
     module_file = Path(str(getattr(module, "__file__", ""))).resolve()
     if os.path.normcase(str(module_file)) != os.path.normcase(str(path.resolve())):
-        raise RuntimeError(
-            f"imported _native from {module_file.name}, expected {path.name}"
-        )
+        raise RuntimeError(f"imported _native from {module_file.name}, expected {path.name}")
     return {
         "module": "balatro_fsd._native",
         "file": module_file.name,
@@ -636,9 +630,7 @@ def check_checkpoint(
         )
     )
     expected_obs = config.expected_obs_version
-    if (expected_obs is None or not str(expected_obs).strip()) and manifest.get(
-        "obs_version"
-    ):
+    if (expected_obs is None or not str(expected_obs).strip()) and manifest.get("obs_version"):
         expected_obs = str(manifest["obs_version"])
     if expected_obs is None or not str(expected_obs).strip():
         checks.append(
@@ -752,9 +744,7 @@ def check_runtime(
 
     torch_entry = info.get("torch")
     if not isinstance(torch_entry, Mapping) or not torch_entry.get("import_ok"):
-        checks.append(
-            CheckResult("runtime_cuda", "skip", "torch unavailable; CUDA status unknown")
-        )
+        checks.append(CheckResult("runtime_cuda", "skip", "torch unavailable; CUDA status unknown"))
     else:
         cuda_available = bool(torch_entry.get("cuda_available", False))
         cuda_version = str(torch_entry.get("cuda_version") or "")
@@ -888,8 +878,8 @@ def _detect_steam_libraries() -> list[Path]:
                 value, _kind = winreg.QueryValueEx(key, "SteamPath")
                 if value:
                     steam_roots.append(Path(str(value)))
-        except Exception:  # noqa: BLE001 - optional Windows registry probe
-            pass
+        except Exception as _exc:  # noqa: BLE001 - optional Windows registry probe
+            _LOG.debug("suppressed non-fatal error at L878: %s", _exc)
         default_root = Path(r"C:\Program Files (x86)\Steam")
         if default_root not in steam_roots:
             steam_roots.append(default_root)
@@ -1085,7 +1075,7 @@ def _check_lovely_diagnostics(
                     "default_loader_dll": LOVELY_LOADER_DLL,
                     "remediation": (
                         f"ensure {LOVELY_LOADER_DLL_ENV}={loader_dll} or "
-                        f"-LovelyLoaderDll {loader_dll} is used consistently across install/preflight"
+                        f"-LovelyLoaderDll {loader_dll} is used consistently across install/preflight"  # noqa: E501
                     ),
                 },
             )
@@ -1142,7 +1132,9 @@ def _check_lovely_anchors(config: PreflightConfig) -> list[CheckResult]:
             )
         )
     else:
-        first_err = manifest_res.errors[0].message if manifest_res.errors else "invalid anchor manifest"
+        first_err = (
+            manifest_res.errors[0].message if manifest_res.errors else "invalid anchor manifest"
+        )
         checks.append(
             CheckResult(
                 "lovely_anchor_manifests",
@@ -1158,7 +1150,7 @@ def _check_lovely_anchors(config: PreflightConfig) -> list[CheckResult]:
             CheckResult(
                 "lovely_main_lua_anchors",
                 "skip",
-                "live main.lua not supplied (pass --balatro-main-lua to verify Steam 1.0.1 anchors)",
+                "live main.lua not supplied (pass --balatro-main-lua to verify Steam 1.0.1 anchors)",  # noqa: E501
                 details={"anchors_path": anchors_path},
             )
         )
@@ -1219,9 +1211,7 @@ def _check_steamodded(mods_dir: Path) -> CheckResult:
         except OSError as exc:
             manifest_error = manifest_error or f"version.lua unreadable: {exc}"
     lua_declares = PINNED_STEAMODDED_TAG in version_lua_text
-    manifest_declares = (
-        manifest_version is not None and PINNED_STEAMODDED_TAG in manifest_version
-    )
+    manifest_declares = manifest_version is not None and PINNED_STEAMODDED_TAG in manifest_version
     if manifest_error is not None and manifest_version is None and not lua_declares:
         return CheckResult(
             "steamodded",
@@ -1509,9 +1499,7 @@ def _tcp_connect_probe(host: str, port: int, timeout_s: float) -> tuple[bool, st
 def _tcp_bind_probe(host: str, port: int, timeout_s: float) -> tuple[bool, str | None]:
     del timeout_s
     try:
-        infos = socket.getaddrinfo(
-            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
-        )
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
     except OSError as exc:
         return False, f"{type(exc).__name__}: {exc}"
     last_error: str | None = "no address candidates"
@@ -1584,9 +1572,7 @@ def check_ports(config: PreflightConfig) -> list[CheckResult]:
             )
 
     exporter_port = int(config.exporter_port)
-    exporter_connected, _ = _tcp_connect_probe(
-        config.exporter_host, exporter_port, timeout_s
-    )
+    exporter_connected, _ = _tcp_connect_probe(config.exporter_host, exporter_port, timeout_s)
     if exporter_connected:
         checks.append(
             CheckResult(
@@ -1603,16 +1589,13 @@ def check_ports(config: PreflightConfig) -> list[CheckResult]:
             )
         )
     else:
-        available, bind_error = _tcp_bind_probe(
-            config.exporter_host, exporter_port, timeout_s
-        )
+        available, bind_error = _tcp_bind_probe(config.exporter_host, exporter_port, timeout_s)
         if available:
             checks.append(
                 CheckResult(
                     "tcp_exporter_port",
                     "pass",
-                    f"exporter receiver port available "
-                    f"({config.exporter_host}:{exporter_port})",
+                    f"exporter receiver port available ({config.exporter_host}:{exporter_port})",
                     details={
                         "host": config.exporter_host,
                         "port": exporter_port,
@@ -1675,12 +1658,8 @@ def run_preflight(
                 )
             )
 
-    checks.extend(
-        check_native(config, manifest, native_importer=native_importer)
-    )
-    checks.extend(
-        check_checkpoint(config, manifest, checkpoint_loader=checkpoint_loader)
-    )
+    checks.extend(check_native(config, manifest, native_importer=native_importer))
+    checks.extend(check_checkpoint(config, manifest, checkpoint_loader=checkpoint_loader))
     if config.include_runtime:
         checks.extend(check_runtime(config, runtime_probe=runtime_probe))
     if config.include_mods:
@@ -1711,9 +1690,7 @@ def run_preflight(
         "passed": passed,
         "failed": failed,
         "skipped": skipped,
-        "checks": [
-            item.as_dict(config.repo_root) for item in checks
-        ],
+        "checks": [item.as_dict(config.repo_root) for item in checks],
     }
     return report
 
@@ -1849,10 +1826,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--manifest",
         default=None,
         metavar="JSON",
-        help=(
-            "Optional JSON manifest with native_sha256 / checkpoint_sha256 / "
-            "obs_version."
-        ),
+        help=("Optional JSON manifest with native_sha256 / checkpoint_sha256 / obs_version."),
     )
     parser.add_argument(
         "--checkpoint",

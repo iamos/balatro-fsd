@@ -1,15 +1,16 @@
-"""Unit tests for v36a: nonlinear physics-skip residual MLP, fp32 value calibration loss, and LR warmup."""
+"""Unit tests for v36a: nonlinear physics-skip residual MLP, fp32 value calibration loss, and LR warmup."""  # noqa: E501
 
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 try:
     import numpy as np
     import torch
     import torch.nn.functional as F
+
     from balatro_fsd.diagnostics.repr_health import ReprHealthCollector
     from balatro_fsd.training.checkpoint import (
         CRITIC_PARAM_PREFIXES,
@@ -74,9 +75,7 @@ class TestV36aNonlinearPhysicsSkipAndCalib(unittest.TestCase):
     def test_v35a_ema_warmstart_zero_ulp_and_preserves_linear_skip(self) -> None:
         if not V35A_EXT_CKPT.exists():
             self.skipTest(f"missing checkpoint {V35A_EXT_CKPT}")
-        m_base, _cfg0, _, _, _, _ = load_token_checkpoint(
-            V35A_EXT_CKPT, device="cpu", use_ema=True
-        )
+        m_base, _cfg0, _, _, _, _ = load_token_checkpoint(V35A_EXT_CKPT, device="cpu", use_ema=True)
         m_v36, cfg1, _, _, _, _ = load_token_checkpoint(
             V35A_EXT_CKPT,
             device="cpu",
@@ -120,15 +119,11 @@ class TestV36aNonlinearPhysicsSkipAndCalib(unittest.TestCase):
             o_v36_priv = m_v36(g, groups, cats, pad, physics_summary=phys, privileged=priv)
 
         for key in ("features", "policy_logits", "value", "value_logits"):
-            self.assertEqual(
-                float((o_base[key] - o_v36_pub[key]).abs().max().item()), 0.0, key
-            )
+            self.assertEqual(float((o_base[key] - o_v36_pub[key]).abs().max().item()), 0.0, key)
             self.assertEqual(
                 float((o_base_priv[key] - o_v36_priv[key]).abs().max().item()), 0.0, key
             )
-        self.assertEqual(
-            float((o_base["value"] - o_v36_priv["value_pub"]).abs().max().item()), 0.0
-        )
+        self.assertEqual(float((o_base["value"] - o_v36_priv["value_pub"]).abs().max().item()), 0.0)
         self.assertEqual(
             float((o_base["value_logits"] - o_v36_priv["value_logits_pub"]).abs().max().item()),
             0.0,
@@ -314,12 +309,8 @@ class TestV36aNonlinearPhysicsSkipAndCalib(unittest.TestCase):
         g, groups, cats, pad, phys, priv = _make_dummy_inputs(model, batch_size=8, seed=31)
         returns = torch.linspace(0.0, 1.0, steps=8, dtype=torch.float32)
         out = model(g, groups, cats, pad, physics_summary=phys, privileged=priv)
-        c_priv = F.smooth_l1_loss(
-            out["value_priv"].float().reshape(-1), returns, beta=0.5
-        )
-        c_pub = F.smooth_l1_loss(
-            out["value_pub"].float().reshape(-1), returns, beta=0.5
-        )
+        c_priv = F.smooth_l1_loss(out["value_priv"].float().reshape(-1), returns, beta=0.5)
+        c_pub = F.smooth_l1_loss(out["value_pub"].float().reshape(-1), returns, beta=0.5)
         val_calib = c_priv + c_pub
         self.assertEqual(val_calib.dtype, torch.float32)
         self.assertTrue(bool(torch.isfinite(val_calib).item()))

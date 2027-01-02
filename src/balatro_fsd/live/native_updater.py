@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -41,6 +42,8 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 NATIVE_FILENAME = "_native.pyd"
 NATIVE_ASSET_NAME = "_native.pyd"
@@ -436,7 +439,8 @@ def cleanup_stale_native_temp_files(
                 log(f"[native] removed stale temp file: {name}")
         except OSError:
             continue
-        except Exception:  # noqa: BLE001 - cleanup must never break launch
+        except Exception as _exc:  # noqa: BLE001 - cleanup must never break launch
+            _LOG.debug("suppressed non-fatal error at L439: %s", _exc)
             continue
     return removed
 
@@ -785,8 +789,8 @@ def _clear_readonly_best_effort(path: Path) -> None:
             os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
     except OSError:
         pass
-    except Exception:  # noqa: BLE001 - best-effort attribute reset
-        pass
+    except Exception as _exc:  # noqa: BLE001 - best-effort attribute reset
+        _LOG.debug("suppressed non-fatal error at L788: %s", _exc)
 
 
 def _replace_file_with_backup(
@@ -1909,8 +1913,8 @@ def stop_balatro_process(
             timeout=15.0,
             check=False,
         )
-    except Exception:  # noqa: BLE001 - fall through to bounded wait check
-        pass
+    except Exception as _exc:  # noqa: BLE001 - fall through to bounded wait check
+        _LOG.debug("suppressed non-fatal error at L1912: %s", _exc)
     steps = max(1, int(round(max(0.0, timeout_s) / 0.25)))
     for _ in range(steps):
         try:
@@ -1934,8 +1938,8 @@ def launch_balatro_steam(*, runner: Callable[..., Any] = subprocess.run) -> bool
         if callable(startfile):
             startfile(BALATRO_STEAM_URL)
             return True
-    except Exception:  # noqa: BLE001 - fallback to cmd start below
-        pass
+    except Exception as _exc:  # noqa: BLE001 - fallback to cmd start below
+        _LOG.debug("suppressed non-fatal error at L1937: %s", _exc)
     try:
         completed = runner(
             ["cmd", "/c", "start", "", BALATRO_STEAM_URL],
@@ -2277,8 +2281,8 @@ def run_update(
 
     try:
         cleanup_stale_native_temp_files(repo, log=log)
-    except Exception:  # noqa: BLE001 - cleanup must never block update
-        pass
+    except Exception as _exc:  # noqa: BLE001 - cleanup must never block update
+        _LOG.debug("suppressed non-fatal error at L2280: %s", _exc)
 
     try:
         emit("checking", "Checking updates")
@@ -2622,8 +2626,8 @@ def run_update(
     finally:
         try:
             cleanup_stale_native_temp_files(repo, log=log)
-        except Exception:  # noqa: BLE001 - cleanup must never block update
-            pass
+        except Exception as _exc:  # noqa: BLE001 - cleanup must never block update
+            _LOG.debug("suppressed non-fatal error at L2625: %s", _exc)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

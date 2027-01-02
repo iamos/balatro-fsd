@@ -36,11 +36,11 @@ HAS_TORCH = torch is not None and np is not None
 
 
 def _legacy_kl(
-    s: "torch.Tensor",
-    t: "torch.Tensor",
-    mask: "torch.Tensor",
+    s: torch.Tensor,
+    t: torch.Tensor,
+    mask: torch.Tensor,
     temperature: float,
-) -> "torch.Tensor":
+) -> torch.Tensor:
     has_valid = mask.any(dim=-1)
     s_f = s.float()
     t_f = t.float()

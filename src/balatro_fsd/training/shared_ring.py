@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import signal
 import sys
@@ -26,6 +27,8 @@ import numpy as np
 from balatro_fsd.training.token_online import (
     compute_rollout_buffer_layout,
 )
+
+_LOG = logging.getLogger(__name__)
 
 _WEIGHT_HEADER_BYTES = 64
 _ALIGN_BYTES = 64
@@ -326,14 +329,14 @@ class RolloutRingStorage:
         for shm in created:
             try:
                 shm.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L329: %s", _exc)
             try:
                 shm.unlink()
             except FileNotFoundError:
                 pass
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L335: %s", _exc)
         self._cleaned = True
 
 
@@ -375,7 +378,7 @@ class AsyncRingSession:
     def _signal_handler(self, signum: int, _frame: Any) -> None:
         raise SystemExit(128 + int(signum))
 
-    def start(self) -> "AsyncRingSession":
+    def start(self) -> AsyncRingSession:
         if self.process is not None:
             raise RuntimeError("AsyncRingSession already started")
         proc = self.ctx.Process(
@@ -389,8 +392,8 @@ class AsyncRingSession:
         self.cleanup_info["child_started"] = True
         try:
             self._child_conn.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L392: %s", _exc)
         if self.install_signal_handlers:
             try:
                 if threading.current_thread() is threading.main_thread():
@@ -405,12 +408,12 @@ class AsyncRingSession:
         for sig, prev in list(self._prev_handlers.items()):
             try:
                 signal.signal(sig, prev)
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L408: %s", _exc)
         self._prev_handlers.clear()
         self.cleanup_info["signals_restored"] = True
 
-    def __enter__(self) -> "AsyncRingSession":
+    def __enter__(self) -> AsyncRingSession:
         return self.start()
 
     def close(self, *, graceful_timeout: float = 5.0) -> dict[str, Any]:
@@ -423,41 +426,41 @@ class AsyncRingSession:
             if proc.is_alive() and graceful_timeout > 0:
                 try:
                     proc.join(timeout=float(graceful_timeout))
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L426: %s", _exc)
             if proc.is_alive():
                 try:
                     proc.terminate()
                     self.cleanup_info["child_terminated"] = True
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L432: %s", _exc)
                 try:
                     proc.join(timeout=3.0)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L436: %s", _exc)
             if proc.is_alive():
                 try:
                     proc.kill()
                     self.cleanup_info["child_killed"] = True
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L442: %s", _exc)
                 try:
                     proc.join(timeout=2.0)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L446: %s", _exc)
             try:
                 self.cleanup_info["child_joined"] = not proc.is_alive()
                 self.cleanup_info["child_exitcode"] = proc.exitcode
             finally:
                 try:
                     proc.close()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L454: %s", _exc)
         for conn in (self._parent_conn, self._child_conn):
             try:
                 conn.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L459: %s", _exc)
         try:
             self.storage.cleanup()
             self.cleanup_info["shm_cleaned"] = True
@@ -481,8 +484,8 @@ class AsyncRingSession:
         if self.process is not None and self.process.is_alive():
             try:
                 self._parent_conn.send(("stop",))
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L484: %s", _exc)
         return self.close(graceful_timeout=graceful_timeout)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
@@ -555,8 +558,8 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 signal.signal(sig, _child_signal)
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L558: %s", _exc)
         import torch
 
         torch.set_num_threads(int(config.get("torch_threads", 2)))
@@ -801,16 +804,16 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                     traceback.format_exc(),
                 )
             )
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L804: %s", _exc)
         raise
     finally:
         for shm in attached:
             try:
                 shm.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L811: %s", _exc)
         try:
             conn.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L815: %s", _exc)

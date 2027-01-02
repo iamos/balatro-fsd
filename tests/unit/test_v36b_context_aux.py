@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 try:
     import numpy as np
     import torch
     import torch.nn.functional as F
+
     from balatro_fsd.schema import OperationMode
     from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
     from balatro_fsd.training.checkpoint import (

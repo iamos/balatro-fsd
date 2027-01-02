@@ -55,9 +55,7 @@ class TestV32AProducerOpt(unittest.TestCase):
         g_cpu = torch.Generator().manual_seed(123)
         g = torch.randn((bsz, GLOBAL_TOKEN_DIM_V9), generator=g_cpu).to(device)
         groups = [
-            torch.randn(
-                (bsz, GROUP_MAX_SLOTS[k], GROUP_DIMS_V8[k]), generator=g_cpu
-            ).to(device)
+            torch.randn((bsz, GROUP_MAX_SLOTS[k], GROUP_DIMS_V8[k]), generator=g_cpu).to(device)
             for k in TOKEN_GROUPS
         ]
         cats = torch.zeros((bsz, ENTITY_SLOTS, NUM_CAT_FIELDS), dtype=torch.long, device=device)
@@ -77,9 +75,23 @@ class TestV32AProducerOpt(unittest.TestCase):
         card_active = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
         card_min = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
         card_max = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
-        card_allowed = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
+        card_allowed = torch.zeros(
+            (bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device
+        )
         card_forced = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long, device=device)
-        return g, groups, cats, pad, at_mask, ent_mask, card_active, card_min, card_max, card_allowed, card_forced
+        return (
+            g,
+            groups,
+            cats,
+            pad,
+            at_mask,
+            ent_mask,
+            card_active,
+            card_min,
+            card_max,
+            card_allowed,
+            card_forced,
+        )
 
     def test_sparse_pointer_entity_and_card_skip_exact_cpu_and_mps(self) -> None:
         from balatro_fsd.training.policy_math import sample_pointer_policy

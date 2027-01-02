@@ -74,7 +74,7 @@ class PlayScorePriorUnitTest(unittest.TestCase):
         expected_ratio = torch.tensor(
             [
                 [1.0, (6.0 / 11.0) ** 0.8, (3.0 / 11.0) ** 0.8, 0.0, 0.0],
-                [1.0, 0.5 ** 0.8, 0.0, 0.0, 0.0],
+                [1.0, 0.5**0.8, 0.0, 0.0, 0.0],
             ]
         )
         valid = torch.arange(feats.shape[1]).unsqueeze(0) < counts.unsqueeze(1)
@@ -145,13 +145,9 @@ class PlayScorePriorUnitTest(unittest.TestCase):
         torch.manual_seed(5)
         legacy_model = BalatroEntityTokenTransformer(**model_kwargs)
         torch.manual_seed(5)
-        explicit_zero = BalatroEntityTokenTransformer(
-            **model_kwargs, play_score_prior_init=0.0
-        )
+        explicit_zero = BalatroEntityTokenTransformer(**model_kwargs, play_score_prior_init=0.0)
         torch.manual_seed(5)
-        with_prior = BalatroEntityTokenTransformer(
-            **model_kwargs, play_score_prior_init=3.0
-        )
+        with_prior = BalatroEntityTokenTransformer(**model_kwargs, play_score_prior_init=3.0)
         self.assertIsNone(legacy_model.play_scorer.play_score_prior)
         self.assertIsNone(explicit_zero.play_scorer.play_score_prior)
         self.assertNotIn("play_scorer.play_score_prior", legacy_model.state_dict())
@@ -168,20 +164,20 @@ class PlayScorePriorUnitTest(unittest.TestCase):
             self.assertTrue(torch.equal(val, explicit_zero.state_dict()[key]), msg=key)
         # Config round-trip: legacy config defaults to 0.0, explicit value survives.
         self.assertEqual(
-            model_kwargs_from_config({"obs_version": "v8_physics"})[
-                "play_score_prior_init"
-            ],
+            model_kwargs_from_config({"obs_version": "v8_physics"})["play_score_prior_init"],
             0.0,
         )
         self.assertEqual(
-            model_kwargs_from_config(
-                {"obs_version": "v8_physics", "play_score_prior_init": 3.0}
-            )["play_score_prior_init"],
+            model_kwargs_from_config({"obs_version": "v8_physics", "play_score_prior_init": 3.0})[
+                "play_score_prior_init"
+            ],
             3.0,
         )
         # Invalid prior values are rejected.
         with self.assertRaises(ValueError):
-            SubsetScorerHead(d_model=8, hidden_dim=16, feat_dim=10, is_play=True, play_score_prior_init=-1.0)
+            SubsetScorerHead(
+                d_model=8, hidden_dim=16, feat_dim=10, is_play=True, play_score_prior_init=-1.0
+            )
         with self.assertRaises(ValueError):
             BalatroEntityTokenTransformer(**model_kwargs, play_score_prior_init=float("nan"))
 
@@ -203,9 +199,7 @@ class PlayScorePriorUnitTest(unittest.TestCase):
         self.assertAlmostEqual(state["mean"], float(values.mean()), places=9)
         self.assertAlmostEqual(std2, float(values.std()), places=9)
         self.assertAlmostEqual(state["std"], float(values.std()), places=9)
-        self.assertAlmostEqual(
-            state["var"], float(values.var()), places=9
-        )
+        self.assertAlmostEqual(state["var"], float(values.var()), places=9)
 
         # Non-finite values are ignored, and the std is floored at min_std.
         state_floor: dict[str, float] = {}
@@ -248,13 +242,9 @@ class PlayScorePriorUnitTest(unittest.TestCase):
             save_token_checkpoint(legacy_path, legacy, cfg, {}, {})
 
             # Legacy checkpoint loads strictly without a prior parameter.
-            loaded_legacy, _c, _s, _vm, _vs, _o = load_token_checkpoint(
-                legacy_path, device="cpu"
-            )
+            loaded_legacy, _c, _s, _vm, _vs, _o = load_token_checkpoint(legacy_path, device="cpu")
             self.assertIsNone(loaded_legacy.play_scorer.play_score_prior)
-            self.assertNotIn(
-                "play_scorer.play_score_prior", loaded_legacy.state_dict()
-            )
+            self.assertNotIn("play_scorer.play_score_prior", loaded_legacy.state_dict())
 
             # Missing prior key is tolerated only when the constructed model has one.
             loaded_prior, _c, _s, _vm, _vs, _o = load_token_checkpoint(
@@ -296,9 +286,7 @@ class PlayScorePriorUnitTest(unittest.TestCase):
             prior_path = Path(tmp) / "with_prior.pt"
             cfg_with_prior = {**cfg, "play_score_prior_init": 3.5}
             save_token_checkpoint(prior_path, prior_model, cfg_with_prior, {}, {})
-            reloaded, _c, _s, _vm, _vs, _o = load_token_checkpoint(
-                prior_path, device="cpu"
-            )
+            reloaded, _c, _s, _vm, _vs, _o = load_token_checkpoint(prior_path, device="cpu")
             self.assertAlmostEqual(
                 float(reloaded.play_scorer.play_score_prior.item()), 4.25, places=6
             )

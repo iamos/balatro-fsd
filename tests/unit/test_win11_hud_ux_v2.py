@@ -49,8 +49,10 @@ def _py_value(value: Any) -> Any:
         keys = list(value.keys())
     except Exception:
         return value
-    if keys and all(isinstance(k, int) for k in keys) and sorted(keys) == list(
-        range(1, len(keys) + 1)
+    if (
+        keys
+        and all(isinstance(k, int) for k in keys)
+        and sorted(keys) == list(range(1, len(keys) + 1))
     ):
         return [_py_value(value[i]) for i in range(1, len(keys) + 1)]
     return {str(k): _py_value(value[k]) for k in keys}
@@ -569,18 +571,14 @@ class Win11HudUxV2Test(unittest.TestCase):
         ):
             live = dict(base)
             live[field] = value
-            mismatch, field_name = mismatch_fn(
-                _lua_table(lua, base), _lua_table(lua, live)
-            )
+            mismatch, field_name = mismatch_fn(_lua_table(lua, base), _lua_table(lua, live))
             self.assertTrue(mismatch, field)
             self.assertEqual(str(field_name), field)
 
         # Reordered composition is not a mismatch (composition comparison).
         same_reordered = dict(base)
         same_reordered["hand_cards"] = list(reversed(base["hand_cards"]))
-        mismatch, _ = mismatch_fn(
-            _lua_table(lua, base), _lua_table(lua, same_reordered)
-        )
+        mismatch, _ = mismatch_fn(_lua_table(lua, base), _lua_table(lua, same_reordered))
         self.assertFalse(mismatch)
 
         # Optional fields absent: safe fallback on phase/ante/round only.
@@ -725,9 +723,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         # updated_at itself is also stale at +3.0; action_updated_at same -> stale.
         self.assertTrue(clear)
         self.assertEqual(reason, "stale")
-        state_fresh_action = _base_state(
-            updated_at=WALL_NOW, action_updated_at=WALL_NOW + 2.8
-        )
+        state_fresh_action = _base_state(updated_at=WALL_NOW, action_updated_at=WALL_NOW + 2.8)
         clear, reason, *_ = _eval_rows(
             lua,
             state_fresh_action,
@@ -954,9 +950,7 @@ class Win11HudUxV2Test(unittest.TestCase):
             "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run",
         )
         shortcuts = str(
-            lua.eval(
-                "function() return BalatroFSD_HUD._build_display_lines().shortcuts end"
-            )()
+            lua.eval("function() return BalatroFSD_HUD._build_display_lines().shortcuts end")()
         )
         self.assertIn("[F6] Pace", shortcuts)
         self.assertNotIn("[F6] Mode", shortcuts)
@@ -1562,9 +1556,7 @@ class Win11HudUxV2Test(unittest.TestCase):
             circles = _circles(lua)
             self.assertTrue(circles)
             dot = circles[0]
-            expected = float(
-                lua.eval("BalatroFSD_HUD._thinking_dot_pulse_alpha")(100.0 + offset)
-            )
+            expected = float(lua.eval("BalatroFSD_HUD._thinking_dot_pulse_alpha")(100.0 + offset))
             self.assertAlmostEqual(dot["alpha"], expected, places=4)
             self.assertGreaterEqual(dot["alpha"], 0.35 - 1e-6)
             self.assertLessEqual(dot["alpha"], 1.0 + 1e-6)
@@ -1615,9 +1607,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         _draw(lua, now_s=100.1, wall=WALL_NOW)
         ui = lua.globals().BalatroFSD_HUD.ui
         buttons = _buttons(lua)
-        self.assertEqual(
-            [b["key"] for b in buttons], ["f5", "f6", "f7", "f8", "f9", "f10"]
-        )
+        self.assertEqual([b["key"] for b in buttons], ["f5", "f6", "f7", "f8", "f9", "f10"])
         rects = _rects(lua)
         # Every button hitbox matches its drawn fill+line rectangles exactly.
         for button in buttons:
@@ -1852,14 +1842,11 @@ class Win11HudUxV2Test(unittest.TestCase):
         # Malformed / absent control file and malformed state keep safe defaults.
         _write_file(lua, STATE_PATH, '{"status": "RUNNING"')
         _poll(lua, now_s=100.6, wall=WALL_NOW)
-        self.assertEqual(
-            str(lua.globals().BalatroFSD_HUD.state.status), "DISCONNECTED"
-        )
+        self.assertEqual(str(lua.globals().BalatroFSD_HUD.state.status), "DISCONNECTED")
         _draw(lua, now_s=100.7, wall=WALL_NOW)
         text = _joined_text(lua)
         self.assertIn("DISCONNECTED", text)
         self.assertNotIn("THINKING", text)
-
 
     def test_missing_state_file_clears_previous_badge_and_rows(self) -> None:
         lua = _load_hud()
@@ -1888,9 +1875,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         # During the launch window a missing file shows LAUNCHING/WAITING.
         lua.execute("BalatroFSD_HUD._launching_until_t = 200.0")
         _poll(lua, now_s=100.4, wall=WALL_NOW)
-        self.assertEqual(
-            str(lua.globals().BalatroFSD_HUD.state.status), "LAUNCHING..."
-        )
+        self.assertEqual(str(lua.globals().BalatroFSD_HUD.state.status), "LAUNCHING...")
         _draw(lua, now_s=100.5, wall=WALL_NOW)
         self.assertIn("WAITING", _joined_text(lua))
         self.assertNotIn("DISCONNECTED", _joined_text(lua))
@@ -2035,8 +2020,12 @@ class Win11HudUxV2Test(unittest.TestCase):
             "Waiting - no active run",
             "manual_wait",
         ):
-            self.assertTrue(bool(lua.eval("BalatroFSD_HUD._is_banned_display_text")(banned)), banned)
-            _set_state(lua, _base_state(status="THINKING", action_label=banned, updated_at=WALL_NOW))
+            self.assertTrue(
+                bool(lua.eval("BalatroFSD_HUD._is_banned_display_text")(banned)), banned
+            )
+            _set_state(
+                lua, _base_state(status="THINKING", action_label=banned, updated_at=WALL_NOW)
+            )
             _poll(lua, now_s=100.2, wall=WALL_NOW)
             _draw(lua, now_s=100.3, wall=WALL_NOW)
             rendered = _joined_text(lua)
@@ -2057,24 +2046,70 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertIsNone(lua.eval("BalatroFSD_HUD._anim.pwin_disp"))
 
         # Re-populate sticky.
-        _set_state(lua, _base_state(ante=3, round=7, wins=0, losses=45, action_label="Buy Blueprint", action_kind="buy", p_win=0.72, updated_at=WALL_NOW + 2))
+        _set_state(
+            lua,
+            _base_state(
+                ante=3,
+                round=7,
+                wins=0,
+                losses=45,
+                action_label="Buy Blueprint",
+                action_kind="buy",
+                p_win=0.72,
+                updated_at=WALL_NOW + 2,
+            ),
+        )
         _poll(lua, now_s=102.0, wall=WALL_NOW + 2)
         _draw(lua, now_s=102.1, wall=WALL_NOW + 2)
         self.assertEqual(str(lua.eval("BalatroFSD_HUD._sticky.action_label")), "Buy Blueprint")
 
         # Reset check 2: new run start (ante drops to 1) resets _sticky and _anim.
-        _set_state(lua, _base_state(ante=1, round=0, wins=0, losses=45, action_label="-", p_win=None, updated_at=WALL_NOW + 3))
+        _set_state(
+            lua,
+            _base_state(
+                ante=1,
+                round=0,
+                wins=0,
+                losses=45,
+                action_label="-",
+                p_win=None,
+                updated_at=WALL_NOW + 3,
+            ),
+        )
         _poll(lua, now_s=103.0, wall=WALL_NOW + 3)
         _draw(lua, now_s=103.1, wall=WALL_NOW + 3)
         self.assertIsNone(lua.eval("BalatroFSD_HUD._sticky.action_label"))
         self.assertIsNone(lua.eval("BalatroFSD_HUD._anim.pwin_disp"))
 
         # Re-populate sticky, then check wins+losses change resets it.
-        _set_state(lua, _base_state(ante=2, round=4, wins=0, losses=45, action_label="Open Arcana", action_kind="pack", p_win=0.55, updated_at=WALL_NOW + 4))
+        _set_state(
+            lua,
+            _base_state(
+                ante=2,
+                round=4,
+                wins=0,
+                losses=45,
+                action_label="Open Arcana",
+                action_kind="pack",
+                p_win=0.55,
+                updated_at=WALL_NOW + 4,
+            ),
+        )
         _poll(lua, now_s=104.0, wall=WALL_NOW + 4)
         _draw(lua, now_s=104.1, wall=WALL_NOW + 4)
         self.assertEqual(str(lua.eval("BalatroFSD_HUD._sticky.action_label")), "Open Arcana")
-        _set_state(lua, _base_state(ante=2, round=4, wins=0, losses=46, action_label="-", p_win=None, updated_at=WALL_NOW + 5))
+        _set_state(
+            lua,
+            _base_state(
+                ante=2,
+                round=4,
+                wins=0,
+                losses=46,
+                action_label="-",
+                p_win=None,
+                updated_at=WALL_NOW + 5,
+            ),
+        )
         _poll(lua, now_s=105.0, wall=WALL_NOW + 5)
         _draw(lua, now_s=105.1, wall=WALL_NOW + 5)
         self.assertIsNone(lua.eval("BalatroFSD_HUD._sticky.action_label"))
@@ -2101,6 +2136,7 @@ class Win11HudUxV2Test(unittest.TestCase):
             self.assertAlmostEqual(float(r), expected[0], places=3, msg=kind)
             self.assertAlmostEqual(float(g), expected[1], places=3, msg=kind)
             self.assertAlmostEqual(float(b), expected[2], places=3, msg=kind)
+
 
 if __name__ == "__main__":
     unittest.main()

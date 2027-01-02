@@ -1,8 +1,9 @@
-"""Phase 3B/3C Hybrid-Env: Rust combat solver inside `step()`, Public-State-Only `macro_v2` + `obs_v2`."""
+"""Phase 3B/3C Hybrid-Env: Rust combat solver inside `step()`, Public-State-Only `macro_v2` + `obs_v2`."""  # noqa: E501
 
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,8 @@ from balatro_fsd.training.encoder import (
     encode_hybrid_obs_and_mask,
     macro_id_to_action,
 )
+
+_LOG = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_INFER_BIN = REPO_ROOT / "target" / "release" / "balatro-infer"
@@ -44,6 +47,7 @@ def _total_planet_levels(snap: dict[str, Any] | None) -> int:
         return 0
     return sum(max(0, int(h.get("level", 1)) - 1) for h in (snap.get("poker_hands") or []))
 
+
 _HIGH_VALUE_TAGS: frozenset[str] = frozenset(
     {
         "tag_investment",
@@ -69,7 +73,7 @@ def _joker_power_score(card: dict[str, Any]) -> float:
 
 
 class BalatroHybridEnv(gym.Env[np.ndarray, int]):
-    """Gymnasium environment compressing Balatro combat via `balatro-solver` into 33 `macro_v2` actions."""
+    """Gymnasium environment compressing Balatro combat via `balatro-solver` into 33 `macro_v2` actions."""  # noqa: E501
 
     metadata = {"render_modes": []}
 
@@ -256,7 +260,9 @@ class BalatroHybridEnv(gym.Env[np.ndarray, int]):
                 elif prev_phase == "shop" and op == "RedeemVoucher":
                     v_idx = int(canonical_act[1]) if len(canonical_act) >= 2 else -1
                     vouchers = snap.get("shop_vouchers") or []
-                    v_cost = int(vouchers[v_idx].get("cost", 10)) if 0 <= v_idx < len(vouchers) else 10
+                    v_cost = (
+                        int(vouchers[v_idx].get("cost", 10)) if 0 <= v_idx < len(vouchers) else 10
+                    )
                     if int(snap.get("dollars", 0)) - v_cost >= 15:
                         reward += cfg.get("voucher_buy_bonus", 0.15)
                 elif op == "SkipBlind":
@@ -282,7 +288,9 @@ class BalatroHybridEnv(gym.Env[np.ndarray, int]):
                         if verdant_active:
                             reward += cfg["sell_upgrade_bonus"]
                         elif prev_phase == "shop":
-                            if self._sells_this_shop == 1 and len(held_jokers) >= int(snap.get("joker_limit", 5)):
+                            if self._sells_this_shop == 1 and len(held_jokers) >= int(
+                                snap.get("joker_limit", 5)
+                            ):
                                 reward += cfg["sell_upgrade_bonus"]
                             elif self._sells_this_shop > 2:
                                 reward -= 0.10
@@ -295,7 +303,9 @@ class BalatroHybridEnv(gym.Env[np.ndarray, int]):
                             if _joker_power_score(bought_item) > self._last_sold_joker_score + 10.0:
                                 reward += cfg.get("joker_upgrade_bonus", 0.35)
                             self._last_sold_joker_score = None
-                        if int(snap.get("ante", 1)) <= 3 and len(snap.get("jokers", [])) < int(snap.get("joker_limit", 5)):
+                        if int(snap.get("ante", 1)) <= 3 and len(snap.get("jokers", [])) < int(
+                            snap.get("joker_limit", 5)
+                        ):
                             reward += cfg["early_joker_bonus"]
                 elif (
                     prev_phase == "shop"
@@ -329,7 +339,9 @@ class BalatroHybridEnv(gym.Env[np.ndarray, int]):
         self._prev_blinds = new_blinds
         self._prev_ante = new_ante
         self._prev_planet_levels = new_planet_levels
-        self._prev_chip_ratio = chip_ratio if new_blinds == int(self._state.get("blinds_beaten", 0)) else 0.0
+        self._prev_chip_ratio = (
+            chip_ratio if new_blinds == int(self._state.get("blinds_beaten", 0)) else 0.0
+        )
         self._state = next_state
         next_phase = next_state.get("snapshot", {}).get("phase")
         if next_phase != "shop":
@@ -355,8 +367,8 @@ class BalatroHybridEnv(gym.Env[np.ndarray, int]):
                 if proc.stdin is not None:
                     proc.stdin.write(json.dumps({"cmd": "close"}) + "\n")
                     proc.stdin.flush()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L367: %s", _exc)
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -366,6 +378,6 @@ class BalatroHybridEnv(gym.Env[np.ndarray, int]):
                 if stream is not None:
                     try:
                         stream.close()
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _LOG.debug("suppressed non-fatal error at L378: %s", _exc)
         super().close()

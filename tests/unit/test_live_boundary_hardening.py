@@ -57,7 +57,7 @@ class _FakeHTTPResponse:
         self.status = status
         self._idx = 0
 
-    def __enter__(self) -> "_FakeHTTPResponse":
+    def __enter__(self) -> _FakeHTTPResponse:
         return self
 
     def __exit__(self, *_exc: Any) -> None:
@@ -85,7 +85,7 @@ class RPCTransportBoundaryTest(unittest.TestCase):
         cases = [
             (
                 _FakeHTTPResponse(
-                    error=http.client.IncompleteRead(partial=b"{\"jsonrpc\"", expected=100)
+                    error=http.client.IncompleteRead(partial=b'{"jsonrpc"', expected=100)
                 ),
                 BalatroBotProtocolError,
             ),
@@ -95,7 +95,7 @@ class RPCTransportBoundaryTest(unittest.TestCase):
             ),
             (
                 _FakeHTTPResponse(
-                    chunks=[b"{\"jsonrpc\":\"2.0\"}"],
+                    chunks=[b'{"jsonrpc":"2.0"}'],
                     headers={"Content-Length": "100"},
                 ),
                 BalatroBotProtocolError,
@@ -119,14 +119,8 @@ class RPCTransportBoundaryTest(unittest.TestCase):
     def test_nonstandard_json_constants_rejected_and_valid_json_preserved(self) -> None:
         client = BalatroBotRPCClient(timeout=2.0)
         for token in ("NaN", "Infinity", "-Infinity"):
-            body = (
-                '{"jsonrpc":"2.0","id":1,"result":{"status":"ok","v":'
-                + token
-                + "}}"
-            ).encode()
-            resp = _FakeHTTPResponse(
-                chunks=[body], headers={"Content-Length": str(len(body))}
-            )
+            body = ('{"jsonrpc":"2.0","id":1,"result":{"status":"ok","v":' + token + "}}").encode()
+            resp = _FakeHTTPResponse(chunks=[body], headers={"Content-Length": str(len(body))})
             with mock.patch(
                 "balatro_fsd.bridge.balatrobot_adapter.urllib.request.urlopen",
                 return_value=resp,
@@ -134,9 +128,7 @@ class RPCTransportBoundaryTest(unittest.TestCase):
                 with self.assertRaises(BalatroBotProtocolError):
                     client.call("health", {})
         good = b'{"jsonrpc":"2.0","id":1,"result":{"status":"ok"}}'
-        resp = _FakeHTTPResponse(
-            chunks=[good], headers={"Content-Length": str(len(good))}
-        )
+        resp = _FakeHTTPResponse(chunks=[good], headers={"Content-Length": str(len(good))})
         good_client = BalatroBotRPCClient(timeout=2.0)
         with mock.patch(
             "balatro_fsd.bridge.balatrobot_adapter.urllib.request.urlopen",
@@ -208,9 +200,7 @@ class StateBoundaryHardeningTest(unittest.TestCase):
             "suit_counts": ["NaN"] * 4,
             "face_cards": float("inf"),
         }
-        gs["hands"] = {
-            "High Card": {"level": 10**400, "chips": float("nan"), "mult": "1e400"}
-        }
+        gs["hands"] = {"High Card": {"level": 10**400, "chips": float("nan"), "mult": "1e400"}}
         snap, _mask = StateTranslator().translate(gs)
         self.assertTrue(math_isfinite(snap["dollars"]))
         self.assertTrue(math_isfinite(snap["ante"]))
@@ -220,7 +210,9 @@ class StateBoundaryHardeningTest(unittest.TestCase):
         for value in snap["deck_summary"]["full_deck_rank_counts"]:
             self.assertTrue(math_isfinite(value))
 
-        gs_valid = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture()[:2], money=42)
+        gs_valid = _base_gamestate(
+            state="SELECTING_HAND", hand=_hand_cards_from_fixture()[:2], money=42
+        )
         gs_valid["stake"] = "GOLD"
         gs_valid["round"]["chips"] = 123.5
         snap2, _ = StateTranslator().translate(gs_valid)
@@ -260,7 +252,10 @@ class StateBoundaryHardeningTest(unittest.TestCase):
         self.assertEqual(snap["pack_cards"][0]["key"], "c_strength")
         self.assertEqual(len(snapshot_pack_cards(snap)), 1)
         # Non-mapping values in snapshot_pack_cards are ignored.
-        self.assertEqual(snapshot_pack_cards({"pack_cards": [None, "x", [1], {"key": "c_pluto"}]}), [{"key": "c_pluto"}])
+        self.assertEqual(
+            snapshot_pack_cards({"pack_cards": [None, "x", [1], {"key": "c_pluto"}]}),
+            [{"key": "c_pluto"}],
+        )
 
     def test_alias_lookup_falls_through_empty_containers(self) -> None:
         from tests.unit.test_balatrobot_adapter import (
@@ -310,8 +305,8 @@ class StateBoundaryHardeningTest(unittest.TestCase):
     def test_action_index_and_conversion_validation(self) -> None:
         from tests.unit.test_balatrobot_adapter import (
             _pack_case,
-            _shop_case,
             _selecting_hand_case,
+            _shop_case,
         )
 
         tr = ActionTranslator()
@@ -336,7 +331,11 @@ class StateBoundaryHardeningTest(unittest.TestCase):
             tr.translate(["BuyCard", 0], snapshot=shop_snap, mask=forged)
 
         pack_snap, pack_mask = StateTranslator().translate(_pack_case()[0])
-        for bad in (["PickPackCard", -1, None], ["PickPackCard", "x", None], ["PickPackCard", 99, None]):
+        for bad in (
+            ["PickPackCard", -1, None],
+            ["PickPackCard", "x", None],
+            ["PickPackCard", 99, None],
+        ):
             with self.assertRaises(IllegalActionError, msg=repr(bad)):
                 tr.translate(bad, snapshot=pack_snap, mask=pack_mask)
 
@@ -363,9 +362,7 @@ class StateBoundaryHardeningTest(unittest.TestCase):
             {"macro": [[1]]},
         ):
             with self.assertRaises(ActionTranslationError, msg=repr(payload)):
-                tr.translate(
-                    payload, snapshot=sel_snap, mask=sel_mask
-                )
+                tr.translate(payload, snapshot=sel_snap, mask=sel_mask)
         # Negative subset mask must raise explicit translation error type.
         with self.assertRaises(IllegalActionError):
             tr.translate(
@@ -389,7 +386,7 @@ class StateBoundaryHardeningTest(unittest.TestCase):
 def math_isfinite(value: Any) -> bool:
     try:
         return abs(float(value)) < float("inf")
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return False
 
 
@@ -558,7 +555,7 @@ class AgentFailSafeBoundaryTest(unittest.TestCase):
         server = mod.MockBalatrobotServer(handler)
         self.addCleanup(server.close)
         sleeps: list[float] = []
-        real_sleep = time.sleep
+        _real_sleep = time.sleep
 
         def fake_sleep(seconds: float) -> None:
             sleeps.append(float(seconds))
@@ -610,10 +607,10 @@ class WindowsBoundaryStaticTest(unittest.TestCase):
         tag_fn = _extract_ps_function(text, "Test-SafeReleaseTag")
         asset_fn = _extract_ps_function(text, "Test-SafeAssetName")
         root_fn = _extract_ps_function(text, "Test-PathUnderRoot")
-        self.assertIn("StartsWith(\"-\")", tag_fn)
-        self.assertIn("Contains(\"..\")", tag_fn)
-        self.assertIn("StartsWith(\"-\")", asset_fn)
-        self.assertIn("Contains(\"..\")", asset_fn)
+        self.assertIn('StartsWith("-")', tag_fn)
+        self.assertIn('Contains("..")', tag_fn)
+        self.assertIn('StartsWith("-")', asset_fn)
+        self.assertIn('Contains("..")', asset_fn)
         self.assertIn("GetFullPath", root_fn)
         self.assertIn("StartsWith", root_fn)
         release_fn = _extract_ps_function(text, "Get-LatestReleasePlan")
@@ -633,9 +630,13 @@ class WindowsBoundaryStaticTest(unittest.TestCase):
         decision_fn = _extract_ps_function(text, "Get-NativeRebuildDecision")
         self.assertIn("git-unavailable-native-missing", decision_fn)
         rebuild_fn = _extract_ps_function(text, "Invoke-ConditionalNativeRebuild")
-        self.assertIn("$tmpNative = $Decision.NativePath + \".tmp.\" + $PID", rebuild_fn)
-        self.assertIn("Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath -Force", rebuild_fn)
-        self.assertNotIn("Copy-Item -LiteralPath $builtDll -Destination $Decision.NativePath -Force", rebuild_fn)
+        self.assertIn('$tmpNative = $Decision.NativePath + ".tmp." + $PID', rebuild_fn)
+        self.assertIn(
+            "Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath -Force", rebuild_fn
+        )
+        self.assertNotIn(
+            "Copy-Item -LiteralPath $builtDll -Destination $Decision.NativePath -Force", rebuild_fn
+        )
         self.assertIn("_native.pyd is missing", rebuild_fn)
         quote_fn = _extract_ps_function(text, "Quote-ProcessArgument")
         self.assertIn("\\r\\n", quote_fn)
@@ -644,7 +645,9 @@ class WindowsBoundaryStaticTest(unittest.TestCase):
             encoding="utf-8"
         )
         _assert_ps_delimiters_balanced(install_text)
-        self.assertIn("Copy-Item -LiteralPath $ConfigPath -Destination $BackupPath -Force", install_text)
+        self.assertIn(
+            "Copy-Item -LiteralPath $ConfigPath -Destination $BackupPath -Force", install_text
+        )
         self.assertIn("corrupt", install_text.lower())
         self.assertIn("throw", install_text.lower())
         self.assertNotIn("Remove-Item -LiteralPath $ConfigPath", install_text)
@@ -750,7 +753,7 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
         helpers = self._load_lua_helpers()
         if helpers["LuaRuntime"] is None:
             return
-        cfg = json.dumps(
+        _cfg = json.dumps(
             {
                 "repo_dir": helpers["REPO_A"],
                 "auto_launch": True,
@@ -760,7 +763,7 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
         )
         for bad_config in (
             '{"auto_launch":true',
-            '[]',
+            "[]",
             '{"auto_launch":true}garbage',
             '{"auto_launch":}',
         ):
@@ -769,9 +772,7 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
                 files={helpers["CONFIG_PATH"]: bad_config},
                 windows=True,
             )
-            call = res["lua"].eval(
-                "function() return BalatroFSD_HUD.launch_agent(false) end"
-            )
+            call = res["lua"].eval("function() return BalatroFSD_HUD.launch_agent(false) end")
             call()
             launches = res["lua"].globals().MOCK_LAUNCHES
             self.assertEqual(len(launches), 0, bad_config)
@@ -791,9 +792,7 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
             files={helpers["CONFIG_PATH"]: unsafe_cfg},
             windows=True,
         )
-        call2 = res2["lua"].eval(
-            "function() return BalatroFSD_HUD.launch_agent(false) end"
-        )
+        call2 = res2["lua"].eval("function() return BalatroFSD_HUD.launch_agent(false) end")
         call2()
         self.assertEqual(len(res2["lua"].globals().MOCK_LAUNCHES), 0)
         log2 = self._logs_from_globals(res2["lua"], helpers["HUD_LOG_PATH"])
@@ -821,9 +820,7 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
             files={helpers["CONFIG_PATH"]: cfg, state_path: valid_state},
             windows=True,
         )
-        res["lua"].execute(
-            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()"
-        )
+        res["lua"].execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()")
         state = res["lua"].globals().BalatroFSD_HUD.state
         self.assertEqual(state.status, "RUNNING")
         self.assertAlmostEqual(float(state.p_win), 0.5)
@@ -835,9 +832,7 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
             files={helpers["CONFIG_PATH"]: cfg, state_path: missing_state},
             windows=True,
         )
-        res2["lua"].execute(
-            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()"
-        )
+        res2["lua"].execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()")
         self.assertEqual(res2["lua"].globals().BalatroFSD_HUD.state.status, "DISCONNECTED")
 
         # Non-finite/extreme numbers ignored/clamped.
@@ -856,9 +851,7 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
             files={helpers["CONFIG_PATH"]: cfg, state_path: wild_state},
             windows=True,
         )
-        res3["lua"].execute(
-            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()"
-        )
+        res3["lua"].execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()")
         st3 = res3["lua"].globals().BalatroFSD_HUD.state
         self.assertAlmostEqual(float(st3.p_win), 1.0)
         self.assertLessEqual(float(st3.ante), 1000)
@@ -874,16 +867,10 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
             },
             windows=True,
         )
-        res4["lua"].execute(
-            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()"
-        )
+        res4["lua"].execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()")
         res4["lua"].globals().MOCK_FILES[state_path] = '{"status":"RUNNING"'
-        res4["lua"].execute(
-            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()"
-        )
-        self.assertEqual(
-            res4["lua"].globals().BalatroFSD_HUD.state.status, "DISCONNECTED"
-        )
+        res4["lua"].execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()")
+        self.assertEqual(res4["lua"].globals().BalatroFSD_HUD.state.status, "DISCONNECTED")
         res4["lua"].globals().MOCK_FILES[state_path] = "{" + '"x":"' + ("a" * 200000) + '"}'
         parsed_fn = res4["lua"].eval(
             "function() return BalatroFSD_HUD._read_json_file('fsd_hud_state.json') end"

@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from balatro_fsd.bridge.balatrobot_adapter import (
-    ActionTranslator,
     SHOP_REROLL_CAP,
+    ActionTranslator,
     StateTranslator,
     apply_shop_reroll_guard,
 )
@@ -70,7 +70,7 @@ class PhysicsProbeFallbackTest(unittest.TestCase):
                 snap, None, None, boss_detail, probe_detail=None
             )
             self.assertEqual(len(py), 64)
-            for idx, (a, b) in enumerate(zip(native, py)):
+            for idx, (a, b) in enumerate(zip(native, py, strict=False)):
                 self.assertTrue(
                     math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6),
                     f"{name}[{idx}]: rust={a} py={b}",
@@ -180,8 +180,8 @@ class PhysicsProbeFallbackTest(unittest.TestCase):
     def test_physics_hint_fills_token_encoder_deltas_with_native_parity(self) -> None:
         try:
             import numpy as np
-
             from balatro_fsd._native import encode_entity_tokens_json
+
             from balatro_fsd.strategy.combat_physics import compute_physics_probe_py
             from balatro_fsd.training.token_encoder import TOKEN_GROUPS, encode_entity_tokens
         except ImportError:

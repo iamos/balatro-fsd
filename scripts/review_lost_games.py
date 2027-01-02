@@ -22,11 +22,7 @@ from typing import Any
 
 # Hide CUDA unless explicitly requested or auto preset may select it.
 _ARGV_LOWER = " ".join(sys.argv).lower()
-if (
-    "cuda" not in _ARGV_LOWER
-    and "v38c-auto" not in _ARGV_LOWER
-    and "v39c-auto" not in _ARGV_LOWER
-):
+if "cuda" not in _ARGV_LOWER and "v38c-auto" not in _ARGV_LOWER and "v39c-auto" not in _ARGV_LOWER:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -111,7 +107,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--candidates-m", type=int, default=4)
-    parser.add_argument("--rollouts-k", type=int, default=32, help="paired CRN worlds per candidate (R2 default 32)")
+    parser.add_argument(
+        "--rollouts-k", type=int, default=32, help="paired CRN worlds per candidate (R2 default 32)"
+    )
     parser.add_argument(
         "--adaptive-rollout-z",
         type=float,
@@ -326,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--n-slots",
         type=int,
         default=4,
-        help="NativeEvalArena slots for Phase-1 seed outcome evaluation (legacy default 4, batched 64..256)",
+        help="NativeEvalArena slots for Phase-1 seed outcome evaluation (legacy default 4, batched 64..256)",  # noqa: E501
     )
     parser.add_argument("--n-threads", type=int, default=4)
     parser.add_argument("--torch-threads", type=int, default=2)
@@ -341,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--pool-subpools",
         type=int,
         default=1,
-        help="K-way split-pool opt-in: 1=single pool, 2/3=ping-pong subpools (each with --pool-slots slots)",
+        help="K-way split-pool opt-in: 1=single pool, 2/3=ping-pong subpools (each with --pool-slots slots)",  # noqa: E501
     )
     parser.add_argument(
         "--cuda-copy-stream",
@@ -444,9 +442,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
     categories_raw = getattr(args, "categories", None)
     categories: tuple[str, ...] | None = None
     if categories_raw is not None and str(categories_raw).strip():
-        categories = tuple(
-            part.strip() for part in str(categories_raw).split(",") if part.strip()
-        )
+        categories = tuple(part.strip() for part in str(categories_raw).split(",") if part.strip())
     max_steps = int(args.max_steps)
     n_slots = int(args.n_slots)
     n_threads = int(args.n_threads)
@@ -465,21 +461,13 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         replay_slots = 1
         pool_slots = min(int(args.pool_slots), 64)
         pool_subpools = 1
-    exit_seed_max_index = int(
-        getattr(args, "exit_seed_max_index", EXIT_TRAIN_MAX_INDEX)
-    )
-    validate_exit_train_seed_range(
-        seeds_start, num_seeds, max_index=exit_seed_max_index
-    )
+    exit_seed_max_index = int(getattr(args, "exit_seed_max_index", EXIT_TRAIN_MAX_INDEX))
+    validate_exit_train_seed_range(seeds_start, num_seeds, max_index=exit_seed_max_index)
     preset_name = getattr(args, "preset", None)
     if is_v39c_preset(preset_name):
-        validate_v39c_seed_window(
-            seeds_start, num_seeds, exit_seed_max_index
-        )
+        validate_v39c_seed_window(seeds_start, num_seeds, exit_seed_max_index)
         validate_v39c_seed_ids(
-            exit_train_seeds(
-                seeds_start, num_seeds, max_index=exit_seed_max_index
-            )
+            exit_train_seeds(seeds_start, num_seeds, max_index=exit_seed_max_index)
         )
     return ReviewConfig(
         seeds_start=seeds_start,
@@ -496,9 +484,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         exempt_panic_sell_min_pwin=bool(args.exempt_panic_sell_min_pwin),
         balanced_extraction=bool(args.balanced_extraction),
         ante_stratified_noncombat=bool(args.ante_stratified_noncombat),
-        noncombat_exploration_injection=bool(
-            args.noncombat_exploration_injection
-        ),
+        noncombat_exploration_injection=bool(args.noncombat_exploration_injection),
         noncombat_candidates_m=int(args.noncombat_candidates_m),
         cps_max_per_blind=int(args.cps_max_per_blind),
         cps_reserved_slots=int(args.cps_reserved_slots),
@@ -507,9 +493,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         pwin_tie_eps=float(args.pwin_tie_eps),
         pwin_tie_se_mult=float(args.pwin_tie_se_mult),
         pwin_tie_metric=str(args.pwin_tie_metric),
-        pwin_tie_clear_rate_min_delta=float(
-            args.pwin_tie_clear_rate_min_delta
-        ),
+        pwin_tie_clear_rate_min_delta=float(args.pwin_tie_clear_rate_min_delta),
         score_ratio_min_delta=float(args.score_ratio_min_delta),
         cps_single_blind_aux=bool(args.cps_single_blind_aux),
         cps_clear_rate_min_delta=float(args.cps_clear_rate_min_delta),
@@ -537,22 +521,16 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         exit_seed_max_index=exit_seed_max_index,
         adaptive_rollout_z=getattr(args, "adaptive_rollout_z", None),
         adaptive_min_rollouts=int(getattr(args, "adaptive_min_rollouts", 0) or 0),
-        drop_unsolvable_exit_rows=bool(
-            getattr(args, "drop_unsolvable_exit_rows", False)
-        ),
+        drop_unsolvable_exit_rows=bool(getattr(args, "drop_unsolvable_exit_rows", False)),
         pwin_floor_eps=float(getattr(args, "pwin_floor_eps", 0.05)),
         paired_gate_mode=str(getattr(args, "paired_gate_mode", "split_half")),
-        paired_fallback_full_k_holm=bool(
-            getattr(args, "paired_fallback_full_k_holm", False)
-        ),
+        paired_fallback_full_k_holm=bool(getattr(args, "paired_fallback_full_k_holm", False)),
         paired_alpha=float(getattr(args, "paired_alpha", 0.05)),
         paired_holm_alpha=float(getattr(args, "paired_holm_alpha", 0.05)),
         paired_min_pairs_fold=int(getattr(args, "paired_min_pairs_fold", 8)),
         paired_min_pairs_total=int(getattr(args, "paired_min_pairs_total", 16)),
         paired_min_nonzero_pairs=int(getattr(args, "paired_min_nonzero_pairs", 4)),
-        paired_max_invalid_pair_frac=float(
-            getattr(args, "paired_max_invalid_pair_frac", 0.05)
-        ),
+        paired_max_invalid_pair_frac=float(getattr(args, "paired_max_invalid_pair_frac", 0.05)),
         paired_delta_tie=float(getattr(args, "paired_delta_tie", 0.02)),
         eb_shrinkage=bool(getattr(args, "eb_shrinkage", True)),
         eb_folds=int(getattr(args, "eb_folds", 5)),
@@ -561,41 +539,25 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         seed_weight_cap=float(getattr(args, "seed_weight_cap", 2.0)),
         positive_mining=bool(getattr(args, "positive_mining", False)),
         positive_candidates_m=int(getattr(args, "positive_candidates_m", 6)),
-        positive_max_inflections=int(
-            getattr(args, "positive_max_inflections", 256)
-        ),
+        positive_max_inflections=int(getattr(args, "positive_max_inflections", 256)),
         positive_max_per_seed=int(getattr(args, "positive_max_per_seed", 2)),
-        positive_window_decisions=int(
-            getattr(args, "positive_window_decisions", 8)
-        ),
+        positive_window_decisions=int(getattr(args, "positive_window_decisions", 8)),
         positive_delta_ni=float(getattr(args, "positive_delta_ni", 0.02)),
         positive_alpha_ni=float(getattr(args, "positive_alpha_ni", 0.05)),
         positive_repeat_k=int(getattr(args, "positive_repeat_k", 16)),
-        positive_row_share_cap=float(
-            getattr(args, "positive_row_share_cap", 0.25)
-        ),
-        positive_weight_share_target=float(
-            getattr(args, "positive_weight_share_target", 0.15)
-        ),
-        positive_weight_share_cap=float(
-            getattr(args, "positive_weight_share_cap", 0.25)
-        ),
-        positive_min_cluster_visit=int(
-            getattr(args, "positive_min_cluster_visit", 3)
-        ),
+        positive_row_share_cap=float(getattr(args, "positive_row_share_cap", 0.25)),
+        positive_weight_share_target=float(getattr(args, "positive_weight_share_target", 0.15)),
+        positive_weight_share_cap=float(getattr(args, "positive_weight_share_cap", 0.25)),
+        positive_min_cluster_visit=int(getattr(args, "positive_min_cluster_visit", 3)),
         positive_min_distinct_seed_support=int(
             getattr(args, "positive_min_distinct_seed_support", 3)
         ),
         positive_min_confirmed_seed_support=int(
             getattr(args, "positive_min_confirmed_seed_support", 2)
         ),
-        positive_near_dup_jaccard=float(
-            getattr(args, "positive_near_dup_jaccard", 0.85)
-        ),
+        positive_near_dup_jaccard=float(getattr(args, "positive_near_dup_jaccard", 0.85)),
         positive_recent_k=int(getattr(args, "positive_recent_k", 2)),
-        positive_gen1_enabled=bool(
-            getattr(args, "positive_gen1_enabled", False)
-        ),
+        positive_gen1_enabled=bool(getattr(args, "positive_gen1_enabled", False)),
     )
 
 

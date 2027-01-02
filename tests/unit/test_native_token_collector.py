@@ -127,8 +127,8 @@ class NativeTokenCollectorTest(unittest.TestCase):
         from balatro_fsd.training.token_online import (
             GLOBAL_TOKEN_DIM,
             GROUP_FLAT_DIM,
-            TOKEN_SEQ_LEN,
             NUM_CAT_FIELDS,
+            TOKEN_SEQ_LEN,
             TokenRolloutBuffer,
             fill_anchor_logits,
         )
@@ -253,7 +253,7 @@ class NativeTokenCollectorTest(unittest.TestCase):
         legacy_dims = {"hand": 8, "jokers": 10, "consumables": 1, "shop": 8, "pack": 7}
         flat = [
             torch.from_numpy(a[..., : legacy_dims[name]])
-            for name, a in zip(ENTITY_TOKEN_GROUPS, flat_group_arrays(grp))
+            for name, a in zip(ENTITY_TOKEN_GROUPS, flat_group_arrays(grp), strict=False)
         ]
         with torch.no_grad():
             expected = anchor(
@@ -471,8 +471,8 @@ class NativeTokenCollectorTest(unittest.TestCase):
     def test_native_card_select_batch_pure_win_and_solver_masks(self) -> None:
 
         import numpy as np
-
         from balatro_fsd._native import NativeHybridVecEnv
+
         from balatro_fsd.training.encoder import HYBRID_OBS_DIM
         from balatro_fsd.training.token_encoder import ENTITY_SLOTS
         from balatro_fsd.training.token_online import (
@@ -567,8 +567,8 @@ class NativeTokenCollectorTest(unittest.TestCase):
 
     def test_native_write_combat_candidates_vec_and_arena(self) -> None:
         import numpy as np
-
         from balatro_fsd._native import NativeEvalArena, NativeHybridVecEnv
+
         from balatro_fsd.training.encoder import HYBRID_OBS_DIM
         from balatro_fsd.training.token_encoder import ENTITY_SLOTS
         from balatro_fsd.training.token_online import (
@@ -706,8 +706,8 @@ class NativeTokenCollectorTest(unittest.TestCase):
         import json
 
         import numpy as np
-
         from balatro_fsd._native import NativeEvalArena
+
         from balatro_fsd.training.encoder import HYBRID_OBS_DIM
         from balatro_fsd.training.token_encoder import ENTITY_SLOTS
         from balatro_fsd.training.token_online import (
@@ -758,8 +758,8 @@ class NativeTokenCollectorTest(unittest.TestCase):
 
     def test_native_hybrid_vec_env_optimize_order_flag(self) -> None:
         import numpy as np
-
         from balatro_fsd._native import NativeHybridVecEnv
+
         from balatro_fsd.training.encoder import HYBRID_OBS_DIM
         from balatro_fsd.training.token_encoder import ENTITY_SLOTS
         from balatro_fsd.training.token_online import (

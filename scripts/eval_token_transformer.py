@@ -47,7 +47,6 @@ from balatro_fsd.review.postmortem import (
     write_postmortem_record,
 )
 from balatro_fsd.review.seed_registry import validate_eval_seed_window
-from balatro_fsd.util.public_paths import public_path_label
 from balatro_fsd.training.encoder import (
     ENTITY_DIM,
     GLOBAL_DIM,
@@ -96,6 +95,7 @@ from balatro_fsd.training.token_online import (
     teacher_logits_and_value,
 )
 from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
+from balatro_fsd.util.public_paths import public_path_label
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36

@@ -1,4 +1,4 @@
-"""Unit tests for V42 CLI wiring, differential LR optimizer, multi-deck/PLR helpers, and run_v42.py."""
+"""Unit tests for V42 CLI wiring, differential LR optimizer, multi-deck/PLR helpers, and run_v42.py."""  # noqa: E501
 
 from __future__ import annotations
 
@@ -205,6 +205,7 @@ class TestV42DifferentialLrAndClassify(unittest.TestCase):
 
         parent_conn, child_conn = mp.Pipe(duplex=True)
         try:
+
             class _AliveProc:
                 def is_alive(self) -> bool:
                     return True
@@ -228,7 +229,7 @@ class TestV42DifferentialLrAndClassify(unittest.TestCase):
 
         producer_src = inspect.getsource(shared_ring.async_producer_process)
         self.assertIn('if msg[0] == "set_fdr_priority":', producer_src)
-        self.assertIn('set_prio_fn(float(prio_val), deck=deck_key)', producer_src)
+        self.assertIn("set_prio_fn(float(prio_val), deck=deck_key)", producer_src)
 
         ppo_src = (ROOT / "src/balatro_fsd/training/ppo_trainer.py").read_text(encoding="utf-8")
         self.assertIn("else async_session", ppo_src)
@@ -333,9 +334,7 @@ class TestV42DifferentialLrAndClassify(unittest.TestCase):
         self.assertAlmostEqual(float(legacy_gate_group["lr_mult"]), 5.0)
         self.assertAlmostEqual(float(legacy_gate_group["weight_decay"]), 0.0)
         self.assertAlmostEqual(float(legacy_adapter_group["lr"]), base_lr * 5.0)
-        self.assertAlmostEqual(
-            float(legacy_adapter_group["weight_decay"]), 1e-4
-        )
+        self.assertAlmostEqual(float(legacy_adapter_group["weight_decay"]), 1e-4)
         self.assertNotIn(gate_lr, [float(g["lr"]) for g in opt_legacy.param_groups])
 
         # Explicit v42_gate_lr isolates ONLY gates with absolute lr and wd=0.
@@ -353,17 +352,11 @@ class TestV42DifferentialLrAndClassify(unittest.TestCase):
         self.assertIs(gate_group["params"][0], gate)
         self.assertAlmostEqual(float(gate_group["lr"]), gate_lr, places=12)
         self.assertAlmostEqual(float(gate_group["weight_decay"]), 0.0, places=12)
-        self.assertAlmostEqual(
-            float(gate_group["lr_mult"]), gate_lr / base_lr, places=6
-        )
+        self.assertAlmostEqual(float(gate_group["lr_mult"]), gate_lr / base_lr, places=6)
         adapter_group = gate_map[id(adapter_weight)]
         self.assertIsNot(adapter_group, gate_group)
-        self.assertAlmostEqual(
-            float(adapter_group["lr"]), base_lr * 5.0, places=12
-        )
-        self.assertAlmostEqual(
-            float(adapter_group["weight_decay"]), 1e-4, places=12
-        )
+        self.assertAlmostEqual(float(adapter_group["lr"]), base_lr * 5.0, places=12)
+        self.assertAlmostEqual(float(adapter_group["weight_decay"]), 1e-4, places=12)
         self.assertNotIn(id(gate), {id(p) for p in adapter_group["params"]})
         # No duplicate/lost trainable params.
         seen: list[int] = []
@@ -417,9 +410,7 @@ class TestV42DifferentialLrAndClassify(unittest.TestCase):
                     v42_gate_lr=bad,  # type: ignore[arg-type]
                 )
         self.assertIsNone(validate_v42_gate_lr_arg(types.SimpleNamespace()))
-        self.assertIsNone(
-            validate_v42_gate_lr_arg(types.SimpleNamespace(v42_gate_lr=None))
-        )
+        self.assertIsNone(validate_v42_gate_lr_arg(types.SimpleNamespace(v42_gate_lr=None)))
         self.assertEqual(
             validate_v42_gate_lr_arg(types.SimpleNamespace(v42_gate_lr=0.0)),
             0.0,
@@ -473,12 +464,18 @@ class TestV42DifferentialLrAndClassify(unittest.TestCase):
         for bad in (-0.1, float("nan"), float("inf"), True):
             with self.assertRaises(ValueError):
                 build_ppo_optimizer(
-                    model, lr=1e-4, device=torch.device("cpu"), v42_backbone_lr_mult=bad  # type: ignore[arg-type]
+                    model,
+                    lr=1e-4,
+                    device=torch.device("cpu"),
+                    v42_backbone_lr_mult=bad,  # type: ignore[arg-type]
                 )
         for bad in (0.0, -1.0, float("nan"), float("inf"), False):
             with self.assertRaises(ValueError):
                 build_ppo_optimizer(
-                    model, lr=1e-4, device=torch.device("cpu"), v42_head_lr_mult=bad  # type: ignore[arg-type]
+                    model,
+                    lr=1e-4,
+                    device=torch.device("cpu"),
+                    v42_head_lr_mult=bad,  # type: ignore[arg-type]
                 )
 
 
@@ -527,12 +524,8 @@ class TestRunV42Driver(unittest.TestCase):
         from balatro_fsd.training.segment_runner import SegmentSpec, build_train_cmd
 
         v42_mod = _load_script_module("_test_run_v42_gate_lr", "scripts/run_v42.py")
-        converge_mod = _load_script_module(
-            "_test_v32a_gate_lr", "scripts/run_v32a_converge.py"
-        )
-        train_mod = _load_script_module(
-            "_test_train_gate_lr", "scripts/train_token_ppo.py"
-        )
+        converge_mod = _load_script_module("_test_v32a_gate_lr", "scripts/run_v32a_converge.py")
+        train_mod = _load_script_module("_test_train_gate_lr", "scripts/train_token_ppo.py")
         train_parser = train_mod.build_parser()
         conv_parser = converge_mod.build_parser()
         self.assertIsNone(train_parser.parse_args([]).v42_gate_lr)
@@ -564,14 +557,13 @@ class TestRunV42Driver(unittest.TestCase):
         self.assertIsNone(SegmentSpec(**base_spec_kwargs).v42_gate_lr)
         cmd_legacy = build_train_cmd(SegmentSpec(**base_spec_kwargs), root=ROOT)
         self.assertNotIn("--v42-gate-lr", cmd_legacy)
-        cmd_gate = build_train_cmd(
-            SegmentSpec(**base_spec_kwargs, v42_gate_lr=0.003), root=ROOT
-        )
+        cmd_gate = build_train_cmd(SegmentSpec(**base_spec_kwargs, v42_gate_lr=0.003), root=ROOT)
         idx = cmd_gate.index("--v42-gate-lr")
         self.assertEqual(cmd_gate[idx + 1], "0.003")
-        self.assertIn("v42_gate_lr=getattr(args, \"v42_gate_lr\", None)", (
-            ROOT / "scripts/run_v32a_converge.py"
-        ).read_text(encoding="utf-8"))
+        self.assertIn(
+            'v42_gate_lr=getattr(args, "v42_gate_lr", None)',
+            (ROOT / "scripts/run_v32a_converge.py").read_text(encoding="utf-8"),
+        )
 
         # build_readout_ab_command / build_main_command propagate option to meta+cmd.
         cmd_ab, meta_ab = v42_mod.build_readout_ab_command(
@@ -626,9 +618,7 @@ class TestRunV42Driver(unittest.TestCase):
         converge_mod = _load_script_module(
             "_test_v32a_gate_lr_pilot", "scripts/run_v32a_converge.py"
         )
-        train_mod = _load_script_module(
-            "_test_train_gate_lr_pilot", "scripts/train_token_ppo.py"
-        )
+        train_mod = _load_script_module("_test_train_gate_lr_pilot", "scripts/train_token_ppo.py")
         converge_parser = converge_mod.build_parser()
         train_parser = train_mod.build_parser()
 
@@ -649,12 +639,8 @@ class TestRunV42Driver(unittest.TestCase):
         )
         meta = json.loads(proc.stdout)
         self.assertEqual(meta["mode"], "gate-lr-pilot")
-        self.assertEqual(
-            meta["out_dir"], "artifacts/v42_gate_lr_pilot/balance_gate_highlr"
-        )
-        self.assertEqual(
-            meta["artifact_prefix"], "entity_token_v42_balance_gate_highlr"
-        )
+        self.assertEqual(meta["out_dir"], "artifacts/v42_gate_lr_pilot/balance_gate_highlr")
+        self.assertEqual(meta["artifact_prefix"], "entity_token_v42_balance_gate_highlr")
         self.assertEqual(meta["segments"], 2)
         self.assertEqual(meta["cycles_per_segment"], 100)
         self.assertFalse(meta["use_v42_decoupled_readout"])
@@ -663,7 +649,9 @@ class TestRunV42Driver(unittest.TestCase):
         self.assertEqual(meta["arm"], "balance_gate")
         self.assertEqual(meta["pilot_variant"], "balance_gate_highlr")
         self.assertTrue(meta["reinit_v42_readout"])
-        self.assertEqual(meta["start_checkpoint"], "artifacts/v41_run/main/entity_token_v41_main_seg6.pt")
+        self.assertEqual(
+            meta["start_checkpoint"], "artifacts/v41_run/main/entity_token_v41_main_seg6.pt"
+        )
         self.assertFalse(meta["start_checkpoint_check"]["checked"])
         self.assertEqual(meta["start_checkpoint_check"]["expected_prefix"], "8ce70ae7")
 
@@ -902,10 +890,7 @@ class TestRunV42Driver(unittest.TestCase):
             self.assertLessEqual(adj_ps[order[i]], adj_ps[order[i + 1]])
 
         def _make_outcomes(prefix: str, n: int, wins: int) -> list[dict[str, Any]]:
-            return [
-                {"seed": f"{prefix}{i}", "won": i < wins}
-                for i in range(n)
-            ]
+            return [{"seed": f"{prefix}{i}", "won": i < wins} for i in range(n)]
 
         def _write_eval_with_outcomes(
             path: Path,
@@ -1012,9 +997,7 @@ class TestRunV42Driver(unittest.TestCase):
                 self.assertIn("exact_p_value", t["paired_mcnemar"])
                 self.assertIn("paired_delta", t["wilson_95"])
                 self.assertIsNotNone(t["holm_p_value"])
-                self.assertGreaterEqual(
-                    t["holm_p_value"], t["paired_mcnemar"]["exact_p_value"]
-                )
+                self.assertGreaterEqual(t["holm_p_value"], t["paired_mcnemar"]["exact_p_value"])
                 self.assertLessEqual(t["holm_p_value"], 1.0)
 
 

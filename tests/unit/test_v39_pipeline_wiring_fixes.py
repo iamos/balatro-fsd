@@ -52,6 +52,7 @@ def _load_script(name: str):
 def _ensure_native_stub() -> None:
     try:
         import balatro_fsd._native  # noqa: F401
+
         return
     except Exception:
         pass
@@ -251,12 +252,8 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
                 self.assertTrue(parsed.allow_v9_to_v10_warmstart)
             else:
                 self.assertEqual(train_cmd[1], "scripts/run_v32a_converge.py")
-                converge_argv = train_cmd[
-                    train_cmd.index("scripts/run_v32a_converge.py") + 1 :
-                ]
-                args = self.converge.parse_converge_args(
-                    converge_argv, physical_cores=8
-                )
+                converge_argv = train_cmd[train_cmd.index("scripts/run_v32a_converge.py") + 1 :]
+                args = self.converge.parse_converge_args(converge_argv, physical_cores=8)
                 self.assertEqual(args.obs_version, "v10_zero_drop")
                 self.assertTrue(args.allow_v9_to_v10_warmstart)
                 lr, min_frac = self.converge.compute_segment_lr_params(
@@ -289,31 +286,21 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
             self.assertEqual(plan["obs_version"], "v11_zero_drop_p2")
             self.assertTrue(plan["allow_v9_to_v11_warmstart"])
             self.assertTrue(plan["allow_v10_to_v11_warmstart"])
-            self.assertEqual(
-                plan["resolved_config"]["obs_version"], "v11_zero_drop_p2"
-            )
+            self.assertEqual(plan["resolved_config"]["obs_version"], "v11_zero_drop_p2")
             train_cmd = plan["stages"][-1]["commands"][0]["command"]
-            self.assertEqual(
-                _flag_value(train_cmd, "--obs-version"), "v11_zero_drop_p2"
-            )
+            self.assertEqual(_flag_value(train_cmd, "--obs-version"), "v11_zero_drop_p2")
             self.assertIn("--allow-v9-to-v11-warmstart", train_cmd)
             self.assertIn("--allow-v10-to-v11-warmstart", train_cmd)
             if end_segment is None:
-                tokens = train_cmd[
-                    train_cmd.index("scripts/train_token_ppo.py") + 1 :
-                ]
+                tokens = train_cmd[train_cmd.index("scripts/train_token_ppo.py") + 1 :]
                 parsed = self.train.build_parser().parse_args(tokens)
                 self.assertEqual(parsed.obs_version, "v11_zero_drop_p2")
                 self.assertTrue(parsed.allow_v9_to_v11_warmstart)
                 self.assertTrue(parsed.allow_v10_to_v11_warmstart)
             else:
                 self.assertEqual(train_cmd[1], "scripts/run_v32a_converge.py")
-                converge_argv = train_cmd[
-                    train_cmd.index("scripts/run_v32a_converge.py") + 1 :
-                ]
-                args = self.converge.parse_converge_args(
-                    converge_argv, physical_cores=8
-                )
+                converge_argv = train_cmd[train_cmd.index("scripts/run_v32a_converge.py") + 1 :]
+                args = self.converge.parse_converge_args(converge_argv, physical_cores=8)
                 self.assertEqual(args.obs_version, "v11_zero_drop_p2")
                 self.assertTrue(args.allow_v9_to_v11_warmstart)
                 self.assertTrue(args.allow_v10_to_v11_warmstart)
@@ -331,9 +318,7 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
                 self.assertTrue(spec.allow_v9_to_v11_warmstart)
                 self.assertTrue(spec.allow_v10_to_v11_warmstart)
                 cmd = self.converge.build_train_cmd(spec, root=REPO)
-                self.assertEqual(
-                    _flag_value(cmd, "--obs-version"), "v11_zero_drop_p2"
-                )
+                self.assertEqual(_flag_value(cmd, "--obs-version"), "v11_zero_drop_p2")
                 self.assertIn("--allow-v9-to-v11-warmstart", cmd)
                 self.assertIn("--allow-v10-to-v11-warmstart", cmd)
 
@@ -503,6 +488,7 @@ class TestP04ValueSupportReprojectionBeforeRollout(unittest.TestCase):
 
     def _run_path_with_spy(self, *, path: str) -> list[str]:
         import balatro_fsd.training.ppo_trainer as ppo
+
         train = _load_script("train_token_ppo")
 
         class _StopAfterFirstRollout(RuntimeError):
@@ -578,9 +564,7 @@ class TestP04ValueSupportReprojectionBeforeRollout(unittest.TestCase):
             def fake_probe(**kwargs):
                 events.append("probe")
                 probe_model = kwargs["model"]
-                self.assertFalse(
-                    bool(getattr(probe_model, "_reproject_before_rollout", False))
-                )
+                self.assertFalse(bool(getattr(probe_model, "_reproject_before_rollout", False)))
                 return {"global": torch.zeros((2, probe_model.global_token_dim))}
 
             def fake_reproject(old_ref, new_model, batch, **kwargs):
@@ -599,9 +583,7 @@ class TestP04ValueSupportReprojectionBeforeRollout(unittest.TestCase):
             def fake_rollout_state(*a, **kwargs):
                 events.append("rollout_state")
                 return types.SimpleNamespace(
-                    env=types.SimpleNamespace(
-                        steering_metrics_json=lambda: "{}"
-                    )
+                    env=types.SimpleNamespace(steering_metrics_json=lambda: "{}")
                 )
 
             def fake_collect(*a, **kwargs):
@@ -618,21 +600,13 @@ class TestP04ValueSupportReprojectionBeforeRollout(unittest.TestCase):
                     pass
 
             with (
-                mock.patch.object(
-                    ppo, "resolve_runtime_microbatch", return_value=runtime_cfg
-                ),
+                mock.patch.object(ppo, "resolve_runtime_microbatch", return_value=runtime_cfg),
                 mock.patch.object(
                     ppo, "_collect_value_support_probe_batch", side_effect=fake_probe
                 ),
-                mock.patch.object(
-                    ppo, "reproject_hl_gauss_value_head", side_effect=fake_reproject
-                ),
-                mock.patch.object(
-                    ppo, "NativeTokenRolloutState", side_effect=fake_rollout_state
-                ),
-                mock.patch.object(
-                    ppo, "collect_rollout_native", side_effect=fake_collect
-                ),
+                mock.patch.object(ppo, "reproject_hl_gauss_value_head", side_effect=fake_reproject),
+                mock.patch.object(ppo, "NativeTokenRolloutState", side_effect=fake_rollout_state),
+                mock.patch.object(ppo, "collect_rollout_native", side_effect=fake_collect),
                 mock.patch.object(ppo, "AsyncCheckpointSaver", _FakeSaver),
                 mock.patch.object(ppo, "finalize_rollout_gae") as gae_mock,
             ):
@@ -677,11 +651,10 @@ class TestP04ValueSupportReprojectionBeforeRollout(unittest.TestCase):
             "new_v_min": -0.5,
             "new_v_max": 1.0,
         }
-        with mock.patch.object(
-            ppo, "clone_model_with_value_support"
-        ) as clone_mock, mock.patch.object(
-            ppo, "reproject_hl_gauss_value_head"
-        ) as reproj_mock:
+        with (
+            mock.patch.object(ppo, "clone_model_with_value_support") as clone_mock,
+            mock.patch.object(ppo, "reproject_hl_gauss_value_head") as reproj_mock,
+        ):
             online: dict[str, Any] = {}
             pending, out_meta = ppo._reproject_pending_value_support(
                 model=object(),
@@ -765,11 +738,11 @@ class TestP11DefaultReviewCategories(unittest.TestCase):
 
     def test_review_cli_default_extracts_pack_and_blind_and_matches_taxonomy(self) -> None:
         review = _load_script("review_lost_games")
+        from balatro_fsd.review.exit_dataset_audit import NONCOMBAT_ANTE_CATEGORIES
         from balatro_fsd.review.postgame_review import (
             CATEGORIES,
             NONCOMBAT_EXPLORATION_CATEGORIES,
         )
-        from balatro_fsd.review.exit_dataset_audit import NONCOMBAT_ANTE_CATEGORIES
 
         parser = review.build_parser()
         args = parser.parse_args(["--checkpoint", "artifacts/ckpt.pt"])
@@ -790,6 +763,7 @@ class TestP11DefaultReviewCategories(unittest.TestCase):
 
     @unittest.skipUnless(HAS_NUMPY, "numpy required")
     def test_default_categories_classify_pack_blind_and_shop_taxonomy(self) -> None:
+        from balatro_fsd.review.exit_dataset_audit import NONCOMBAT_ANTE_CATEGORIES
         from balatro_fsd.review.postgame_review import (
             DEFAULT_REVIEW_CATEGORIES,
             NONCOMBAT_EXPLORATION_CATEGORIES,
@@ -798,7 +772,6 @@ class TestP11DefaultReviewCategories(unittest.TestCase):
             classify_inflection,
             make_public_obs,
         )
-        from balatro_fsd.review.exit_dataset_audit import NONCOMBAT_ANTE_CATEGORIES
 
         def _view(phase_idx: int) -> DecisionView:
             g = np.zeros((211,), dtype=np.float32)
@@ -812,7 +785,14 @@ class TestP11DefaultReviewCategories(unittest.TestCase):
                 stake=8,
                 decision_index=0,
                 phase_idx=phase_idx,
-                phase=("blind_select", "selecting_hand", "round_eval", "shop", "pack_opening", "game_over")[phase_idx],
+                phase=(
+                    "blind_select",
+                    "selecting_hand",
+                    "round_eval",
+                    "shop",
+                    "pack_opening",
+                    "game_over",
+                )[phase_idx],
                 orig_action=PointerAction(3, 0, 0, 0),
                 p_win_prob=0.5,
                 prev_p_win_prob=0.5,
@@ -845,22 +825,16 @@ class TestP12GiseTieBreakFailFast(unittest.TestCase):
             "action_type_mask": at_mask,
             "candidate_valid_mask": torch.tensor([[True, True]], dtype=torch.bool),
             "candidate_count": torch.tensor([2], dtype=torch.long),
-            "candidate_prior_logp": torch.tensor(
-                [[-0.6931472, -0.6931472]], dtype=torch.float32
-            ),
+            "candidate_prior_logp": torch.tensor([[-0.6931472, -0.6931472]], dtype=torch.float32),
             "candidate_mean_pwin": torch.tensor([[0.0, 0.0]], dtype=torch.float32),
             "candidate_se_pwin": torch.tensor([[0.0, 0.0]], dtype=torch.float32),
         }
         if categories is not None:
             batch["categories"] = list(categories)
         if include_ratio:
-            batch["candidate_final_score_ratio"] = torch.tensor(
-                [[0.50, 0.70]], dtype=torch.float32
-            )
+            batch["candidate_final_score_ratio"] = torch.tensor([[0.50, 0.70]], dtype=torch.float32)
         if include_clear:
-            batch["candidate_clear_rate"] = torch.tensor(
-                [[0.25, 0.50]], dtype=torch.float32
-            )
+            batch["candidate_clear_rate"] = torch.tensor([[0.25, 0.50]], dtype=torch.float32)
         return batch
 
     def test_missing_tie_arrays_or_categories_raise_actionable_value_error(self) -> None:
@@ -889,9 +863,7 @@ class TestP12GiseTieBreakFailFast(unittest.TestCase):
         bad_shape = self._batch()
         bad_shape["candidate_final_score_ratio"] = torch.zeros((1, 3), dtype=torch.float32)
         with self.assertRaisesRegex(ValueError, "shape mismatch"):
-            compute_gise_soft_target(
-                bad_shape, device=dev, pwin_tie_score_ratio=True
-            )
+            compute_gise_soft_target(bad_shape, device=dev, pwin_tie_score_ratio=True)
         # Explicit opt-out preserves legacy behavior even without tie arrays/categories.
         pi, log_pi, q, _v = compute_gise_soft_target(
             self._batch(include_ratio=False, categories=None),
@@ -1000,9 +972,7 @@ class TestP13JsonlAcceptanceMetadata(unittest.TestCase):
         rejected = self._review(accepted=False, seed_offset=1)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            paths = write_exit_dataset(
-                [accepted, rejected], tmp / "legacy_accepted.jsonl"
-            )
+            paths = write_exit_dataset([accepted, rejected], tmp / "legacy_accepted.jsonl")
             loaded = load_exit_dataset(tmp / "legacy_accepted.jsonl")
             self.assertEqual(len(loaded["records"]), 1)
             rec = loaded["records"][0]
@@ -1023,12 +993,8 @@ class TestP13JsonlAcceptanceMetadata(unittest.TestCase):
             )
             loaded_all = load_exit_dataset(tmp / "legacy_all.jsonl")
             self.assertEqual(len(loaded_all["records"]), 2)
-            self.assertEqual(
-                [bool(r["accepted"]) for r in loaded_all["records"]], [True, False]
-            )
-            self.assertEqual(
-                [bool(r["is_accepted"]) for r in loaded_all["records"]], [True, False]
-            )
+            self.assertEqual([bool(r["accepted"]) for r in loaded_all["records"]], [True, False])
+            self.assertEqual([bool(r["is_accepted"]) for r in loaded_all["records"]], [True, False])
 
             # Legacy accepted-only JSONL without acceptance keys (pre-fix writer)
             # is still counted as accepted by the JSONL fallback audit path.
@@ -1061,12 +1027,8 @@ class TestP14TruncationReportGate(unittest.TestCase):
             "seed_ids": np.asarray([f"EXIT_TRAIN_{i}" for i in range(n)], dtype=str),
             "phases": np.asarray(["selecting_hand"] * n, dtype=str),
             "categories": np.asarray(["boss_blunder"] * n, dtype=str),
-            "orig_action_type": np.asarray(
-                [cycle_orig[i % 5] for i in range(n)], dtype=np.uint8
-            ),
-            "best_action_type": np.asarray(
-                [cycle_best[i % 5] for i in range(n)], dtype=np.uint8
-            ),
+            "orig_action_type": np.asarray([cycle_orig[i % 5] for i in range(n)], dtype=np.uint8),
+            "best_action_type": np.asarray([cycle_best[i % 5] for i in range(n)], dtype=np.uint8),
             "accepted": np.ones((n,), dtype=np.uint8),
             "is_accepted": np.ones((n,), dtype=np.uint8),
             "delta_pwin": np.full((n,), 0.05, dtype=np.float64),
@@ -1075,16 +1037,10 @@ class TestP14TruncationReportGate(unittest.TestCase):
             "best_se_pwin": np.full((n,), 0.02, dtype=np.float64),
             "global_obs": np.zeros((n, 4), dtype=np.float32),
             "candidate_count": np.full((n,), 2, dtype=np.int32),
-            "candidate_action_types": np.tile(
-                np.asarray([3, 4], dtype=np.uint8), (n, 1)
-            ),
+            "candidate_action_types": np.tile(np.asarray([3, 4], dtype=np.uint8), (n, 1)),
             "candidate_valid_mask": np.ones((n, 2), dtype=np.uint8),
-            "candidate_prior_logp": np.tile(
-                np.asarray([-0.4, -0.9], dtype=np.float32), (n, 1)
-            ),
-            "candidate_se_pwin": np.tile(
-                np.asarray([0.01, 0.02], dtype=np.float32), (n, 1)
-            ),
+            "candidate_prior_logp": np.tile(np.asarray([-0.4, -0.9], dtype=np.float32), (n, 1)),
+            "candidate_se_pwin": np.tile(np.asarray([0.01, 0.02], dtype=np.float32), (n, 1)),
             "candidate_aborted_frac": np.zeros((n, 2), dtype=np.float32),
             "pool_guard_overrides": np.asarray(0.0, dtype=np.float64),
         }
@@ -1184,9 +1140,7 @@ class TestP15AmpBf16CanonicalTrue(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH_AND_NUMPY, "torch+numpy required")
 class TestP17SeedIdsMandatory(unittest.TestCase):
-    def _write_exit_npz(
-        self, path: Path, *, seed_ids: list[str] | None, n: int = 2
-    ) -> Path:
+    def _write_exit_npz(self, path: Path, *, seed_ids: list[str] | None, n: int = 2) -> Path:
         payload: dict[str, Any] = {
             "n_records": np.asarray(n, dtype=np.int64),
             "global_obs": np.zeros((n, 211), dtype=np.float32),
@@ -1229,9 +1183,7 @@ class TestP17SeedIdsMandatory(unittest.TestCase):
             missing = self._write_exit_npz(tmp / "missing.npz", seed_ids=None)
             with self.assertRaisesRegex(ValueError, "seed_ids"):
                 ExitDistillationDataset(missing)
-            mismatched = self._write_exit_npz(
-                tmp / "mismatch.npz", seed_ids=["EXIT_TRAIN_0"]
-            )
+            mismatched = self._write_exit_npz(tmp / "mismatch.npz", seed_ids=["EXIT_TRAIN_0"])
             with self.assertRaisesRegex(ValueError, "seed_ids length mismatch"):
                 ExitDistillationDataset(mismatched)
             empty = self._write_exit_npz(tmp / "empty.npz", seed_ids=[])
@@ -1273,9 +1225,7 @@ class TestP17SeedIdsMandatory(unittest.TestCase):
                     for f in rep_empty["failures"]
                 )
             )
-            mismatched = self._write_exit_npz(
-                tmp / "audit_mismatch.npz", seed_ids=["EXIT_TRAIN_0"]
-            )
+            mismatched = self._write_exit_npz(tmp / "audit_mismatch.npz", seed_ids=["EXIT_TRAIN_0"])
             mismatched.with_suffix(".review_report.json").write_text(
                 json.dumps({"pool_metrics": {"pool_guard_overrides": 0}}),
                 encoding="utf-8",

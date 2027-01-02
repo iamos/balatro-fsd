@@ -1681,7 +1681,7 @@ class LiveStateActionBarrierPollTest(unittest.TestCase):
         barrier = ActionBarrierFSM(
             commit_timeout_s=3.0, settle_timeout_s=5.0, clock=clock
         )
-        pre_view = _make_selecting_hand_view(hands_left=4)
+        _pre_view = _make_selecting_hand_view(hands_left=4)
         post_view = _make_selecting_hand_view(hands_left=3)
         post_view["fsd_meta"] = {"state_epoch": 2, "phase_ready": True}
         receiver = _FakeLiveReceiver([None, None, copy.deepcopy(post_view)], alive=True)

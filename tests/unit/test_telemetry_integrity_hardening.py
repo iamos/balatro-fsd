@@ -10,9 +10,9 @@ from __future__ import annotations
 import ast
 import importlib.util
 import math
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PPO_TRAINER_PATH = REPO_ROOT / "src" / "balatro_fsd" / "training" / "ppo_trainer.py"
@@ -90,8 +90,8 @@ def _simulate_masked_type_kl_scaling(
     temperature: float,
 ) -> float:
     """Pure-Python mirror of ``policy_math.masked_type_teacher_kl``."""
-    t_m = [tv if m else -1.0e9 for tv, m in zip(t_log_probs, mask)]
-    s_m = [sv if m else -1.0e9 for sv, m in zip(s_logits, mask)]
+    t_m = [tv if m else -1.0e9 for tv, m in zip(t_log_probs, mask, strict=False)]
+    s_m = [sv if m else -1.0e9 for sv, m in zip(s_logits, mask, strict=False)]
     inv_t = 1.0 / float(temperature)
     t_sc = [v * inv_t for v in t_m]
     s_sc = [v * inv_t for v in s_m]
@@ -101,7 +101,7 @@ def _simulate_masked_type_kl_scaling(
     s_lse = s_max + math.log(sum(math.exp(v - s_max) for v in s_sc))
     t_lp = [v - t_lse for v in t_sc]
     s_lp = [v - s_lse for v in s_sc]
-    kl = sum(math.exp(tl) * (tl - sl) for tl, sl in zip(t_lp, s_lp))
+    kl = sum(math.exp(tl) * (tl - sl) for tl, sl in zip(t_lp, s_lp, strict=False))
     return kl * (float(temperature) ** 2)
 
 
@@ -294,6 +294,7 @@ class TestTelemetryIntegrityRuntime(unittest.TestCase):
 
     def _make_pointer_model(self, *, dual_priv: bool = False):
         import torch
+
         from balatro_fsd.training.token_model import BalatroEntityTokenTransformer
 
         torch.manual_seed(7)
@@ -313,6 +314,7 @@ class TestTelemetryIntegrityRuntime(unittest.TestCase):
 
     def _make_buffer(self, n: int = 4):
         import numpy as np
+
         from balatro_fsd.training.rollout_buffer import TokenRolloutBuffer
 
         buf = TokenRolloutBuffer(
@@ -339,6 +341,7 @@ class TestTelemetryIntegrityRuntime(unittest.TestCase):
     def test_eval_pre_and_staleness_no_teacher_ignores_poisoned_buffer(self) -> None:
         import numpy as np
         import torch
+
         from balatro_fsd.training.ppo_trainer import eval_pre_and_staleness
 
         model = self._make_pointer_model(dual_priv=False)
@@ -388,6 +391,7 @@ class TestTelemetryIntegrityRuntime(unittest.TestCase):
     def test_ppo_update_populates_pwin_ece_fdr_masked_and_warmup_done(self) -> None:
         import numpy as np
         import torch
+
         from balatro_fsd.training.ppo_trainer import ppo_update
 
         model = self._make_pointer_model(dual_priv=False)

@@ -9,15 +9,18 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
+import logging
 import math
 import os
-from pathlib import Path
 import resource
 import signal
 import sys
 import time
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 try:
     import psutil as _psutil
@@ -177,7 +180,10 @@ def _read_stdlib_rss_gb(pid: int) -> float:
                 return max(0.0, rss_raw / _BYTES_PER_GB)
             return max(0.0, (rss_raw * _BYTES_PER_KB) / _BYTES_PER_GB)
     elif sys.platform.startswith("linux"):
-        with contextlib.suppress(Exception), open(f"/proc/{int(pid)}/statm", encoding="utf-8") as fh:
+        with (
+            contextlib.suppress(Exception),
+            open(f"/proc/{int(pid)}/statm", encoding="utf-8") as fh,
+        ):
             parts = fh.read().split()
             if len(parts) >= 2:
                 pages = int(parts[1])
@@ -491,7 +497,7 @@ def cleanup_segment_boundary(
             continue
         try:
             pid = int(raw)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if pid in seen:
             continue
@@ -631,9 +637,7 @@ class LightweightTBLogger:
             )
             self._jsonl_fh = self._jsonl_path.open("a", encoding="utf-8")
 
-    def log_scalars(
-        self, scalars: Mapping[str, float | int | None], step: int
-    ) -> None:
+    def log_scalars(self, scalars: Mapping[str, float | int | None], step: int) -> None:
         if not self.enabled:
             return
         clean: dict[str, float] = {}
@@ -642,7 +646,7 @@ class LightweightTBLogger:
                 continue
             try:
                 val = float(raw)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             if math.isfinite(val):
                 clean[str(key)] = val
@@ -655,11 +659,9 @@ class LightweightTBLogger:
             elif self._jsonl_fh is not None:
                 import json as _json
 
-                self._jsonl_fh.write(
-                    _json.dumps({"step": int(step), "scalars": clean}) + "\n"
-                )
-        except Exception:
-            pass
+                self._jsonl_fh.write(_json.dumps({"step": int(step), "scalars": clean}) + "\n")
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L660: %s", _exc)
 
     def close(self) -> None:
         if not self.enabled:
@@ -668,12 +670,12 @@ class LightweightTBLogger:
             if obj is not None:
                 try:
                     obj.flush()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L670: %s", _exc)
                 try:
                     obj.close()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L674: %s", _exc)
         self._writer = None
         self._jsonl_fh = None
         self.enabled = False

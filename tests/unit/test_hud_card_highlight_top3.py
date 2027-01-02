@@ -210,9 +210,7 @@ class TestPythonHudOverlaySchema(unittest.TestCase):
             p_win=0.866,
             source="policy",
         )
-        top_actions, selected = self.agent.build_top_actions_and_selected(
-            decision, snap, max_k=3
-        )
+        top_actions, selected = self.agent.build_top_actions_and_selected(decision, snap, max_k=3)
         scores = self.agent.compute_hud_score_fields(snap, decision.expected_score)
         self.assertEqual(len(top_actions), 3)
         self.assertEqual(top_actions[0]["rank"], 1)
@@ -454,9 +452,7 @@ class TestLuaHudOverlayAndTop3(unittest.TestCase):
         self.assertTrue(bool(parsed["is_lethal"]))
         self.assertEqual(len(parsed["top_actions"]), 2)
         self.assertEqual(str(parsed["top_actions"][1]["source"]), "pimc")
-        self.assertEqual(
-            _py_list(parsed["top_actions"][1]["targets"]["pack_cards"]), [0]
-        )
+        self.assertEqual(_py_list(parsed["top_actions"][1]["targets"]["pack_cards"]), [0])
         self.assertEqual(_py_list(parsed["top_actions"][1]["targets"]["hand"]), [1, 3])
         self.assertEqual(str(parsed["selected_action"]["action_type"]), "PickPackCard")
 
@@ -715,7 +711,9 @@ G = {
             "updated_at": WALL_NOW,
         }
         lua.globals().MOCK_FILES["M:/hud/fsd_hud_state.json"] = json.dumps(payload)
-        lua.execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()")
+        lua.execute(
+            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()"  # noqa: E501
+        )
         _draw_reset(lua)
         self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 3)
 
@@ -773,7 +771,9 @@ G.GAME = { chips = { n = 5120 }, blind = { chips = { n = 3200 } } }
         # THINKING with shrunk hand or active play cards -> 0 highlights
         thinking = {**payload, "status": "THINKING"}
         lua.globals().MOCK_FILES["M:/hud/fsd_hud_state.json"] = json.dumps(thinking)
-        lua.execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()")
+        lua.execute(
+            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()"  # noqa: E501
+        )
         _draw_reset(lua)
         self.assertEqual(len(lua.globals().BalatroFSD_HUD._active_overlay_highlights), 0)
         lua.execute("G.play.cards = { {}, {}, {} }")
@@ -797,7 +797,9 @@ G.GAME = { chips = { n = 5120 }, blind = { chips = { n = 3200 } } }
         }
         lua.execute("G.play.cards = {}")
         lua.globals().MOCK_FILES["M:/hud/fsd_hud_state.json"] = json.dumps(fresh5)
-        lua.execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()")
+        lua.execute(
+            "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._state_file_sig = nil; BalatroFSD_HUD._poll_state_file()"  # noqa: E501
+        )
         _draw_reset(lua)
         hl = lua.globals().BalatroFSD_HUD._active_overlay_highlights
         self.assertEqual([int(hl[i]["index0"]) for i in range(1, len(hl) + 1)], [0, 4])

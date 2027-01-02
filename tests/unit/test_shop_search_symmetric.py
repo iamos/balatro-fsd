@@ -38,19 +38,17 @@ class TestShopSearchSymmetric(unittest.TestCase):
     def test_symmetric_scoring_does_not_penalize_next_round(self) -> None:
         # When V(s') == V(s) == 0.5, the action with higher log_pi MUST win,
         # whether it is NextRound (unsimulated) or BuyCard (simulated 1-ply).
-        chosen, follow, kind, overridden, best_s, base_s = (
-            self.mod.select_shop_action_symmetric(
-                base_key=(10, 0),  # NextRound
-                base_value=0.50,
-                base_log_pi=math.log(0.60),
-                sim_1ply={(5, 31): 0.50},
-                sim_1ply_log_pi={(5, 31): math.log(0.30)},
-                sim_2ply={((5, 31), 6): 0.50},
-                sim_2ply_log_pi={((5, 31), 6): math.log(0.30) + math.log(0.50)},
-                unsim_log_pi={(10, 0): math.log(0.60), (9, 0): math.log(0.10)},
-                tau=0.10,
-                margin=0.0,
-            )
+        chosen, follow, kind, overridden, best_s, base_s = self.mod.select_shop_action_symmetric(
+            base_key=(10, 0),  # NextRound
+            base_value=0.50,
+            base_log_pi=math.log(0.60),
+            sim_1ply={(5, 31): 0.50},
+            sim_1ply_log_pi={(5, 31): math.log(0.30)},
+            sim_2ply={((5, 31), 6): 0.50},
+            sim_2ply_log_pi={((5, 31), 6): math.log(0.30) + math.log(0.50)},
+            unsim_log_pi={(10, 0): math.log(0.60), (9, 0): math.log(0.10)},
+            tau=0.10,
+            margin=0.0,
         )
         self.assertEqual(chosen, (10, 0))
         self.assertEqual(follow, -1)
@@ -124,7 +122,8 @@ class TestShopSearchSymmetric(unittest.TestCase):
         at_mask = np.zeros((17,), dtype=bool)
         ent_mask = np.zeros((17, 49), dtype=bool)
         legacy_mask = np.zeros((36,), dtype=bool)
-        # BuyCard slot 0 (31), SellJoker slot 1 (18), Voucher slot 2 (33), Reroll (9), NextRound (10)
+        # BuyCard slot 0 (31), SellJoker slot 1 (18), Voucher slot 2 (33), Reroll (9), NextRound
+        # (10)
         at_mask[[5, 7, 9, 10, 13]] = True
         ent_mask[5, 31] = True
         ent_mask[7, 33] = True

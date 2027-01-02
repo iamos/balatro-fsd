@@ -94,8 +94,7 @@ def load_anchor_manifest(path: Path = DEFAULT_ANCHORS_PATH) -> dict[str, Any]:
         raise ValueError("anchor manifest must be a JSON object")
     if raw.get("schema") != ANCHOR_SCHEMA:
         raise ValueError(
-            f"unexpected anchor manifest schema: {raw.get('schema')!r} "
-            f"(expected {ANCHOR_SCHEMA!r})"
+            f"unexpected anchor manifest schema: {raw.get('schema')!r} (expected {ANCHOR_SCHEMA!r})"
         )
     target_version = raw.get("target_version")
     target_file = raw.get("target_file")
@@ -105,9 +104,7 @@ def load_anchor_manifest(path: Path = DEFAULT_ANCHORS_PATH) -> dict[str, Any]:
         raise ValueError("anchor manifest target_file must be a non-empty string")
     expected_sha256 = raw.get("expected_sha256")
     if expected_sha256 is not None and not _is_sha256_hex(expected_sha256):
-        raise ValueError(
-            "anchor manifest expected_sha256 must be null or 64 lowercase hex chars"
-        )
+        raise ValueError("anchor manifest expected_sha256 must be null or 64 lowercase hex chars")
     anchors = raw.get("anchors")
     if not isinstance(anchors, list) or not anchors:
         raise ValueError("anchor manifest anchors must be a non-empty list")
@@ -127,17 +124,13 @@ def load_anchor_manifest(path: Path = DEFAULT_ANCHORS_PATH) -> dict[str, Any]:
         if not isinstance(pattern, str) or not pattern:
             raise ValueError(f"anchor {anchor_id} pattern must be a non-empty string")
         if position not in ("before", "after", "at"):
-            raise ValueError(
-                f"anchor {anchor_id} position must be one of before/after/at"
-            )
+            raise ValueError(f"anchor {anchor_id} position must be one of before/after/at")
         if (
             not isinstance(expected_count, int)
             or isinstance(expected_count, bool)
             or expected_count < 1
         ):
-            raise ValueError(
-                f"anchor {anchor_id} expected_count must be a positive integer"
-            )
+            raise ValueError(f"anchor {anchor_id} expected_count must be a positive integer")
     manifests = raw.get("manifests")
     if not isinstance(manifests, Mapping) or not manifests:
         raise ValueError("anchor manifest manifests must be a non-empty object")
@@ -154,13 +147,10 @@ def load_anchor_manifest(path: Path = DEFAULT_ANCHORS_PATH) -> dict[str, Any]:
         ):
             value = spec.get(field_name)
             if not isinstance(value, str) or not value.strip():
-                raise ValueError(
-                    f"manifest spec {mod_key}.{field_name} must be a non-empty string"
-                )
+                raise ValueError(f"manifest spec {mod_key}.{field_name} must be a non-empty string")
         if spec["anchor_id"] not in seen_ids:
             raise ValueError(
-                f"manifest spec {mod_key} references unknown anchor_id "
-                f"{spec['anchor_id']!r}"
+                f"manifest spec {mod_key} references unknown anchor_id {spec['anchor_id']!r}"
             )
         times = spec.get("times")
         if not isinstance(times, int) or isinstance(times, bool) or times < 1:
@@ -288,14 +278,8 @@ def validate_lovely_toml(
             patch
             for patch in module_patches
             if patch.get("before") == target_file
-            and (
-                expected_module_source is None
-                or patch.get("source") == expected_module_source
-            )
-            and (
-                expected_module_name is None
-                or patch.get("name") == expected_module_name
-            )
+            and (expected_module_source is None or patch.get("source") == expected_module_source)
+            and (expected_module_name is None or patch.get("name") == expected_module_name)
         ]
         if not matching_mod:
             issues.append(
@@ -319,8 +303,7 @@ def validate_lovely_toml(
             matching_pat = [
                 patch
                 for patch in pattern_patches
-                if patch.get("target") == target_file
-                and patch.get("pattern") == req_pattern
+                if patch.get("target") == target_file and patch.get("pattern") == req_pattern
             ]
             if not matching_pat:
                 issues.append(
@@ -374,8 +357,7 @@ def validate_lovely_toml(
         issues.append(
             AnchorIssue(
                 "version_comment_missing",
-                f"{toml_path.name} does not reference target Balatro version "
-                f"{expected_version}",
+                f"{toml_path.name} does not reference target Balatro version {expected_version}",
                 severity="warning",
             )
         )
@@ -487,14 +469,14 @@ def read_main_lua_bytes(
                 member = archive_member
                 if member not in names:
                     matches = [
-                        name for name in names if name.replace("\\", "/").endswith(f"/{archive_member}")
+                        name
+                        for name in names
+                        if name.replace("\\", "/").endswith(f"/{archive_member}")
                     ]
                     if len(matches) == 1:
                         member = matches[0]
                     else:
-                        raise ValueError(
-                            f"archive {target.name} does not contain {archive_member}"
-                        )
+                        raise ValueError(f"archive {target.name} does not contain {archive_member}")
                 return zf.read(member), f"{target.name}!{member}"
         except (OSError, zipfile.BadZipFile, KeyError) as exc:
             raise ValueError(f"unable to read {archive_member} from {target.name}: {exc}") from exc

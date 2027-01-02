@@ -19,8 +19,8 @@ from balatro_fsd.training.obs_versions import (
     global_token_dim_for_version,
     group_dims_for_version,
 )
-from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS
 from balatro_fsd.training.policy_math import sample_pointer_policy
+from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS
 from balatro_fsd.training.token_model import (
     POINTER_ACT_PICK_PACK_ITEM,
     POINTER_ACT_USE_CONSUMABLE,
@@ -99,8 +99,8 @@ class TestSanitizeUnsatisfiableCardEntityMasks(unittest.TestCase):
         slot0 = POINTER_CARD_ENTITY_SLOTS[0]  # 27 (bad Aura)
         slot1 = POINTER_CARD_ENTITY_SLOTS[1]  # 28 (valid consumable)
         at_mask[0] = (1 << POINTER_ACT_PLAY_SUBSET) | (1 << POINTER_ACT_USE_CONSUMABLE)
-        ent_mask[0, POINTER_ACT_USE_CONSUMABLE] = (
-            (np.uint64(1) << np.uint64(slot0)) | (np.uint64(1) << np.uint64(slot1))
+        ent_mask[0, POINTER_ACT_USE_CONSUMABLE] = (np.uint64(1) << np.uint64(slot0)) | (
+            np.uint64(1) << np.uint64(slot1)
         )
         # slot 0: Aura with no editionless targets
         c_act[0, 0] = 1
@@ -334,10 +334,14 @@ class TestSanitizeUnsatisfiableCardEntityMasks(unittest.TestCase):
         g_dims = group_dims_for_version(model.obs_version)
         g = torch.zeros((bsz, g_dim), dtype=torch.float32, device=device)
         groups = [
-            torch.zeros((bsz, model.group_max_slots[name], g_dims[name]), dtype=torch.float32, device=device)
+            torch.zeros(
+                (bsz, model.group_max_slots[name], g_dims[name]), dtype=torch.float32, device=device
+            )
             for name in model.token_groups
         ]
-        cats = torch.zeros((bsz, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS), dtype=torch.long, device=device)
+        cats = torch.zeros(
+            (bsz, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS), dtype=torch.long, device=device
+        )
         pad = torch.from_numpy(pad_buf.astype(bool)).to(device)
         at_bool = (
             (at_mask[:, None] >> np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)[None, :])

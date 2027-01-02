@@ -490,7 +490,10 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         ):
             if forbidden == "Invoke-ConditionalNativeRebuild -Repo":
                 # Guarded helper call is allowed for printing the rebuild plan; it returns early.
-                self.assertIn("if ($script:DryRun)", _extract_ps_function(self.text, "Invoke-ConditionalNativeRebuild"))
+                self.assertIn(
+                    "if ($script:DryRun)",
+                    _extract_ps_function(self.text, "Invoke-ConditionalNativeRebuild"),
+                )
                 continue
             self.assertNotIn(forbidden, dry_block, forbidden)
 
@@ -512,7 +515,9 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         )
         rebuild_fn = _extract_ps_function(self.text, "Invoke-ConditionalNativeRebuild")
         self.assertLess(rebuild_fn.index("if ($script:DryRun)"), rebuild_fn.index("& cargo build"))
-        self.assertIn("dry-run complete; no network, build, lock, or launch actions performed", main)
+        self.assertIn(
+            "dry-run complete; no network, build, lock, or launch actions performed", main
+        )
 
     def test_repo_root_and_hud_dir_resolution(self) -> None:
         repo_fn = _extract_ps_function(self.text, "Resolve-RepoRoot")
@@ -530,8 +535,12 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
 
         main = _ps_main(self.text)
         self.assertIn("$script:RepoRoot = Resolve-RepoRoot -Explicit $RepoRoot", main)
-        self.assertIn('$script:LogFile = Join-Path $script:ArtifactsDir "live_autolaunch.log"', main)
-        self.assertIn('$script:LockPath = Join-Path $script:ArtifactsDir "live_autolaunch.lock"', main)
+        self.assertIn(
+            '$script:LogFile = Join-Path $script:ArtifactsDir "live_autolaunch.log"', main
+        )
+        self.assertIn(
+            '$script:LockPath = Join-Path $script:ArtifactsDir "live_autolaunch.lock"', main
+        )
 
     def test_release_lookup_download_tmp_atomic_rename_and_offline_fallback(self) -> None:
         release_fn = _extract_ps_function(self.text, "Get-LatestReleasePlan")
@@ -595,14 +604,16 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         self.assertIn("Test-SafeGitHubDownloadUrl", self.text)
 
         newest_fn = _extract_ps_function(self.text, "Resolve-NewestLocalCheckpoint")
-        self.assertIn('Get-ChildItem -LiteralPath $script:ArtifactsDir -File -Filter "*.pt"', newest_fn)
+        self.assertIn(
+            'Get-ChildItem -LiteralPath $script:ArtifactsDir -File -Filter "*.pt"', newest_fn
+        )
         self.assertIn("$_.Length -gt 0", newest_fn)
         self.assertIn("Sort-Object LastWriteTimeUtc, Name", newest_fn)
         self.assertIn("Test-PathUnderRoot", newest_fn)
         self.assertIn("Test-CheckpointFile", newest_fn)
 
         sync_fn = _extract_ps_function(self.text, "Sync-ReleaseCheckpoint")
-        self.assertIn('if ($null -eq $ReleaseInfo)', sync_fn)
+        self.assertIn("if ($null -eq $ReleaseInfo)", sync_fn)
         self.assertLess(
             sync_fn.index("if ($null -eq $ReleaseInfo)"),
             sync_fn.index("Resolve-NewestLocalCheckpoint"),
@@ -639,7 +650,12 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         self.assertIn("existing local checkpoint failed verified size/SHA-256 validation", sync_fn)
         # Download failure/empty branches must fall back without crashing.
         self.assertIn("checkpoint download failed safely", sync_fn)
-        for helper in ("Test-SafeReleaseTag", "Test-SafeAssetName", "Test-PathUnderRoot", "Test-CheckpointFile"):
+        for helper in (
+            "Test-SafeReleaseTag",
+            "Test-SafeAssetName",
+            "Test-PathUnderRoot",
+            "Test-CheckpointFile",
+        ):
             self.assertIn(f"function {helper}", self.text)
         checkpoint_fn = _extract_ps_function(self.text, "Test-CheckpointFile")
         self.assertIn("Get-FileHash -LiteralPath $Path -Algorithm SHA256", checkpoint_fn)
@@ -669,25 +685,50 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         self.assertIn("Needed = $false", decision_fn)
         self.assertIn("Needed = $true", decision_fn)
         self.assertIn("$stampText -ne $cratesHash", decision_fn)
-        self.assertLess(decision_fn.index("if ($stampText.Length -eq 0)"), decision_fn.index("$stampText -ne $cratesHash"))
-        self.assertLess(decision_fn.index("$stampText -ne $cratesHash"), decision_fn.rindex("if ($nativeMissing)"))
+        self.assertLess(
+            decision_fn.index("if ($stampText.Length -eq 0)"),
+            decision_fn.index("$stampText -ne $cratesHash"),
+        )
+        self.assertLess(
+            decision_fn.index("$stampText -ne $cratesHash"),
+            decision_fn.rindex("if ($nativeMissing)"),
+        )
 
         rebuild_fn = _extract_ps_function(self.text, "Invoke-ConditionalNativeRebuild")
         self.assertIn("if (-not $Decision.Needed)", rebuild_fn)
         self.assertIn("native rebuild skipped (0s)", rebuild_fn)
-        self.assertIn("& cargo build --release -p balatro-py --features pyo3/extension-module", rebuild_fn)
-        self.assertIn('Join-Path (Join-Path (Join-Path $Repo "target") "release") "_native.dll"', rebuild_fn)
+        self.assertIn(
+            "& cargo build --release -p balatro-py --features pyo3/extension-module", rebuild_fn
+        )
+        self.assertIn(
+            'Join-Path (Join-Path (Join-Path $Repo "target") "release") "_native.dll"', rebuild_fn
+        )
         self.assertIn('$tmpNative = $Decision.NativePath + ".tmp." + $PID', rebuild_fn)
         self.assertIn("Copy-Item -LiteralPath $builtDll -Destination $tmpNative -Force", rebuild_fn)
-        self.assertIn("Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath -Force", rebuild_fn)
-        self.assertNotIn("Copy-Item -LiteralPath $builtDll -Destination $Decision.NativePath -Force", rebuild_fn)
+        self.assertIn(
+            "Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath -Force", rebuild_fn
+        )
+        self.assertNotIn(
+            "Copy-Item -LiteralPath $builtDll -Destination $Decision.NativePath -Force", rebuild_fn
+        )
         self.assertIn("native rebuild failed", rebuild_fn)
         self.assertIn("git-unavailable-native-missing", decision_fn)
         self.assertIn("NativeMissing = $nativeMissing", decision_fn)
-        self.assertLess(rebuild_fn.index("if (-not $Decision.Needed)"), rebuild_fn.index("if ($script:DryRun)"))
-        self.assertLess(rebuild_fn.index("if ($buildExit -ne 0)"), rebuild_fn.index("Copy-Item -LiteralPath $builtDll"))
-        self.assertLess(rebuild_fn.index("Copy-Item -LiteralPath $builtDll"), rebuild_fn.index("Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath"))
-        self.assertLess(rebuild_fn.index("Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath"), rebuild_fn.index("Move-Item -LiteralPath $tmpStamp"))
+        self.assertLess(
+            rebuild_fn.index("if (-not $Decision.Needed)"), rebuild_fn.index("if ($script:DryRun)")
+        )
+        self.assertLess(
+            rebuild_fn.index("if ($buildExit -ne 0)"),
+            rebuild_fn.index("Copy-Item -LiteralPath $builtDll"),
+        )
+        self.assertLess(
+            rebuild_fn.index("Copy-Item -LiteralPath $builtDll"),
+            rebuild_fn.index("Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath"),
+        )
+        self.assertLess(
+            rebuild_fn.index("Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath"),
+            rebuild_fn.index("Move-Item -LiteralPath $tmpStamp"),
+        )
         self.assertIn('$tmpStamp = $Decision.StampPath + ".tmp"', rebuild_fn)
         self.assertIn('SetEnvironmentVariable("PYO3_PYTHON"', rebuild_fn)
         self.assertIn("git unavailable", rebuild_fn.lower())
@@ -765,7 +806,7 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
             self.assertIn(needle, args_fn, needle)
 
         main = _ps_main(self.text)
-        self.assertIn("WindowStyle = \"Hidden\"", main)
+        self.assertIn('WindowStyle = "Hidden"', main)
         self.assertIn("WorkingDirectory = $script:RepoRoot", main)
         self.assertIn("PassThru = $true", main)
         self.assertIn("$agentProcess.WaitForExit()", main)
@@ -807,7 +848,9 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             lowered = text.lower()
             for pattern in hardcoded_patterns:
-                self.assertIsNone(pattern.search(text), f"PII pattern {pattern.pattern!r} in {path}")
+                self.assertIsNone(
+                    pattern.search(text), f"PII pattern {pattern.pattern!r} in {path}"
+                )
             for literal in sensitive_literals:
                 self.assertNotIn(literal, lowered, f"Personal literal in {path}")
             for ip_match in re.finditer(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", text):
@@ -858,16 +901,16 @@ class Win11HudInstallHookTest(unittest.TestCase):
             '"auto_launch"',
             "ConvertFrom-Json",
             "ConvertTo-Json",
-            "Add-Member -NotePropertyName \"repo_dir\"",
-            "Add-Member -NotePropertyName \"auto_sync_launch\"",
-            "Add-Member -NotePropertyName \"auto_launch\"",
+            'Add-Member -NotePropertyName "repo_dir"',
+            'Add-Member -NotePropertyName "auto_sync_launch"',
+            'Add-Member -NotePropertyName "auto_launch"',
             "sync_and_launch_live.ps1",
-            "Copy-Item -Path (Join-Path $SourceDir \"*\")",
+            'Copy-Item -Path (Join-Path $SourceDir "*")',
         ):
             self.assertIn(needle, text, needle)
         # Existing config must be merged (not overwritten blindly).
         self.assertIn("Get-Content -LiteralPath $ConfigPath -Raw", text)
-        self.assertIn("if ($Config.PSObject.Properties.Name -contains \"repo_dir\")", text)
+        self.assertIn('if ($Config.PSObject.Properties.Name -contains "repo_dir")', text)
         self.assertIn("$Config.repo_dir = $RepoRootWin", text)
         self.assertNotIn("Remove-Item -LiteralPath $ConfigPath", text)
 
@@ -889,7 +932,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         if LuaRuntime is not None:
             lua = LuaRuntime(unpack_returned_tuples=True)
             compile_fn = lua.eval(
-                "function(src) local f, err = load(src, 'BalatroFSD_HUD.lua'); return f ~= nil, err end"
+                "function(src) local f, err = load(src, 'BalatroFSD_HUD.lua'); return f ~= nil, err end"  # noqa: E501
             )
             ok, err = compile_fn(source)
             self.assertTrue(ok, f"Lua compile error: {err}")
@@ -912,8 +955,8 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             '"Bypass"',
             '"-WindowStyle"',
             '"Hidden"',
-            'write_detached_wmi_vbs',
-            'build_detached_wmi_vbs',
+            "write_detached_wmi_vbs",
+            "build_detached_wmi_vbs",
             'Set wmi = GetObject("winmgmts:',
             'wmi.Get("Win32_Process")',
             "startup.ShowWindow = 0",
@@ -921,7 +964,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             "startup.EnvironmentVariables = envVars",
             "Set inParams.ProcessStartupInformation = startup",
             "Function BuildEnvVars(shell, srcPath)",
-            'HUD._auto_sync_handled and cfg.auto_sync_launch ~= false',
+            "HUD._auto_sync_handled and cfg.auto_sync_launch ~= false",
             "auto_launch delegated to sync_and_launch_live.ps1",
             "pcall(maybe_launch_auto_sync)",
         ):
@@ -929,7 +972,9 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         self.assertNotIn("start /b", source)
         self.assertNotIn("shell.Run", source)
         self.assertNotIn("inParams.EnvironmentVariables", source)
-        self.assertLess(source.index("install_hooks()"), source.rindex("pcall(maybe_launch_auto_sync)"))
+        self.assertLess(
+            source.index("install_hooks()"), source.rindex("pcall(maybe_launch_auto_sync)")
+        )
         # Existing HUD fallback launcher path is preserved (now detached via WMI).
         self.assertIn("wscript.exe //B //Nologo", source)
         self.assertIn("launch_agent.vbs", source)
@@ -946,7 +991,9 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             CONFIG_PATH: json.dumps({"repo_dir": REPO_A, "auto_launch": True}),
             _script_path(REPO_A): "-- launcher script",
         }
-        result = _run_hud_lua(env_vars={"APPDATA": r"C:\BalatroData\Roaming"}, files=files, windows=True)
+        result = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"}, files=files, windows=True
+        )
         self.assertEqual(len(result["launches"]), 1, result)
         cmd = result["launches"][0]
         self.assertTrue(cmd.startswith("wscript.exe //B //Nologo "))
@@ -1015,9 +1062,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         logs_table = res["lua"].globals().MOCK_LOGS
         helper_path = MOD_DIR + r"\launch_manual_sync.vbs"
         helper_entries = logs_table[helper_path]
-        helper = "".join(
-            str(helper_entries[i]) for i in range(1, len(helper_entries) + 1)
-        )
+        helper = "".join(str(helper_entries[i]) for i in range(1, len(helper_entries) + 1))
         self.assertIn("Win32_Process", helper)
         self.assertIn("ShowWindow = 0", helper)
         self.assertIn("sync_and_launch_live.ps1", helper)
@@ -1043,9 +1088,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         self.assertNotIn("stale-ckpt.pt", helper)
         self.assertNotIn("run_balatrobot_agent.py", helper)
         log_entries = logs_table[HUD_LOG_PATH]
-        log_text = "".join(
-            str(log_entries[i]) for i in range(1, len(log_entries) + 1)
-        )
+        log_text = "".join(str(log_entries[i]) for i in range(1, len(log_entries) + 1))
         self.assertIn("launch_manual_sync launch:", log_text)
         self.assertIn("launch_manual_sync target:", log_text)
         self.assertIn("launch(manual) delegated to sync_and_launch_live.ps1", log_text)
@@ -1079,9 +1122,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         self.assertIn("launch_auto_sync.vbs", res["launches"][0])
         logs_table = res["lua"].globals().MOCK_LOGS
         helper_entries = logs_table[MOD_DIR + r"\launch_auto_sync.vbs"]
-        helper = "".join(
-            str(helper_entries[i]) for i in range(1, len(helper_entries) + 1)
-        )
+        helper = "".join(str(helper_entries[i]) for i in range(1, len(helper_entries) + 1))
         for needle in (
             '-Url ""http://127.0.0.1:47997""',
             "-DelayMs 850",
@@ -1128,9 +1169,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         self.assertIn("launch_agent_direct.vbs", str(launches_table[1]))
         logs_table = res["lua"].globals().MOCK_LOGS
         helper_entries = logs_table[MOD_DIR + r"\launch_agent_direct.vbs"]
-        helper = "".join(
-            str(helper_entries[i]) for i in range(1, len(helper_entries) + 1)
-        )
+        helper = "".join(str(helper_entries[i]) for i in range(1, len(helper_entries) + 1))
         self.assertIn("fallback-ckpt.pt", helper)
         self.assertIn('--url ""http://127.0.0.1:47998""', helper)
         self.assertIn("--delay-ms 650", helper)
@@ -1142,9 +1181,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         self.assertIn("--exporter-port 47831", helper)
         self.assertIn("--no-auto-restart", helper)
         log_entries = logs_table[HUD_LOG_PATH]
-        log_text = "".join(
-            str(log_entries[i]) for i in range(1, len(log_entries) + 1)
-        )
+        log_text = "".join(str(log_entries[i]) for i in range(1, len(log_entries) + 1))
         self.assertIn("using direct fallback", log_text)
 
     @unittest.skipIf(LuaRuntime is None, "lupa Lua runtime not available")
@@ -1153,7 +1190,9 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             CONFIG_PATH: json.dumps({"repo_dir": REPO_A, "auto_sync_launch": False}),
             _script_path(REPO_A): "-- launcher script",
         }
-        off = _run_hud_lua(env_vars={"APPDATA": r"C:\BalatroData\Roaming"}, files=off_files, windows=True)
+        off = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"}, files=off_files, windows=True
+        )
         self.assertEqual(off["launches"], [])
         self.assertIn("auto_sync skip: auto_sync_launch=false", off["logs"].get(HUD_LOG_PATH, ""))
 
@@ -1224,7 +1263,9 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         }
         nonwin = _run_hud_lua(env_vars={}, files=nonwin_files, windows=False)
         self.assertEqual(nonwin["launches"], [])
-        self.assertIn("auto_sync skip: non-Windows environment", nonwin["logs"].get("fsd_hud_launch.log", ""))
+        self.assertIn(
+            "auto_sync skip: non-Windows environment", nonwin["logs"].get("fsd_hud_launch.log", "")
+        )
 
 
 class Win11DocsTest(unittest.TestCase):

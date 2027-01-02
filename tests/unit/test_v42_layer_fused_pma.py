@@ -438,6 +438,9 @@ class TestV42LayerFusedPMA(unittest.TestCase):
         )
 
     def test_v41_warmstart_backward_reinit_and_repr_health(self) -> None:
+        # Prefer real V41 seg6 checkpoint if present in checkout or via env var; else synthetic.
+        import os
+
         import torch
 
         from balatro_fsd.diagnostics.repr_health import (
@@ -449,9 +452,6 @@ class TestV42LayerFusedPMA(unittest.TestCase):
             load_token_checkpoint,
             save_token_checkpoint,
         )
-
-        # Prefer real V41 seg6 checkpoint if present in checkout or via env var; else synthetic.
-        import os
 
         env_ckpt = os.environ.get("BALATRO_V41_SEG6_CKPT")
         real_ckpt = (
@@ -642,6 +642,7 @@ class TestV42LayerFusedPMA(unittest.TestCase):
 
     def test_optimizer_grouping_and_run_v42_cli_wiring(self) -> None:
         import importlib.util
+
         import torch
 
         from balatro_fsd.training.ppo_trainer import (

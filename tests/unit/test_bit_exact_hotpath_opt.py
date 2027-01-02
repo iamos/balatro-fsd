@@ -38,9 +38,7 @@ def _reference_subset_forward(head, cls_out, hand_out, hand_valid, masks, feats,
     counts_l = counts.to(device=device, dtype=torch.long).reshape(-1, 1)
     valid_mask = slot_idx < counts_l
     neg_fill = torch.finfo(dtype).min
-    col_max = feats_d.masked_fill(~valid_mask.unsqueeze(-1), neg_fill).amax(
-        dim=1, keepdim=True
-    )
+    col_max = feats_d.masked_fill(~valid_mask.unsqueeze(-1), neg_fill).amax(dim=1, keepdim=True)
     col_max = torch.where(
         (counts_l > 0).unsqueeze(-1),
         col_max,
@@ -52,9 +50,7 @@ def _reference_subset_forward(head, cls_out, hand_out, hand_valid, masks, feats,
         scale[0] = 20.0
         diff = diff * scale
     rel_max = diff.clamp(-5.0, 0.0)
-    is_col_max = ((feats_d >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)).to(
-        dtype=dtype
-    )
+    is_col_max = ((feats_d >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)).to(dtype=dtype)
     phys_in = torch.cat([feats_d, rel_max, is_col_max], dim=-1)
     phys = head.phys_proj(phys_in)
     h = head.norm(sel_sum + keep_sum + ctx + phys)
@@ -99,18 +95,16 @@ def _reference_card_target_terms(
 
     device = encoded.device
     bsz = encoded.shape[0]
-    active, allowed, forced, min_k, max_k, q_base, hand_key, hand_val = (
-        model._pointer_card_meta(
-            encoded,
-            hand_out,
-            chosen_action_type,
-            chosen_entity_slot,
-            card_active,
-            card_min,
-            card_max,
-            card_allowed,
-            card_forced,
-        )
+    active, allowed, forced, min_k, max_k, q_base, hand_key, hand_val = model._pointer_card_meta(
+        encoded,
+        hand_out,
+        chosen_action_type,
+        chosen_entity_slot,
+        card_active,
+        card_min,
+        card_max,
+        card_allowed,
+        card_forced,
     )
     hand_valid_bits = model._hand_valid_bits(pad_mask, model._hand_start, 16)
     target_bits = target_hand_mask.to(device=device, dtype=torch.long).reshape(-1) & 0xFFFF
@@ -128,8 +122,7 @@ def _reference_card_target_terms(
         )
     forced_safe = forced_slot.clamp(0, 15)
     has_forced = (forced_slot >= 0) & (
-        (target_bits & torch.bitwise_left_shift(torch.ones_like(target_bits), forced_safe))
-        != 0
+        (target_bits & torch.bitwise_left_shift(torch.ones_like(target_bits), forced_safe)) != 0
     )
     slots = torch.full(
         (bsz, POINTER_CARD_MAX_STEPS),
@@ -139,9 +132,7 @@ def _reference_card_target_terms(
     )
     if bool(has_forced.any()):
         slots[has_forced, 0] = forced_slot[has_forced]
-    first_mat = has_forced.unsqueeze(1) & (
-        bit_pos.unsqueeze(0) == forced_safe.unsqueeze(1)
-    )
+    first_mat = has_forced.unsqueeze(1) & (bit_pos.unsqueeze(0) == forced_safe.unsqueeze(1))
     others = selected_mat & ~first_mat
     rank = others.long().cumsum(dim=1) - 1 + has_forced.long().unsqueeze(1)
     for i in range(16):
@@ -156,8 +147,8 @@ def _reference_card_target_terms(
     total_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
     total_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
     for t in range(POINTER_CARD_MAX_STEPS):
-        step_active = active & (t < max_k) & (
-            (t < count_raw) | ((t == count_raw) & (count_raw < max_k))
+        step_active = (
+            active & (t < max_k) & ((t < count_raw) | ((t == count_raw) & (count_raw < max_k)))
         )
         choice_mask = model._pointer_card_choice_mask(
             selected_bits,
@@ -263,14 +254,10 @@ class BitExactHotpathOptTest(unittest.TestCase):
         gen = torch.Generator(device="cpu").manual_seed(23)
         global_feats = torch.randn(bsz, model.global_token_dim, generator=gen)
         groups = [
-            torch.randn(
-                bsz, model.group_max_slots[name], model.group_dims[name], generator=gen
-            )
+            torch.randn(bsz, model.group_max_slots[name], model.group_dims[name], generator=gen)
             for name in model.token_groups
         ]
-        cat_ids = torch.zeros(
-            bsz, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long
-        )
+        cat_ids = torch.zeros(bsz, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long)
         pad = torch.ones(bsz, TOKEN_SEQ_LEN, dtype=torch.bool)
         pad[:, 0] = False
         pad[:, 1:6] = False
@@ -309,12 +296,16 @@ class BitExactHotpathOptTest(unittest.TestCase):
         self.assertLessEqual((cls_opt.grad - cls_ref.grad).abs().max().item(), 1e-5)
         self.assertLessEqual((hand_opt.grad - hand_ref.grad).abs().max().item(), 1e-5)
         for (n1, p1), (n2, p2) in zip(
-            model.play_scorer.named_parameters(), ref_play.named_parameters()
+            model.play_scorer.named_parameters(),
+            ref_play.named_parameters(),
+            strict=False,
         ):
             self.assertEqual(n1, n2)
             self.assertLessEqual((p1.grad - p2.grad).abs().max().item(), 1e-5)
         for (n1, p1), (n2, p2) in zip(
-            model.disc_scorer.named_parameters(), ref_disc.named_parameters()
+            model.disc_scorer.named_parameters(),
+            ref_disc.named_parameters(),
+            strict=False,
         ):
             self.assertEqual(n1, n2)
             self.assertLessEqual((p1.grad - p2.grad).abs().max().item(), 1e-5)
@@ -381,9 +372,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
                 )
                 for name in model.token_groups
             ]
-            cat_ids = torch.zeros(
-                bsz, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long
-            )
+            cat_ids = torch.zeros(bsz, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long)
             pad = torch.ones(bsz, TOKEN_SEQ_LEN, dtype=torch.bool)
             pad[:, 0] = False
             pad[:, 1:6] = False
@@ -397,9 +386,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
             p_ref = _reference_subset_forward(
                 ref_play, cls_out, hand_out, ~hand_pad_mask, masks, feats, counts
             )
-            p_opt = model.play_scorer(
-                cls_out, hand_out, ~hand_pad_mask, masks, feats, counts
-            )
+            p_opt = model.play_scorer(cls_out, hand_out, ~hand_pad_mask, masks, feats, counts)
             self.assertLessEqual((p_opt - p_ref).abs().max().item(), 1e-5)
 
     def test_pointer_card_target_active_slice_and_zero_sync(self) -> None:
@@ -444,12 +431,31 @@ class BitExactHotpathOptTest(unittest.TestCase):
         c_forced = torch.zeros(bsz, 9, dtype=torch.long)
 
         lp_o, ent_o = model_opt._pointer_card_target_terms(
-            encoded_base, hand_base, pad, actions_zero, slots_zero, targets_zero,
-            c_active, c_min, c_max, c_allowed, c_forced,
+            encoded_base,
+            hand_base,
+            pad,
+            actions_zero,
+            slots_zero,
+            targets_zero,
+            c_active,
+            c_min,
+            c_max,
+            c_allowed,
+            c_forced,
         )
         lp_r, ent_r = _reference_card_target_terms(
-            model_ref, encoded_base, hand_base, pad, actions_zero, slots_zero, targets_zero,
-            c_active, c_min, c_max, c_allowed, c_forced,
+            model_ref,
+            encoded_base,
+            hand_base,
+            pad,
+            actions_zero,
+            slots_zero,
+            targets_zero,
+            c_active,
+            c_min,
+            c_max,
+            c_allowed,
+            c_forced,
         )
         self.assertEqual((lp_o - lp_r).abs().max().item(), 0.0)
         self.assertEqual((ent_o - ent_r).abs().max().item(), 0.0)
@@ -457,14 +463,28 @@ class BitExactHotpathOptTest(unittest.TestCase):
         # Case (b): mixed active/inactive, forced single & multi-bit, 1/2/3-card & STOP.
         actions = torch.tensor([3, 15, 4, 11, 15, 5, 11, 15, 10, 15], dtype=torch.long)
         slots = torch.tensor([0, 27, 0, 39, 28, 31, 41, 30, 0, 29], dtype=torch.long)
-        targets = torch.tensor([0, 0b00110, 0, 0b0101, 0b10111, 0, 0b0001, 0b01100, 0, 0b00001], dtype=torch.long)
+        targets = torch.tensor(
+            [0, 0b00110, 0, 0b0101, 0b10111, 0, 0b0001, 0b01100, 0, 0b00001], dtype=torch.long
+        )
 
         # Row 1: slot 27 (meta 0), min=1, max=2, allowed 0..4, 2 cards -> no STOP
         c_active[1, 0], c_min[1, 0], c_max[1, 0], c_allowed[1, 0] = 1, 1, 2, 0b11111
         # Row 3: slot 39 (meta 4), forced bit 2, min=2, max=3, allowed 0..5, 2 cards -> STOP
-        c_active[3, 4], c_min[3, 4], c_max[3, 4], c_allowed[3, 4], c_forced[3, 4] = 1, 2, 3, 0b111111, 0b00100
+        c_active[3, 4], c_min[3, 4], c_max[3, 4], c_allowed[3, 4], c_forced[3, 4] = (
+            1,
+            2,
+            3,
+            0b111111,
+            0b00100,
+        )
         # Row 4: slot 28 (meta 1), multi-bit forced (bits 1 and 4), min=2, max=4, 4 cards
-        c_active[4, 1], c_min[4, 1], c_max[4, 1], c_allowed[4, 1], c_forced[4, 1] = 1, 2, 4, 0b111111, 0b10010
+        c_active[4, 1], c_min[4, 1], c_max[4, 1], c_allowed[4, 1], c_forced[4, 1] = (
+            1,
+            2,
+            4,
+            0b111111,
+            0b10010,
+        )
         # Row 6: slot 41 (meta 6), min=1, max=3, 1 card -> STOP
         c_active[6, 6], c_min[6, 6], c_max[6, 6], c_allowed[6, 6] = 1, 1, 3, 0b01111
         # Row 7: slot 30 (meta 3), min=2, max=2, 2 cards
@@ -478,12 +498,31 @@ class BitExactHotpathOptTest(unittest.TestCase):
         hand_ref = hand_base.clone().requires_grad_(True)
 
         lp_o, ent_o = model_opt._pointer_card_target_terms(
-            enc_opt, hand_opt, pad, actions, slots, targets,
-            c_active, c_min, c_max, c_allowed, c_forced,
+            enc_opt,
+            hand_opt,
+            pad,
+            actions,
+            slots,
+            targets,
+            c_active,
+            c_min,
+            c_max,
+            c_allowed,
+            c_forced,
         )
         lp_r, ent_r = _reference_card_target_terms(
-            model_ref, enc_ref, hand_ref, pad, actions, slots, targets,
-            c_active, c_min, c_max, c_allowed, c_forced,
+            model_ref,
+            enc_ref,
+            hand_ref,
+            pad,
+            actions,
+            slots,
+            targets,
+            c_active,
+            c_min,
+            c_max,
+            c_allowed,
+            c_forced,
         )
         self.assertTrue(torch.allclose(lp_o, lp_r, atol=1e-6, rtol=1e-5))
         self.assertTrue(torch.allclose(ent_o, ent_r, atol=1e-6, rtol=1e-5))
@@ -493,7 +532,9 @@ class BitExactHotpathOptTest(unittest.TestCase):
         self.assertTrue(torch.allclose(enc_opt.grad, enc_ref.grad, atol=1e-6, rtol=1e-5))
         self.assertTrue(torch.allclose(hand_opt.grad, hand_ref.grad, atol=1e-6, rtol=1e-5))
         for (n1, p1), (n2, p2) in zip(
-            model_opt.named_parameters(), model_ref.named_parameters()
+            model_opt.named_parameters(),
+            model_ref.named_parameters(),
+            strict=False,
         ):
             self.assertEqual(n1, n2)
             self.assertEqual(p1.grad is None, p2.grad is None, f"grad mismatch for {n1}")
@@ -581,9 +622,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
         hv = ~hand_pad
         p_logits_r = model_ref.play_scorer(cls_ref, hand_ref, hv, masks, feats, counts).float()
         d_logits_r = model_ref.disc_scorer(cls_ref, hand_ref, hv, masks, feats, counts).float()
-        lp_r = subset_select_log_prob(
-            p_logits_r, d_logits_r, actions, chosen, counts, counts
-        )
+        lp_r = subset_select_log_prob(p_logits_r, d_logits_r, actions, chosen, counts, counts)
         p_ent = subset_entropy(p_logits_r, counts)
         d_ent = subset_entropy(d_logits_r, counts)
         row_ent = torch.where(
@@ -604,6 +643,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
         for (n1, p1), (n2, p2) in zip(
             model_opt.play_scorer.named_parameters(),
             model_ref.play_scorer.named_parameters(),
+            strict=False,
         ):
             self.assertEqual(n1, n2)
             self.assertTrue(
@@ -613,6 +653,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
         for (n1, p1), (n2, p2) in zip(
             model_opt.disc_scorer.named_parameters(),
             model_ref.disc_scorer.named_parameters(),
+            strict=False,
         ):
             self.assertEqual(n1, n2)
             self.assertTrue(
@@ -653,23 +694,35 @@ class BitExactHotpathOptTest(unittest.TestCase):
         hand_pad[:, 7:] = True
         actions = torch.tensor([3, 10, 4, 3, 5, 4, 3, 0, 4, 3], dtype=torch.long)
         p_masks = np.random.default_rng(71).integers(0, 127, size=(bsz, m_slots), dtype=np.uint16)
-        p_feats = np.random.default_rng(73).standard_normal((bsz, m_slots, SUBSET_FEAT_DIM)).astype(np.float32)
+        p_feats = (
+            np.random.default_rng(73)
+            .standard_normal((bsz, m_slots, SUBSET_FEAT_DIM))
+            .astype(np.float32)
+        )
         p_counts = np.array([6, 0, 4, 9, 0, 2, 0, 1, 5, 12], dtype=np.int32)
         d_masks = np.random.default_rng(79).integers(0, 127, size=(bsz, m_slots), dtype=np.uint16)
-        d_feats = np.random.default_rng(83).standard_normal((bsz, m_slots, SUBSET_FEAT_DIM)).astype(np.float32)
+        d_feats = (
+            np.random.default_rng(83)
+            .standard_normal((bsz, m_slots, SUBSET_FEAT_DIM))
+            .astype(np.float32)
+        )
         d_counts = np.array([3, 0, 8, 2, 0, 5, 0, 1, 0, 4], dtype=np.int32)
 
         with torch.no_grad():
             g_ref = torch.Generator(device="cpu").manual_seed(999)
             g_opt = torch.Generator(device="cpu").manual_seed(999)
             p_logits = model.play_scorer(
-                cls_out, hand_out, ~hand_pad,
+                cls_out,
+                hand_out,
+                ~hand_pad,
                 torch.from_numpy(p_masks.astype(np.int64)),
                 torch.from_numpy(p_feats),
                 torch.from_numpy(p_counts.astype(np.int64)),
             )
             d_logits = model.disc_scorer(
-                cls_out, hand_out, ~hand_pad,
+                cls_out,
+                hand_out,
+                ~hand_pad,
                 torch.from_numpy(d_masks.astype(np.int64)),
                 torch.from_numpy(d_feats),
                 torch.from_numpy(d_counts.astype(np.int64)),
@@ -755,8 +808,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
         bsz = 16
         g_cpu = torch.randn(bsz, GLOBAL_TOKEN_DIM_V8)
         groups_cpu = [
-            torch.randn(bsz, GROUP_MAX_SLOTS[name], GROUP_DIMS_V8[name])
-            for name in TOKEN_GROUPS
+            torch.randn(bsz, GROUP_MAX_SLOTS[name], GROUP_DIMS_V8[name]) for name in TOKEN_GROUPS
         ]
         cats_cpu = torch.zeros(bsz, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long)
         pad_cpu = torch.zeros(bsz, TOKEN_SEQ_LEN, dtype=torch.bool)
@@ -799,9 +851,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
                     chosen_action_type=at,
                     sparse_pointer_entity=True,
                 )
-                out_skip = model(
-                    g, groups, cats, pad, compute_pointer_entity=False
-                )
+                out_skip = model(g, groups, cats, pad, compute_pointer_entity=False)
             self.assertNotIn("pointer_entity_logits", out_skip)
             self.assertNotIn("pointer_entity_selected_logits", out_skip)
             tol = 1e-6 if dev.type == "cpu" else 1e-5
@@ -809,9 +859,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
                 (out_dense["policy_logits"] - out_skip["policy_logits"]).abs().max().item(),
                 tol,
             )
-            self.assertLessEqual(
-                (out_dense["value"] - out_skip["value"]).abs().max().item(), tol
-            )
+            self.assertLessEqual((out_dense["value"] - out_skip["value"]).abs().max().item(), tol)
             lp_d, ent_d, use_d = pointer_entity_log_prob_and_entropy(
                 out_dense["pointer_entity_logits"], em, at, slot
             )
@@ -825,6 +873,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
 
     def test_phase3a_gae_2d_phase_macro_mean_and_shared_hashes(self) -> None:
         import multiprocessing.shared_memory as shm_mod
+
         import numpy as np
         import torch
 
@@ -882,9 +931,7 @@ class BitExactHotpathOptTest(unittest.TestCase):
         try:
             write_state_dict_to_shared(shm, layout, sd, generation=1)
             self.assertEqual(
-                model_weight_hashes_from_shared(
-                    shm, layout, key_order=list(sd.keys())
-                ),
+                model_weight_hashes_from_shared(shm, layout, key_order=list(sd.keys())),
                 model_weight_hashes(model),
             )
         finally:
@@ -957,7 +1004,9 @@ class BitExactHotpathOptTest(unittest.TestCase):
         buf.log_probs[:] = -2.0
         buf.subset_counts[:] = 4
         buf.subset_masks[:, :4] = np.array([1, 2, 4, 8], dtype=np.uint16)
-        buf.subset_feats[:, :4, :] = rng.standard_normal((bsz, 4, SUBSET_FEAT_DIM)).astype(np.float16)
+        buf.subset_feats[:, :4, :] = rng.standard_normal((bsz, 4, SUBSET_FEAT_DIM)).astype(
+            np.float16
+        )
         buf.subset_chosen[:] = 1
         targets = rng.standard_normal(bsz).astype(np.float32)
         args = SimpleNamespace(enable_subset_scorer=True, clip_range=0.2)

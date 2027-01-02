@@ -29,8 +29,8 @@ from balatro_fsd.strategy.combat_physics import (
     SUBSET_FEAT_DIM,
     SUBSET_MAX,
     build_discard_subsets_py,
-    build_play_subsets_py,
     build_physics_summary_py,
+    build_play_subsets_py,
     compute_physics_probe_py,
     estimate_boss_impact_py,
 )
@@ -57,9 +57,7 @@ def _has_native_live_pv() -> bool:
 
 
 def _load_agent_module():
-    agent_path = (
-        Path(__file__).resolve().parents[2] / "scripts" / "run_balatrobot_agent.py"
-    )
+    agent_path = Path(__file__).resolve().parents[2] / "scripts" / "run_balatrobot_agent.py"
     spec = importlib.util.spec_from_file_location("_test_live_agent_mod", agent_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -275,27 +273,19 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
                     g_ref = global_f[row]
                     g_got = np.asarray(got["global"], dtype=np.float32)
                     self.assertEqual(g_ref.shape, g_got.shape)
-                    max_global_diff = max(
-                        max_global_diff, float(np.max(np.abs(g_ref - g_got)))
-                    )
+                    max_global_diff = max(max_global_diff, float(np.max(np.abs(g_ref - g_got))))
                     grp_ref = group_f[row]
                     grp_got = np.asarray(got["group_feats"], dtype=np.float32)
                     self.assertEqual(grp_ref.shape, grp_got.shape)
-                    max_group_diff = max(
-                        max_group_diff, float(np.max(np.abs(grp_ref - grp_got)))
-                    )
+                    max_group_diff = max(max_group_diff, float(np.max(np.abs(grp_ref - grp_got))))
                     ps_ref = ps_f[row]
                     ps_got = np.asarray(got["physics_summary"], dtype=np.float32)
                     self.assertEqual(ps_ref.shape, ps_got.shape)
-                    max_ps_diff = max(
-                        max_ps_diff, float(np.max(np.abs(ps_ref - ps_got)))
-                    )
+                    max_ps_diff = max(max_ps_diff, float(np.max(np.abs(ps_ref - ps_got))))
                     cat_ref = cat_f[row]
                     cat_got = np.asarray(got["cat_ids"], dtype=np.int64)
                     self.assertEqual(cat_ref.shape, cat_got.shape)
-                    max_cat_diff = max(
-                        max_cat_diff, int(np.max(np.abs(cat_ref - cat_got)))
-                    )
+                    max_cat_diff = max(max_cat_diff, int(np.max(np.abs(cat_ref - cat_got))))
                     np.testing.assert_array_equal(
                         pad_f[row].astype(bool),
                         np.asarray(got["pad_mask"], dtype=bool),
@@ -362,9 +352,7 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
             n_active = int(arena.active_count)
             pv_json = arena.capture_public_snapshot_json(0)
             sample = json.loads(
-                _native.encode_live_frame_from_player_view_json(
-                    pv_json, obs_version=obs_version
-                )
+                _native.encode_live_frame_from_player_view_json(pv_json, obs_version=obs_version)
             )
             if sample.get("snapshot", {}).get("phase") == "selecting_hand":
                 break
@@ -543,15 +531,17 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
                     }
                 }
             ),
-            score_hand_subset_from_player_view_json=lambda _pv, _idx, strip_jokers=False: json.dumps(
-                {
-                    "score": 1234.0,
-                    "chips": 123.4,
-                    "mult": 10.0,
-                    "hand_type": "Flush",
-                    "scoring_count": 5,
-                    "debuffed": False,
-                }
+            score_hand_subset_from_player_view_json=lambda _pv, _idx, strip_jokers=False: (
+                json.dumps(
+                    {
+                        "score": 1234.0,
+                        "chips": 123.4,
+                        "mult": 10.0,
+                        "hand_type": "Flush",
+                        "scoring_count": 5,
+                        "debuffed": False,
+                    }
+                )
             ),
         )
         import balatro_fsd
@@ -561,12 +551,8 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
             mock.patch.object(balatro_fsd, "_native", fake_native, create=True),
         ):
             self.assertTrue(agent_mod._has_native_player_view_live_frame(policy))
-            with mock.patch(
-                "balatro_fsd.strategy.combat_physics.build_play_subsets_py"
-            ) as m_py_ps:
-                chips, mult = agent_mod._arithmetic_base_hand_stats(
-                    snap, player_view=pv
-                )
+            with mock.patch("balatro_fsd.strategy.combat_physics.build_play_subsets_py") as m_py_ps:
+                chips, mult = agent_mod._arithmetic_base_hand_stats(snap, player_view=pv)
                 self.assertEqual((chips, mult), (55.0, 7.0))
                 m_py_ps.assert_not_called()
             with mock.patch.object(agent_mod, "evaluate_hand_subset") as m_py_eval:
@@ -580,14 +566,10 @@ class TestRustNativeLivePhysicsParity(unittest.TestCase):
             with mock.patch(
                 "balatro_fsd.strategy.combat_physics.evaluate_hand_subset"
             ) as m_aa_eval:
-                res = AmberAcornTracker._base_hand_stats_for_indices(
-                    snap, [0, 1], player_view=pv
-                )
+                res = AmberAcornTracker._base_hand_stats_for_indices(snap, [0, 1], player_view=pv)
                 self.assertEqual(res, (123.4, 10.0, "Flush", 5))
                 m_aa_eval.assert_not_called()
-            with mock.patch(
-                "balatro_fsd.strategy.combat_physics.build_play_subsets_py"
-            ) as m_aa_ps:
+            with mock.patch("balatro_fsd.strategy.combat_physics.build_play_subsets_py") as m_aa_ps:
                 res2 = AmberAcornTracker._base_hand_stats(snap, player_view=pv)
                 self.assertEqual(res2, (55.0, 7.0, "Pair", 1))
                 m_aa_ps.assert_not_called()

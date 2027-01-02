@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 try:
     import numpy as np
     import torch
+
     from balatro_fsd.review.postgame_review import (
         NUM_MACRO_ACTIONS,
         NUM_POINTER_ACTION_TYPES,
@@ -54,9 +55,7 @@ def _write_synthetic_exit_npz(
     pad = np.zeros((n, TOKEN_SEQ_LEN), dtype=np.uint8)
     phys = rng.standard_normal((n, PHYSICS_SUMMARY_DIM)).astype(np.float32)
     # Legal action types: Play(3), Discard(4), SellJoker(13)
-    at_mask = np.full(
-        n, (1 << 3) | (1 << 4) | (1 << 13), dtype=np.uint32
-    )
+    at_mask = np.full(n, (1 << 3) | (1 << 4) | (1 << 13), dtype=np.uint32)
     # Legal entity slots for SellJoker(13): slots 17, 18
     ent_mask = np.zeros((n, NUM_POINTER_ACTION_TYPES), dtype=np.uint64)
     ent_mask[:, 13] = np.uint64((1 << 17) | (1 << 18))
@@ -132,45 +131,67 @@ class TestV38aExitTraining(unittest.TestCase):
     def test_schedule_warmup_cosine_and_safety_halving(self) -> None:
         # 10-cycle linear ramp: 0 -> 0.15
         self.assertAlmostEqual(
-            compute_exit_beta(0, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200),
+            compute_exit_beta(
+                0, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200
+            ),
             0.0,
         )
         self.assertAlmostEqual(
-            compute_exit_beta(5, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200),
+            compute_exit_beta(
+                5, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200
+            ),
             0.075,
         )
         self.assertAlmostEqual(
-            compute_exit_beta(10, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200),
+            compute_exit_beta(
+                10, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200
+            ),
             0.15,
         )
         # Halfway cosine anneal: (0.15 + 0.04) / 2 = 0.095
         self.assertAlmostEqual(
-            compute_exit_beta(610, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200),
+            compute_exit_beta(
+                610, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200
+            ),
             0.095,
             places=6,
         )
         # End of cosine anneal -> beta_final = 0.04
         self.assertAlmostEqual(
-            compute_exit_beta(1210, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200),
+            compute_exit_beta(
+                1210, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200
+            ),
             0.04,
             places=6,
         )
         self.assertAlmostEqual(
-            compute_exit_beta(5000, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200),
+            compute_exit_beta(
+                5000, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200
+            ),
             0.04,
             places=6,
         )
         # Safety guard: exit_acc > 0.95 halves beta
         self.assertAlmostEqual(
             compute_exit_beta(
-                10, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200, prev_exit_acc=0.96
+                10,
+                beta_0=0.15,
+                beta_final=0.04,
+                warmup_cycles=10,
+                anneal_cycles=1200,
+                prev_exit_acc=0.96,
             ),
             0.075,
         )
         # Safety guard: sub_ent < 0.80 halves beta
         self.assertAlmostEqual(
             compute_exit_beta(
-                10, beta_0=0.15, beta_final=0.04, warmup_cycles=10, anneal_cycles=1200, prev_sub_ent=0.79
+                10,
+                beta_0=0.15,
+                beta_final=0.04,
+                warmup_cycles=10,
+                anneal_cycles=1200,
+                prev_sub_ent=0.79,
             ),
             0.075,
         )
@@ -209,9 +230,7 @@ class TestV38aExitTraining(unittest.TestCase):
     def test_masked_fp32_ce_grad_flow_priv_isolation_and_fit(self) -> None:
         if not V37B_CKPT.exists():
             self.skipTest(f"missing checkpoint {V37B_CKPT}")
-        model, _cfg, _, _, _, _ = load_token_checkpoint(
-            V37B_CKPT, device="cpu", use_ema=True
-        )
+        model, _cfg, _, _, _, _ = load_token_checkpoint(V37B_CKPT, device="cpu", use_ema=True)
         model.train()
         with tempfile.TemporaryDirectory() as td:
             npz_path = Path(td) / "exit.npz"
@@ -223,9 +242,7 @@ class TestV38aExitTraining(unittest.TestCase):
 
             rng = np.random.default_rng(7)
             batch = ds.sample_batch(8, device=torch.device("cpu"), rng=rng, model=model)
-            ce0, acc0 = compute_exit_ce_loss_and_acc(
-                model, batch, device=torch.device("cpu")
-            )
+            ce0, acc0 = compute_exit_ce_loss_and_acc(model, batch, device=torch.device("cpu"))
             self.assertEqual(ce0.dtype, torch.float32)
             self.assertEqual(acc0.dtype, torch.float32)
             self.assertTrue(math.isfinite(float(ce0.item())))
@@ -234,7 +251,8 @@ class TestV38aExitTraining(unittest.TestCase):
 
             model.zero_grad(set_to_none=True)
             ce0.backward()
-            # 0% privileged leakage: value_head_priv_* and value_priv_extra_* must receive zero grad.
+            # 0% privileged leakage: value_head_priv_* and value_priv_extra_* must receive zero
+            # grad.
             for name, p in model.named_parameters():
                 if name.startswith(("value_head_priv_", "value_priv_extra_", "value_priv_skip_")):
                     self.assertTrue(
@@ -248,9 +266,7 @@ class TestV38aExitTraining(unittest.TestCase):
             acc_last = float(acc0.item())
             for _ in range(12):
                 opt.zero_grad(set_to_none=True)
-                loss, acc = compute_exit_ce_loss_and_acc(
-                    model, batch, device=torch.device("cpu")
-                )
+                loss, acc = compute_exit_ce_loss_and_acc(model, batch, device=torch.device("cpu"))
                 loss.backward()
                 opt.step()
                 ce_last = float(loss.item())

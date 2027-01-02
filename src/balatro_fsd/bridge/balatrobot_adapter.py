@@ -58,39 +58,41 @@ from balatro_fsd.bridge.protocol import to_bool as _to_bool
 from balatro_fsd.bridge.protocol import to_float as _to_float
 from balatro_fsd.bridge.protocol import to_int as _to_int
 from balatro_fsd.bridge.protocol import to_str as _to_str
+from balatro_fsd.bridge.rules import ABILITY_BOOL_FIELDS as _ABILITY_BOOL_FIELDS
+from balatro_fsd.bridge.rules import ABILITY_NUMERIC_FIELDS as _ABILITY_NUMERIC_FIELDS
 from balatro_fsd.bridge.rules import (
-    ABILITY_BOOL_FIELDS as _ABILITY_BOOL_FIELDS,
-    ABILITY_NUMERIC_FIELDS as _ABILITY_NUMERIC_FIELDS,
     ABILITY_OPTIONAL_NUMERIC_FIELDS as _ABILITY_OPTIONAL_NUMERIC_FIELDS,
-    CONSUMABLE_SETS as CONSUMABLE_SETS,
-    DECK_KEY_TO_NAME as DECK_KEY_TO_NAME,
-    DECK_NAME_TO_KEY as DECK_NAME_TO_KEY,
-    REROLL_BOSS_RPC_SUPPORTED as REROLL_BOSS_RPC_SUPPORTED,
-    SHOP_REROLL_CAP as SHOP_REROLL_CAP,
-    apply_deck_stake_modifiers as _apply_deck_stake_modifiers,
-    apply_shop_reroll_guard as apply_shop_reroll_guard,
-    can_reroll_boss_public as can_reroll_boss_public,
-    consumable_usable as _rules_consumable_usable,
-    count_legal_actions as _count_legal_actions,
-    edition_arithmetic_bonus as _rules_edition_arithmetic_bonus,
-    empty_deck_summary as _empty_deck_summary,
-    infer_set_from_key as _infer_set_from_key,
-    joker_ability_fields as _rules_joker_ability_fields,
-    joker_functional_stats as _rules_joker_functional_stats,
-    joker_swap_count as _rules_joker_swap_count,
-    normalize_deck_key as _rules_normalize_deck_key,
-    normalize_key as _normalize_key,
-    normalize_probabilities_normal as normalize_probabilities_normal,
-    orbital_hand_public as _orbital_hand_public,
-    pack_skip_legal as pack_skip_legal,
-    phase_scalar_flags as _phase_scalar_flags,
-    pickable_pack_masks as _pickable_pack_masks,
-    playing_card_base_chips as _playing_card_base_chips,
-    sellable_masks as _sellable_masks,
-    shop_buy_and_use_masks as _shop_buy_and_use_masks,
-    snapshot_pack_cards as snapshot_pack_cards,
-    voucher_and_booster_masks as _voucher_and_booster_masks,
 )
+from balatro_fsd.bridge.rules import CONSUMABLE_SETS as CONSUMABLE_SETS
+from balatro_fsd.bridge.rules import DECK_KEY_TO_NAME as DECK_KEY_TO_NAME
+from balatro_fsd.bridge.rules import DECK_NAME_TO_KEY as DECK_NAME_TO_KEY
+from balatro_fsd.bridge.rules import REROLL_BOSS_RPC_SUPPORTED as REROLL_BOSS_RPC_SUPPORTED
+from balatro_fsd.bridge.rules import SHOP_REROLL_CAP as SHOP_REROLL_CAP
+from balatro_fsd.bridge.rules import apply_deck_stake_modifiers as _apply_deck_stake_modifiers
+from balatro_fsd.bridge.rules import apply_shop_reroll_guard as apply_shop_reroll_guard
+from balatro_fsd.bridge.rules import can_reroll_boss_public as can_reroll_boss_public
+from balatro_fsd.bridge.rules import consumable_usable as _rules_consumable_usable
+from balatro_fsd.bridge.rules import count_legal_actions as _count_legal_actions
+from balatro_fsd.bridge.rules import edition_arithmetic_bonus as _rules_edition_arithmetic_bonus
+from balatro_fsd.bridge.rules import empty_deck_summary as _empty_deck_summary
+from balatro_fsd.bridge.rules import infer_set_from_key as _infer_set_from_key
+from balatro_fsd.bridge.rules import joker_ability_fields as _rules_joker_ability_fields
+from balatro_fsd.bridge.rules import joker_functional_stats as _rules_joker_functional_stats
+from balatro_fsd.bridge.rules import joker_swap_count as _rules_joker_swap_count
+from balatro_fsd.bridge.rules import normalize_deck_key as _rules_normalize_deck_key
+from balatro_fsd.bridge.rules import normalize_key as _normalize_key
+from balatro_fsd.bridge.rules import (
+    normalize_probabilities_normal as normalize_probabilities_normal,
+)
+from balatro_fsd.bridge.rules import orbital_hand_public as _orbital_hand_public
+from balatro_fsd.bridge.rules import pack_skip_legal as pack_skip_legal
+from balatro_fsd.bridge.rules import phase_scalar_flags as _phase_scalar_flags
+from balatro_fsd.bridge.rules import pickable_pack_masks as _pickable_pack_masks
+from balatro_fsd.bridge.rules import playing_card_base_chips as _playing_card_base_chips
+from balatro_fsd.bridge.rules import sellable_masks as _sellable_masks
+from balatro_fsd.bridge.rules import shop_buy_and_use_masks as _shop_buy_and_use_masks
+from balatro_fsd.bridge.rules import snapshot_pack_cards as snapshot_pack_cards
+from balatro_fsd.bridge.rules import voucher_and_booster_masks as _voucher_and_booster_masks
 from balatro_fsd.card_targets import (
     CONSUMABLE_CARD_TARGET_REQUIREMENTS,
     PACK_CARD_TARGET_REQUIREMENTS,
@@ -105,9 +107,6 @@ from balatro_fsd.strategy.physics_formulas import (
     ALWAYS_USABLE_CONSUMABLES,
     POKER_HAND_NAMES,
     TARGET_LESS_HAND_CONSUMABLES,
-    blue_joker_chips_per_card as _blue_joker_chips_per_card,
-    mystic_summit_extra as _mystic_summit_extra,
-    odd_todd_chips_per_card as _odd_todd_chips_per_card,
 )
 from balatro_fsd.strategy.physics_formulas import (
     EDITION_ARITHMETIC_BONUS as _EDITION_ARITHMETIC_BONUS,
@@ -118,7 +117,14 @@ from balatro_fsd.strategy.physics_formulas import IS_SCALING_JOKER_KEYS as _IS_S
 from balatro_fsd.strategy.physics_formulas import PLANET_CONSUMABLES as PLANET_CONSUMABLES
 from balatro_fsd.strategy.physics_formulas import RANK_NOMINAL_CHIPS as _RANK_NOMINAL_CHIPS
 from balatro_fsd.strategy.physics_formulas import SEAL_ORDER as _SEAL_ORDER
+from balatro_fsd.strategy.physics_formulas import (
+    blue_joker_chips_per_card as _blue_joker_chips_per_card,
+)
 from balatro_fsd.strategy.physics_formulas import joker_editionless as _joker_editionless
+from balatro_fsd.strategy.physics_formulas import mystic_summit_extra as _mystic_summit_extra
+from balatro_fsd.strategy.physics_formulas import (
+    odd_todd_chips_per_card as _odd_todd_chips_per_card,
+)
 from balatro_fsd.util.json_safe import json_safe_public as _public_json_value
 
 _reject_json_constant = reject_json_constant

@@ -22,7 +22,7 @@ except Exception:  # pragma: no cover
 
 @unittest.skipUnless(HAS_TORCH, "requires torch and numpy")
 class TestPerfLearner5sParity(unittest.TestCase):
-    def _make_pointer_model(self, *, prior_init: float = 0.0) -> "torch.nn.Module":
+    def _make_pointer_model(self, *, prior_init: float = 0.0) -> torch.nn.Module:
         from balatro_fsd.training.token_model import BalatroEntityTokenTransformer
 
         torch.manual_seed(123)
@@ -114,15 +114,18 @@ class TestPerfLearner5sParity(unittest.TestCase):
             slice_staged_subsets,
         )
         from balatro_fsd.training.token_encoder import (
+            GLOBAL_TOKEN_DIM_V9,
             GROUP_DIMS_V8,
             GROUP_MAX_SLOTS,
-            GLOBAL_TOKEN_DIM_V9,
             NUM_CAT_FIELDS,
             OBS_VERSION_V9,
             TOKEN_GROUPS,
             TOKEN_SEQ_LEN,
         )
-        from balatro_fsd.training.token_model import POINTER_ENTITY_SEQ_LEN, POINTER_NUM_ACTION_TYPES
+        from balatro_fsd.training.token_model import (
+            POINTER_ENTITY_SEQ_LEN,
+            POINTER_NUM_ACTION_TYPES,
+        )
 
         n = 24
         rng = np.random.default_rng(42)
@@ -138,7 +141,9 @@ class TestPerfLearner5sParity(unittest.TestCase):
             buf.groups[name][:n] = rng.normal(
                 size=(n, GROUP_MAX_SLOTS[name], GROUP_DIMS_V8[name])
             ).astype(np.float32)
-        buf.cat_ids[:n] = rng.integers(0, 4, size=(n, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS), dtype=np.int64)
+        buf.cat_ids[:n] = rng.integers(
+            0, 4, size=(n, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS), dtype=np.int64
+        )
         buf.pad_mask[:n] = False
         buf.actions[:n] = rng.choice([0, 3, 4, 5, 11, 15], size=n).astype(np.int64)
         buf.phase_idx[:n] = rng.integers(0, 5, size=n, dtype=np.int64)
@@ -147,7 +152,9 @@ class TestPerfLearner5sParity(unittest.TestCase):
         buf.subset_feats[:n] = rng.normal(size=(n, 256, 10)).astype(np.float16)
         buf.subset_chosen[:n] = 0
         buf.action_type_mask[:n] = True
-        buf.entity_mask[:n] = rng.random(size=(n, POINTER_NUM_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN)) > 0.3
+        buf.entity_mask[:n] = (
+            rng.random(size=(n, POINTER_NUM_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN)) > 0.3
+        )
         for r in range(n):
             buf.entity_mask[r, buf.actions[r], 0] = True
         buf.pointer_entity_slots[:n] = 0
@@ -184,7 +191,7 @@ class TestPerfLearner5sParity(unittest.TestCase):
             if s_a[k] is None:
                 self.assertIsNone(s_b[k])
             elif k == "groups":
-                for ga, gb in zip(s_a[k], s_b[k]):
+                for ga, gb in zip(s_a[k], s_b[k], strict=False):
                     self.assertTrue(torch.equal(ga, gb))
             else:
                 self.assertTrue(torch.equal(s_a[k], s_b[k]))
@@ -192,9 +199,7 @@ class TestPerfLearner5sParity(unittest.TestCase):
         # slice_staged_subsets vs active_subset_batch parity.
         idx_np = np.array([2, 5, 1, 12, 17, 0, 23, 8, 9], dtype=np.int64)
         ref_sub = buf.active_subset_batch(idx_np, device=dev, include_teacher_subset=True)
-        got_sub = slice_staged_subsets(
-            staged, idx_np, device=dev, include_teacher_subset=True
-        )
+        got_sub = slice_staged_subsets(staged, idx_np, device=dev, include_teacher_subset=True)
         for k, rv in ref_sub.items():
             gv = got_sub[k]
             if k.endswith("_feats_act"):
@@ -262,19 +267,26 @@ class TestPerfLearner5sParity(unittest.TestCase):
 
     def test_active_only_pointer_entity_and_card_terms_parity(self) -> None:
         from balatro_fsd.training.policy_math import pointer_entity_log_prob_and_entropy
-        from balatro_fsd.training.token_model import POINTER_ENTITY_SEQ_LEN, POINTER_NUM_ACTION_TYPES
+        from balatro_fsd.training.token_model import (
+            POINTER_ENTITY_SEQ_LEN,
+            POINTER_NUM_ACTION_TYPES,
+        )
 
         bsz = 16
         torch.manual_seed(99)
         logits_a = torch.randn(bsz, POINTER_ENTITY_SEQ_LEN, requires_grad=True)
         logits_b = logits_a.detach().clone().requires_grad_(True)
         em3 = torch.rand(bsz, POINTER_NUM_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN) > 0.3
-        actions = torch.tensor([0, 3, 4, 5, 6, 7, 8, 11, 13, 14, 15, 0, 1, 2, 11, 4], dtype=torch.long)
+        actions = torch.tensor(
+            [0, 3, 4, 5, 6, 7, 8, 11, 13, 14, 15, 0, 1, 2, 11, 4], dtype=torch.long
+        )
         slots = torch.zeros(bsz, dtype=torch.long)
         for i in range(bsz):
             em3[i, actions[i], 0] = True
         em2 = em3[torch.arange(bsz), actions]
-        act_idx = torch.nonzero(torch.isin(actions, torch.tensor([5, 6, 7, 8, 11, 13, 14, 15]))).squeeze(1)
+        act_idx = torch.nonzero(
+            torch.isin(actions, torch.tensor([5, 6, 7, 8, 11, 13, 14, 15]))
+        ).squeeze(1)
 
         lp_r, ent_r, use_r = pointer_entity_log_prob_and_entropy(logits_a, em3, actions, slots)
         lp_g, ent_g, use_g = pointer_entity_log_prob_and_entropy(
@@ -311,10 +323,32 @@ class TestPerfLearner5sParity(unittest.TestCase):
         c_idx = torch.tensor([2, 9], dtype=torch.long)
 
         lp0, e0 = model._pointer_card_target_terms(
-            encoded, hand_out, pad_mask, at, es, tgt, ca, cmin, cmax, callow, cforce, card_active_idx=None
+            encoded,
+            hand_out,
+            pad_mask,
+            at,
+            es,
+            tgt,
+            ca,
+            cmin,
+            cmax,
+            callow,
+            cforce,
+            card_active_idx=None,
         )
         lp1, e1 = model._pointer_card_target_terms(
-            encoded, hand_out, pad_mask, at, es, tgt, ca, cmin, cmax, callow, cforce, card_active_idx=c_idx
+            encoded,
+            hand_out,
+            pad_mask,
+            at,
+            es,
+            tgt,
+            ca,
+            cmin,
+            cmax,
+            callow,
+            cforce,
+            card_active_idx=c_idx,
         )
         self.assertTrue(torch.equal(lp0, lp1))
         self.assertTrue(torch.equal(e0, e1))
@@ -343,7 +377,7 @@ class TestPerfLearner5sParity(unittest.TestCase):
         torch.manual_seed(11)
         params_ref = [torch.nn.Parameter(torch.randn(16, 32)) for _ in range(8)]
         params_mps_sim = [torch.nn.Parameter(p.detach().clone()) for p in params_ref]
-        for pr, pm in zip(params_ref, params_mps_sim):
+        for pr, pm in zip(params_ref, params_mps_sim, strict=False):
             g = torch.randn_like(pr) * 3.0
             pr.grad = g.clone()
             pm.grad = g.clone()
@@ -358,7 +392,7 @@ class TestPerfLearner5sParity(unittest.TestCase):
             g.mul_(clip_coef.to(dtype=g.dtype))
 
         self.assertTrue(torch.allclose(norm_ref, norm_flat, atol=1e-6, rtol=1e-5))
-        for pr, pm in zip(params_ref, params_mps_sim):
+        for pr, pm in zip(params_ref, params_mps_sim, strict=False):
             self.assertTrue(torch.allclose(pr.grad, pm.grad, atol=1e-6, rtol=1e-5))
 
         norm_cpu = _fast_clip_grad_norm_(params_ref, 1.0, device=torch.device("cpu"))
@@ -439,6 +473,7 @@ class TestPerfLearner5sParity(unittest.TestCase):
 
     def test_checkpoint_snapshot_roundtrip_and_save_interval(self) -> None:
         from argparse import Namespace
+
         from balatro_fsd.training.checkpoint import AsyncCheckpointSaver, _snapshot_to_cpu
         from balatro_fsd.training.ppo_trainer import _save_cycle_checkpoint
 
@@ -508,7 +543,7 @@ class TestPerfLearner5sParity(unittest.TestCase):
         self.assertIn("-C target-cpu=native", text)
         self.assertIn("TORCH_PY", text)
         self.assertNotIn("jackdaw-balatro/.venv", text)
-        self.assertIn('$REPO_ROOT/.venv/bin/python', text)
+        self.assertIn("$REPO_ROOT/.venv/bin/python", text)
         m = re.search(r"<<'PY'\n(.*?)\nPY", text, re.S)
         self.assertIsNotNone(m)
         assert m is not None

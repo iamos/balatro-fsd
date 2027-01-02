@@ -1290,9 +1290,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
         gs_nested["round"]["free_rerolls"] = 1
         gs_nested["round"]["pack_choices_left"] = 2
         gs_nested["sim"] = {"shop_free": True}
-        gs_nested["round_resets"] = {
-            "blind_tags": {"Small": "Skip Tag", "Big": "Double Tag"}
-        }
+        gs_nested["round_resets"] = {"blind_tags": {"Small": "Skip Tag", "Big": "Double Tag"}}
         gs_nested["fsd"] = {
             "held_tags": [{"name": "Investment Tag"}, "tag_skip"],
             "pack_choices": 1,
@@ -1656,9 +1654,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
         self.assertAlmostEqual(appended[0], 5.0 / 30.0, places=5)
         self.assertAlmostEqual(appended[1], 9.0 / 30.0, places=5)
         self.assertAlmostEqual(appended[3], 3.0 / 10.0, places=5)
-        self.assertAlmostEqual(
-            appended[7], math.log1p(1.5) / 2.0, places=5
-        )
+        self.assertAlmostEqual(appended[7], math.log1p(1.5) / 2.0, places=5)
         self.assertEqual(appended[14], 1.0)
         self.assertAlmostEqual(appended[15], 1.0 / 5.0, places=5)
         self.assertAlmostEqual(appended[17], 5.0 / 20.0, places=5)
@@ -1677,9 +1673,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
         self.assertEqual(len(shop_global), 211)
         shop_off = int(GROUP_FLAT_OFFSETS_V10[3])
         shop_stride = int(GROUP_DIMS_V10["shop"])
-        shop_row = [
-            float(v) for v in shop_groups[shop_off : shop_off + shop_stride]
-        ]
+        shop_row = [float(v) for v in shop_groups[shop_off : shop_off + shop_stride]]
         self.assertAlmostEqual(shop_row[16], 5.0 / 30.0, places=5)
         self.assertAlmostEqual(shop_row[17], 9.0 / 30.0, places=5)
         self.assertAlmostEqual(shop_row[23], math.log1p(1.5) / 2.0, places=5)
@@ -1837,9 +1831,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
         translator = ActionTranslator()
         for idx in range(4):
             with self.assertRaises(IllegalActionError):
-                translator.translate(
-                    ["UseConsumable", idx, None], snapshot=snap, mask=mask
-                )
+                translator.translate(["UseConsumable", idx, None], snapshot=snap, mask=mask)
         meta = build_pointer_card_metadata(snap, mask)
         self.assertEqual(meta["card_active"], [0] * 9)
         if HAS_TORCH and HAS_NUMPY:
@@ -2056,9 +2048,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
         )
         _snap, shop_mask = self.translator.translate(shop_gs)
         # Ankh at 5/5 fails use.lua check_use; Judgement has no joker room.
-        self.assertEqual(
-            [c["index"] for c in shop_mask["buy_and_use_choices"]], [2, 3]
-        )
+        self.assertEqual([c["index"] for c in shop_mask["buy_and_use_choices"]], [2, 3])
 
         # Negative shop Joker is vanilla-legal at 5/5, but balatrobot buy.lua rejects
         # any Joker purchase at full slots (no Negative exception), so mask it out.
@@ -2656,16 +2646,10 @@ class TorchCPUAdapterTest(unittest.TestCase):
         from balatro_fsd.schema import OperationMode
 
         hand = _hand_cards_from_fixture()[:6]
-        strength = _bcard(
-            "c_strength", sort_id=51, set_name="TAROT", label="Strength"
-        )
-        gs = _base_gamestate(
-            state="SELECTING_HAND", hand=hand, consumables=[strength]
-        )
+        strength = _bcard("c_strength", sort_id=51, set_name="TAROT", label="Strength")
+        gs = _base_gamestate(state="SELECTING_HAND", hand=hand, consumables=[strength])
         snapshot, mask = StateTranslator().translate(gs)
-        self.assertEqual(
-            mask["usable_consumable_choices"], [{"index": 0, "targets": None}]
-        )
+        self.assertEqual(mask["usable_consumable_choices"], [{"index": 0, "targets": None}])
         only_mask = dict(mask)
         only_mask.update(
             {
@@ -2677,9 +2661,7 @@ class TorchCPUAdapterTest(unittest.TestCase):
                 "usable_consumable_choices": [{"index": 0, "targets": None}],
             }
         )
-        decision = self.policy.decide(
-            snapshot, only_mask, mode=OperationMode.FSD, combat=None
-        )
+        decision = self.policy.decide(snapshot, only_mask, mode=OperationMode.FSD, combat=None)
         self.assertIsNotNone(decision.action)
         assert decision.action is not None
         self.assertEqual(decision.action[0], "UseConsumable")
@@ -2697,9 +2679,7 @@ class TorchCPUAdapterTest(unittest.TestCase):
         meta = build_pointer_card_metadata(snapshot, only_mask)
         self.assertEqual(meta["card_active"][0], 1)
         self.assertEqual((meta["card_min"][0], meta["card_max"][0]), (1, 2))
-        cmd = ActionTranslator().translate_one(
-            decision.action, snapshot=snapshot, mask=only_mask
-        )
+        cmd = ActionTranslator().translate_one(decision.action, snapshot=snapshot, mask=only_mask)
         self.assertEqual(cmd.method, "use")
         self.assertEqual(cmd.params, {"consumable": 0, "cards": targets})
 
@@ -2709,16 +2689,12 @@ class TorchCPUAdapterTest(unittest.TestCase):
 
         hand = _hand_cards_from_fixture()[:5]
         aura = _bcard("c_aura", sort_id=61, set_name="SPECTRAL", label="Aura")
-        gs = _base_gamestate(
-            state="SMODS_BOOSTER_OPENED", hand=hand, pack=[aura], jokers=[]
-        )
+        gs = _base_gamestate(state="SMODS_BOOSTER_OPENED", hand=hand, pack=[aura], jokers=[])
         snapshot, mask = StateTranslator().translate(gs)
         self.assertEqual(snapshot["phase"], "pack_opening")
         # Hand tokens remain present in pack_opening snapshots for card targeting.
         self.assertEqual(len(snapshot["hand"]), 5)
-        self.assertEqual(
-            mask["pickable_pack_choices"], [{"index": 0, "targets": None}]
-        )
+        self.assertEqual(mask["pickable_pack_choices"], [{"index": 0, "targets": None}])
         only_mask = dict(mask)
         only_mask.update(
             {
@@ -2729,9 +2705,7 @@ class TorchCPUAdapterTest(unittest.TestCase):
                 "sellable_consumable_indices": [],
             }
         )
-        decision = self.policy.decide(
-            snapshot, only_mask, mode=OperationMode.FSD, combat=None
-        )
+        decision = self.policy.decide(snapshot, only_mask, mode=OperationMode.FSD, combat=None)
         self.assertIsNotNone(decision.action)
         assert decision.action is not None
         self.assertEqual(decision.action[0], "PickPackCard")
@@ -2744,9 +2718,7 @@ class TorchCPUAdapterTest(unittest.TestCase):
         self.assertEqual(info["action_type"], 11)
         self.assertEqual(info["hand_targets"], targets)
         self.assertEqual(decode_target_mask(info["card_target_mask"]), targets)
-        cmd = ActionTranslator().translate_one(
-            decision.action, snapshot=snapshot, mask=only_mask
-        )
+        cmd = ActionTranslator().translate_one(decision.action, snapshot=snapshot, mask=only_mask)
         self.assertEqual(cmd.method, "pack")
         self.assertEqual(cmd.params, {"card": 0, "targets": targets})
 
@@ -2859,9 +2831,7 @@ class TorchCPUAdapterTest(unittest.TestCase):
             return orig_encode(*args, **kwargs)
 
         with mock.patch.object(rlp, "encode_entity_tokens", side_effect=_spy):
-            decision = self.policy.decide(
-                snapshot, mask, mode=OperationMode.FSD, combat=None
-            )
+            decision = self.policy.decide(snapshot, mask, mode=OperationMode.FSD, combat=None)
         self.assertIsNotNone(decision.action)
         self.assertIsInstance(captured.get("physics"), dict)
         phys = captured["physics"]
@@ -2936,13 +2906,9 @@ class TorchCPUAdapterTest(unittest.TestCase):
                 "sellable_joker_indices": [6],
             }
         )
-        dec6 = self.policy.decide(
-            snapshot, only_sell6, mode=OperationMode.FSD, combat=None
-        )
+        dec6 = self.policy.decide(snapshot, only_sell6, mode=OperationMode.FSD, combat=None)
         self.assertEqual(dec6.action, ["SellCard", "jokers", 6])
-        cmd6 = ActionTranslator().translate_one(
-            dec6.action, snapshot=snapshot, mask=only_sell6
-        )
+        cmd6 = ActionTranslator().translate_one(dec6.action, snapshot=snapshot, mask=only_sell6)
         self.assertEqual(cmd6.as_tuple(), ("sell", {"joker": 6}))
 
         # Only 3rd targeted consumable (Strength) usable.
@@ -2957,20 +2923,14 @@ class TorchCPUAdapterTest(unittest.TestCase):
                 "usable_consumable_choices": [{"index": 2, "targets": None}],
             }
         )
-        dec2 = self.policy.decide(
-            snapshot, only_use2, mode=OperationMode.FSD, combat=None
-        )
+        dec2 = self.policy.decide(snapshot, only_use2, mode=OperationMode.FSD, combat=None)
         self.assertIsNotNone(dec2.action)
         assert dec2.action is not None
         self.assertEqual(dec2.action[:2], ["UseConsumable", 2])
         self.assertIsInstance(dec2.action[2], list)
         self.assertTrue(dec2.action[2])
-        cmd2 = ActionTranslator().translate_one(
-            dec2.action, snapshot=snapshot, mask=only_use2
-        )
-        self.assertEqual(
-            cmd2.as_tuple(), ("use", {"consumable": 2, "cards": dec2.action[2]})
-        )
+        cmd2 = ActionTranslator().translate_one(dec2.action, snapshot=snapshot, mask=only_use2)
+        self.assertEqual(cmd2.as_tuple(), ("use", {"consumable": 2, "cards": dec2.action[2]}))
 
         # 4th non-targeted consumable (Jupiter) usable.
         only_use3 = copy.deepcopy(mask)
@@ -2984,13 +2944,9 @@ class TorchCPUAdapterTest(unittest.TestCase):
                 "usable_consumable_choices": [{"index": 3, "targets": None}],
             }
         )
-        dec3 = self.policy.decide(
-            snapshot, only_use3, mode=OperationMode.FSD, combat=None
-        )
+        dec3 = self.policy.decide(snapshot, only_use3, mode=OperationMode.FSD, combat=None)
         self.assertEqual(dec3.action, ["UseConsumable", 3, None])
-        cmd3 = ActionTranslator().translate_one(
-            dec3.action, snapshot=snapshot, mask=only_use3
-        )
+        cmd3 = ActionTranslator().translate_one(dec3.action, snapshot=snapshot, mask=only_use3)
         self.assertEqual(cmd3.as_tuple(), ("use", {"consumable": 3}))
 
         # Shop reroll safety bound: SHOP_REROLL_CAP (64) executed Rerolls then Reroll
@@ -3011,21 +2967,15 @@ class TorchCPUAdapterTest(unittest.TestCase):
         self.policy._last_phase = ""
         self.policy._last_shop_key = None
         self.policy.rerolls_this_shop = 0
-        with mock.patch.object(
-            self.policy.model, "forward", side_effect=_force_reroll_forward
-        ):
+        with mock.patch.object(self.policy.model, "forward", side_effect=_force_reroll_forward):
             for expected in range(1, SHOP_REROLL_CAP + 1):
-                dec = self.policy.decide(
-                    shop_snap, shop_mask, mode=OperationMode.FSD, combat=None
-                )
+                dec = self.policy.decide(shop_snap, shop_mask, mode=OperationMode.FSD, combat=None)
                 self.assertEqual(dec.action, ["Reroll"])
                 info = self.policy.last_reroll_guard_info
                 self.assertFalse(info["guard_overridden"])
                 self.assertEqual(info["rerolls_this_shop"], expected)
                 self.assertEqual(info["cap"], SHOP_REROLL_CAP)
-            guarded = self.policy.decide(
-                shop_snap, shop_mask, mode=OperationMode.FSD, combat=None
-            )
+            guarded = self.policy.decide(shop_snap, shop_mask, mode=OperationMode.FSD, combat=None)
             self.assertEqual(guarded.action, ["NextRound"])
             ginfo = self.policy.last_reroll_guard_info
             self.assertTrue(ginfo["guard_overridden"])
@@ -3033,24 +2983,18 @@ class TorchCPUAdapterTest(unittest.TestCase):
             self.assertEqual(ginfo["forced_action"], ["NextRound"])
             self.assertEqual(ginfo["original_action"], ["Reroll"])
             self.assertEqual(
-                ActionTranslator().translate_one(
-                    guarded.action, snapshot=shop_snap, mask=shop_mask
-                ).method,
+                ActionTranslator()
+                .translate_one(guarded.action, snapshot=shop_snap, mask=shop_mask)
+                .method,
                 "next_round",
             )
             # Next shop (new round key) resets reroll counter.
             next_shop = copy.deepcopy(shop_snap)
             next_shop["round"] = int(next_shop.get("round", 1)) + 1
-            dec_next = self.policy.decide(
-                next_shop, shop_mask, mode=OperationMode.FSD, combat=None
-            )
+            dec_next = self.policy.decide(next_shop, shop_mask, mode=OperationMode.FSD, combat=None)
             self.assertEqual(dec_next.action, ["Reroll"])
-            self.assertEqual(
-                self.policy.last_reroll_guard_info["rerolls_this_shop"], 1
-            )
-            self.assertFalse(
-                self.policy.last_reroll_guard_info["guard_overridden"]
-            )
+            self.assertEqual(self.policy.last_reroll_guard_info["rerolls_this_shop"], 1)
+            self.assertFalse(self.policy.last_reroll_guard_info["guard_overridden"])
 
     def test_zero_ulp_parity_canonical_vs_translated_all_phases(self) -> None:
         from balatro_fsd.schema import OperationMode
@@ -3175,9 +3119,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             if line.strip()
         ]
         active_lines = [
-            line
-            for line in lines
-            if line.get("action") is not None and not line.get("terminal")
+            line for line in lines if line.get("action") is not None and not line.get("terminal")
         ]
         self.assertGreaterEqual(len(active_lines), 5)
         for line in active_lines:
@@ -3320,9 +3262,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
 
         with (
             mock.patch.object(cli, "compute_physics_probe_py", side_effect=slow_probe),
-            mock.patch.object(
-                rl_policy_mod, "build_play_subsets_py", side_effect=slow_build_play
-            ),
+            mock.patch.object(rl_policy_mod, "build_play_subsets_py", side_effect=slow_build_play),
             mock.patch.object(
                 token_model_mod.BalatroEntityTokenTransformer,
                 "forward",
@@ -3365,9 +3305,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             line["probe_ms"] + line["subset_ms"] + line["model_ms"] - 1.0,
             line,
         )
-        hud_state = json.loads(
-            (hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8")
-        )
+        hud_state = json.loads((hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8"))
         for key in ("probe_ms", "subset_ms", "model_ms", "rpc_ms", "inference_ms"):
             self.assertIn(key, hud_state)
             self.assertGreaterEqual(hud_state[key], 0.0)
@@ -3529,9 +3467,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             return orig_decide(self, snapshot, mask, *args, **kwargs)
 
         with (
-            mock.patch.object(
-                rl_policy_mod.TokenTransformerPolicy, "decide", forced_decide
-            ),
+            mock.patch.object(rl_policy_mod.TokenTransformerPolicy, "decide", forced_decide),
             redirect_stdout(io.StringIO()),
             redirect_stderr(io.StringIO()),
         ):
@@ -3572,9 +3508,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             mode=OperationMode.FSD,
             should_execute=True,
             action=["SkipPack"],
-            proposals=[
-                ActionProposal(action=["SkipPack"], score=0.1, prob=0.9, label="Skip Pack")
-            ],
+            proposals=[ActionProposal(action=["SkipPack"], score=0.1, prob=0.9, label="Skip Pack")],
         )
         action, commands, used_fallback, note = cli.select_safe_plan(
             decision, snapshot, mask, ActionTranslator()
@@ -3710,13 +3644,9 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             ]
             self.assertTrue(records)
             self.assertTrue(all(record.get("action") is None for record in records))
-            self.assertTrue(
-                any(record.get("wait") == "pack_cards_empty" for record in records)
-            )
+            self.assertTrue(any(record.get("wait") == "pack_cards_empty" for record in records))
             request_methods = [req["method"] for req in server.requests]
-            self.assertTrue(
-                set(request_methods) <= {"health", "gamestate"}, request_methods
-            )
+            self.assertTrue(set(request_methods) <= {"health", "gamestate"}, request_methods)
 
     def test_empty_hand_and_shop_policy_and_translator_are_safe(self) -> None:
         from balatro_fsd.schema import OperationMode
@@ -4386,7 +4316,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         self.assertIn("[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run", lua)
         # Pure-Lua JSON string unescape handles backslashes, quotes, \r, \n, \t
         self.assertIn('nxt == "\\\\"', lua)
-        self.assertIn('nxt == \'"\'', lua)
+        self.assertIn("nxt == '\"'", lua)
         self.assertIn('nxt == "r"', lua)
         self.assertIn('nxt == "n"', lua)
         self.assertIn('nxt == "t"', lua)
@@ -4397,40 +4327,62 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         translator = StateTranslator()
         fool = _bcard("c_fool", sort_id=501, set_name="TAROT", label="The Fool")
         wheel = _bcard("c_wheel_of_fortune", sort_id=502, set_name="TAROT", label="Wheel")
-        gs_empty = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        gs_empty = _base_gamestate(
+            state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool]
+        )
         _snap, mask = translator.translate(gs_empty)
         self.assertEqual(mask["usable_consumable_indices"], [])
 
         # c_fool pointing to itself is also unusable
-        gs_self = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        gs_self = _base_gamestate(
+            state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool]
+        )
         gs_self["last_tarot_planet"] = "c_fool"
         _snap2, mask2 = translator.translate(gs_self)
         self.assertEqual(mask2["usable_consumable_indices"], [])
 
         # c_fool with a valid prior Tarot/Planet IS usable
-        gs_ok = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        gs_ok = _base_gamestate(
+            state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool]
+        )
         gs_ok["last_tarot_planet"] = "c_magician"
         _snap3, mask3 = translator.translate(gs_ok)
         self.assertEqual(mask3["usable_consumable_indices"], [0])
 
         # Wheel of Fortune requires at least one non-editioned joker
-        gs_no_joker = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[], consumables=[wheel])
+        gs_no_joker = _base_gamestate(
+            state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[], consumables=[wheel]
+        )
         _snap4, mask4 = translator.translate(gs_no_joker)
         self.assertEqual(mask4["usable_consumable_indices"], [])
 
         foil_joker = _joker_blueprint()
         foil_joker["modifier"] = {"edition": "FOIL"}
-        gs_all_ed = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[foil_joker], consumables=[wheel])
+        gs_all_ed = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            jokers=[foil_joker],
+            consumables=[wheel],
+        )
         _snap5, mask5 = translator.translate(gs_all_ed)
         self.assertEqual(mask5["usable_consumable_indices"], [])
 
-        gs_plain_joker = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[_joker_blueprint()], consumables=[wheel])
+        gs_plain_joker = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            jokers=[_joker_blueprint()],
+            consumables=[wheel],
+        )
         _snap6, mask6 = translator.translate(gs_plain_joker)
         self.assertEqual(mask6["usable_consumable_indices"], [0])
 
         # Explicit unusable/debuffed flags mask consumable out
-        debuffed = _bcard("c_pluto", sort_id=503, set_name="PLANET", label="Pluto", state={"debuff": True})
-        gs_deb = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[debuffed])
+        debuffed = _bcard(
+            "c_pluto", sort_id=503, set_name="PLANET", label="Pluto", state={"debuff": True}
+        )
+        gs_deb = _base_gamestate(
+            state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[debuffed]
+        )
         _snap7, mask7 = translator.translate(gs_deb)
         self.assertEqual(mask7["usable_consumable_indices"], [])
 
@@ -4476,8 +4428,12 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                     should_execute=True,
                     action=["UseConsumable", 0, None],
                     proposals=[
-                        ActionProposal(action=["UseConsumable", 0, None], score=0.5, prob=0.72, label="Use"),
-                        ActionProposal(action=["Discard", [0, 1]], score=0.5, prob=0.28, label="Discard"),
+                        ActionProposal(
+                            action=["UseConsumable", 0, None], score=0.5, prob=0.72, label="Use"
+                        ),
+                        ActionProposal(
+                            action=["Discard", [0, 1]], score=0.5, prob=0.28, label="Discard"
+                        ),
                     ],
                     p_win=0.61,
                 )
@@ -4549,7 +4505,11 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         self.assertEqual(desc_sel["action_label"], "Select Small Blind")
 
         server = MockBalatrobotServer(
-            lambda method, _p: {"status": "ok"} if method == "health" else (copy.deepcopy(gs) if method == "gamestate" else {"ok": True})
+            lambda method, _p: (
+                {"status": "ok"}
+                if method == "health"
+                else (copy.deepcopy(gs) if method == "gamestate" else {"ok": True})
+            )
         )
         self.addCleanup(server.close)
         with tempfile.TemporaryDirectory() as tmp:
@@ -4601,23 +4561,17 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             "hand_targets": [0, 2],
             "target_source": "model",
         }
-        tel = cli._target_telemetry(
-            ["UseConsumable", 0, [0, 2]], model_info, used_fallback=False
-        )
+        tel = cli._target_telemetry(["UseConsumable", 0, [0, 2]], model_info, used_fallback=False)
         self.assertEqual(tel["hand_targets"], [0, 2])
         self.assertEqual(tel["target_source"], "model")
         self.assertEqual(tel["target_mask"], 0b0101)
         # A deterministic fallback action never fabricates leading hand targets.
-        tel_fb = cli._target_telemetry(
-            ["PickPackCard", 0, None], None, used_fallback=True
-        )
+        tel_fb = cli._target_telemetry(["PickPackCard", 0, None], None, used_fallback=True)
         self.assertEqual(tel_fb["hand_targets"], [])
         self.assertEqual(tel_fb["target_source"], "none")
         self.assertEqual(tel_fb["target_mask"], 0)
         # Explicit targets that differ from the model-selected ones are fallback-sourced.
-        tel_other = cli._target_telemetry(
-            ["PickPackCard", 0, [3]], model_info, used_fallback=True
-        )
+        tel_other = cli._target_telemetry(["PickPackCard", 0, [3]], model_info, used_fallback=True)
         self.assertEqual(tel_other["hand_targets"], [3])
         self.assertEqual(tel_other["target_source"], "fallback")
         self.assertEqual(tel_other["target_mask"], 0b1000)
@@ -4630,18 +4584,12 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         cli = _load_cli_module()
         denied: set[str] = set()
         for idx in range(cli.MAX_DENIED_CONSUMABLE_ACTIONS + 5):
-            cli._record_denied_consumable_action(
-                denied, ["UseConsumable", idx, [0]]
-            )
+            cli._record_denied_consumable_action(denied, ["UseConsumable", idx, [0]])
         self.assertEqual(len(denied), cli.MAX_DENIED_CONSUMABLE_ACTIONS)
 
         hand = _hand_cards_from_fixture()[:3]
-        strength = _bcard(
-            "c_strength", sort_id=701, set_name="TAROT", label="Strength"
-        )
-        gs = _base_gamestate(
-            state="SELECTING_HAND", hand=hand, consumables=[strength]
-        )
+        strength = _bcard("c_strength", sort_id=701, set_name="TAROT", label="Strength")
+        gs = _base_gamestate(state="SELECTING_HAND", hand=hand, consumables=[strength])
         rpc_calls: list[str] = []
         use_calls: list[dict[str, Any]] = []
 

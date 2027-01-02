@@ -26,8 +26,9 @@ REPO = Path(__file__).resolve().parents[2]
 def _dummy_spec(**overrides):
     if str(REPO / "scripts") not in sys.path:
         sys.path.insert(0, str(REPO / "scripts"))
-    import run_v32a_converge  # type: ignore[import-not-found]
     from dataclasses import replace
+
+    import run_v32a_converge  # type: ignore[import-not-found]
 
     args = run_v32a_converge.build_parser().parse_args(
         ["--start-segment", "1", "--end-segment", "2"]
@@ -44,9 +45,7 @@ class TestC1StopOnWinAndTruncation(unittest.TestCase):
         self.assertIn("--stop-on-win", cmd_pure)
 
         cmd_pwin = build_train_cmd(
-            _dummy_spec(
-                reward_mode="shaped", extra_train_flags=("--use-p-win-head",)
-            ),
+            _dummy_spec(reward_mode="shaped", extra_train_flags=("--use-p-win-head",)),
             root=REPO,
         )
         self.assertIn("--stop-on-win", cmd_pwin)
@@ -71,9 +70,7 @@ class TestC1StopOnWinAndTruncation(unittest.TestCase):
         dones[:, 3] = True
         rewards[0, 3] = 1.0
         trunc[1, 3] = True
-        targets, valid = compute_undiscounted_win_targets_2d(
-            dones, rewards, truncated_2d=trunc
-        )
+        targets, valid = compute_undiscounted_win_targets_2d(dones, rewards, truncated_2d=trunc)
         self.assertTrue(np.all(valid[0, :4] == 1.0))
         self.assertTrue(np.all(targets[0, :4] == 1.0))
         self.assertTrue(np.all(valid[1, :] == 0.0))
@@ -131,9 +128,15 @@ class TestC2ExitScheduleAndM2Guards(unittest.TestCase):
     def test_compute_exit_beta_single_guard_and_zero_args(self) -> None:
         from balatro_fsd.training.exit_distill import compute_exit_beta
 
-        b_wu0 = compute_exit_beta(0, beta_0=0.12, beta_final=0.0, warmup_cycles=10, anneal_cycles=100)
-        b_wu1 = compute_exit_beta(1, beta_0=0.12, beta_final=0.0, warmup_cycles=10, anneal_cycles=100)
-        b_wu10 = compute_exit_beta(10, beta_0=0.12, beta_final=0.0, warmup_cycles=10, anneal_cycles=100)
+        b_wu0 = compute_exit_beta(
+            0, beta_0=0.12, beta_final=0.0, warmup_cycles=10, anneal_cycles=100
+        )
+        b_wu1 = compute_exit_beta(
+            1, beta_0=0.12, beta_final=0.0, warmup_cycles=10, anneal_cycles=100
+        )
+        b_wu10 = compute_exit_beta(
+            10, beta_0=0.12, beta_final=0.0, warmup_cycles=10, anneal_cycles=100
+        )
         self.assertAlmostEqual(b_wu0, 0.0, places=9)
         self.assertAlmostEqual(b_wu1, 0.012, places=9)
         self.assertAlmostEqual(b_wu10, 0.12, places=9)
@@ -310,7 +313,12 @@ class TestH3H4M3M4Fixes(unittest.TestCase):
             rp = Path(td) / "report.txt"
             run_v32a_converge.write_steering_report_txt(
                 rp,
-                {"status": "running", "updated": "2026-12-27 00:00:00", "segments": {}, "convergence": {}},
+                {
+                    "status": "running",
+                    "updated": "2026-12-27 00:00:00",
+                    "segments": {},
+                    "convergence": {},
+                },
             )
             text = rp.read_text(encoding="utf-8")
             self.assertIn("valECEp", text)

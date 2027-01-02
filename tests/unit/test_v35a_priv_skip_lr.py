@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 try:
     import torch
     import torch.nn.functional as F
+
     from balatro_fsd.training.checkpoint import (
         CRITIC_PARAM_PREFIXES,
         load_token_checkpoint,
@@ -37,7 +38,9 @@ V34_CKPT = REPO_ROOT / "artifacts" / "entity_token_v34_seg6.pt"
 
 def _make_dummy_inputs(
     model: BalatroEntityTokenTransformer, batch_size: int = 8, *, seed: int = 123
-) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[
+    torch.Tensor, list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
     g_gen = torch.Generator().manual_seed(seed)
     g = torch.randn(batch_size, model.global_token_dim, generator=g_gen)
     g[:, :6] = 0.0
@@ -89,9 +92,7 @@ class TestV35aSkipLrAndDualPrivilegedCritic(unittest.TestCase):
             diff_priv = float((o34[key] - o35_priv[key]).abs().max().item())
             self.assertEqual(diff_pub, 0.0, f"public {key} max_abs_diff={diff_pub}")
             self.assertEqual(diff_priv, 0.0, f"priv {key} max_abs_diff={diff_priv}")
-        self.assertEqual(
-            float((o34["value"] - o35_priv["value_pub"]).abs().max().item()), 0.0
-        )
+        self.assertEqual(float((o34["value"] - o35_priv["value_pub"]).abs().max().item()), 0.0)
         self.assertEqual(
             float((o34["value_logits"] - o35_priv["value_logits_pub"]).abs().max().item()),
             0.0,
@@ -156,7 +157,9 @@ class TestV35aSkipLrAndDualPrivilegedCritic(unittest.TestCase):
         out = model(g, groups, cats, pad, physics_summary=phys, privileged=priv)
         target = torch.zeros_like(out["value_logits_priv"])
         target[:, 5] = 1.0
-        vf_priv = -(target * F.log_softmax(out["value_logits_priv"].float(), dim=-1)).sum(dim=-1).mean()
+        vf_priv = (
+            -(target * F.log_softmax(out["value_logits_priv"].float(), dim=-1)).sum(dim=-1).mean()
+        )
         model.zero_grad()
         vf_priv.backward()
 
@@ -267,7 +270,9 @@ class TestV35aSkipLrAndDualPrivilegedCritic(unittest.TestCase):
             with torch.no_grad():
                 a = m10(g, groups, cats, pad, physics_summary=phys, privileged=priv)
                 b = m_rt(g, groups, cats, pad, physics_summary=phys, privileged=priv)
-            self.assertEqual(float((a["policy_logits"] - b["policy_logits"]).abs().max().item()), 0.0)
+            self.assertEqual(
+                float((a["policy_logits"] - b["policy_logits"]).abs().max().item()), 0.0
+            )
             self.assertEqual(float((a["value_pub"] - b["value_pub"]).abs().max().item()), 0.0)
             self.assertEqual(float((a["value_priv"] - b["value_priv"]).abs().max().item()), 0.0)
 
@@ -323,7 +328,9 @@ class TestV35aSkipLrAndDualPrivilegedCritic(unittest.TestCase):
             out_p = Path(td) / "report.txt"
             mod.write_steering_report_txt(out_p, progress)
             txt = out_p.read_text(encoding="utf-8")
-        self.assertIn("skip_l2=[pol_combat=0.1234 pol_shop=0.0987 val_combat=0.2100 val_shop=0.1500]", txt)
+        self.assertIn(
+            "skip_l2=[pol_combat=0.1234 pol_shop=0.0987 val_combat=0.2100 val_shop=0.1500]", txt
+        )
         self.assertIn("ev_priv=[B=0.955 S=0.948] ev_pub=[B=0.935 S=0.922]", txt)
 
 

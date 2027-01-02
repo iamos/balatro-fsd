@@ -236,8 +236,12 @@ class TestV43FundamentalModelUpgrades(unittest.TestCase):
             out_after = model(g, groups, cats, pad, physics_summary=phys)
 
         # Row 0 is combat (phase 1) -> must be 0-ULP invariant to shop query change
-        combat_diff = (out_after["policy_logits"][0] - out_before["policy_logits"][0]).abs().max().item()
-        shop_diff = (out_after["policy_logits"][1] - out_before["policy_logits"][1]).abs().max().item()
+        combat_diff = (
+            (out_after["policy_logits"][0] - out_before["policy_logits"][0]).abs().max().item()
+        )
+        shop_diff = (
+            (out_after["policy_logits"][1] - out_before["policy_logits"][1]).abs().max().item()
+        )
         self.assertEqual(combat_diff, 0.0)
         self.assertGreater(shop_diff, 0.0)
 

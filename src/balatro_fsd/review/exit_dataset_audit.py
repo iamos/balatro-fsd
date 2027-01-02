@@ -49,9 +49,7 @@ POINTER_ACTION_NAMES: dict[int, str] = {
 }
 POINTER_SELL_JOKER = 13
 POINTER_USE_CONSUMABLE = 15
-NON_COMBAT_PHASES = frozenset(
-    {"shop", "pack_opening", "blind_select", "round_eval", "game_over"}
-)
+NON_COMBAT_PHASES = frozenset({"shop", "pack_opening", "blind_select", "round_eval", "game_over"})
 FORBIDDEN_SEED_MARKERS = (
     "GOLD_BENCH_",
     "WHITE_BENCH_",
@@ -148,9 +146,7 @@ def resolve_dataset_paths(path: str | Path) -> tuple[Path, Path]:
     return Path(str(p) + ".jsonl"), Path(str(p) + ".npz")
 
 
-def _resolve_review_report(
-    dataset_path: Path, report_path: str | Path | None
-) -> Path | None:
+def _resolve_review_report(dataset_path: Path, report_path: str | Path | None) -> Path | None:
     if report_path is not None:
         return Path(report_path)
     candidates = [
@@ -232,12 +228,8 @@ def _row_scope_metrics(
                 ps["orig_sell_joker"] += 1
             elif b == POINTER_SELL_JOKER:
                 ps["orig_non_sell_to_best_sell"] += 1
-    top_best = (
-        max(best_counts, key=lambda k: (best_counts[k], k)) if best_counts else None
-    )
-    top_trans = (
-        max(trans_counts, key=lambda k: (trans_counts[k], k)) if trans_counts else None
-    )
+    top_best = max(best_counts, key=lambda k: (best_counts[k], k)) if best_counts else None
+    top_trans = max(trans_counts, key=lambda k: (trans_counts[k], k)) if trans_counts else None
     sell_share = float(best_sell) / float(noncombat_rows) if noncombat_rows else 0.0
     induced_share = float(induced) / float(non_sell) if non_sell else 0.0
     return {
@@ -248,9 +240,7 @@ def _row_scope_metrics(
         "top_best_action": int(top_best) if top_best is not None else None,
         "top_best_action_name": _action_name(int(top_best)) if top_best is not None else None,
         "top_best_action_share": (
-            round(float(best_counts[top_best]) / float(n), 6)
-            if top_best is not None and n
-            else 0.0
+            round(float(best_counts[top_best]) / float(n), 6) if top_best is not None and n else 0.0
         ),
         "top_transition": top_trans,
         "top_transition_share": (
@@ -469,16 +459,12 @@ def _balanced_extraction_truncation_check(
     config = config if isinstance(config, Mapping) else {}
     balanced_raw = report.get("balanced_extraction") if report is not None else None
     balanced_stats = balanced_raw if isinstance(balanced_raw, Mapping) else None
-    balanced_enabled = bool(
-        config.get("balanced_extraction") is True or balanced_stats is not None
-    )
+    balanced_enabled = bool(config.get("balanced_extraction") is True or balanced_stats is not None)
     check["available"] = report is not None
     check["balanced_extraction"] = balanced_enabled
     check["review_seeds"] = _finite_int(config.get("num_seeds"))
     check["lost_seeds_total"] = (
-        _finite_int(balanced_stats.get("lost_seeds_total"))
-        if balanced_stats is not None
-        else None
+        _finite_int(balanced_stats.get("lost_seeds_total")) if balanced_stats is not None else None
     )
     check["seeds_with_selected"] = (
         _finite_int(balanced_stats.get("seeds_with_selected"))
@@ -558,9 +544,7 @@ def _balanced_extraction_truncation_check(
             and math.isfinite(float(pct))
         ):
             coverage = float(pct) / 100.0
-    check["lost_seed_coverage"] = (
-        round(coverage, 6) if coverage is not None else None
-    )
+    check["lost_seed_coverage"] = round(coverage, 6) if coverage is not None else None
     if coverage is None:
         check["passed"] = False
         check["reason"] = "lost_seed_coverage_unavailable"
@@ -606,10 +590,7 @@ def _balanced_extraction_truncation_check(
         failures.append(
             _issue(
                 "balanced_extraction_truncated_total_rows",
-                (
-                    f"balanced review total_rows={int(total_rows)} < "
-                    f"{min_rows} minimum"
-                ),
+                (f"balanced review total_rows={int(total_rows)} < {min_rows} minimum"),
                 {
                     "total_rows": int(total_rows),
                     "min_balanced_total_rows": min_rows,
@@ -632,8 +613,7 @@ def _load_npz_arrays(npz_path: Path) -> dict[str, Any]:
                 return {key: payload[key] for key in payload.files}
     except Exception as exc:
         raise ValueError(
-            f"failed to load NPZ dataset {_display_path(npz_path)}: "
-            f"{type(exc).__name__}: {exc}"
+            f"failed to load NPZ dataset {_display_path(npz_path)}: {type(exc).__name__}: {exc}"
         ) from exc
 
 
@@ -660,15 +640,13 @@ def _load_jsonl_rows(jsonl_path: Path) -> list[dict[str, Any]]:
                 rows.append(row)
     except UnicodeDecodeError as exc:
         raise ValueError(
-            f"failed to read JSONL dataset {_display_path(jsonl_path)}: "
-            f"{type(exc).__name__}: {exc}"
+            f"failed to read JSONL dataset {_display_path(jsonl_path)}: {type(exc).__name__}: {exc}"
         ) from exc
     except ValueError:
         raise
     except OSError as exc:
         raise ValueError(
-            f"failed to read JSONL dataset {_display_path(jsonl_path)}: "
-            f"{type(exc).__name__}: {exc}"
+            f"failed to read JSONL dataset {_display_path(jsonl_path)}: {type(exc).__name__}: {exc}"
         ) from exc
     return rows
 
@@ -978,9 +956,7 @@ def _audit_r2_gate_npz(
     eb_lambda = None
     if "eb_lambda" in arrays:
         eb_lambda = np.asarray(arrays["eb_lambda"], dtype=np.float64).reshape(-1)
-        bad_lam = int(
-            np.sum((~np.isfinite(eb_lambda)) | (eb_lambda < 0.0) | (eb_lambda > 1.0))
-        )
+        bad_lam = int(np.sum((~np.isfinite(eb_lambda)) | (eb_lambda < 0.0) | (eb_lambda > 1.0)))
         if bad_lam:
             failures.append(
                 _issue(
@@ -1068,9 +1044,7 @@ def _audit_r2_gate_npz(
                     vals = ph[active]
                 else:
                     vals = ph.reshape(-1)
-                bad_ph = int(
-                    np.sum((~np.isfinite(vals)) | (vals < 0.0) | (vals > 1.0))
-                )
+                bad_ph = int(np.sum((~np.isfinite(vals)) | (vals < 0.0) | (vals > 1.0)))
                 mult_info["p_holm_count"] = int(vals.size)
                 if bad_ph:
                     failures.append(
@@ -1090,9 +1064,7 @@ def _audit_r2_gate_npz(
             if cig.ndim == 2 and cc is not None and cc.size == n:
                 cols = np.arange(cig.shape[1])[None, :]
                 active = cols < np.maximum(0, cc)[:, None]
-                mult_info["candidate_guard_override_active"] = int(
-                    np.sum(cig[active] != 0)
-                )
+                mult_info["candidate_guard_override_active"] = int(np.sum(cig[active] != 0))
     else:
         if "gate_best_p_holm" not in arrays:
             failures.append(
@@ -1103,9 +1075,7 @@ def _audit_r2_gate_npz(
             )
         else:
             p_holm_row = np.asarray(arrays["gate_best_p_holm"], dtype=np.float64).reshape(-1)
-            bad = int(
-                np.sum((~np.isfinite(p_holm_row)) | (p_holm_row < 0.0) | (p_holm_row > 1.0))
-            )
+            bad = int(np.sum((~np.isfinite(p_holm_row)) | (p_holm_row < 0.0) | (p_holm_row > 1.0)))
             mult_info["row_p_holm_count"] = int(p_holm_row.size)
             if bad:
                 failures.append(
@@ -1130,8 +1100,7 @@ def _audit_r2_gate_npz(
                 failures.append(
                     _issue(
                         "positive_row_share_cap_exceeded",
-                        f"positive row share {row_share:.6f} > "
-                        f"{thresholds.max_positive_row_share}",
+                        f"positive row share {row_share:.6f} > {thresholds.max_positive_row_share}",
                         {"positive_rows": n_pos, "n_rows": int(n), "share": round(row_share, 8)},
                     )
                 )
@@ -1148,13 +1117,18 @@ def _audit_r2_gate_npz(
                                 "positive_weight_share_cap_exceeded",
                                 f"positive weight share {wshare:.6f} > "
                                 f"{thresholds.max_positive_weight_share}",
-                                {"share": round(wshare, 8), "positive_weight": pos_w, "total_weight": total_w},
+                                {
+                                    "share": round(wshare, 8),
+                                    "positive_weight": pos_w,
+                                    "total_weight": total_w,
+                                },
                             )
                         )
             if "seed_ids" in arrays and np.asarray(arrays["seed_ids"]).size == n:
                 seeds_arr = np.asarray(arrays["seed_ids"]).reshape(-1).astype(str)
                 bad_pos_seeds = [
-                    str(s) for s in seeds_arr[pos]
+                    str(s)
+                    for s in seeds_arr[pos]
                     if (not _EXIT_SEED_RE.match(str(s)))
                     or any(m in str(s) for m in FORBIDDEN_SEED_MARKERS)
                 ]
@@ -1163,7 +1137,7 @@ def _audit_r2_gate_npz(
                     failures.append(
                         _issue(
                             "positive_seed_provenance_violation",
-                            f"{len(bad_pos_seeds)} positive row seed id(s) are not valid EXIT_TRAIN",
+                            f"{len(bad_pos_seeds)} positive row seed id(s) are not valid EXIT_TRAIN",  # noqa: E501
                             {"bad_examples": bad_pos_seeds[:5]},
                         )
                     )
@@ -1174,7 +1148,8 @@ def _audit_r2_gate_npz(
                 )
                 at_arr = (
                     np.asarray(arrays["orig_action_type"], dtype=np.int64).reshape(-1)
-                    if "orig_action_type" in arrays and np.asarray(arrays["orig_action_type"]).size == n
+                    if "orig_action_type" in arrays
+                    and np.asarray(arrays["orig_action_type"]).size == n
                     else np.zeros((n,), dtype=np.int64)
                 )
                 kind_arr = (
@@ -1220,7 +1195,10 @@ def _audit_r2_gate_npz(
                                 "positive_seed_support_insufficient",
                                 f"positive cluster {ck} distinct_seed_support={n_seeds} < "
                                 f"{thresholds.positive_min_distinct_seed_support}",
-                                {"cluster": f"{ck[0]}|action_{ck[1]}", "distinct_seed_support": n_seeds},
+                                {
+                                    "cluster": f"{ck[0]}|action_{ck[1]}",
+                                    "distinct_seed_support": n_seeds,
+                                },
                             )
                         )
                     if n_conf < int(thresholds.positive_min_confirmed_seed_support):
@@ -1229,7 +1207,10 @@ def _audit_r2_gate_npz(
                                 "positive_confirmed_support_insufficient",
                                 f"positive cluster {ck} confirmed_seed_support={n_conf} < "
                                 f"{thresholds.positive_min_confirmed_seed_support}",
-                                {"cluster": f"{ck[0]}|action_{ck[1]}", "confirmed_seed_support": n_conf},
+                                {
+                                    "cluster": f"{ck[0]}|action_{ck[1]}",
+                                    "confirmed_seed_support": n_conf,
+                                },
                             )
                         )
                 pos_info["clusters"] = support_rows
@@ -1286,10 +1267,7 @@ def _audit_r2_gate_jsonl(
         and any(k in r for k in ("paired_gate", "eb", "row_weight", "positive"))
     ]
     out["r2_rows"] = int(len(r2_rows))
-    accepted_flags = [
-        bool(r.get("is_accepted", r.get("accepted", False)))
-        for r in r2_rows
-    ]
+    accepted_flags = [bool(r.get("is_accepted", r.get("accepted", False))) for r in r2_rows]
     # guard override integrity
     guard_bad_accepted = 0
     guard_bad_orig = 0
@@ -1327,14 +1305,22 @@ def _audit_r2_gate_jsonl(
             try:
                 lam = float(eb.get("lambda"))
                 tau2 = float(eb.get("tau2"))
-                if not (math.isfinite(lam) and 0.0 <= lam <= 1.0 and math.isfinite(tau2) and tau2 >= 0.0):
+                if not (
+                    math.isfinite(lam) and 0.0 <= lam <= 1.0 and math.isfinite(tau2) and tau2 >= 0.0
+                ):
                     eb_bad += 1
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 eb_bad += 1
         else:
             eb_bad += 1
         rw_raw = r.get("row_weight")
-        rw = float(rw_raw) if isinstance(rw_raw, (int, float)) and not isinstance(rw_raw, bool) and math.isfinite(float(rw_raw)) else 0.0
+        rw = (
+            float(rw_raw)
+            if isinstance(rw_raw, (int, float))
+            and not isinstance(rw_raw, bool)
+            and math.isfinite(float(rw_raw))
+            else 0.0
+        )
         weights.append(rw)
         total_weight += max(0.0, rw)
         wc = r.get("weight_components")
@@ -1343,7 +1329,7 @@ def _audit_r2_gate_jsonl(
             for k in ("w_kind", "w_gate", "w_eb", "w_seed", "w_source", "w_positive_cap"):
                 try:
                     expected *= float(wc.get(k, 1.0))
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     expected = float("nan")
             if not (math.isfinite(expected) and abs(expected - rw) <= 1e-4 + 1e-4 * abs(expected)):
                 weight_formula_bad += 1
@@ -1384,7 +1370,7 @@ def _audit_r2_gate_jsonl(
         failures.append(
             _issue(
                 "accepted_candidate_init_guard_override",
-                f"{guard_bad_accepted} accepted JSONL row(s) have nonzero accepted init_guard_override",
+                f"{guard_bad_accepted} accepted JSONL row(s) have nonzero accepted init_guard_override",  # noqa: E501
                 {"count": guard_bad_accepted},
             )
         )
@@ -1441,8 +1427,12 @@ def _audit_r2_gate_jsonl(
         failures.append(
             _issue(
                 "r2_guard_override_rate_exceeded",
-                f"R2 JSONL guard override rate {rate:.6f} > {thresholds.max_r2_guard_override_rate}",
-                {"total_guard_overrides": total_ov, "evaluated_worlds": total_worlds, "rate": round(rate, 8)},
+                f"R2 JSONL guard override rate {rate:.6f} > {thresholds.max_r2_guard_override_rate}",  # noqa: E501
+                {
+                    "total_guard_overrides": total_ov,
+                    "evaluated_worlds": total_worlds,
+                    "rate": round(rate, 8),
+                },
             )
         )
     out["guard_overrides"] = {
@@ -1468,7 +1458,11 @@ def _audit_r2_gate_jsonl(
                 _issue(
                     "positive_row_share_cap_exceeded",
                     f"positive row share {row_share:.6f} > {thresholds.max_positive_row_share}",
-                    {"positive_rows": positive_rows, "rows": len(r2_rows), "share": round(row_share, 8)},
+                    {
+                        "positive_rows": positive_rows,
+                        "rows": len(r2_rows),
+                        "share": round(row_share, 8),
+                    },
                 )
             )
         if wshare > float(thresholds.max_positive_weight_share) + 1e-12:
@@ -1504,7 +1498,7 @@ def _audit_r2_gate_jsonl(
                 failures.append(
                     _issue(
                         "positive_cluster_visit_insufficient",
-                        f"positive cluster {ck} visit_count={visits} < {thresholds.positive_min_cluster_visit}",
+                        f"positive cluster {ck} visit_count={visits} < {thresholds.positive_min_cluster_visit}",  # noqa: E501
                         {"cluster": f"{ck[0]}|action_{ck[1]}", "visit_count": visits},
                     )
                 )
@@ -1512,7 +1506,7 @@ def _audit_r2_gate_jsonl(
                 failures.append(
                     _issue(
                         "positive_seed_support_insufficient",
-                        f"positive cluster {ck} distinct_seed_support={n_seeds} < {thresholds.positive_min_distinct_seed_support}",
+                        f"positive cluster {ck} distinct_seed_support={n_seeds} < {thresholds.positive_min_distinct_seed_support}",  # noqa: E501
                         {"cluster": f"{ck[0]}|action_{ck[1]}", "distinct_seed_support": n_seeds},
                     )
                 )
@@ -1520,7 +1514,7 @@ def _audit_r2_gate_jsonl(
                 failures.append(
                     _issue(
                         "positive_confirmed_support_insufficient",
-                        f"positive cluster {ck} confirmed_seed_support={n_conf} < {thresholds.positive_min_confirmed_seed_support}",
+                        f"positive cluster {ck} confirmed_seed_support={n_conf} < {thresholds.positive_min_confirmed_seed_support}",  # noqa: E501
                         {"cluster": f"{ck[0]}|action_{ck[1]}", "confirmed_seed_support": n_conf},
                     )
                 )
@@ -1571,15 +1565,9 @@ def _summarize_noncombat_ante(
             "ante_known": int(n_known),
             "ante_1_2": int(ante12),
             "ante_3_5plus": int(ante35),
-            "share_ante_1_2": (
-                round(float(ante12) / float(n_known), 6) if n_known else None
-            ),
-            "share_ante_3_5plus": (
-                round(float(ante35) / float(n_known), 6) if n_known else None
-            ),
-            "ante_3_plus_share": (
-                round(float(ante35) / float(n_known), 6) if n_known else None
-            ),
+            "share_ante_1_2": (round(float(ante12) / float(n_known), 6) if n_known else None),
+            "share_ante_3_5plus": (round(float(ante35) / float(n_known), 6) if n_known else None),
+            "ante_3_plus_share": (round(float(ante35) / float(n_known), 6) if n_known else None),
             "buckets": buckets,
         }
         out["categories"][cat] = stats
@@ -1587,8 +1575,7 @@ def _summarize_noncombat_ante(
             warnings.append(
                 _issue(
                     "NONCOMBAT_EARLY_ANTE_ONLY",
-                    f"{cat} has {n_known} known-Ante rows but 0.0% at "
-                    "Ante 3-5+ (all Ante 1-2)",
+                    f"{cat} has {n_known} known-Ante rows but 0.0% at Ante 3-5+ (all Ante 1-2)",
                     {
                         "category": cat,
                         "ante_known": int(n_known),
@@ -1617,9 +1604,7 @@ def _noncombat_ante_npz(
         go = np.asarray(arrays["global_obs"], dtype=np.float64)
         if go.ndim == 2 and go.shape[0] == n and go.shape[1] > 6:
             raw = go[:, 6]
-            clean = np.where(
-                np.isfinite(raw), np.rint(raw * 8.0).astype(np.int64), 0
-            )
+            clean = np.where(np.isfinite(raw), np.rint(raw * 8.0).astype(np.int64), 0)
             if int(np.sum(clean >= 1)) > 0:
                 values = clean
                 source = "global_obs[6]"
@@ -1652,9 +1637,7 @@ def _noncombat_ante_jsonl(
                     try:
                         import base64
 
-                        arr = np.frombuffer(
-                            base64.b64decode(b64), dtype=np.float32
-                        ).reshape(-1)
+                        arr = np.frombuffer(base64.b64decode(b64), dtype=np.float32).reshape(-1)
                         if arr.size > 6 and math.isfinite(float(arr[6])):
                             val = int(round(float(arr[6]) * 8.0))
                             if val >= 1:
@@ -1711,9 +1694,7 @@ def _teacher_gap_warnings(
     mean_gain = gap.get("mean_pwin_gain")
     override_rate = gap.get("non_top1_override_rate")
     low_reasons: list[str] = []
-    if mean_gain is not None and float(mean_gain) < float(
-        thresholds.min_mean_pwin_gain_warn
-    ):
+    if mean_gain is not None and float(mean_gain) < float(thresholds.min_mean_pwin_gain_warn):
         low_reasons.append(
             f"mean_pwin_gain={float(mean_gain):.6f} < "
             f"{float(thresholds.min_mean_pwin_gain_warn):.6f}"
@@ -1736,9 +1717,7 @@ def _teacher_gap_warnings(
                 "accepted_samples": samples,
                 "mean_pwin_gain": mean_gain,
                 "non_top1_override_rate": override_rate,
-                "min_mean_pwin_gain_warn": float(
-                    thresholds.min_mean_pwin_gain_warn
-                ),
+                "min_mean_pwin_gain_warn": float(thresholds.min_mean_pwin_gain_warn),
                 "min_non_top1_override_rate_warn": float(
                     thresholds.min_non_top1_override_rate_warn
                 ),
@@ -1771,9 +1750,7 @@ def _compute_teacher_student_gap_npz(
     out["thresholds"] = {
         "min_teacher_gap_samples": int(thresholds.min_teacher_gap_samples),
         "min_mean_pwin_gain_warn": float(thresholds.min_mean_pwin_gain_warn),
-        "min_non_top1_override_rate_warn": float(
-            thresholds.min_non_top1_override_rate_warn
-        ),
+        "min_non_top1_override_rate_warn": float(thresholds.min_non_top1_override_rate_warn),
         "tie_pwin_eps": float(thresholds.teacher_gap_tie_pwin_eps),
     }
     if "candidate_mean_pwin" not in arrays or "candidate_prior_logp" not in arrays:
@@ -1905,11 +1882,9 @@ def _compute_teacher_student_gap_npz(
     # 2) non-top1 override rate on accepted rows.
     legal_prior = valid & np.isfinite(prior)
     has_top1 = legal_prior.any(axis=1)
-    top1_idx = np.argmax(
-        np.where(legal_prior, prior, -np.inf), axis=1
-    )
+    top1_idx = np.argmax(np.where(legal_prior, prior, -np.inf), axis=1)
     override_mask = accepted_mask & has_best & has_top1
-    override_rows = override_mask.copy()
+    _override_rows = override_mask.copy()
     best_at_row = action_types[row_idx, best_idx]
     top1_at_row = action_types[row_idx, top1_idx]
     override = best_at_row != top1_at_row
@@ -1919,9 +1894,7 @@ def _compute_teacher_student_gap_npz(
     override_samples = int(override_mask.sum())
     out["override_samples"] = override_samples
     out["non_top1_override_rate"] = (
-        round(float(override.sum()) / float(override_samples), 6)
-        if override_samples
-        else None
+        round(float(override.sum()) / float(override_samples), 6) if override_samples else None
     )
 
     categories = (
@@ -1929,35 +1902,29 @@ def _compute_teacher_student_gap_npz(
         if "categories" in arrays and np.asarray(arrays["categories"]).size == n
         else np.zeros((n,), dtype=str)
     )
-    combat = np.isin(categories, np.asarray(sorted(COMBAT_CATEGORIES), dtype=str))
+    _combat = np.isin(categories, np.asarray(sorted(COMBAT_CATEGORIES), dtype=str))
 
     # 3) clear_rate_lift on all accepted rows (R2: remove combat-only limit).
-    if "candidate_clear_rate" in arrays and np.asarray(arrays["candidate_clear_rate"]).shape == mean_pwin.shape:
+    if (
+        "candidate_clear_rate" in arrays
+        and np.asarray(arrays["candidate_clear_rate"]).shape == mean_pwin.shape
+    ):
         clear_rate = np.asarray(arrays["candidate_clear_rate"], dtype=np.float64)
         clear_best = clear_rate[row_idx, best_idx]
         clear_orig = clear_rate[row_idx, orig_idx]
-        clear_mask = (
-            accepted_mask
-            & has_best
-            & np.isfinite(clear_best)
-            & np.isfinite(clear_orig)
-        )
+        clear_mask = accepted_mask & has_best & np.isfinite(clear_best) & np.isfinite(clear_orig)
         clear_lifts = (clear_best - clear_orig)[clear_mask]
         out["accepted_clear_rate_samples"] = int(clear_lifts.size)
         # Deprecated legacy key kept for schema compatibility (now all-phase).
         out["combat_accepted_samples"] = int(clear_lifts.size)
-        out["clear_rate_lift"] = (
-            round(float(clear_lifts.mean()), 6) if clear_lifts.size else None
-        )
+        out["clear_rate_lift"] = round(float(clear_lifts.mean()), 6) if clear_lifts.size else None
 
     # 4) tie_score_ratio_lift on all-phase p_win=0 tie rows.
     if (
         "candidate_final_score_ratio" in arrays
         and np.asarray(arrays["candidate_final_score_ratio"]).shape == mean_pwin.shape
     ):
-        final_ratio = np.asarray(
-            arrays["candidate_final_score_ratio"], dtype=np.float64
-        )
+        final_ratio = np.asarray(arrays["candidate_final_score_ratio"], dtype=np.float64)
         max_p = np.where(valid & np.isfinite(mean_pwin), mean_pwin, -np.inf).max(axis=1)
         min_p = np.where(valid & np.isfinite(mean_pwin), mean_pwin, np.inf).min(axis=1)
         tie_zero = (
@@ -1971,9 +1938,7 @@ def _compute_teacher_student_gap_npz(
         tie_mask = tie_zero & np.isfinite(ratio_best) & np.isfinite(ratio_orig)
         tie_lifts = (ratio_best - ratio_orig)[tie_mask]
         out["tie_score_ratio_samples"] = int(tie_lifts.size)
-        out["tie_score_ratio_lift"] = (
-            round(float(tie_lifts.mean()), 6) if tie_lifts.size else None
-        )
+        out["tie_score_ratio_lift"] = round(float(tie_lifts.mean()), 6) if tie_lifts.size else None
 
     warnings = _teacher_gap_warnings(out, thresholds)
     return out, warnings
@@ -1999,9 +1964,7 @@ def _compute_teacher_student_gap_jsonl(
     out["thresholds"] = {
         "min_teacher_gap_samples": int(thresholds.min_teacher_gap_samples),
         "min_mean_pwin_gain_warn": float(thresholds.min_mean_pwin_gain_warn),
-        "min_non_top1_override_rate_warn": float(
-            thresholds.min_non_top1_override_rate_warn
-        ),
+        "min_non_top1_override_rate_warn": float(thresholds.min_non_top1_override_rate_warn),
         "tie_pwin_eps": float(thresholds.teacher_gap_tie_pwin_eps),
     }
     gains: list[float] = []
@@ -2055,37 +2018,23 @@ def _compute_teacher_student_gap_jsonl(
         saw_gap_arrays = True
         accepted = bool(row.get("is_accepted", row.get("accepted", False)))
         category = str(row.get("category", ""))
-        combat = category in COMBAT_CATEGORIES
+        _combat = category in COMBAT_CATEGORIES
         orig_action = _action_tuple_from_dict(row.get("orig_action"))
         best_action = _action_tuple_from_dict(row.get("best_action"))
-        orig_idx = next(
-            (i for i, c in enumerate(candidates) if c["is_original"]), None
-        )
+        orig_idx = next((i for i, c in enumerate(candidates) if c["is_original"]), None)
         if orig_idx is None:
-            orig_idx = next(
-                (i for i, c in enumerate(candidates) if c["action"] == orig_action), 0
-            )
+            orig_idx = next((i for i, c in enumerate(candidates) if c["action"] == orig_action), 0)
         valid_indices = [i for i, c in enumerate(candidates) if c["valid"]]
-        best_matches = [
-            i
-            for i in valid_indices
-            if candidates[i]["action"] == best_action
-        ]
+        best_matches = [i for i in valid_indices if candidates[i]["action"] == best_action]
         best_idx = best_matches[0] if best_matches else None
         if best_idx is None and valid_indices:
-            valid_pwin = [
-                i for i in valid_indices if candidates[i]["mean_pwin"] is not None
-            ]
+            valid_pwin = [i for i in valid_indices if candidates[i]["mean_pwin"] is not None]
             if valid_pwin:
                 best_idx = max(
                     valid_pwin,
                     key=lambda i: (float(candidates[i]["mean_pwin"]), -i),
                 )
-        top1_candidates = [
-            i
-            for i in valid_indices
-            if candidates[i]["policy_logp"] is not None
-        ]
+        top1_candidates = [i for i in valid_indices if candidates[i]["policy_logp"] is not None]
         top1_idx = (
             max(
                 top1_candidates,
@@ -2104,11 +2053,7 @@ def _compute_teacher_student_gap_jsonl(
                 and math.isfinite(float(best_p))
             ):
                 orig_p = candidates[orig_idx]["mean_pwin"]
-                best_p = (
-                    candidates[best_idx]["mean_pwin"]
-                    if best_idx is not None
-                    else None
-                )
+                best_p = candidates[best_idx]["mean_pwin"] if best_idx is not None else None
             if (
                 isinstance(orig_p, (int, float))
                 and isinstance(best_p, (int, float))
@@ -2134,8 +2079,7 @@ def _compute_teacher_student_gap_jsonl(
             if (
                 pvals
                 and max(pvals) <= 1.0e-9
-                and (max(pvals) - min(pvals))
-                < float(thresholds.teacher_gap_tie_pwin_eps)
+                and (max(pvals) - min(pvals)) < float(thresholds.teacher_gap_tie_pwin_eps)
             ):
                 rb = candidates[best_idx]["final_score_ratio"]
                 ro = candidates[orig_idx]["final_score_ratio"]
@@ -2148,9 +2092,7 @@ def _compute_teacher_student_gap_jsonl(
     out["median_pwin_gain"] = median_gain
     out["override_samples"] = override_samples
     out["non_top1_override_rate"] = (
-        round(float(overrides) / float(override_samples), 6)
-        if override_samples
-        else None
+        round(float(overrides) / float(override_samples), 6) if override_samples else None
     )
     out["accepted_clear_rate_samples"] = len(clear_lifts)
     out["combat_accepted_samples"] = len(clear_lifts)
@@ -2174,9 +2116,7 @@ def _scan_nonfinite(
     nonfinite_by_array: dict[str, int] = {}
     active_nan_inf: dict[str, int] = {}
     candidate_slot_arrays = {
-        key
-        for key in arrays
-        if key.startswith("candidate_") and key not in ("candidate_count",)
+        key for key in arrays if key.startswith("candidate_") and key not in ("candidate_count",)
     }
     cc = None
     if candidate_count is not None:
@@ -2233,11 +2173,7 @@ def _audit_rows_npz(
         n = 0
     else:
         n_arr = np.asarray(n_records_arr)
-        if (
-            n_arr.ndim > 1
-            or n_arr.size != 1
-            or n_arr.dtype.kind not in "iu"
-        ):
+        if n_arr.ndim > 1 or n_arr.size != 1 or n_arr.dtype.kind not in "iu":
             failures.append(
                 _issue(
                     "invalid_n_records",
@@ -2276,6 +2212,7 @@ def _audit_rows_npz(
         failures.append(
             _issue("missing_required_arrays", "NPZ missing required arrays", {"missing": missing})
         )
+
     def _col(name: str) -> Any:
         return np.asarray(arrays[name]).reshape(-1)
 
@@ -2449,17 +2386,13 @@ def _audit_rows_npz(
             key = str(int(b))
             top_best_counts[key] = top_best_counts.get(key, 0) + 1
         top_best = (
-            max(top_best_counts, key=lambda k: (top_best_counts[k], k))
-            if top_best_counts
-            else None
+            max(top_best_counts, key=lambda k: (top_best_counts[k], k)) if top_best_counts else None
         )
         category_summary[cat] = {
             "count": cnt,
             "accepted": acc_cnt,
             "acceptance_rate": (
-                round(float(acc_cnt) / float(cnt), 6)
-                if acc_cnt is not None and cnt > 0
-                else None
+                round(float(acc_cnt) / float(cnt), 6) if acc_cnt is not None and cnt > 0 else None
             ),
             "top_transition": top_key,
             "top_transition_share": (
@@ -2519,12 +2452,8 @@ def _audit_rows_npz(
             anchor_source_variance=arrays.get(
                 "anchor_source_variance", np.zeros((0,), dtype=np.uint8)
             ),
-            anchor_source_ring=arrays.get(
-                "anchor_source_ring", np.zeros((0,), dtype=np.uint8)
-            ),
-            anchor_failure_run=arrays.get(
-                "anchor_failure_run", np.zeros((0,), dtype=np.uint8)
-            ),
+            anchor_source_ring=arrays.get("anchor_source_ring", np.zeros((0,), dtype=np.uint8)),
+            anchor_failure_run=arrays.get("anchor_failure_run", np.zeros((0,), dtype=np.uint8)),
             anchor_selection_rank=arrays.get(
                 "anchor_selection_rank", np.zeros((0,), dtype=np.int32)
             ),
@@ -2534,20 +2463,10 @@ def _audit_rows_npz(
             gate_tie_break_applied=arrays.get(
                 "gate_tie_break_applied", np.zeros((0,), dtype=np.uint8)
             ),
-            accepted=(
-                accepted_arr
-                if accepted_arr is not None
-                else np.zeros((n,), dtype=np.int64)
-            ),
-            gate_selected_index=arrays.get(
-                "gate_selected_index", np.zeros((0,), dtype=np.int32)
-            ),
-            candidate_confirmed=arrays.get(
-                "candidate_confirmed", np.zeros((0, 0), dtype=np.uint8)
-            ),
-            candidate_count=arrays.get(
-                "candidate_count", np.zeros((0,), dtype=np.int32)
-            ),
+            accepted=(accepted_arr if accepted_arr is not None else np.zeros((n,), dtype=np.int64)),
+            gate_selected_index=arrays.get("gate_selected_index", np.zeros((0,), dtype=np.int32)),
+            candidate_confirmed=arrays.get("candidate_confirmed", np.zeros((0, 0), dtype=np.uint8)),
+            candidate_count=arrays.get("candidate_count", np.zeros((0,), dtype=np.int32)),
             public_state_only=_vsr_scalar("public_state_only", 0),
             strategy_heuristics=_vsr_scalar("strategy_heuristics", 0),
             human_categories=_vsr_scalar("human_categories", 0),
@@ -2563,9 +2482,7 @@ def _audit_rows_npz(
     for a in best_at.tolist():
         best_counts[int(a)] = best_counts.get(int(a), 0) + 1
     accepted_mask = (
-        accepted_arr != 0
-        if accepted_arr is not None and accepted_arr.size == n
-        else None
+        accepted_arr != 0 if accepted_arr is not None and accepted_arr.size == n else None
     )
     best_accept_counts: dict[int, int] = {}
     if accepted_mask is not None:
@@ -2573,8 +2490,14 @@ def _audit_rows_npz(
             best_accept_counts[int(a)] = best_accept_counts.get(int(a), 0) + 1
     prior_entropy_mean = None
     prior_entropy_rows = 0
-    prior_entropy_dist: dict[str, Any] = {"count": 0, "mean": None, "p50": None,
-                                          "p90": None, "p95": None, "p99": None}
+    prior_entropy_dist: dict[str, Any] = {
+        "count": 0,
+        "mean": None,
+        "p50": None,
+        "p90": None,
+        "p95": None,
+        "p99": None,
+    }
     if "candidate_prior_logp" in arrays and "candidate_count" in arrays:
         cp = np.asarray(arrays["candidate_prior_logp"], dtype=np.float64)
         cc = np.asarray(arrays["candidate_count"], dtype=np.int64).reshape(-1)
@@ -2649,9 +2572,7 @@ def _audit_rows_npz(
         trans_counts[key] = trans_counts.get(key, 0) + 1
         if 0 <= oi < 17 and 0 <= bi < 17:
             matrix[oi][bi] += 1
-    sorted_trans = sorted(
-        trans_counts.items(), key=lambda kv: (-kv[1], kv[0])
-    )
+    sorted_trans = sorted(trans_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     top_transitions = []
     for key, count in sorted_trans[:20]:
         o_s, b_s = key.split("->")
@@ -2792,7 +2713,7 @@ def _audit_rows_npz(
             warnings.append(
                 _issue(
                     "noncombat_sell_joker_surge_warning",
-                    f"[{scope_name}] diagnostic non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"[{scope_name}] diagnostic non-combat orig!=SellJoker -> best SellJoker={nc_induced} "  # noqa: E501
                     f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
                     {
                         "scope": scope_name,
@@ -2851,9 +2772,8 @@ def _audit_rows_npz(
                     "invalid": inv,
                     "invalid_rate": round(rate, 6),
                 }
-                if (
-                    n_act >= int(thresholds.min_action_invalid_samples)
-                    and rate > float(thresholds.max_invalid_rate_per_action)
+                if n_act >= int(thresholds.min_action_invalid_samples) and rate > float(
+                    thresholds.max_invalid_rate_per_action
                 ):
                     failures.append(
                         _issue(
@@ -2963,9 +2883,7 @@ def _audit_rows_npz(
         rollout_worlds = npz_worlds
     else:
         report_worlds = _load_report_rollout_worlds(review_report_path)
-        rollout_worlds = (
-            report_worlds if report_worlds.get("available") else npz_worlds
-        )
+        rollout_worlds = report_worlds if report_worlds.get("available") else npz_worlds
     checks["guard_overrides"] = _evaluate_guard_overrides(
         guard=guard,
         rollout_worlds=rollout_worlds,
@@ -3030,28 +2948,24 @@ def _audit_rows_npz(
             "schema": checks.get("schema"),
             "accepted": acceptance_summary.get("accepted"),
             "acceptance_rate": acceptance_summary.get("rate"),
-            "category_counts": {
-                cat: stats["count"] for cat, stats in category_summary.items()
-            },
+            "category_counts": {cat: stats["count"] for cat, stats in category_summary.items()},
             "nonfinite_active": nonfinite["active_candidate_nonfinite_total"],
             "nonfinite_core": nonfinite["core_nonfinite_total"],
             "row_scopes": {
                 "all_rows": {
                     "n_rows": all_scope["n_rows"],
                     "noncombat_sell_joker_count": all_nc["orig_non_sell_to_best_sell"],
-                    "noncombat_sell_joker_share": all_nc[
-                        "orig_non_sell_to_best_sell_share"
-                    ],
+                    "noncombat_sell_joker_share": all_nc["orig_non_sell_to_best_sell_share"],
                 },
                 "accepted_rows": (
                     {
                         "n_rows": accepted_scope["n_rows"],
-                        "noncombat_sell_joker_count": accepted_scope[
-                            "noncombat_sell_joker"
-                        ]["orig_non_sell_to_best_sell"],
-                        "noncombat_sell_joker_share": accepted_scope[
-                            "noncombat_sell_joker"
-                        ]["orig_non_sell_to_best_sell_share"],
+                        "noncombat_sell_joker_count": accepted_scope["noncombat_sell_joker"][
+                            "orig_non_sell_to_best_sell"
+                        ],
+                        "noncombat_sell_joker_share": accepted_scope["noncombat_sell_joker"][
+                            "orig_non_sell_to_best_sell_share"
+                        ],
                     }
                     if accepted_scope is not None
                     else None
@@ -3151,6 +3065,7 @@ def _audit_rows_jsonl(
         }
     # Core scalar nonfinite scan for records (nested numbers).
     bad_numeric = 0
+
     def _scan_numbers(obj: Any) -> None:
         nonlocal bad_numeric
         if isinstance(obj, dict):
@@ -3167,10 +3082,7 @@ def _audit_rows_jsonl(
     for row in rows:
         _scan_numbers(row)
     active_nonfinite = int(
-        sum(
-            sum(1 for v in row if not math.isfinite(v))
-            for row in candidate_prior
-        )
+        sum(sum(1 for v in row if not math.isfinite(v)) for row in candidate_prior)
     )
     checks["nan_inf"] = {
         "nonfinite_values": bad_numeric,
@@ -3180,8 +3092,7 @@ def _audit_rows_jsonl(
         failures.append(
             _issue(
                 "nonfinite_values",
-                f"{bad_numeric + active_nonfinite} non-finite numeric value(s) "
-                "in JSONL records",
+                f"{bad_numeric + active_nonfinite} non-finite numeric value(s) in JSONL records",
                 {
                     "nonfinite_values": bad_numeric,
                     "active_candidate_nonfinite_total": active_nonfinite,
@@ -3195,8 +3106,7 @@ def _audit_rows_jsonl(
             continue
         m = _EXIT_SEED_RE.match(seed)
         if m is None or (
-            exit_seed_max_index is not None
-            and int(m.group(1)) > int(exit_seed_max_index)
+            exit_seed_max_index is not None and int(m.group(1)) > int(exit_seed_max_index)
         ):
             bad_seeds.append(seed)
     checks["seeds"] = {
@@ -3255,6 +3165,7 @@ def _audit_rows_jsonl(
         sel_rows: list[int] = []
         confirmed_rows: list[list[int]] = []
         candidate_count_rows: list[int] = []
+
         def _float_or_nan(raw: Any) -> float:
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
                 return float(raw)
@@ -3268,23 +3179,15 @@ def _audit_rows_jsonl(
         for row in rows:
             sources = list(_meta_value(row, "anchor_sources", []) or [])
             pwin_rows.append(_float_or_nan(_meta_value(row, "anchor_pwin", None)))
-            uv_rows.append(
-                _float_or_nan(_meta_value(row, "anchor_outcome_variance", None))
-            )
+            uv_rows.append(_float_or_nan(_meta_value(row, "anchor_outcome_variance", None)))
             ante_rows.append(_int_or_default(_meta_value(row, "anchor_ante", None), 0))
-            rank_rows.append(
-                _int_or_default(_meta_value(row, "anchor_selection_rank", None), -1)
-            )
+            rank_rows.append(_int_or_default(_meta_value(row, "anchor_selection_rank", None), -1))
             src_var_rows.append(1 if "outcome_variance_top_q" in sources else 0)
             src_ring_rows.append(1 if "failure_ante_ring" in sources else 0)
-            fail_rows.append(
-                1 if bool(_meta_value(row, "anchor_failure_run", False)) else 0
-            )
+            fail_rows.append(1 if bool(_meta_value(row, "anchor_failure_run", False)) else 0)
             pub_digest_rows.append(str(_meta_value(row, "anchor_public_digest", "")))
             snap_digest_rows.append(str(_meta_value(row, "anchor_snapshot_digest", "")))
-            world_digest_rows.append(
-                str(_meta_value(row, "anchor_world_seed_digest", ""))
-            )
+            world_digest_rows.append(str(_meta_value(row, "anchor_world_seed_digest", "")))
             pg = row.get("paired_gate")
             pg = pg if isinstance(pg, Mapping) else {}
             tie_raw = row.get("gate_tie_break_applied")
@@ -3449,7 +3352,7 @@ def _audit_rows_jsonl(
             warnings.append(
                 _issue(
                     "noncombat_sell_joker_surge_warning",
-                    f"[{scope_name}] diagnostic non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"[{scope_name}] diagnostic non-combat orig!=SellJoker -> best SellJoker={nc_induced} "  # noqa: E501
                     f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
                     {
                         "scope": scope_name,
@@ -3630,12 +3533,12 @@ def _audit_rows_jsonl(
                 },
                 "accepted_rows": {
                     "n_rows": accepted_scope["n_rows"],
-                    "noncombat_sell_joker_count": accepted_scope[
-                        "noncombat_sell_joker"
-                    ]["orig_non_sell_to_best_sell"],
-                    "noncombat_sell_joker_share": accepted_scope[
-                        "noncombat_sell_joker"
-                    ]["orig_non_sell_to_best_sell_share"],
+                    "noncombat_sell_joker_count": accepted_scope["noncombat_sell_joker"][
+                        "orig_non_sell_to_best_sell"
+                    ],
+                    "noncombat_sell_joker_share": accepted_scope["noncombat_sell_joker"][
+                        "orig_non_sell_to_best_sell_share"
+                    ],
                 },
             },
         },
@@ -3764,8 +3667,7 @@ def format_human_summary(report: Mapping[str, Any]) -> str:
     cats = checks.get("categories", {}) or {}
     if cats:
         lines.append(
-            "categories: "
-            + ", ".join(f"{k}={v.get('count')}" for k, v in sorted(cats.items()))
+            "categories: " + ", ".join(f"{k}={v.get('count')}" for k, v in sorted(cats.items()))
         )
     trans = checks.get("transitions", {}) or {}
     if trans.get("top_best_action_name"):
@@ -3778,9 +3680,7 @@ def format_human_summary(report: Mapping[str, Any]) -> str:
         parts = []
         for cat in NONCOMBAT_ANTE_CATEGORIES:
             st = (noncombat_ante.get("categories") or {}).get(cat) or {}
-            parts.append(
-                f"{cat}:ante3+={st.get('ante_3_plus_share')}"
-            )
+            parts.append(f"{cat}:ante3+={st.get('ante_3_plus_share')}")
         lines.append("noncombat_ante: " + " ".join(parts))
     guard = checks.get("guard_overrides", {}) or {}
     if guard.get("available"):

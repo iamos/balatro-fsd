@@ -12,19 +12,20 @@ HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 if HAS_NUMPY:
     import numpy as np
 
-from balatro_fsd._native import (
+from balatro_fsd._native import (  # noqa: E402
     NativeEvalArena,
     NativeHybridVecEnv,
     encode_entity_tokens_json,
     estimate_boss_impact_json,
 )
-from balatro_fsd.training.encoder import (
+
+from balatro_fsd.training.encoder import (  # noqa: E402
     ENTITY_DIM,
     GLOBAL_DIM,
     MAX_ENTITIES,
     encode_hybrid_obs_and_mask,
 )
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.token_encoder import (  # noqa: E402
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM,
     GROUP_DIMS,

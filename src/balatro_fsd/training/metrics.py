@@ -2,32 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
-import os
-import random
-import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
-import torch.nn.functional as F
 
 from balatro_fsd.training.encoder import ENTITY_DIM, GLOBAL_DIM, MAX_ENTITIES
-from balatro_fsd.training.token_model import (
-    POINTER_CARD_ENTITY_SLOTS,
-    POINTER_CARD_MAX_STEPS,
-    POINTER_CARD_STOP_INDEX,
-    POINTER_ENTITY_SEQ_LEN,
-    POINTER_NUM_ACTION_TYPES,
-    POINTER_NUM_CARD_ENTITIES,
-    PRIV_DIM,
-    SUBSET_FEAT_DIM,
-    BalatroEntityTokenTransformer,
-    model_kwargs_from_config,
-)
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36
@@ -67,7 +48,7 @@ class _PhaseAgg:
     err_sq_sum: float = 0.0
     action_counts: dict[int, int] = field(default_factory=dict)
 
-    def add(self, other: "_PhaseAgg") -> None:
+    def add(self, other: _PhaseAgg) -> None:
         self.count += other.count
         self.kl1_sum += other.kl1_sum
         self.kl15_sum += other.kl15_sum
@@ -99,7 +80,7 @@ class _PhaseAgg:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "_PhaseAgg":
+    def from_dict(cls, d: dict[str, Any]) -> _PhaseAgg:
         agg = cls()
         for key in (
             "count",
@@ -191,11 +172,7 @@ class PhaseMetrics:
         err_a = tgt_a - pred_a
         tgt_sq = tgt_a * tgt_a
         err_sq = err_a * err_a
-        act_a = (
-            np.asarray(actions, dtype=np.int64).reshape(-1)
-            if actions is not None
-            else None
-        )
+        act_a = np.asarray(actions, dtype=np.int64).reshape(-1) if actions is not None else None
         for p_val in np.unique(pi):
             mask = pi == p_val
             p_int = int(p_val)
@@ -220,7 +197,7 @@ class PhaseMetrics:
                     # legacy values via a compact unique fallback.
                     if int(act_m.min()) < 0:
                         vals, counts = np.unique(act_m, return_counts=True)
-                        pairs = zip(vals.tolist(), counts.tolist())
+                        pairs = zip(vals.tolist(), counts.tolist(), strict=False)
                     else:
                         bc = np.bincount(act_m)
                         nz = np.nonzero(bc)[0]
@@ -346,7 +323,7 @@ class _ValueAgg:
         self.err_sum += err
         self.err_sq_sum += err * err
 
-    def merge(self, other: "_ValueAgg") -> None:
+    def merge(self, other: _ValueAgg) -> None:
         self.count += other.count
         self.target_sum += other.target_sum
         self.target_sq_sum += other.target_sq_sum
@@ -365,7 +342,7 @@ class _ValueAgg:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "_ValueAgg":
+    def from_dict(cls, d: dict[str, Any]) -> _ValueAgg:
         agg = cls()
         agg.count = int(d.get("count", 0))
         agg.target_sum = float(d.get("target_sum", 0.0))
@@ -401,7 +378,9 @@ class ValueBucketMetrics:
         self.by_money: dict[str, _ValueAgg] = {}
         self.by_cell: dict[str, _ValueAgg] = {}
 
-    def update(self, ante: float, dollars: float, *, target_value: float, pred_value: float) -> None:
+    def update(
+        self, ante: float, dollars: float, *, target_value: float, pred_value: float
+    ) -> None:
         a = ante_bucket_label(ante)
         m = money_bucket_label(dollars)
         cell = f"{a}|{m}"
@@ -471,9 +450,7 @@ class ValueBucketMetrics:
         _accumulate(self.by_money, money_idx, list(MONEY_BUCKET_ORDER))
         cell_keys = ante_cat * len(MONEY_BUCKET_ORDER) + money_idx
         cell_labels = [
-            f"{ante_labels[a]}|{m}"
-            for a in range(len(ante_labels))
-            for m in MONEY_BUCKET_ORDER
+            f"{ante_labels[a]}|{m}" for a in range(len(ante_labels)) for m in MONEY_BUCKET_ORDER
         ]
         _accumulate(self.by_cell, cell_keys, cell_labels)
 
@@ -533,4 +510,3 @@ class ValueBucketMetrics:
                 "min_cell_count": int(min_cell_count),
             },
         }
-

@@ -18,6 +18,7 @@ from typing import Any
 try:
     import numpy as np
     import torch
+
     HAS_TORCH_NUMPY = True
 except ImportError:  # pragma: no cover - lightweight python env
     np = None  # type: ignore[assignment]
@@ -26,6 +27,7 @@ except ImportError:  # pragma: no cover - lightweight python env
 
 try:
     import numpy as _np_check  # noqa: F401
+
     HAS_NUMPY = True
 except ImportError:  # pragma: no cover
     HAS_NUMPY = False
@@ -72,9 +74,7 @@ class TestCheckpointLoaderBoundary(unittest.TestCase):
         )
 
         torch.manual_seed(3)
-        return BalatroEntityTokenTransformer(
-            **model_kwargs_from_config(_tiny_config())
-        )
+        return BalatroEntityTokenTransformer(**model_kwargs_from_config(_tiny_config()))
 
     def _write_payload(
         self,
@@ -117,9 +117,7 @@ class TestCheckpointLoaderBoundary(unittest.TestCase):
                 {"ppo_cycle": 4},
             )
             before = weights_hash(model)
-            loaded, loaded_cfg, stats, vm, vs, online = load_token_checkpoint(
-                path, device="cpu"
-            )
+            loaded, loaded_cfg, stats, vm, vs, online = load_token_checkpoint(path, device="cpu")
             self.assertEqual(weights_hash(loaded), before)
             self.assertEqual(loaded_cfg["d_model"], 64)
             self.assertEqual(stats["distill"]["value_mean"], 0.25)
@@ -164,9 +162,7 @@ class TestCheckpointLoaderBoundary(unittest.TestCase):
                     path,
                 )
                 with self.subTest(needle=needle, patch=patch):
-                    with self.assertRaisesRegex(
-                        (CheckpointFormatError, ValueError), needle
-                    ):
+                    with self.assertRaisesRegex((CheckpointFormatError, ValueError), needle):
                         load_token_checkpoint(path, device="cpu")
 
     def test_top_level_mapping_and_state_dict_validation(self) -> None:
@@ -228,9 +224,7 @@ class TestCheckpointLoaderBoundary(unittest.TestCase):
                 sd[first_key] = bad
                 path = self._write_payload(tmp / f"bad_{label}.pt", state_dict=sd)
                 with self.subTest(label=label):
-                    with self.assertRaisesRegex(
-                        (CheckpointFormatError, ValueError), first_key
-                    ):
+                    with self.assertRaisesRegex((CheckpointFormatError, ValueError), first_key):
                         load_token_checkpoint(path, device="cpu")
 
     def test_stats_distill_validation_fails_fast(self) -> None:
@@ -295,9 +289,7 @@ class TestCheckpointLoaderBoundary(unittest.TestCase):
                     warnings.simplefilter("always")
                     restored = restore_rng_state(bad, strict=False)
                 self.assertFalse(restored)
-                self.assertTrue(
-                    any(issubclass(w.category, RuntimeWarning) for w in caught)
-                )
+                self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
 
 
 @unittest.skipUnless(HAS_TORCH_NUMPY, "torch+numpy required")
@@ -350,17 +342,13 @@ class TestExitDistillLoaderBoundary(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "n_records"):
                 ExitDistillationDataset(empty)
             float_n = self._base_npz(tmp / "float_n.npz")
-            self._mutate(
-                float_n, lambda d: d.__setitem__("n_records", np.asarray(2.0))
-            )
+            self._mutate(float_n, lambda d: d.__setitem__("n_records", np.asarray(2.0)))
             with self.assertRaisesRegex(ValueError, "n_records"):
                 ExitDistillationDataset(float_n)
             mismatch = self._base_npz(tmp / "rows.npz")
             self._mutate(
                 mismatch,
-                lambda d: d.__setitem__(
-                    "global_obs", np.zeros((1, 211), dtype=np.float32)
-                ),
+                lambda d: d.__setitem__("global_obs", np.zeros((1, 211), dtype=np.float32)),
             )
             with self.assertRaisesRegex(ValueError, "global_obs"):
                 ExitDistillationDataset(mismatch)
@@ -377,36 +365,28 @@ class TestExitDistillLoaderBoundary(unittest.TestCase):
             bad_cat = self._base_npz(tmp / "bad_cat.npz")
             self._mutate(
                 bad_cat,
-                lambda d: d.__setitem__(
-                    "cat_ids", np.zeros((2, 48, 6), dtype=np.int64)
-                ),
+                lambda d: d.__setitem__("cat_ids", np.zeros((2, 48, 6), dtype=np.int64)),
             )
             with self.assertRaisesRegex(ValueError, "cat_ids"):
                 ExitDistillationDataset(bad_cat)
             bad_ent = self._base_npz(tmp / "bad_entity.npz")
             self._mutate(
                 bad_ent,
-                lambda d: d.__setitem__(
-                    "entity_mask", np.zeros((2, 16), dtype=np.uint64)
-                ),
+                lambda d: d.__setitem__("entity_mask", np.zeros((2, 16), dtype=np.uint64)),
             )
             with self.assertRaisesRegex(ValueError, "entity_mask"):
                 ExitDistillationDataset(bad_ent)
             bad_feat_shape = self._base_npz(tmp / "bad_feat_shape.npz")
             self._mutate(
                 bad_feat_shape,
-                lambda d: d.__setitem__(
-                    "play_feats", np.zeros((2, 256, 9), dtype=np.float32)
-                ),
+                lambda d: d.__setitem__("play_feats", np.zeros((2, 256, 9), dtype=np.float32)),
             )
             with self.assertRaisesRegex(ValueError, "play_feats"):
                 ExitDistillationDataset(bad_feat_shape)
             bad_dtype = self._base_npz(tmp / "bad_dtype.npz")
             self._mutate(
                 bad_dtype,
-                lambda d: d.__setitem__(
-                    "global_obs", np.zeros((2, 211), dtype=np.int64)
-                ),
+                lambda d: d.__setitem__("global_obs", np.zeros((2, 211), dtype=np.int64)),
             )
             with self.assertRaisesRegex(ValueError, "global_obs"):
                 ExitDistillationDataset(bad_dtype)
@@ -436,9 +416,7 @@ class TestExitDistillLoaderBoundary(unittest.TestCase):
                 data[key][idx] = value
                 np.savez_compressed(path, **data)
                 with self.subTest(key=key):
-                    with self.assertRaisesRegex(
-                        ValueError, f"{key}.*row\\(s\\) \\[{idx[0]}\\]"
-                    ):
+                    with self.assertRaisesRegex(ValueError, f"{key}.*row\\(s\\) \\[{idx[0]}\\]"):
                         ExitDistillationDataset(path)
 
     def test_gise_partial_keys_and_optional_validation(self) -> None:
@@ -510,26 +488,16 @@ class TestExitDistillLoaderBoundary(unittest.TestCase):
         n, m = 2, 2
         data.update(
             {
-                "candidate_action_types": np.asarray(
-                    [[3, 0], [4, 0]], dtype=np.uint8
-                ),
+                "candidate_action_types": np.asarray([[3, 0], [4, 0]], dtype=np.uint8),
                 "candidate_entity_slots": np.zeros((n, m), dtype=np.uint8),
-                "candidate_card_masks": np.asarray(
-                    [[1, 0], [1, 0]], dtype=np.uint32
-                ),
+                "candidate_card_masks": np.asarray([[1, 0], [1, 0]], dtype=np.uint32),
                 "candidate_target_masks": np.zeros((n, m), dtype=np.uint32),
-                "candidate_mean_pwin": np.asarray(
-                    [[0.2, 0.0], [0.3, 0.0]], dtype=np.float32
-                ),
-                "candidate_se_pwin": np.asarray(
-                    [[0.05, 0.0], [0.06, 0.0]], dtype=np.float32
-                ),
+                "candidate_mean_pwin": np.asarray([[0.2, 0.0], [0.3, 0.0]], dtype=np.float32),
+                "candidate_se_pwin": np.asarray([[0.05, 0.0], [0.06, 0.0]], dtype=np.float32),
                 "candidate_prior_logp": np.asarray(
                     [[-0.5, np.nan], [-0.6, np.nan]], dtype=np.float32
                 ),
-                "candidate_valid_mask": np.asarray(
-                    [[1, 0], [1, 0]], dtype=np.uint8
-                ),
+                "candidate_valid_mask": np.asarray([[1, 0], [1, 0]], dtype=np.uint8),
                 "candidate_count": np.asarray([1, 1], dtype=np.int32),
                 "is_accepted": np.asarray([1, 0], dtype=np.uint8),
                 "best_z_score": np.asarray([2.0, 1.0], dtype=np.float32),
@@ -556,16 +524,10 @@ class TestExitDatasetAuditBoundary(unittest.TestCase):
             "best_se_pwin": np.full((n,), 0.02, dtype=np.float64),
             "global_obs": np.zeros((n, 4), dtype=np.float32),
             "candidate_count": np.full((n,), 2, dtype=np.int32),
-            "candidate_action_types": np.tile(
-                np.asarray([3, 4], dtype=np.uint8), (n, 1)
-            ),
+            "candidate_action_types": np.tile(np.asarray([3, 4], dtype=np.uint8), (n, 1)),
             "candidate_valid_mask": np.ones((n, 2), dtype=np.uint8),
-            "candidate_prior_logp": np.tile(
-                np.asarray([-0.4, -0.9], dtype=np.float32), (n, 1)
-            ),
-            "candidate_se_pwin": np.tile(
-                np.asarray([0.01, 0.02], dtype=np.float32), (n, 1)
-            ),
+            "candidate_prior_logp": np.tile(np.asarray([-0.4, -0.9], dtype=np.float32), (n, 1)),
+            "candidate_se_pwin": np.tile(np.asarray([0.01, 0.02], dtype=np.float32), (n, 1)),
             "candidate_aborted_frac": np.zeros((n, 2), dtype=np.float32),
             "pool_guard_overrides": np.asarray(0.0, dtype=np.float64),
         }
@@ -597,7 +559,7 @@ class TestExitDatasetAuditBoundary(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"bad\.jsonl:2"):
                 audit_exit_dataset(bad_json)
             non_dict = tmp / "nondict.jsonl"
-            non_dict.write_text('[1, 2, 3]\n', encoding="utf-8")
+            non_dict.write_text("[1, 2, 3]\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"nondict\.jsonl:1"):
                 audit_exit_dataset(non_dict)
             bad_utf8 = tmp / "bad_utf8.jsonl"
@@ -629,9 +591,7 @@ class TestExitDatasetAuditBoundary(unittest.TestCase):
                 ("string", '"not an object"'),
             ):
                 path = self._write_dataset(tmp / f"large_{name}.npz", n=1000)
-                path.with_suffix(".review_report.json").write_text(
-                    content, encoding="utf-8"
-                )
+                path.with_suffix(".review_report.json").write_text(content, encoding="utf-8")
                 report = audit_exit_dataset(path)
                 self.assertEqual(report["status"], "FAIL", report)
                 self.assertIn(
@@ -642,7 +602,9 @@ class TestExitDatasetAuditBoundary(unittest.TestCase):
 
 @unittest.skipUnless(HAS_NUMPY, "numpy required")
 class TestPostgameDatasetLoaderBoundary(unittest.TestCase):
-    def _write_pair(self, base: Path, *, schema: str = "v38_exit_review_dataset_v1") -> tuple[Path, Path]:
+    def _write_pair(
+        self, base: Path, *, schema: str = "v38_exit_review_dataset_v1"
+    ) -> tuple[Path, Path]:
         jsonl_path = base.with_suffix(".jsonl")
         npz_path = base.with_suffix(".npz")
         record = {"schema": "v38_exit_review_v1", "seed_id": "EXIT_TRAIN_0"}
@@ -689,9 +651,7 @@ class TestPostgameDatasetLoaderBoundary(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"nondict\.jsonl:1"):
                 load_exit_dataset(jsonl_path)
             jsonl_path, _ = self._write_pair(tmp / "schema.jsonl")
-            jsonl_path.write_text(
-                json.dumps({"schema": "wrong_schema"}) + "\n", encoding="utf-8"
-            )
+            jsonl_path.write_text(json.dumps({"schema": "wrong_schema"}) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "unsupported schema"):
                 load_exit_dataset(jsonl_path)
             jsonl_path, _ = self._write_pair(tmp / "npz_schema.jsonl", schema="bad")
@@ -779,9 +739,7 @@ class TestNativeCollectorConfigBoundary(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "list.json"):
                 load_config_file(non_obj)
             bad_reward = tmp / "bad_reward.json"
-            bad_reward.write_text(
-                json.dumps({"reward_config": [1], "ppo": {}}), encoding="utf-8"
-            )
+            bad_reward.write_text(json.dumps({"reward_config": [1], "ppo": {}}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "bad_reward.json"):
                 load_config_file(bad_reward)
             bad_ppo = tmp / "bad_ppo.json"
@@ -844,12 +802,8 @@ class TestSegmentRunnerBoundary(unittest.TestCase):
                         }
                     }
                 },
-                "nan_metric": json.loads(
-                    json.dumps(self._valid_eval()).replace("90.0", "NaN")
-                ),
-                "inf_metric": json.loads(
-                    json.dumps(self._valid_eval()).replace("8.0", "Infinity")
-                ),
+                "nan_metric": json.loads(json.dumps(self._valid_eval()).replace("90.0", "NaN")),
+                "inf_metric": json.loads(json.dumps(self._valid_eval()).replace("8.0", "Infinity")),
                 "wrong_type": json.loads(
                     json.dumps(self._valid_eval()).replace('"wins": 9', '"wins": "9"')
                 ),
@@ -987,12 +941,8 @@ class TestCompareCheckpointsBoundary(unittest.TestCase):
             self.assertEqual(statuses["steering_report"], "WARN")
             non_obj_audit = tmp / "audit_list.json"
             non_obj_audit.write_text("[]", encoding="utf-8")
-            gate2 = cmp_mod.evaluate_promotion_gate(
-                {}, {}, exit_audit_json=non_obj_audit
-            )
-            statuses2 = {
-                c["name"]: c["status"] for c in gate2["axes"][-1]["checks"]
-            }
+            gate2 = cmp_mod.evaluate_promotion_gate({}, {}, exit_audit_json=non_obj_audit)
+            statuses2 = {c["name"]: c["status"] for c in gate2["axes"][-1]["checks"]}
             self.assertEqual(statuses2["exit_audit_status"], "WARN")
 
     @unittest.skipUnless(HAS_TORCH_NUMPY, "torch+numpy required")

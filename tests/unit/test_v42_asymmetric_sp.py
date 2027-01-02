@@ -163,12 +163,8 @@ class TestApplyAsymmetricShrinkPerturb(unittest.TestCase):
             m2, l0_2_lambda=1.0, l3_val_lambda=0.75, pol_lambda=0.95, seed=7
         )
         # Determinism check
-        for (n1, p1), (_, p2) in zip(
-            m1.named_parameters(), m2.named_parameters(), strict=True
-        ):
-            self.assertEqual(
-                (p1.detach() - p2.detach()).abs().max().item(), 0.0, msg=n1
-            )
+        for (n1, p1), (_, p2) in zip(m1.named_parameters(), m2.named_parameters(), strict=True):
+            self.assertEqual((p1.detach() - p2.detach()).abs().max().item(), 0.0, msg=n1)
         self.assertEqual(s1, s2)
 
         # JSON-serializable check
@@ -262,9 +258,7 @@ class TestApplyAsymmetricShrinkPerturb(unittest.TestCase):
             else:
                 self.assertIn(p, opt.state, msg=f"Adam state wrongly cleared for {name}")
                 exp_avg_before, exp_sq_before = saved_unperturbed[id(p)]
-                self.assertEqual(
-                    (opt.state[p]["exp_avg"] - exp_avg_before).abs().max().item(), 0.0
-                )
+                self.assertEqual((opt.state[p]["exp_avg"] - exp_avg_before).abs().max().item(), 0.0)
                 self.assertEqual(
                     (opt.state[p]["exp_avg_sq"] - exp_sq_before).abs().max().item(), 0.0
                 )
@@ -392,7 +386,12 @@ class TestShouldTriggerV42AsymmetricSP(unittest.TestCase):
             "seg2": {"segment": 2, "complete": True, "value_head_in_e90": 11.5, "pre_ev": 0.65},
         }
         trig_low, reason_low = should_trigger_v42_asymmetric_sp(
-            "adaptive", seg_num=3, start_segment=1, segments_history=segs_low, sp_history=[], cooldown=4
+            "adaptive",
+            seg_num=3,
+            start_segment=1,
+            segments_history=segs_low,
+            sp_history=[],
+            cooldown=4,
         )
         self.assertTrue(trig_low)
         self.assertEqual(reason_low, "adaptive_val_e90_drop")
@@ -400,13 +399,23 @@ class TestShouldTriggerV42AsymmetricSP(unittest.TestCase):
         # Cooldown blocks seg 6 (6 - 3 = 3 < 4), allows seg 7 (7 - 3 = 4 >= 4)
         sp_hist = [{"segment": 3, "mode": "adaptive", "reason": "adaptive_val_e90_drop"}]
         trig_cd, reason_cd = should_trigger_v42_asymmetric_sp(
-            "adaptive", seg_num=6, start_segment=1, segments_history=segs, sp_history=sp_hist, cooldown=4
+            "adaptive",
+            seg_num=6,
+            start_segment=1,
+            segments_history=segs,
+            sp_history=sp_hist,
+            cooldown=4,
         )
         self.assertFalse(trig_cd)
         self.assertIn("cooldown_active", reason_cd)
 
         trig_ok, _ = should_trigger_v42_asymmetric_sp(
-            "adaptive", seg_num=7, start_segment=1, segments_history=segs, sp_history=sp_hist, cooldown=4
+            "adaptive",
+            seg_num=7,
+            start_segment=1,
+            segments_history=segs,
+            sp_history=sp_hist,
+            cooldown=4,
         )
         self.assertTrue(trig_ok)
 
@@ -429,7 +438,12 @@ class TestShouldTriggerV42AsymmetricSP(unittest.TestCase):
             "seg3": {"segment": 3, "complete": True, "value_head_in_e90": 25.0, "pre_ev": 0.715},
         }
         trig2, reason2 = should_trigger_v42_asymmetric_sp(
-            "adaptive", seg_num=4, start_segment=1, segments_history=segs_moving, sp_history=[], cooldown=4
+            "adaptive",
+            seg_num=4,
+            start_segment=1,
+            segments_history=segs_moving,
+            sp_history=[],
+            cooldown=4,
         )
         self.assertFalse(trig2)
         self.assertEqual(reason2, "adaptive_no_trigger")

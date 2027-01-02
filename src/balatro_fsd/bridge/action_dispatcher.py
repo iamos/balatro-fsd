@@ -174,9 +174,7 @@ def validate_action_command(
 
     if action in _NO_PARAM_ACTIONS:
         if raw:
-            raise ActionValidationError(
-                f"{action} accepts no parameters, got keys {sorted(raw)}"
-            )
+            raise ActionValidationError(f"{action} accepts no parameters, got keys {sorted(raw)}")
         return action, {}
 
     if action == "start":
@@ -206,9 +204,7 @@ def validate_action_command(
             raise ActionValidationError(f"unexpected buy params: {sorted(extra)}")
         present = [k for k in ("card", "voucher", "pack") if k in raw and raw[k] is not None]
         if len(present) != 1:
-            raise ActionValidationError(
-                "buy requires exactly one of 'card', 'voucher', or 'pack'"
-            )
+            raise ActionValidationError("buy requires exactly one of 'card', 'voucher', or 'pack'")
         key = present[0]
         return action, {key: _require_nonneg_int(raw[key], f"buy.{key}")}
 
@@ -261,7 +257,7 @@ def validate_action_command(
             raise ActionValidationError(
                 "rearrange requires exactly one of 'hand', 'jokers', or 'consumables'"
             )
-        (kind, indices), = raw.items()
+        ((kind, indices),) = raw.items()
         if kind not in ALLOWED_REARRANGE_KINDS:
             raise ActionValidationError(f"unsupported rearrange kind: {kind!r}")
         return action, {kind: _require_nonneg_int_list(indices, f"rearrange.{kind}")}
@@ -564,9 +560,7 @@ class TcpActionDispatcher:
             try:
                 chunk = sock.recv(4096)
             except TimeoutError as exc:
-                raise ActionTransportError(
-                    "timed out reading from action dispatcher"
-                ) from exc
+                raise ActionTransportError("timed out reading from action dispatcher") from exc
             except OSError as exc:
                 raise ActionTransportError(
                     f"transport read error from action dispatcher: {exc}"
@@ -609,9 +603,7 @@ class TcpActionDispatcher:
         # Strict validation MUST happen before any socket connection or I/O.
         clean_action, clean_params = validate_action_command(method, params)
         call_timeout = (
-            self.timeout
-            if timeout is None
-            else _validate_finite_float(timeout, "timeout")
+            self.timeout if timeout is None else _validate_finite_float(timeout, "timeout")
         )
         seq = self._allocate_seq()
         idem_key = (
@@ -662,9 +654,7 @@ class TcpActionDispatcher:
                 sock = self._ensure_connected(deadline, reconnecting=reconnecting)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
-                    raise ActionTransportError(
-                        "timed out before sending action command"
-                    )
+                    raise ActionTransportError("timed out before sending action command")
                 sock.settimeout(remaining)
                 sock.sendall(wire)
                 self._stats["commands_sent"] += 1
@@ -674,9 +664,7 @@ class TcpActionDispatcher:
                     if not raw_line.strip():
                         continue
                     try:
-                        resp = decode_action_envelope(
-                            raw_line, max_line_bytes=self.max_line_bytes
-                        )
+                        resp = decode_action_envelope(raw_line, max_line_bytes=self.max_line_bytes)
                     except ActionProtocolError:
                         self._stats["protocol_errors"] += 1
                         self._drop_socket()
@@ -717,7 +705,7 @@ class TcpActionDispatcher:
                         if not isinstance(result, Mapping):
                             self._stats["protocol_errors"] += 1
                             raise ActionProtocolError(
-                                f"action_result.result must be a JSON object, got {type(result).__name__}"
+                                f"action_result.result must be a JSON object, got {type(result).__name__}"  # noqa: E501
                             )
                         out = dict(result)
                         if resp.get("replayed") is True:
@@ -725,10 +713,8 @@ class TcpActionDispatcher:
                         return out
                     self._stats["protocol_errors"] += 1
                     self._drop_socket()
-                    raise ActionProtocolError(
-                        f"unexpected response message type: {msg_type!r}"
-                    )
-            except (ActionRefusalError, ActionProtocolError):
+                    raise ActionProtocolError(f"unexpected response message type: {msg_type!r}")
+            except ActionRefusalError, ActionProtocolError:
                 raise
             except (ActionTransportError, OSError) as exc:
                 self._stats["transport_errors"] += 1

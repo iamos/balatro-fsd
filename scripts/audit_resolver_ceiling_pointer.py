@@ -453,24 +453,16 @@ class EpisodeAudit:
         )
         self.cat = np.empty((max_slots, CAT_STRIDE), dtype=np.int64)
         self.pad = np.empty((max_slots, TOKEN_SEQ_LEN), dtype=np.uint8)
-        self.physics_summary = np.empty(
-            (max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32
-        )
+        self.physics_summary = np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32)
         self.play_masks = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
-        self.play_feats = np.empty(
-            (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
-        )
+        self.play_feats = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
         self.play_counts = np.empty((max_slots,), dtype=np.int32)
         self.disc_masks = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
-        self.disc_feats = np.empty(
-            (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
-        )
+        self.disc_feats = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
         self.disc_counts = np.empty((max_slots,), dtype=np.int32)
         c_cards = POINTER_NUM_CARD_ENTITIES
         self.action_type_mask = np.empty((max_slots,), dtype=np.uint32)
-        self.entity_mask = np.empty(
-            (max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64
-        )
+        self.entity_mask = np.empty((max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64)
         self.card_active = np.zeros((max_slots, c_cards), dtype=np.uint8)
         self.card_min = np.zeros((max_slots, c_cards), dtype=np.uint8)
         self.card_max = np.zeros((max_slots, c_cards), dtype=np.uint8)
@@ -500,13 +492,17 @@ class EpisodeAudit:
         self.levelup_events = 0
         self.levelup_by_hand = [0] * 12
         self.levelup_by_action: dict[str, int] = {}
-        self.levelup_by_hand_action: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self.levelup_by_hand_action: dict[str, dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
         self.level_decrease_events = 0
         self.played_events = 0
         self.played_events_non_play_action = 0
         self.play_action_missing_played_delta = 0
         self.played_capped_events = 0
-        self.played_by_hand_action: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self.played_by_hand_action: dict[str, dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
         self.decision_mismatch_events = 0
         self.decision_mismatch_den = 0
 
@@ -523,9 +519,14 @@ class EpisodeAudit:
         self.deck_decode_failures = 0
 
     # -- state ingestion -------------------------------------------------
-    def observe_state(self, dec: dict[str, Any], jokers: list[dict[str, Any]],
-                      hand_cards: list[dict[str, Any]], hand_levels: dict[str, Any],
-                      deck: dict[str, Any]) -> None:
+    def observe_state(
+        self,
+        dec: dict[str, Any],
+        jokers: list[dict[str, Any]],
+        hand_cards: list[dict[str, Any]],
+        hand_levels: dict[str, Any],
+        deck: dict[str, Any],
+    ) -> None:
         for j in jokers:
             if not j.get("is_scaling"):
                 continue
@@ -748,7 +749,9 @@ class EpisodeAudit:
                 self.levelup_events += delta
                 self.levelup_by_hand[i] += delta
                 act_key = str(action)
-                self.levelup_by_action[act_key] = int(self.levelup_by_action.get(act_key, 0)) + delta
+                self.levelup_by_action[act_key] = (
+                    int(self.levelup_by_action.get(act_key, 0)) + delta
+                )
                 self.levelup_by_hand_action[POKER_HAND_NAMES[i]][act_key] += delta
             elif cur_levels[i] < prev_levels[i]:
                 self.level_decrease_events += int(prev_levels[i] - cur_levels[i])
@@ -805,17 +808,13 @@ class EpisodeAudit:
             top_level_hand_not_most_played = top_level_set.isdisjoint(top_played_set)
             top_level_hand = min(top_level_set)
             top_played_hand = min(top_played_set) if top_played_set else None
-            strict_argmax_mismatch = top_level_hand != min(
-                range(12), key=lambda i: (-played[i], i)
-            )
+            strict_argmax_mismatch = top_level_hand != min(range(12), key=lambda i: (-played[i], i))
         else:
             top_level_hand_not_most_played = None
             top_level_hand = min(top_level_set) if top_level_set else None
             top_played_hand = min(top_played_set) if top_played_set else None
             strict_argmax_mismatch = None
-        levelup_on_never = sum(
-            self.levelup_by_hand[i] for i in range(12) if played[i] == 0
-        )
+        levelup_on_never = sum(self.levelup_by_hand[i] for i in range(12) if played[i] == 0)
         special = self.special
         special_removed = int(special["removed_by_play"]) + int(special["removed_by_discard"])
         return {
@@ -828,9 +827,7 @@ class EpisodeAudit:
             "scaling_decrease_events": sum(
                 int(v["decrease_events"]) for v in self.joker_stats.values()
             ),
-            "scaling_reset_events": sum(
-                int(v["reset_events"]) for v in self.joker_stats.values()
-            ),
+            "scaling_reset_events": sum(int(v["reset_events"]) for v in self.joker_stats.values()),
             "scaling_large_drop_events": sum(
                 int(v["large_drop_events"]) for v in self.joker_stats.values()
             ),
@@ -843,8 +840,12 @@ class EpisodeAudit:
             "levelup_events": int(self.levelup_events),
             "levelup_events_on_never_played": int(levelup_on_never),
             "max_hand_level": int(max_lvl),
-            "top_level_hand": POKER_HAND_NAMES[top_level_hand] if top_level_hand is not None else None,
-            "top_played_hand": POKER_HAND_NAMES[top_played_hand] if top_played_hand is not None else None,
+            "top_level_hand": POKER_HAND_NAMES[top_level_hand]
+            if top_level_hand is not None
+            else None,
+            "top_played_hand": POKER_HAND_NAMES[top_played_hand]
+            if top_played_hand is not None
+            else None,
             "planet_played_mismatch": top_level_hand_not_most_played,
             "strict_argmax_mismatch": strict_argmax_mismatch,
             "decision_mismatch_events": int(self.decision_mismatch_events),
@@ -854,7 +855,9 @@ class EpisodeAudit:
             "special_removed_by_play": int(special["removed_by_play"]),
             "special_removed_by_discard": int(special["removed_by_discard"]),
             "special_removed_total": int(special_removed),
-            "special_nonpreservation_pct": _rate(special_removed, special["at_risk_card_decisions"]),
+            "special_nonpreservation_pct": _rate(
+                special_removed, special["at_risk_card_decisions"]
+            ),
             "deck_total_start": self.deck_total_start,
             "deck_total_end": self.deck_total_end,
             "deck_counts_start": self.deck_counts_start,
@@ -889,14 +892,18 @@ class AuditCollector:
         self.scaling_global: dict[str, dict[str, Any]] = {}
         self.levelup_by_hand = [0] * 12
         self.levelup_by_action: dict[str, int] = defaultdict(int)
-        self.levelup_by_hand_action: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self.levelup_by_hand_action: dict[str, dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
         self.played_events = 0
         self.played_events_non_play_action = 0
         self.play_action_missing_played_delta = 0
         self.played_capped_events = 0
         self.level_decrease_events = 0
         self.played_by_hand = [0] * 12
-        self.played_by_hand_action: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self.played_by_hand_action: dict[str, dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
         self.decision_mismatch_events = 0
         self.decision_mismatch_den = 0
         self.special = _new_special_stats()
@@ -964,7 +971,12 @@ class AuditCollector:
             "discard_actions_compared",
         ):
             self.special[k] += int(sp[k])
-        for k in ("at_risk_by_attr", "removed_by_play_attr", "removed_by_discard_attr", "removed_attr_total"):
+        for k in (
+            "at_risk_by_attr",
+            "removed_by_play_attr",
+            "removed_by_discard_attr",
+            "removed_attr_total",
+        ):
             for attr, val in sp[k].items():
                 self.special[k][attr] += int(val)
         for key in DECK_STAT_KEYS:
@@ -1035,8 +1047,15 @@ class AuditCollector:
         for act, n in ep.levelup_by_action.items():
             self.levelup_by_action[str(act)] += int(n)
 
-    def build_report(self, *, args: argparse.Namespace, cfg: dict[str, Any],
-                     elapsed_s: float, total_decisions: int, root: Path) -> dict[str, Any]:
+    def build_report(
+        self,
+        *,
+        args: argparse.Namespace,
+        cfg: dict[str, Any],
+        elapsed_s: float,
+        total_decisions: int,
+        root: Path,
+    ) -> dict[str, Any]:
         episodes = self.episodes
         n = len(episodes)
         wins = sum(1 for e in episodes if e["won"])
@@ -1075,13 +1094,17 @@ class AuditCollector:
                 "episodes_with_decrease": int(g["episodes_with_decrease"]),
                 "episodes_with_reset": int(g["episodes_with_reset"]),
                 "decrease_events": int(g["decrease_events"]),
-                "decrease_events_per_held_episode": round(g["decrease_events"] / held, 4) if held else None,
+                "decrease_events_per_held_episode": round(g["decrease_events"] / held, 4)
+                if held
+                else None,
                 "reset_events": int(g["reset_events"]),
                 "large_drop_events": int(g["large_drop_events"]),
                 "damage_events": int(g["damage_events"]),
                 "total_counter_drop": agl._round(g["total_drop"], 4),
                 "max_single_drop": agl._round(g["max_drop"], 4),
-                "decrease_by_action": dict(sorted(g["decrease_by_action"].items(), key=lambda kv: int(kv[0]))),
+                "decrease_by_action": dict(
+                    sorted(g["decrease_by_action"].items(), key=lambda kv: int(kv[0]))
+                ),
                 "max_counter": agl._round(g["max_counter_max"], 4),
                 "mean_episode_max_counter": _mean(max_vals, 4),
                 "mean_episode_final_counter": _mean(final_vals, 4),
@@ -1102,7 +1125,9 @@ class AuditCollector:
             total_reset_events += int(e["scaling_reset_events"])
             total_large_events += int(e["scaling_large_drop_events"])
             for key in e["scaling_keys_held"]:
-                total_scaling_dec += int(e.get("joker_stats", {}).get(key, {}).get("present_decisions", 0))
+                total_scaling_dec += int(
+                    e.get("joker_stats", {}).get(key, {}).get("present_decisions", 0)
+                )
         scaling_summary = {
             "episodes_with_any_scaling_joker": len(any_scaling_eps),
             "episodes_with_any_scaling_joker_pct": _rate(len(any_scaling_eps), n),
@@ -1126,12 +1151,14 @@ class AuditCollector:
             "ride_the_bus_resets_on_play": int(self.ride_the_bus_resets),
             "obelisk_resets_on_play": int(self.obelisk_resets),
             "positive_scaling_joker_sell_events": sum(
-                1 for ev in self.scaling_sell_events
+                1
+                for ev in self.scaling_sell_events
                 if float(ev["counter"]) > float(ev["base"]) + 1e-3
             ),
             "scaling_joker_sell_events": len(self.scaling_sell_events),
             "positive_scaling_joker_removed_other_events": sum(
-                1 for ev in self.scaling_removed_other_events
+                1
+                for ev in self.scaling_removed_other_events
                 if float(ev["counter"]) > float(COUNTER_BASE.get(ev["key"], 0.0)) + 1e-3
             ),
             "scaling_joker_removed_other_events": len(self.scaling_removed_other_events),
@@ -1149,9 +1176,7 @@ class AuditCollector:
             e for e in maxlvl_eps if int(e["levelup_events_on_never_played"]) > 0
         ]
         total_levelups = int(sum(int(e["levelup_events"]) for e in episodes))
-        total_levelups_never = int(
-            sum(int(e["levelup_events_on_never_played"]) for e in episodes)
-        )
+        total_levelups_never = int(sum(int(e["levelup_events_on_never_played"]) for e in episodes))
         top_level_hand_dist: dict[str, int] = {}
         top_played_hand_dist: dict[str, int] = {}
         for e in maxlvl_eps:
@@ -1170,10 +1195,12 @@ class AuditCollector:
             "levelup_events_per_episode": agl._round(total_levelups / n, 4) if n else None,
             "levelup_events_by_hand": {
                 POKER_HAND_NAMES[i]: int(self.levelup_by_hand[i])
-                for i in range(12) if self.levelup_by_hand[i] > 0
+                for i in range(12)
+                if self.levelup_by_hand[i] > 0
             },
             "levelup_events_by_action": {
-                k: int(v) for k, v in sorted(self.levelup_by_action.items(), key=lambda kv: int(kv[0]))
+                k: int(v)
+                for k, v in sorted(self.levelup_by_action.items(), key=lambda kv: int(kv[0]))
             },
             "levelup_events_by_hand_action": {
                 h: {k: int(v) for k, v in sorted(am.items(), key=lambda kv: int(kv[0]))}
@@ -1183,19 +1210,30 @@ class AuditCollector:
             "levelup_events_on_never_played_hands_pct": _rate(total_levelups_never, total_levelups),
             "episodes_with_levelup_on_never_played_hand": len(never_played_lvlup_eps),
             "planet_level_top_vs_combat_most_played_mismatch_count": len(mismatch_eps),
-            "planet_level_top_vs_combat_most_played_mismatch_pct": _rate(len(mismatch_eps), len(maxlvl_eps)),
-            "planet_level_top_vs_combat_most_played_mismatch_pct_all_episodes": _rate(len(mismatch_eps), n),
+            "planet_level_top_vs_combat_most_played_mismatch_pct": _rate(
+                len(mismatch_eps), len(maxlvl_eps)
+            ),
+            "planet_level_top_vs_combat_most_played_mismatch_pct_all_episodes": _rate(
+                len(mismatch_eps), n
+            ),
             "strict_argmax_mismatch_count": len(strict_mismatch_eps),
             "strict_argmax_mismatch_pct": _rate(len(strict_mismatch_eps), len(maxlvl_eps)),
             "decision_level_mismatch_events": int(self.decision_mismatch_events),
             "decision_level_mismatch_den": int(self.decision_mismatch_den),
-            "decision_level_mismatch_pct": _rate(self.decision_mismatch_events, self.decision_mismatch_den),
-            "top_level_hand_distribution": dict(sorted(top_level_hand_dist.items(), key=lambda kv: (-kv[1], kv[0]))),
-            "top_played_hand_distribution": dict(sorted(top_played_hand_dist.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "decision_level_mismatch_pct": _rate(
+                self.decision_mismatch_events, self.decision_mismatch_den
+            ),
+            "top_level_hand_distribution": dict(
+                sorted(top_level_hand_dist.items(), key=lambda kv: (-kv[1], kv[0]))
+            ),
+            "top_played_hand_distribution": dict(
+                sorted(top_played_hand_dist.items(), key=lambda kv: (-kv[1], kv[0]))
+            ),
             "combat_played_hands_total": int(sum(self.played_by_hand)),
             "combat_played_by_hand": {
                 POKER_HAND_NAMES[i]: int(self.played_by_hand[i])
-                for i in range(12) if self.played_by_hand[i] > 0
+                for i in range(12)
+                if self.played_by_hand[i] > 0
             },
             "combat_played_by_hand_action": {
                 h: {k: int(v) for k, v in sorted(am.items(), key=lambda kv: int(kv[0]))}
@@ -1206,7 +1244,7 @@ class AuditCollector:
             "play_action_missing_played_delta": int(self.play_action_missing_played_delta),
             "played_capped_events": int(self.played_capped_events),
             "level_decrease_events": int(self.level_decrease_events),
-            "hand_level_played_cap_note": "token played feature is min(1.5, played/20) -> exact up to 30 plays per hand",
+            "hand_level_played_cap_note": "token played feature is min(1.5, played/20) -> exact up to 30 plays per hand",  # noqa: E501
         }
 
         # Special-card non-preservation aggregates.
@@ -1231,9 +1269,7 @@ class AuditCollector:
                 "play_removal_pct": _rate(rp, ar),
                 "discard_removal_pct": _rate(rd, ar),
             }
-        eps_any_special_remove = [
-            e for e in episodes if int(e["special_removed_total"]) > 0
-        ]
+        eps_any_special_remove = [e for e in episodes if int(e["special_removed_total"]) > 0]
         deck_start_sum = _mean(self.deck_start_counts, 3)
         deck_end_sum = _mean(self.deck_end_counts, 3)
         premium_at_risk = int(sp["premium_at_risk_decisions"])
@@ -1257,14 +1293,24 @@ class AuditCollector:
             "premium_special_removed_by_discard": int(sp["premium_removed_by_discard"]),
             "premium_special_removed_total": premium_removed,
             "premium_special_nonpreservation_rate_pct": _rate(premium_removed, premium_at_risk),
-            "premium_special_play_removal_rate_pct": _rate(sp["premium_removed_by_play"], premium_at_risk),
-            "premium_special_discard_removal_rate_pct": _rate(sp["premium_removed_by_discard"], premium_at_risk),
+            "premium_special_play_removal_rate_pct": _rate(
+                sp["premium_removed_by_play"], premium_at_risk
+            ),
+            "premium_special_discard_removal_rate_pct": _rate(
+                sp["premium_removed_by_discard"], premium_at_risk
+            ),
             "special_removed_by_play": int(sp["removed_by_play"]),
             "special_removed_by_discard": int(sp["removed_by_discard"]),
             "special_removed_total": special_removed_total,
-            "special_nonpreservation_rate_pct": _rate(special_removed_total, sp["at_risk_card_decisions"]),
-            "special_play_removal_rate_pct": _rate(sp["removed_by_play"], sp["at_risk_card_decisions"]),
-            "special_discard_removal_rate_pct": _rate(sp["removed_by_discard"], sp["at_risk_card_decisions"]),
+            "special_nonpreservation_rate_pct": _rate(
+                special_removed_total, sp["at_risk_card_decisions"]
+            ),
+            "special_play_removal_rate_pct": _rate(
+                sp["removed_by_play"], sp["at_risk_card_decisions"]
+            ),
+            "special_discard_removal_rate_pct": _rate(
+                sp["removed_by_discard"], sp["at_risk_card_decisions"]
+            ),
             "all_cards_at_risk": int(sp["all_cards_at_risk"]),
             "all_cards_removed": int(sp["all_cards_removed"]),
             "all_cards_removal_rate_pct": _rate(sp["all_cards_removed"], sp["all_cards_at_risk"]),
@@ -1283,14 +1329,26 @@ class AuditCollector:
                 "episodes_with_any_special_deck_drop": sum(
                     1 for e in episodes if sum(int(v) for v in e["deck_drops_by_stat"].values()) > 0
                 ),
-                "episodes_with_glass_drop": sum(1 for e in episodes if int(e["deck_drops_by_stat"]["glass"]) > 0),
-                "episodes_with_steel_drop": sum(1 for e in episodes if int(e["deck_drops_by_stat"]["steel"]) > 0),
-                "episodes_with_gold_drop": sum(1 for e in episodes if int(e["deck_drops_by_stat"]["gold"]) > 0),
-                "episodes_with_enhanced_drop": sum(1 for e in episodes if int(e["deck_drops_by_stat"]["enhanced"]) > 0),
-                "episodes_with_seal_drop": sum(1 for e in episodes if int(e["deck_drops_by_stat"]["seal"]) > 0),
+                "episodes_with_glass_drop": sum(
+                    1 for e in episodes if int(e["deck_drops_by_stat"]["glass"]) > 0
+                ),
+                "episodes_with_steel_drop": sum(
+                    1 for e in episodes if int(e["deck_drops_by_stat"]["steel"]) > 0
+                ),
+                "episodes_with_gold_drop": sum(
+                    1 for e in episodes if int(e["deck_drops_by_stat"]["gold"]) > 0
+                ),
+                "episodes_with_enhanced_drop": sum(
+                    1 for e in episodes if int(e["deck_drops_by_stat"]["enhanced"]) > 0
+                ),
+                "episodes_with_seal_drop": sum(
+                    1 for e in episodes if int(e["deck_drops_by_stat"]["seal"]) > 0
+                ),
                 "drops_by_stat": {k: int(v) for k, v in self.deck_drops_by_stat.items()},
                 "gains_by_stat": {k: int(v) for k, v in self.deck_gain_by_stat.items()},
-                "drop_events_by_stat": {k: int(v) for k, v in self.deck_drop_events_by_stat.items()},
+                "drop_events_by_stat": {
+                    k: int(v) for k, v in self.deck_drop_events_by_stat.items()
+                },
                 "deck_total_shrink_events": int(self.deck_total_shrink_events),
                 "deck_total_grow_events": int(self.deck_total_grow_events),
             },
@@ -1307,9 +1365,7 @@ class AuditCollector:
                 "script": "scripts/audit_resolver_ceiling_pointer.py",
                 "checkpoint": ckpt_display,
                 "policy_head_mode": "pointer_v1",
-                "obs_version": normalize_obs_version(
-                    getattr(args, "obs_version", OBS_VERSION_V8)
-                ),
+                "obs_version": normalize_obs_version(getattr(args, "obs_version", OBS_VERSION_V8)),
                 "pointer_action_mode": "argmax",
                 "seed_prefix": args.seed_prefix,
                 "seed_start": int(args.seed_start),
@@ -1374,8 +1430,15 @@ class AuditCollector:
             },
             "per_episode": [
                 {
-                    k: v for k, v in e.items()
-                    if k not in ("joker_stats", "hand_levels_final", "deck_counts_start", "deck_counts_end")
+                    k: v
+                    for k, v in e.items()
+                    if k
+                    not in (
+                        "joker_stats",
+                        "hand_levels_final",
+                        "deck_counts_start",
+                        "deck_counts_end",
+                    )
                 }
                 for e in sorted(episodes, key=lambda x: int(x["seed_idx"]))
             ],
@@ -1430,9 +1493,7 @@ def _choose_batch(
             raise RuntimeError(f"token batch mismatch k={k} kt={kt} for {ep.seed}")
         kps = int(ep.arena.write_physics_summary_into(ep.physics_summary))
         if kps != k:
-            raise RuntimeError(
-                f"physics_summary batch mismatch kps={kps} k={k} for {ep.seed}"
-            )
+            raise RuntimeError(f"physics_summary batch mismatch kps={kps} k={k} for {ep.seed}")
         ks = int(
             ep.arena.write_combat_subsets_into(
                 ep.play_masks,
@@ -1561,9 +1622,7 @@ def main() -> None:
         enable_subset_scorer=True,
     )
     if str(args.obs_version).strip().lower() == "auto":
-        requested_version = normalize_obs_version(
-            cfg.get("obs_version", DEFAULT_OBS_VERSION)
-        )
+        requested_version = normalize_obs_version(cfg.get("obs_version", DEFAULT_OBS_VERSION))
     else:
         requested_version = ensure_obs_version_match(
             cfg, args.obs_version, source=str(args.checkpoint)
@@ -1574,9 +1633,7 @@ def main() -> None:
         raise RuntimeError("pointer_v1 audit requires a model with enable_subset_scorer=True")
     physics_skip = bool(getattr(model, "use_physics_skip", False))
     physics_skip_dim = int(
-        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
-        if physics_skip
-        else 0
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM) if physics_skip else 0
     )
     collector = AuditCollector()
 
@@ -1649,29 +1706,21 @@ def main() -> None:
         }
         at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)
         action_type_mask_t = torch.from_numpy(
-            (
-                (pointer_buf["action_type_mask"][:, None] >> at_bits[None, :])
-                & np.uint32(1)
-            ).astype(bool)
+            ((pointer_buf["action_type_mask"][:, None] >> at_bits[None, :]) & np.uint32(1)).astype(
+                bool
+            )
         ).to(device)
         ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
         entity_mask_t = torch.from_numpy(
             (
-                (pointer_buf["entity_mask"][:, :, None] >> ent_shifts[None, None, :])
-                & np.uint64(1)
+                (pointer_buf["entity_mask"][:, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
             ).astype(bool)
         ).to(device)
-        card_active_t = torch.from_numpy(
-            pointer_buf["card_active"].astype(np.int64)
-        ).to(device)
+        card_active_t = torch.from_numpy(pointer_buf["card_active"].astype(np.int64)).to(device)
         card_min_t = torch.from_numpy(pointer_buf["card_min"].astype(np.int64)).to(device)
         card_max_t = torch.from_numpy(pointer_buf["card_max"].astype(np.int64)).to(device)
-        card_allowed_t = torch.from_numpy(
-            pointer_buf["card_allowed"].astype(np.int64)
-        ).to(device)
-        card_forced_t = torch.from_numpy(
-            pointer_buf["card_forced"].astype(np.int64)
-        ).to(device)
+        card_allowed_t = torch.from_numpy(pointer_buf["card_allowed"].astype(np.int64)).to(device)
+        card_forced_t = torch.from_numpy(pointer_buf["card_forced"].astype(np.int64)).to(device)
         with torch.no_grad():
             g_s, grp_s, cat_s, pad_s = slice_token_inputs_for_model(
                 model, g_t, list(grp_t), cat_t, pad_t
@@ -1694,25 +1743,13 @@ def main() -> None:
                 action_mode="argmax",
             )
             actions_np = (
-                pointer_sample["action_types"]
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.int64, copy=False)
+                pointer_sample["action_types"].detach().cpu().numpy().astype(np.int64, copy=False)
             )
             entity_slots_np = (
-                pointer_sample["entity_slots"]
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.int64, copy=False)
+                pointer_sample["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
             )
             card_targets_np = (
-                pointer_sample["card_targets"]
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.int64, copy=False)
+                pointer_sample["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
             )
             card_masks = np.zeros(len(eps), dtype=np.uint32)
             p_logits = out["play_subset_logits"].detach().float().cpu().numpy()
@@ -1734,8 +1771,7 @@ def main() -> None:
             action = int(actions_np[r])
             action_type_mask_bits = int(pointer_buf["action_type_mask"][r])
             action_mask = [
-                bool((action_type_mask_bits >> t) & 1)
-                for t in range(POINTER_NUM_ACTION_TYPES)
+                bool((action_type_mask_bits >> t) & 1) for t in range(POINTER_NUM_ACTION_TYPES)
             ]
             g_row = g_buf[r]
             grp_row = grp_buf[r]
@@ -1792,17 +1828,13 @@ def main() -> None:
                 collector.order_joker_rearranged_hands += int(
                     oo.get("joker_rearrangement_hands", 0)
                 )
-                collector.order_card_rearranged_hands += int(
-                    oo.get("card_rearrangement_hands", 0)
-                )
+                collector.order_card_rearranged_hands += int(oo.get("card_rearrangement_hands", 0))
                 collector.order_score_gain_ratio_sum += float(
                     oo.get("mean_score_gain_ratio", 0.0)
                 ) * int(oo.get("improved_hands", 0))
                 raw_outcomes = summary.get("outcomes") or []
                 if len(raw_outcomes) != 1:
-                    raise RuntimeError(
-                        f"expected 1 outcome for {ep.seed}, got {len(raw_outcomes)}"
-                    )
+                    raise RuntimeError(f"expected 1 outcome for {ep.seed}, got {len(raw_outcomes)}")
                 outcome = raw_outcomes[0]
                 if str(outcome.get("seed")) != ep.seed:
                     raise RuntimeError(
@@ -1842,10 +1874,16 @@ def main() -> None:
                 "games": len(collector.episodes),
                 "wins": sum(1 for e in collector.episodes if e["won"]),
                 "mean_ante": agl._mean([float(e["ante"]) for e in collector.episodes], 3),
-                "scaling_decrease_events": report["area1_scaling_resets_damage"]["total_counter_decrease_events"],
+                "scaling_decrease_events": report["area1_scaling_resets_damage"][
+                    "total_counter_decrease_events"
+                ],
                 "scaling_reset_events": report["area1_scaling_resets_damage"]["total_reset_events"],
-                "planet_played_mismatch_pct": report["area2_planet_vs_combat_hands"]["planet_level_top_vs_combat_most_played_mismatch_pct"],
-                "special_nonpreservation_pct": report["area3_special_card_loss_nonpreservation"]["special_nonpreservation_rate_pct"],
+                "planet_played_mismatch_pct": report["area2_planet_vs_combat_hands"][
+                    "planet_level_top_vs_combat_most_played_mismatch_pct"
+                ],
+                "special_nonpreservation_pct": report["area3_special_card_loss_nonpreservation"][
+                    "special_nonpreservation_rate_pct"
+                ],
             },
             ensure_ascii=False,
         )

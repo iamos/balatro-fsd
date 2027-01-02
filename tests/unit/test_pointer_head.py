@@ -471,7 +471,7 @@ class PointerHeadUnitTest(unittest.TestCase):
             obs_version="v8_physics",
         )
         buf.global_feats[:] = batch["global"].cpu().numpy()
-        for name, group in zip(model.token_groups, batch["groups"]):
+        for name, group in zip(model.token_groups, batch["groups"], strict=False):
             buf.groups[name][:] = group.cpu().numpy()
         buf.cat_ids[:] = batch["cat_ids"].cpu().numpy()
         buf.pad_mask[:] = batch["pad_mask"].cpu().numpy()
@@ -591,7 +591,6 @@ class PointerHeadUnitTest(unittest.TestCase):
     def test_pointer_bf16_amp_gradients_are_finite(self) -> None:
         import torch
 
-        
         from balatro_fsd.training.token_online import (
             masked_distribution,
             pointer_entity_log_prob_and_entropy,

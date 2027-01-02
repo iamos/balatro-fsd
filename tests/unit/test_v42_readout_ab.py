@@ -186,10 +186,14 @@ class TestV42ReplaceMode(unittest.TestCase):
 
         # Compare clean clone vs perturbed clone of encoder.layers[-1] output to avoid
         # allocator-alignment noise from hook cloning; replace mode must give exact 0.0 diff.
-        def _clone_only(_mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor) -> torch.Tensor:
+        def _clone_only(
+            _mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor
+        ) -> torch.Tensor:
             return out.clone()
 
-        def _perturb_cls(_mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor) -> torch.Tensor:
+        def _perturb_cls(
+            _mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor
+        ) -> torch.Tensor:
             patched = out.clone()
             patched[:, 0, :] = patched[:, 0, :] + 123.456
             return patched
@@ -214,7 +218,9 @@ class TestV42ReplaceMode(unittest.TestCase):
         # Autograd check w.r.t. encoded[:, 0, :] must also be exact 0.0.
         captured: dict[str, torch.Tensor] = {}
 
-        def _capture_enc(_mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor) -> torch.Tensor:
+        def _capture_enc(
+            _mod: torch.nn.Module, _args: tuple[object, ...], out: torch.Tensor
+        ) -> torch.Tensor:
             out.retain_grad()
             captured["enc"] = out
             return out
@@ -222,7 +228,11 @@ class TestV42ReplaceMode(unittest.TestCase):
         handle_grad = model.encoder.layers[-1].register_forward_hook(_capture_enc)
         try:
             out = model(**inp, compute_aux_heads=False)
-            loss = out["features"].pow(2).mean() + out["policy_logits"].pow(2).mean() + out["value"].pow(2).mean()
+            loss = (
+                out["features"].pow(2).mean()
+                + out["policy_logits"].pow(2).mean()
+                + out["value"].pow(2).mean()
+            )
             loss.backward()
         finally:
             handle_grad.remove()
@@ -271,12 +281,13 @@ class TestV42BalanceGateMode(unittest.TestCase):
             loss.backward()
             assert model.v42_readout_gate.grad is not None
             assert model.v41_cls_readout_proj.weight.grad is not None
-            saw_gate_grad = saw_gate_grad or float(
-                model.v42_readout_gate.grad.abs().max().item()
-            ) > 0.0
-            saw_proj_grad = saw_proj_grad or float(
-                model.v41_cls_readout_proj.weight.grad.abs().max().item()
-            ) > 0.0
+            saw_gate_grad = (
+                saw_gate_grad or float(model.v42_readout_gate.grad.abs().max().item()) > 0.0
+            )
+            saw_proj_grad = (
+                saw_proj_grad
+                or float(model.v41_cls_readout_proj.weight.grad.abs().max().item()) > 0.0
+            )
             opt.step()
 
         self.assertTrue(saw_gate_grad)
@@ -285,7 +296,8 @@ class TestV42BalanceGateMode(unittest.TestCase):
             float((model.v42_readout_gate.detach() - gate_before).abs().max().item()), 0.0
         )
         self.assertGreater(
-            float((model.v41_cls_readout_proj.weight.detach() - proj_before).abs().max().item()), 0.0
+            float((model.v41_cls_readout_proj.weight.detach() - proj_before).abs().max().item()),
+            0.0,
         )
 
     def test_balance_gate_zero_init_std_uses_nonzero_normal_init(self) -> None:
@@ -622,7 +634,8 @@ class TestV42EncoderSymmetryAndReinit(unittest.TestCase):
                         )
                     )
 
-            # Also verify replace mode with init_std=0.0 uses xavier_normal_(gain=0.5) and balance_gate resets existing non-init gate.
+            # Also verify replace mode with init_std=0.0 uses xavier_normal_(gain=0.5) and
+            # balance_gate resets existing non-init gate.
             gate_cfg = _base_cfg(
                 v42_readout_mode="balance_gate",
                 v42_readout_gate_init=-2.0,
@@ -935,22 +948,16 @@ class TestV42DecoupledReadout(unittest.TestCase):
             save_token_checkpoint(path, model, cfg, {}, {})
             payload = torch.load(path, map_location="cpu", weights_only=True)
             self.assertTrue(payload["config"]["use_v42_decoupled_readout"])
-            reloaded, cfg2, *_ = load_token_checkpoint(
-                path, device="cpu", reinit_v42_readout=False
-            )
+            reloaded, cfg2, *_ = load_token_checkpoint(path, device="cpu", reinit_v42_readout=False)
             self.assertTrue(reloaded.use_v42_decoupled_readout)
             self.assertTrue(cfg2["use_v42_decoupled_readout"])
             for key, tensor in model.state_dict().items():
-                self.assertTrue(
-                    torch.equal(tensor, reloaded.state_dict()[key]), key
-                )
+                self.assertTrue(torch.equal(tensor, reloaded.state_dict()[key]), key)
             with torch.no_grad():
                 out_after = reloaded(**inp, compute_aux_heads=False)
             for key in out_before:
                 if isinstance(out_before[key], torch.Tensor):
-                    self.assertTrue(
-                        torch.equal(out_before[key], out_after[key]), key
-                    )
+                    self.assertTrue(torch.equal(out_before[key], out_after[key]), key)
 
     def test_decoupled_legacy_proj_and_gate_warmstart_without_reinit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -988,9 +995,7 @@ class TestV42DecoupledReadout(unittest.TestCase):
                         torch.full_like(proj.weight, 0.03125),
                     )
                 )
-                self.assertTrue(
-                    torch.equal(proj.bias, torch.full_like(proj.bias, 0.0625))
-                )
+                self.assertTrue(torch.equal(proj.bias, torch.full_like(proj.bias, 0.0625)))
             for gate in (model.v42_pol_readout_gate, model.v42_val_readout_gate):
                 self.assertTrue(torch.equal(gate, torch.full_like(gate, 2.5)))
 
@@ -1084,12 +1089,8 @@ class TestV42DecoupledReadout(unittest.TestCase):
         self.assertGreaterEqual(counts["val"], 1)
         expected_pol = float(captured["pol"].norm(dim=-1).mean().item())
         expected_val = float(captured["val"].norm(dim=-1).mean().item())
-        self.assertAlmostEqual(
-            float(norms["pol_pooled_norm"]), expected_pol, delta=1e-6
-        )
-        self.assertAlmostEqual(
-            float(norms["val_pooled_norm"]), expected_val, delta=1e-6
-        )
+        self.assertAlmostEqual(float(norms["pol_pooled_norm"]), expected_pol, delta=1e-6)
+        self.assertAlmostEqual(float(norms["val_pooled_norm"]), expected_val, delta=1e-6)
         self.assertNotEqual(
             float(norms["pol_pooled_norm"]),
             float(norms["val_pooled_norm"]),
@@ -1101,9 +1102,7 @@ class TestV42DecoupledReadout(unittest.TestCase):
         with torch.no_grad():
             out_legacy = legacy(**inp_legacy, compute_aux_heads=False)
         self.assertIn("val_features", out_legacy)
-        self.assertTrue(
-            torch.equal(out_legacy["val_features"], out_legacy["features"])
-        )
+        self.assertTrue(torch.equal(out_legacy["val_features"], out_legacy["features"]))
 
         decoupled = _build_model(self._decoupled_cfg(), seed=291).eval()
         assert decoupled.pol_readout_proj is not None

@@ -8,7 +8,6 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -22,8 +21,9 @@ try:
 except Exception:  # pragma: no cover
     LuaRuntime = None
 
-import run_balatrobot_agent as agent
-from balatro_fsd.live.agent_fsm import (
+import run_balatrobot_agent as agent  # noqa: E402
+
+from balatro_fsd.live.agent_fsm import (  # noqa: E402
     CONFIRM_ACCEPTED,
     CONFIRM_REJECTED_MODE,
     CONFIRM_REJECTED_STALE,
@@ -35,7 +35,7 @@ from balatro_fsd.live.agent_fsm import (
     normalize_hud_mode,
     policy_operation_mode,
 )
-from balatro_fsd.schema import ActionDecision, ActionProposal, OperationMode, SCHEMA_VERSION
+from balatro_fsd.schema import SCHEMA_VERSION, ActionDecision, ActionProposal, OperationMode  # noqa: E402
 
 WALL_NOW = 1700000500
 
@@ -66,8 +66,10 @@ G = {
   STATE = 1,
   hand = {
     cards = {
-      { T = { x = 1, y = 5, w = 1.4, h = 1.9 }, VT = { x = 1, y = 5, w = 1.4, h = 1.9 }, base = { suit = "Hearts", value = "Ace" } },
-      { T = { x = 3, y = 5, w = 1.4, h = 1.9 }, VT = { x = 3, y = 5, w = 1.4, h = 1.9 }, base = { suit = "Spades", value = "King" } },
+      { T = { x = 1, y = 5, w = 1.4, h = 1.9 }, VT = { x = 1, y = 5, w = 1.4, h = 1.9 },
+  base = { suit = "Hearts", value = "Ace" } },
+      { T = { x = 3, y = 5, w = 1.4, h = 1.9 }, VT = { x = 3, y = 5, w = 1.4, h = 1.9 },
+  base = { suit = "Spades", value = "King" } },
     },
     highlighted = {},
   },
@@ -219,7 +221,7 @@ class TestLuaPhaseGateAndModes(unittest.TestCase):
         lua = LuaRuntime(unpack_returned_tuples=True)
         src = HUD_LUA.read_text(encoding="utf-8")
         err = lua.eval(
-            "function(s) local fn, e = load(s, 'BalatroFSD_HUD.lua'); assert(fn ~= nil, e); return e end"
+            "function(s) local fn, e = load(s, 'BalatroFSD_HUD.lua'); assert(fn ~= nil, e); return e end"  # noqa: E501
         )(src)
         self.assertIsNone(err)
 
@@ -287,7 +289,8 @@ local vanilla_states = {
   SELECTING_HAND = 1, SHOP = 5, TAROT_PACK = 9,
 }
 assert(gate(hs("pack_opening", "PickPackCard", false), 999, vanilla_states) == false)
-assert(gate(hs("pack_opening", "PickPackCard", false), vanilla_states.TAROT_PACK, vanilla_states) == true)
+assert(gate(hs("pack_opening", "PickPackCard", false), vanilla_states.TAROT_PACK,
+  vanilla_states) == true)
 
 -- BLIND_SELECT and ROUND_EVAL
 assert(gate(hs("blind_select", "SelectBlind", false), S.BLIND_SELECT, S) == true)
@@ -400,7 +403,8 @@ local shop_after_win = make_g({
   play = { cards = {} },
   game = { chips = 5120, blind = { chips = 3200 } },
 })
-assert(gate({ phase = "shop", selected_action = { action_type = "Reroll" } }, S.SHOP, S, shop_after_win) == true)
+assert(gate({ phase = "shop", selected_action = { action_type = "Reroll" } }, S.SHOP, S,
+  shop_after_win) == true)
 
 -- Talisman/BigNumber-like table converted via global to_number
 local orig_tn = _G.to_number
@@ -457,7 +461,8 @@ local locked_paused_g = make_g({
   settings = { paused = true },
 })
 assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, locked_g) == false)
-assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, locked_nil_settings) == false)
+assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S,
+  locked_nil_settings) == false)
 assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, locked_paused_g) == true)
 
 -- Stale hand count mismatch (latched=8 vs #G.hand.cards=5) -> OFF
@@ -465,12 +470,16 @@ BalatroFSD_HUD._last_hand_count = 8
 assert(gate(hs("selecting_hand", "RUNNING", false), S.SELECTING_HAND, S, normal_g) == false)
 assert(gate(hs("selecting_hand", "PAUSED", true), S.SELECTING_HAND, S, normal_g) == false)
 -- Explicit payload hand_count / hand_size overrides latched; non-number ignored
-assert(gate(hs("selecting_hand", "RUNNING", false, { hand_count = 5 }), S.SELECTING_HAND, S, normal_g) == true)
-assert(gate(hs("selecting_hand", "RUNNING", false, { hand_size = 8 }), S.SELECTING_HAND, S, normal_g) == false)
-assert(gate(hs("selecting_hand", "RUNNING", false, { hand_count = "5" }), S.SELECTING_HAND, S, normal_g) == false)
+assert(gate(hs("selecting_hand", "RUNNING", false, { hand_count = 5 }), S.SELECTING_HAND, S,
+  normal_g) == true)
+assert(gate(hs("selecting_hand", "RUNNING", false, { hand_size = 8 }), S.SELECTING_HAND, S,
+  normal_g) == false)
+assert(gate(hs("selecting_hand", "RUNNING", false, { hand_count = "5" }), S.SELECTING_HAND, S,
+  normal_g) == false)
 
 -- status="THINKING" with #G.play.cards > 0 or changed #G.hand.cards -> OFF
-assert(gate(hs("selecting_hand", "THINKING", false, { hand_count = 5 }), S.SELECTING_HAND, S, anim_g) == false)
+assert(gate(hs("selecting_hand", "THINKING", false, { hand_count = 5 }), S.SELECTING_HAND, S,
+  anim_g) == false)
 assert(gate(hs("selecting_hand", "thinking", false), S.SELECTING_HAND, S, normal_g) == false)
 BalatroFSD_HUD._last_hand_count = nil
 """
@@ -482,7 +491,8 @@ BalatroFSD_HUD._last_hand_count = nil
 local function mk(n)
   local t = {}
   for i = 1, n do
-    t[i] = { T = { x = i * 1.1, y = 5, w = 1.0, h = 1.6 }, VT = { x = i * 1.1, y = 5, w = 1.0, h = 1.6 } }
+    t[i] = { T = { x = i * 1.1, y = 5, w = 1.0, h = 1.6 }, VT = { x = i * 1.1, y = 5, w = 1.0,
+  h = 1.6 } }
   end
   return t
 end
@@ -600,7 +610,8 @@ G.GAME = { chips = 5120, blind = { chips = 3200 } }
         texts = [str(t["text"]) for t in lua.globals().MOCK_TEXT.values()]
         self.assertTrue(any("PAUSED" in t for t in texts))
 
-        # Bare PAUSED state without selected_action still preserves last sticky highlight on same phase
+        # Bare PAUSED state without selected_action still preserves last sticky highlight on same
+        # phase
         bare_paused = {
             "status": "PAUSED",
             "phase": "selecting_hand",
@@ -819,7 +830,9 @@ CSEQ = BalatroFSD_HUD.control.confirm_seq
         )
         _draw_reset(lua)
         hl = lua.globals().BalatroFSD_HUD._active_overlay_highlights
-        self.assertEqual(sorted(str(hl[i]["area"]) for i in range(1, len(hl) + 1)), ["hand", "shop_jokers"])
+        self.assertEqual(
+            sorted(str(hl[i]["area"]) for i in range(1, len(hl) + 1)), ["hand", "shop_jokers"]
+        )
         hand_item = next(hl[i] for i in range(1, len(hl) + 1) if hl[i]["area"] == "hand")
         self.assertEqual(str(hand_item["badge"]), "TARGET")
 
@@ -918,8 +931,12 @@ class TestPythonModesTargetsAndShopTop3(unittest.TestCase):
                     should_execute=False,
                     action=["PlayHand", [0, 1]],
                     proposals=[
-                        ActionProposal(action=["PlayHand", [0, 1]], score=1.0, prob=0.7, label="Play"),
-                        ActionProposal(action=["Discard", [0]], score=0.5, prob=0.3, label="Discard"),
+                        ActionProposal(
+                            action=["PlayHand", [0, 1]], score=1.0, prob=0.7, label="Play"
+                        ),
+                        ActionProposal(
+                            action=["Discard", [0]], score=0.5, prob=0.3, label="Discard"
+                        ),
                     ],
                     p_win=0.61,
                     source="policy",
@@ -943,7 +960,9 @@ class TestPythonModesTargetsAndShopTop3(unittest.TestCase):
                     action=["BuyCard", 0],
                     proposals=[
                         ActionProposal(action=["BuyCard", 0], score=1.0, prob=0.55, label="Buy"),
-                        ActionProposal(action=["OpenBooster", 0], score=0.8, prob=0.30, label="Open"),
+                        ActionProposal(
+                            action=["OpenBooster", 0], score=0.8, prob=0.30, label="Open"
+                        ),
                         ActionProposal(action=["Reroll"], score=0.5, prob=0.15, label="Reroll"),
                     ],
                     p_win=0.73,
@@ -990,7 +1009,9 @@ class TestPythonModesTargetsAndShopTop3(unittest.TestCase):
         fsm.observe_board("bp_1", phase="shop", frame_id=1)
         fsm.record_inference("bp_1", {"action": ["Reroll"]}, phase="shop", frame_id=1)
         self.assertEqual(fsm.state, AgentFSMState.AWAIT_CONFIRM)
-        self.assertFalse(fsm.authorize_execution(decision_should_execute=True, dwell_ready=True).should_execute)
+        self.assertFalse(
+            fsm.authorize_execution(decision_should_execute=True, dwell_ready=True).should_execute
+        )
 
         # Stale board confirm rejected
         stale = fsm.handle_confirm(1, "wrong_fp")
@@ -1024,8 +1045,12 @@ class TestPythonModesTargetsAndShopTop3(unittest.TestCase):
                 ActionProposal(action=["NextRound"], score=0.1, prob=0.05, label="Next Round"),
                 ActionProposal(action=["BuyCard", 0], score=1.0, prob=0.45, label="Buy Blueprint"),
                 ActionProposal(action=["Reroll"], score=0.3, prob=0.12, label="Reroll"),
-                ActionProposal(action=["OpenBooster", 0], score=0.7, prob=0.25, label="Open Booster"),
-                ActionProposal(action=["BuyAndUse", 1, [0]], score=0.5, prob=0.13, label="Buy & Use"),
+                ActionProposal(
+                    action=["OpenBooster", 0], score=0.7, prob=0.25, label="Open Booster"
+                ),
+                ActionProposal(
+                    action=["BuyAndUse", 1, [0]], score=0.5, prob=0.13, label="Buy & Use"
+                ),
             ],
             p_win=0.52,
             source="policy",
@@ -1143,7 +1168,11 @@ class TestPythonModesTargetsAndShopTop3(unittest.TestCase):
         with (
             mock.patch.object(rlp, "encode_hybrid_obs_and_mask", return_value=([], [False] * 36)),
             mock.patch.object(rlp, "encode_entity_tokens", return_value=fake_payload),
-            mock.patch.object(rlp, "slice_token_inputs_for_model", side_effect=lambda _m, g, gs, c, p: (g, gs, c, p)),
+            mock.patch.object(
+                rlp,
+                "slice_token_inputs_for_model",
+                side_effect=lambda _m, g, gs, c, p: (g, gs, c, p),
+            ),
             mock.patch.object(rlp, "build_physics_summary_py", return_value=None),
             mock.patch.object(rlp, "estimate_boss_impact_py", return_value=({}, None)),
         ):

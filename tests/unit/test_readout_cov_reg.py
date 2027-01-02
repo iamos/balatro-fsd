@@ -88,7 +88,9 @@ class TestReadoutCovReg(unittest.TestCase):
 
         # Free-tensor step on unit-std correlated readout strictly reduces off-diagonal cov.
         base = torch.randn(64, 1) * 0.9 + torch.randn(64, 16) * 0.45
-        base = (base - base.mean(dim=0, keepdim=True)) / (base.std(dim=0, keepdim=True) + 1e-6) * 1.1
+        base = (
+            (base - base.mean(dim=0, keepdim=True)) / (base.std(dim=0, keepdim=True) + 1e-6) * 1.1
+        )
         h_param = base.detach().requires_grad_(True)
         cov_h0 = _off_diag_cov_energy(h_param.detach())
         l_h0 = compute_readout_cov_loss(h_param)
@@ -102,12 +104,8 @@ class TestReadoutCovReg(unittest.TestCase):
         self.assertNotEqual(cov_before, _off_diag_cov_energy(proj(z).detach()))
 
     def test_cli_validation_and_converge_forwarding(self) -> None:
-        train_mod = _load_script_module(
-            "test_train_token_ppo_cov", "scripts/train_token_ppo.py"
-        )
-        conv_mod = _load_script_module(
-            "test_run_v32a_converge_cov", "scripts/run_v32a_converge.py"
-        )
+        train_mod = _load_script_module("test_train_token_ppo_cov", "scripts/train_token_ppo.py")
+        conv_mod = _load_script_module("test_run_v32a_converge_cov", "scripts/run_v32a_converge.py")
         t_args = train_mod.build_parser().parse_args([])
         self.assertEqual(t_args.readout_cov_coef, 0.0)
         t_args2 = train_mod.build_parser().parse_args(["--readout-cov-coef", "0.05"])

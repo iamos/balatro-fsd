@@ -89,10 +89,7 @@ ECON_REGRESS_TARGET_NAMES: tuple[str, ...] = ("econ_delta_norm",)
 COMBAT_TARGET_NAMES: tuple[str, ...] = ("oneshot_kill", "hl1_fatal_risk")
 
 BINARY_TARGET_NAMES: tuple[str, ...] = (
-    SURVIVAL_TARGET_NAMES
-    + BOSS_TARGET_NAMES
-    + ECON_BINARY_TARGET_NAMES
-    + COMBAT_TARGET_NAMES
+    SURVIVAL_TARGET_NAMES + BOSS_TARGET_NAMES + ECON_BINARY_TARGET_NAMES + COMBAT_TARGET_NAMES
 )
 REGRESS_TARGET_NAMES: tuple[str, ...] = ECON_REGRESS_TARGET_NAMES
 ALL_TARGET_NAMES: tuple[str, ...] = BINARY_TARGET_NAMES + REGRESS_TARGET_NAMES
@@ -104,11 +101,7 @@ def _to_numpy_2d(
     dtype: Any,
     name: str,
 ) -> np.ndarray:
-    out = (
-        arr.detach().cpu().numpy()
-        if isinstance(arr, torch.Tensor)
-        else np.asarray(arr)
-    )
+    out = arr.detach().cpu().numpy() if isinstance(arr, torch.Tensor) else np.asarray(arr)
     if out.ndim != 2:
         raise ValueError(f"{name} must be 2D [T, N], got shape {out.shape}")
     return np.asarray(out, dtype=dtype)
@@ -176,15 +169,11 @@ class RunForesightTargets:
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Flatten ``[T, N]`` arrays to ``[T*N]`` ``float32`` tensors."""
         t_out = {
-            k: torch.from_numpy(v.reshape(-1)).to(
-                device=device, dtype=torch.float32
-            )
+            k: torch.from_numpy(v.reshape(-1)).to(device=device, dtype=torch.float32)
             for k, v in self.targets.items()
         }
         v_out = {
-            k: torch.from_numpy(v.reshape(-1)).to(
-                device=device, dtype=torch.float32
-            )
+            k: torch.from_numpy(v.reshape(-1)).to(device=device, dtype=torch.float32)
             for k, v in self.valid.items()
         }
         return t_out, v_out
@@ -231,13 +220,9 @@ def compute_run_foresight_targets(
         blind.
     """
     if econ_horizon_rounds < 1:
-        raise ValueError(
-            f"econ_horizon_rounds must be >= 1, got {econ_horizon_rounds}"
-        )
+        raise ValueError(f"econ_horizon_rounds must be >= 1, got {econ_horizon_rounds}")
     if not np.isfinite(econ_delta_scale) or econ_delta_scale <= 0.0:
-        raise ValueError(
-            f"econ_delta_scale must be finite and > 0, got {econ_delta_scale}"
-        )
+        raise ValueError(f"econ_delta_scale must be finite and > 0, got {econ_delta_scale}")
 
     antes_arr = _to_numpy_2d(antes, dtype=np.int32, name="antes")
     t_steps, n_envs = antes_arr.shape
@@ -253,17 +238,13 @@ def compute_run_foresight_targets(
         ("rewards", rewards_arr),
     ):
         if arr.shape != expected_shape:
-            raise ValueError(
-                f"{name} shape {arr.shape} != antes shape {expected_shape}"
-            )
+            raise ValueError(f"{name} shape {arr.shape} != antes shape {expected_shape}")
 
     trunc_arr: np.ndarray | None = None
     if truncated is not None:
         trunc_arr = _to_numpy_2d(truncated, dtype=bool, name="truncated")
         if trunc_arr.shape != expected_shape:
-            raise ValueError(
-                f"truncated shape {trunc_arr.shape} != {expected_shape}"
-            )
+            raise ValueError(f"truncated shape {trunc_arr.shape} != {expected_shape}")
 
     money_arr: np.ndarray | None = None
     if money is not None:
@@ -275,46 +256,30 @@ def compute_run_foresight_targets(
     if is_boss is not None:
         boss_arr = _to_numpy_2d(is_boss, dtype=bool, name="is_boss")
         if boss_arr.shape != expected_shape:
-            raise ValueError(
-                f"is_boss shape {boss_arr.shape} != {expected_shape}"
-            )
+            raise ValueError(f"is_boss shape {boss_arr.shape} != {expected_shape}")
 
     hands_arr: np.ndarray | None = None
     if hands_left is not None:
         hands_arr = _to_numpy_2d(hands_left, dtype=np.int32, name="hands_left")
         if hands_arr.shape != expected_shape:
-            raise ValueError(
-                f"hands_left shape {hands_arr.shape} != {expected_shape}"
-            )
+            raise ValueError(f"hands_left shape {hands_arr.shape} != {expected_shape}")
 
     combat_arr: np.ndarray | None = None
     if in_combat is not None:
         combat_arr = _to_numpy_2d(in_combat, dtype=bool, name="in_combat")
         if combat_arr.shape != expected_shape:
-            raise ValueError(
-                f"in_combat shape {combat_arr.shape} != {expected_shape}"
-            )
+            raise ValueError(f"in_combat shape {combat_arr.shape} != {expected_shape}")
     elif hands_arr is not None:
         combat_arr = hands_arr > 0
 
     req_chips_arr: np.ndarray | None = None
     if required_chips is not None:
-        req_chips_arr = _to_numpy_2d(
-            required_chips, dtype=np.float32, name="required_chips"
-        )
+        req_chips_arr = _to_numpy_2d(required_chips, dtype=np.float32, name="required_chips")
         if req_chips_arr.shape != expected_shape:
-            raise ValueError(
-                f"required_chips shape {req_chips_arr.shape} != {expected_shape}"
-            )
+            raise ValueError(f"required_chips shape {req_chips_arr.shape} != {expected_shape}")
 
-    targets = {
-        name: np.zeros(expected_shape, dtype=np.float32)
-        for name in ALL_TARGET_NAMES
-    }
-    valid = {
-        name: np.zeros(expected_shape, dtype=np.float32)
-        for name in ALL_TARGET_NAMES
-    }
+    targets = {name: np.zeros(expected_shape, dtype=np.float32) for name in ALL_TARGET_NAMES}
+    valid = {name: np.zeros(expected_shape, dtype=np.float32) for name in ALL_TARGET_NAMES}
 
     horizon = int(econ_horizon_rounds)
     threshold = float(econ_interest_threshold)
@@ -329,19 +294,14 @@ def compute_run_foresight_targets(
                 t_end += 1
 
             is_done = bool(dones_arr[t_end, e])
-            is_trunc_flag = (
-                bool(trunc_arr[t_end, e]) if trunc_arr is not None else False
-            )
+            is_trunc_flag = bool(trunc_arr[t_end, e]) if trunc_arr is not None else False
             if not is_done or is_trunc_flag:
                 ep_truncated = True
                 ep_won = False
                 ep_lost = False
             else:
                 ep_truncated = False
-                ep_won = bool(
-                    np.isfinite(rewards_arr[t_end, e])
-                    and rewards_arr[t_end, e] > 0.5
-                )
+                ep_won = bool(np.isfinite(rewards_arr[t_end, e]) and rewards_arr[t_end, e] > 0.5)
                 ep_lost = not ep_won
 
             seg_antes = antes_arr[t_start : t_end + 1, e]
@@ -424,11 +384,7 @@ def compute_run_foresight_targets(
                     # else unresolved (truncated/horizon) -> remain (0.0, 0.0)
 
                     if reached_goal and goal_money is not None:
-                        delta_norm = float(
-                            np.clip(
-                                (goal_money - m_t) / delta_scale, -1.0, 1.0
-                            )
-                        )
+                        delta_norm = float(np.clip((goal_money - m_t) / delta_scale, -1.0, 1.0))
                         targets["econ_delta_norm"][t, e] = delta_norm
                         valid["econ_delta_norm"][t, e] = 1.0
                     # else exact horizon unobserved -> remain (0.0, 0.0)
@@ -475,9 +431,7 @@ def compute_run_foresight_targets(
                         end_hands = int(seg_hands[b_end])
                         # Discards keep hands_left constant; playing >1 hand
                         # decrements hands_left before the final blind step.
-                        is_oneshot = blind_cleared and (
-                            start_hands - end_hands <= 0
-                        )
+                        is_oneshot = blind_cleared and (start_hands - end_hands <= 0)
                         for u_off in range(b_start, b_end + 1):
                             t = t_start + u_off
                             req_ok = True
@@ -485,14 +439,10 @@ def compute_run_foresight_targets(
                                 rc = float(req_chips_arr[t, e])
                                 req_ok = np.isfinite(rc) and rc > 0.0
                             if req_ok:
-                                targets["oneshot_kill"][t, e] = (
-                                    1.0 if is_oneshot else 0.0
-                                )
+                                targets["oneshot_kill"][t, e] = 1.0 if is_oneshot else 0.0
                                 valid["oneshot_kill"][t, e] = 1.0
                             if int(seg_hands[u_off]) == 1:
-                                targets["hl1_fatal_risk"][t, e] = (
-                                    1.0 if blind_lost else 0.0
-                                )
+                                targets["hl1_fatal_risk"][t, e] = 1.0 if blind_lost else 0.0
                                 valid["hl1_fatal_risk"][t, e] = 1.0
 
                     offset = b_end + 1
@@ -543,17 +493,11 @@ class RunForesightHead(nn.Module):
     ) -> None:
         super().__init__()
         if d_model <= 0 or hidden_dim <= 0:
-            raise ValueError(
-                f"d_model ({d_model}) and hidden_dim ({hidden_dim}) must be > 0"
-            )
+            raise ValueError(f"d_model ({d_model}) and hidden_dim ({hidden_dim}) must be > 0")
         if not np.isfinite(trunk_grad_scale) or trunk_grad_scale < 0.0:
-            raise ValueError(
-                f"trunk_grad_scale must be finite and >= 0, got {trunk_grad_scale}"
-            )
+            raise ValueError(f"trunk_grad_scale must be finite and >= 0, got {trunk_grad_scale}")
         if not np.isfinite(huber_delta) or huber_delta <= 0.0:
-            raise ValueError(
-                f"huber_delta must be finite and > 0, got {huber_delta}"
-            )
+            raise ValueError(f"huber_delta must be finite and > 0, got {huber_delta}")
 
         self.d_model = int(d_model)
         self.hidden_dim = int(hidden_dim)
@@ -625,12 +569,12 @@ class RunForesightHead(nn.Module):
         elif isinstance(weights, RunForesightLossWeights):
             w_dict = weights.as_dict()
         else:
-            w_dict = {
-                name: float(weights.get(name, 0.0)) for name in ALL_TARGET_NAMES
-            }
+            w_dict = {name: float(weights.get(name, 0.0)) for name in ALL_TARGET_NAMES}
 
         preds = self.forward(features)
-        zero_anchor = sum((p.sum() * 0.0 for p in preds.values()), preds[ALL_TARGET_NAMES[0]].new_zeros(()))
+        zero_anchor = sum(
+            (p.sum() * 0.0 for p in preds.values()), preds[ALL_TARGET_NAMES[0]].new_zeros(())
+        )
         total_loss = zero_anchor.float()
         metrics: dict[str, float] = {}
 
@@ -651,14 +595,10 @@ class RunForesightHead(nn.Module):
                     f"target '{name}' shape {tuple(raw_t.shape)} != pred shape {tuple(pred.shape)}"
                 )
             if name in v_dict:
-                raw_v = (
-                    v_dict[name]
-                    .to(device=pred.device, dtype=torch.float32)
-                    .reshape(-1)
-                )
+                raw_v = v_dict[name].to(device=pred.device, dtype=torch.float32).reshape(-1)
                 if raw_v.shape != pred.shape:
                     raise ValueError(
-                        f"valid mask '{name}' shape {tuple(raw_v.shape)} != pred shape {tuple(pred.shape)}"
+                        f"valid mask '{name}' shape {tuple(raw_v.shape)} != pred shape {tuple(pred.shape)}"  # noqa: E501
                     )
             else:
                 raw_v = torch.ones_like(pred)
@@ -682,9 +622,7 @@ class RunForesightHead(nn.Module):
 
             if name in BINARY_TARGET_NAMES:
                 safe_t = safe_t.clamp(0.0, 1.0)
-                elem_loss = F.binary_cross_entropy_with_logits(
-                    safe_pred, safe_t, reduction="none"
-                )
+                elem_loss = F.binary_cross_entropy_with_logits(safe_pred, safe_t, reduction="none")
             else:
                 safe_t = safe_t.clamp(-1.0, 1.0)
                 elem_loss = F.smooth_l1_loss(

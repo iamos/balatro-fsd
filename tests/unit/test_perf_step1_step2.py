@@ -11,6 +11,7 @@ from types import SimpleNamespace
 def _has_torch() -> bool:
     try:
         import torch  # noqa: F401
+
         return True
     except Exception:
         return False
@@ -20,6 +21,7 @@ def _has_torch() -> bool:
 class TestStep1PythonOptimizations(unittest.TestCase):
     def test_subset_scorer_fused_bmm_matches_reference_fwd_and_bwd(self) -> None:
         import torch
+
         from balatro_fsd.training.token_model import SUBSET_FEAT_DIM, SubsetScorerHead
 
         torch.manual_seed(42)
@@ -48,9 +50,7 @@ class TestStep1PythonOptimizations(unittest.TestCase):
             slot_idx = head._slot_idx[:, :m]
             counts_l = counts.reshape(-1, 1)
             valid_mask = slot_idx < counts_l
-            col_max = feats.masked_fill(~valid_mask.unsqueeze(-1), -1.0e9).amax(
-                dim=1, keepdim=True
-            )
+            col_max = feats.masked_fill(~valid_mask.unsqueeze(-1), -1.0e9).amax(dim=1, keepdim=True)
             col_max = torch.where((counts_l > 0).unsqueeze(-1), col_max, torch.zeros_like(col_max))
             diff = feats - col_max
             if is_play:
@@ -63,7 +63,9 @@ class TestStep1PythonOptimizations(unittest.TestCase):
             if is_play and head.play_score_prior is not None:
                 f0 = feats[..., 0]
                 row_max = f0.masked_fill(~valid_mask, -1.0e9).amax(dim=1, keepdim=True)
-                row_max = torch.where((counts_l > 0).reshape(-1, 1), row_max, torch.zeros_like(row_max))
+                row_max = torch.where(
+                    (counts_l > 0).reshape(-1, 1), row_max, torch.zeros_like(row_max)
+                )
                 sr = torch.exp((16.0 * (f0 - row_max)).clamp(min=-20.0, max=0.0))
                 sr = torch.where(valid_mask, sr, torch.zeros_like(sr))
                 ref_logits = ref_logits + head.play_score_prior * sr
@@ -76,13 +78,18 @@ class TestStep1PythonOptimizations(unittest.TestCase):
             ref_loss = (ref_logits * w).sum()
             got_loss = (got_logits * w).sum()
             ref_params = list(head.parameters())
-            ref_grads = torch.autograd.grad(ref_loss, [cls_ref, hand_ref, *ref_params], retain_graph=False)
-            got_grads = torch.autograd.grad(got_loss, [cls_got, hand_got, *ref_params], retain_graph=False)
-            for rg, gg in zip(ref_grads, got_grads):
+            ref_grads = torch.autograd.grad(
+                ref_loss, [cls_ref, hand_ref, *ref_params], retain_graph=False
+            )
+            got_grads = torch.autograd.grad(
+                got_loss, [cls_got, hand_got, *ref_params], retain_graph=False
+            )
+            for rg, gg in zip(ref_grads, got_grads, strict=False):
                 self.assertLessEqual(float((rg - gg).abs().max().item()), 1e-5)
 
     def test_async_checkpoint_saver_serialized_atomic_roundtrip(self) -> None:
         import torch
+
         from balatro_fsd.training.checkpoint import (
             AsyncCheckpointSaver,
             load_token_checkpoint,
@@ -90,25 +97,37 @@ class TestStep1PythonOptimizations(unittest.TestCase):
         from balatro_fsd.training.token_model import BalatroEntityTokenTransformer
 
         model = BalatroEntityTokenTransformer(
-            d_model=64, nhead=2, num_layers=1, dim_feedforward=64,
-            obs_version="v9_all_deck", policy_head_mode="pointer_v1",
+            d_model=64,
+            nhead=2,
+            num_layers=1,
+            dim_feedforward=64,
+            obs_version="v9_all_deck",
+            policy_head_mode="pointer_v1",
             enable_subset_scorer=True,
         )
         cfg = {
-            "d_model": 64, "nhead": 2, "num_layers": 1, "dim_feedforward": 64,
-            "obs_version": "v9_all_deck", "policy_head_mode": "pointer_v1",
+            "d_model": 64,
+            "nhead": 2,
+            "num_layers": 1,
+            "dim_feedforward": 64,
+            "obs_version": "v9_all_deck",
+            "policy_head_mode": "pointer_v1",
             "enable_subset_scorer": True,
         }
         with tempfile.TemporaryDirectory() as td:
             out_path = Path(td) / "ckpt.pt"
             saver = AsyncCheckpointSaver()
             try:
-                saver.submit(out_path, model, cfg, {"step": 1}, {"cycle": 1}, cycle=1, global_cycle=1)
+                saver.submit(
+                    out_path, model, cfg, {"step": 1}, {"cycle": 1}, cycle=1, global_cycle=1
+                )
                 with torch.no_grad():
                     for p in model.parameters():
                         p.add_(1.0)
                         break
-                saver.submit(out_path, model, cfg, {"step": 2}, {"cycle": 2}, cycle=2, global_cycle=2)
+                saver.submit(
+                    out_path, model, cfg, {"step": 2}, {"cycle": 2}, cycle=2, global_cycle=2
+                )
             finally:
                 saver.close()
             # No leftover temp files
@@ -125,12 +144,15 @@ class TestStep1PythonOptimizations(unittest.TestCase):
         import numpy as np
         import torch
         import torch.nn.functional as F
-        from balatro_fsd.training.policy_math import hl_gauss_cross_entropy_loss, hl_gauss_target_probs
+
+        from balatro_fsd.training.policy_math import (
+            hl_gauss_cross_entropy_loss,
+            hl_gauss_target_probs,
+        )
         from balatro_fsd.training.ppo_trainer import eval_pre_and_staleness
         from balatro_fsd.training.rollout_buffer import TokenRolloutBuffer
         from balatro_fsd.training.token_model import (
             POINTER_ENTITY_SEQ_LEN,
-            POINTER_NUM_ACTION_TYPES,
             SUBSET_FEAT_DIM,
             BalatroEntityTokenTransformer,
         )
@@ -138,9 +160,15 @@ class TestStep1PythonOptimizations(unittest.TestCase):
         torch.manual_seed(7)
         rng = np.random.default_rng(7)
         model = BalatroEntityTokenTransformer(
-            d_model=64, nhead=2, num_layers=1, dim_feedforward=64,
-            obs_version="v9_all_deck", policy_head_mode="pointer_v1",
-            enable_subset_scorer=True, critic_mode="hl_gauss", critic_num_bins=51,
+            d_model=64,
+            nhead=2,
+            num_layers=1,
+            dim_feedforward=64,
+            obs_version="v9_all_deck",
+            policy_head_mode="pointer_v1",
+            enable_subset_scorer=True,
+            critic_mode="hl_gauss",
+            critic_num_bins=51,
         )
         bsz = 12
         buf = TokenRolloutBuffer(
@@ -161,7 +189,9 @@ class TestStep1PythonOptimizations(unittest.TestCase):
         buf.log_probs[:] = -2.0
         buf.subset_counts[:] = 4
         buf.subset_masks[:, :4] = np.array([1, 2, 4, 8], dtype=np.uint16)
-        buf.subset_feats[:, :4, :] = rng.standard_normal((bsz, 4, SUBSET_FEAT_DIM)).astype(np.float16)
+        buf.subset_feats[:, :4, :] = rng.standard_normal((bsz, 4, SUBSET_FEAT_DIM)).astype(
+            np.float16
+        )
         buf.subset_chosen[:] = 1
         targets = rng.uniform(0.0, 1.0, size=bsz).astype(np.float32)
         args = SimpleNamespace(enable_subset_scorer=True, clip_range=0.2)
@@ -174,8 +204,15 @@ class TestStep1PythonOptimizations(unittest.TestCase):
         self.assertNotIn("action_mask", staged)
         self.assertNotIn("teacher_type_log_probs", staged)
         m_no_t, s_no_t = eval_pre_and_staleness(
-            model, buf, targets, value_std=1.0, device=dev, args=args,
-            batch_size=5, staged=staged, has_teacher=False,
+            model,
+            buf,
+            targets,
+            value_std=1.0,
+            device=dev,
+            args=args,
+            batch_size=5,
+            staged=staged,
+            has_teacher=False,
         )
         self.assertEqual(m_no_t["overall"]["kl_t1"], 0.0)
         self.assertEqual(m_no_t["overall"]["kl_t15"], 0.0)
@@ -192,6 +229,7 @@ class TestStep1PythonOptimizations(unittest.TestCase):
     def test_native_token_tensors_single_h2d_matches_flat_group_arrays(self) -> None:
         import numpy as np
         import torch
+
         from balatro_fsd.training.policy_math import flat_group_arrays, native_token_tensors
         from balatro_fsd.training.token_encoder import (
             ENTITY_SLOTS,
@@ -211,7 +249,7 @@ class TestStep1PythonOptimizations(unittest.TestCase):
             g_np, grp_np, cat_np, pad_np, device=torch.device("cpu"), obs_version="v9_all_deck"
         )
         ref_groups = flat_group_arrays(grp_np, obs_version="v9_all_deck")
-        for ref, got in zip(ref_groups, groups):
+        for ref, got in zip(ref_groups, groups, strict=False):
             self.assertTrue(np.array_equal(ref, got.numpy()))
 
 

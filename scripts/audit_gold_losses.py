@@ -171,9 +171,7 @@ for _name in TOKEN_GROUPS:
     GROUP_TOKEN_START[_name] = 1 + _entity_start
     _entity_start += int(GROUP_MAX_SLOTS[_name])
 
-DEFAULT_CHECKPOINT = (
-    "artifacts/entity_token_v16_goldfocus_cliff_100m_seg8_100m_512x32k_lr5e5.pt"
-)
+DEFAULT_CHECKPOINT = "artifacts/entity_token_v16_goldfocus_cliff_100m_seg8_100m_512x32k_lr5e5.pt"
 
 
 def _log(msg: str) -> None:
@@ -192,7 +190,7 @@ def _display_path(path: Path, root: Path | None = None) -> str:
 def _round(value: Any, digits: int = 4) -> float | None:
     try:
         f = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if not math.isfinite(f):
         return None
@@ -208,18 +206,12 @@ def load_token_model(
     device: torch.device,
     obs_version: str | None = None,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], str]:
-    model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
-        path, device=device, dropout=0.0
-    )
+    model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(path, device=device, dropout=0.0)
     requested = "" if obs_version is None else str(obs_version).strip().lower()
     if not requested or requested == "auto":
-        resolved_version = normalize_obs_version(
-            cfg.get("obs_version", DEFAULT_OBS_VERSION)
-        )
+        resolved_version = normalize_obs_version(cfg.get("obs_version", DEFAULT_OBS_VERSION))
     else:
-        resolved_version = ensure_obs_version_match(
-            cfg, requested, source=str(path)
-        )
+        resolved_version = ensure_obs_version_match(cfg, requested, source=str(path))
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
@@ -354,9 +346,7 @@ def _decode_global_row(g: np.ndarray) -> dict[str, Any]:
         blind_on_deck = None
     active_boss_idx = np.flatnonzero(g[50:78] > 0.9)
     upcoming_boss_idx = np.flatnonzero((g[50:78] > 0.25) & (g[50:78] < 0.9))
-    active_boss_key = (
-        ID_TO_BOSS.get(int(active_boss_idx[0])) if active_boss_idx.size else None
-    )
+    active_boss_key = ID_TO_BOSS.get(int(active_boss_idx[0])) if active_boss_idx.size else None
     upcoming_boss_key = (
         ID_TO_BOSS.get(int(upcoming_boss_idx[0])) if upcoming_boss_idx.size else None
     )
@@ -513,15 +503,11 @@ def _decode_shop(
             "perishable": is_joker and perishable > 0.5,
             "rental": is_joker and rental > 0.5,
             "sticker": _sticker_label(eternal, perishable, rental) if is_joker else "N/A",
-            "sticker_bucket": _sticker_bucket(eternal, perishable, rental)
-            if is_joker
-            else "None",
+            "sticker_bucket": _sticker_bucket(eternal, perishable, rental) if is_joker else "None",
             "perish_tally": max(0.0, float(row[11]) * 5.0) if is_joker else 0.0,
             "edition": int(cats[ent, 4]),
         }
-        item["is_scaling_mult"] = bool(
-            item["is_scaling"] and is_joker and item["mult_val"] > 0.01
-        )
+        item["is_scaling_mult"] = bool(item["is_scaling"] and is_joker and item["mult_val"] > 0.01)
         item["is_target"] = bool(item["xmult"] or item["is_scaling_mult"])
         out.append(item)
     return out
@@ -645,7 +631,7 @@ class AuditCollector:
     def new_shop_visit(
         self,
         *,
-        ep: "EpisodeAudit",
+        ep: EpisodeAudit,
         dec: dict[str, Any],
         jokers: list[dict[str, Any]],
     ) -> dict[str, Any]:
@@ -678,7 +664,7 @@ class AuditCollector:
     def create_offer(
         self,
         *,
-        ep: "EpisodeAudit",
+        ep: EpisodeAudit,
         visit: dict[str, Any],
         item: dict[str, Any],
         dec: dict[str, Any],
@@ -734,19 +720,21 @@ class AuditCollector:
         if not offer["bought"]:
             offer["passed"] = True
 
-    def close_active_offers(self, ep: "EpisodeAudit", reason: str) -> None:
+    def close_active_offers(self, ep: EpisodeAudit, reason: str) -> None:
         if ep.active_shop is None:
             return
         for offer in list(ep.active_shop.get("active_offers", [])):
             self.close_offer(offer, reason)
         ep.active_shop["active_offers"] = []
 
-    def close_shop_visit(self, ep: "EpisodeAudit", reason: str) -> None:
+    def close_shop_visit(self, ep: EpisodeAudit, reason: str) -> None:
         if ep.active_shop is None:
             return
         self.close_active_offers(ep, reason)
         visit = ep.active_shop["visit"]
-        visit["end_dollars"] = ep.last_dec_dollars if ep.last_dec_dollars is not None else visit["end_dollars"]
+        visit["end_dollars"] = (
+            ep.last_dec_dollars if ep.last_dec_dollars is not None else visit["end_dollars"]
+        )
         ep.active_shop = None
 
 
@@ -799,14 +787,10 @@ class EpisodeAudit:
         )
         if self.use_subset:
             self.play_masks = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
-            self.play_feats = np.empty(
-                (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
-            )
+            self.play_feats = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
             self.play_counts = np.empty((max_slots,), dtype=np.int32)
             self.disc_masks = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
-            self.disc_feats = np.empty(
-                (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
-            )
+            self.disc_feats = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
             self.disc_counts = np.empty((max_slots,), dtype=np.int32)
         else:
             self.play_masks = self.play_feats = self.play_counts = None
@@ -814,9 +798,7 @@ class EpisodeAudit:
         if self.use_pointer:
             c_cards = POINTER_NUM_CARD_ENTITIES
             self.action_type_mask = np.empty((max_slots,), dtype=np.uint32)
-            self.entity_mask = np.empty(
-                (max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64
-            )
+            self.entity_mask = np.empty((max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64)
             self.card_active = np.zeros((max_slots, c_cards), dtype=np.uint8)
             self.card_min = np.zeros((max_slots, c_cards), dtype=np.uint8)
             self.card_max = np.zeros((max_slots, c_cards), dtype=np.uint8)
@@ -842,17 +824,15 @@ class EpisodeAudit:
         self.last_jokers: list[dict[str, Any]] = []
         self.last_shop_items: list[dict[str, Any]] = []
 
-    def start_round(self, dec: dict[str, Any], jokers: list[dict[str, Any]], consumables: list[dict[str, Any]]) -> None:
+    def start_round(
+        self, dec: dict[str, Any], jokers: list[dict[str, Any]], consumables: list[dict[str, Any]]
+    ) -> None:
         self.blind_seq += 1
         if self.pending_blind_slot == "Boss" or dec["is_boss"]:
             bkey = dec.get("active_boss_key") or self.pending_boss_key or "Boss"
             label = f"Boss ({bkey})"
         else:
-            label = (
-                self.pending_blind_slot
-                or dec.get("blind_on_deck")
-                or "Blind"
-            )
+            label = self.pending_blind_slot or dec.get("blind_on_deck") or "Blind"
         rec: dict[str, Any] = {
             "round_index": len(self.trace_rounds),
             "ante": dec["ante"],
@@ -906,7 +886,9 @@ class EpisodeAudit:
         if dec["phase"] in ("selecting_hand", "round_eval"):
             r["score_ratio_max"] = max(float(r["score_ratio_max"]), dec["score_ratio"])
             r["score_ratio_last"] = dec["score_ratio"]
-            r["score_ratio_clipped"] = bool(r.get("score_ratio_clipped")) or dec["score_ratio_raw"] >= 1.999
+            r["score_ratio_clipped"] = (
+                bool(r.get("score_ratio_clipped")) or dec["score_ratio_raw"] >= 1.999
+            )
             r["blind_chips"] = dec["blind_chips"]
             comb = r["combat"]
             comb["hands_left_min"] = min(int(comb["hands_left_min"]), dec["hands_left"])
@@ -925,9 +907,7 @@ class EpisodeAudit:
         lph = (r.get("combat") or {}).get("last_play_hand")
         target = float(r.get("blind_chips", 0.0) or 0.0)
         if lph is not None and target > 0.0:
-            est = float(lph.get("chips_before", 0.0)) + float(
-                lph.get("solver_hand_score", 0.0)
-            )
+            est = float(lph.get("chips_before", 0.0)) + float(lph.get("solver_hand_score", 0.0))
             r["estimated_final_score"] = est
             r["estimated_final_score_from_solver"] = bool(lph.get("solver_clears", False))
             if bool(lph.get("solver_clears", False)) and est >= target:
@@ -980,9 +960,7 @@ def _choose_episode_batch(
             assert ep.physics_summary is not None
             kps = int(ep.arena.write_physics_summary_into(ep.physics_summary))
             if kps != k:
-                raise RuntimeError(
-                    f"physics_summary batch mismatch kps={kps} k={k} for {ep.seed}"
-                )
+                raise RuntimeError(f"physics_summary batch mismatch kps={kps} k={k} for {ep.seed}")
             ps_rows.append(ep.physics_summary[:1])
         if ep.use_subset:
             assert ep.play_masks is not None
@@ -997,9 +975,7 @@ def _choose_episode_batch(
                 )
             )
             if ks != k:
-                raise RuntimeError(
-                    f"subset batch mismatch ks={ks} k={k} for {ep.seed}"
-                )
+                raise RuntimeError(f"subset batch mismatch ks={ks} k={k} for {ep.seed}")
             subset_rows["play_masks"].append(ep.play_masks[:1])
             subset_rows["play_feats"].append(ep.play_feats[:1])
             subset_rows["play_counts"].append(ep.play_counts[:1])
@@ -1020,9 +996,7 @@ def _choose_episode_batch(
                 )
             )
             if kp != k:
-                raise RuntimeError(
-                    f"pointer mask mismatch kp={kp} k={k} for {ep.seed}"
-                )
+                raise RuntimeError(f"pointer mask mismatch kp={kp} k={k} for {ep.seed}")
             pointer_rows["action_type_mask"].append(ep.action_type_mask[:1])
             pointer_rows["entity_mask"].append(ep.entity_mask[:1])
             pointer_rows["card_active"].append(ep.card_active[:1])
@@ -1040,13 +1014,9 @@ def _choose_episode_batch(
     if ps_rows:
         aux["physics_summary"] = np.concatenate(ps_rows, axis=0)
     if subset_rows["play_masks"]:
-        aux["subset"] = {
-            k: np.concatenate(v, axis=0) for k, v in subset_rows.items()
-        }
+        aux["subset"] = {k: np.concatenate(v, axis=0) for k, v in subset_rows.items()}
     if pointer_rows["action_type_mask"]:
-        aux["pointer"] = {
-            k: np.concatenate(v, axis=0) for k, v in pointer_rows.items()
-        }
+        aux["pointer"] = {k: np.concatenate(v, axis=0) for k, v in pointer_rows.items()}
     return (
         eps,
         np.concatenate(g_rows, axis=0),
@@ -1061,7 +1031,9 @@ def _choose_episode_batch(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=Path(DEFAULT_CHECKPOINT))
-    parser.add_argument("--out-report", type=Path, default=Path("artifacts/gold_loss_forensic_report.json"))
+    parser.add_argument(
+        "--out-report", type=Path, default=Path("artifacts/gold_loss_forensic_report.json")
+    )
     parser.add_argument("--out-traces", type=Path, default=Path("artifacts/gold_loss_10traces.md"))
     parser.add_argument("--games", type=int, default=200)
     parser.add_argument("--seed-prefix", default="DIAG_PROBE_G_")
@@ -1089,16 +1061,12 @@ def main() -> None:
     if not args.checkpoint.exists():
         raise FileNotFoundError(args.checkpoint)
     _log(f"loading checkpoint {_display_path(args.checkpoint, root)}")
-    model, cfg, obs_version = load_token_model(
-        args.checkpoint, device, args.obs_version
-    )
+    model, cfg, obs_version = load_token_model(args.checkpoint, device, args.obs_version)
     is_pointer = str(getattr(model, "policy_head_mode", "")) == "pointer_v1"
     use_subset = bool(getattr(model, "enable_subset_scorer", False))
     use_physics_skip = bool(getattr(model, "use_physics_skip", False))
     physics_skip_dim = int(
-        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
-        if use_physics_skip
-        else 0
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM) if use_physics_skip else 0
     )
     if is_pointer and not use_subset:
         raise RuntimeError("pointer_v1 audit requires enable_subset_scorer=True")
@@ -1131,9 +1099,7 @@ def main() -> None:
                 )
             )
             next_seed += 1
-        eps, g_buf, grp_buf, cat_buf, pad_buf, mask_buf, aux = _choose_episode_batch(
-            active
-        )
+        eps, g_buf, grp_buf, cat_buf, pad_buf, mask_buf, aux = _choose_episode_batch(active)
         if not eps:
             break
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
@@ -1148,9 +1114,7 @@ def main() -> None:
         ps_t = None
         if use_physics_skip:
             ps_t = torch.from_numpy(
-                np.ascontiguousarray(
-                    aux["physics_summary"][:, :physics_skip_dim], dtype=np.float32
-                )
+                np.ascontiguousarray(aux["physics_summary"][:, :physics_skip_dim], dtype=np.float32)
             ).to(device)
         subset_buf = aux.get("subset")
         pointer_buf = aux.get("pointer")
@@ -1181,8 +1145,7 @@ def main() -> None:
             at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)
             action_type_mask_t = torch.from_numpy(
                 (
-                    (pointer_buf["action_type_mask"][:, None] >> at_bits[None, :])
-                    & np.uint32(1)
+                    (pointer_buf["action_type_mask"][:, None] >> at_bits[None, :]) & np.uint32(1)
                 ).astype(bool)
             ).to(device)
             ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
@@ -1192,21 +1155,13 @@ def main() -> None:
                     & np.uint64(1)
                 ).astype(bool)
             ).to(device)
-            card_active_t = torch.from_numpy(
-                pointer_buf["card_active"].astype(np.int64)
-            ).to(device)
-            card_min_t = torch.from_numpy(
-                pointer_buf["card_min"].astype(np.int64)
-            ).to(device)
-            card_max_t = torch.from_numpy(
-                pointer_buf["card_max"].astype(np.int64)
-            ).to(device)
-            card_allowed_t = torch.from_numpy(
-                pointer_buf["card_allowed"].astype(np.int64)
-            ).to(device)
-            card_forced_t = torch.from_numpy(
-                pointer_buf["card_forced"].astype(np.int64)
-            ).to(device)
+            card_active_t = torch.from_numpy(pointer_buf["card_active"].astype(np.int64)).to(device)
+            card_min_t = torch.from_numpy(pointer_buf["card_min"].astype(np.int64)).to(device)
+            card_max_t = torch.from_numpy(pointer_buf["card_max"].astype(np.int64)).to(device)
+            card_allowed_t = torch.from_numpy(pointer_buf["card_allowed"].astype(np.int64)).to(
+                device
+            )
+            card_forced_t = torch.from_numpy(pointer_buf["card_forced"].astype(np.int64)).to(device)
             fwd_extra["entity_mask"] = entity_mask_t
         with torch.no_grad():
             out = _model_out(
@@ -1229,9 +1184,7 @@ def main() -> None:
                 )
                 type_logits = out["policy_logits"].float()
                 masked_logits = type_logits.masked_fill(~action_type_mask_t, -1e9)
-                log_probs, probs = masked_distribution(
-                    type_logits, action_type_mask_t
-                )
+                log_probs, probs = masked_distribution(type_logits, action_type_mask_t)
                 top1_prob = masked_logits.softmax(dim=-1).max(dim=-1).values
                 top2_prob = torch.topk(probs, k=2, dim=-1).values
                 ent = -(probs * log_probs).sum(dim=-1)
@@ -1344,7 +1297,9 @@ def main() -> None:
             for purchase in ep.active_rentals:
                 if ep.blind_seq <= int(purchase["base_blind_seq"]) + 2:
                     cur = int(dec["dollars"])
-                    if purchase["min_dollars_after"] is None or cur < int(purchase["min_dollars_after"]):
+                    if purchase["min_dollars_after"] is None or cur < int(
+                        purchase["min_dollars_after"]
+                    ):
                         purchase["min_dollars_after"] = cur
                     if cur < 10:
                         purchase["crashed_below_10"] = True
@@ -1363,9 +1318,7 @@ def main() -> None:
             if dec["phase"] == "blind_select":
                 ep.pending_blind_slot = boss["blind_on_deck"] or dec["blind_on_deck"]
                 ep.pending_boss_key = (
-                    dec.get("active_boss_key")
-                    or boss["upcoming_key"]
-                    or boss["active_key"]
+                    dec.get("active_boss_key") or boss["upcoming_key"] or boss["active_key"]
                 )
                 if ep.current_round is not None:
                     ep.current_round["end_dollars"] = dec["dollars"]
@@ -1391,9 +1344,7 @@ def main() -> None:
                 if action == 3:
                     comb["play_hand"] += 1
                     chips_before = (
-                        dec["score_ratio"] * dec["blind_chips"]
-                        if dec["blind_chips"] > 1.0
-                        else 0.0
+                        dec["score_ratio"] * dec["blind_chips"] if dec["blind_chips"] > 1.0 else 0.0
                     )
                     comb["last_play_hand"] = {
                         "chips_before": chips_before,
@@ -1459,9 +1410,7 @@ def main() -> None:
                         chosen["shop_index"] = item["shop_index"]
                         active_offers.append(chosen)
                     else:
-                        offer = collector.create_offer(
-                            ep=ep, visit=visit, item=item, dec=dec
-                        )
+                        offer = collector.create_offer(ep=ep, visit=visit, item=item, dec=dec)
                         used_offer_ids.add(int(offer["offer_id"]))
                         active_offers.append(offer)
                 for offer in prev_offers:
@@ -1479,7 +1428,9 @@ def main() -> None:
                         offer["buyable_mask"] = True
 
                 rerolls_before = int(shop_state["rerolls"])
-                effective_next_round = bool(action == 19 or (action == 18 and rerolls_before >= SHOP_REROLLS_SAFETY_BOUND))
+                effective_next_round = bool(
+                    action == 19 or (action == 18 and rerolls_before >= SHOP_REROLLS_SAFETY_BOUND)
+                )
                 cap_override = bool(action == 18 and rerolls_before >= SHOP_REROLLS_SAFETY_BOUND)
                 buyable_target_indices: list[int] = []
                 buyable_shop_indices: list[int] = []
@@ -1492,7 +1443,9 @@ def main() -> None:
                         if item.get("is_target"):
                             buyable_target_indices.append(idx)
                 chosen_buy_idx = (
-                    action - 6 if 6 <= action <= 9 else (action - 10 if 10 <= action <= 13 else None)
+                    action - 6
+                    if 6 <= action <= 9
+                    else (action - 10 if 10 <= action <= 13 else None)
                 )
                 visit_dec = {
                     "seed_idx": ep.seed_idx,
@@ -1619,7 +1572,9 @@ def main() -> None:
                 "jokers": jokers,
                 "shop_items": shop_items,
                 "amask18": bool(mask_bool[18]),
-                "rerolls_this_shop": int(ep.active_shop["rerolls"]) if ep.active_shop is not None else 0,
+                "rerolls_this_shop": int(ep.active_shop["rerolls"])
+                if ep.active_shop is not None
+                else 0,
             }
             ep.prev_phase = dec["phase"]
 
@@ -1633,9 +1588,7 @@ def main() -> None:
                     batch_latency_ms=0.0,
                 )
             else:
-                ep.arena.step_batch_i64(
-                    np.asarray([action], dtype=np.int64), batch_latency_ms=0.0
-                )
+                ep.arena.step_batch_i64(np.asarray([action], dtype=np.int64), batch_latency_ms=0.0)
             total_decisions += 1
             if ep.arena.is_done:
                 if ep.active_shop is not None:
@@ -1645,9 +1598,7 @@ def main() -> None:
                 collector.safety["softlocks"] += int(summary.get("softlocks", 0))
                 raw_outcomes = summary.get("outcomes") or []
                 if len(raw_outcomes) != 1:
-                    raise RuntimeError(
-                        f"expected 1 outcome for {ep.seed}, got {len(raw_outcomes)}"
-                    )
+                    raise RuntimeError(f"expected 1 outcome for {ep.seed}, got {len(raw_outcomes)}")
                 outcome = raw_outcomes[0]
                 if str(outcome.get("seed")) != ep.seed:
                     raise RuntimeError(
@@ -1668,7 +1619,11 @@ def main() -> None:
                         }
                         cur["cleared"] = False
                         death_key = str(death.get("boss_key") or "")
-                        if death_key and death_key not in ("bl_small", "bl_big") and cur["blind_label"] in ("Boss", "Boss (Boss)", "Blind"):
+                        if (
+                            death_key
+                            and death_key not in ("bl_small", "bl_big")
+                            and cur["blind_label"] in ("Boss", "Boss (Boss)", "Blind")
+                        ):
                             cur["blind_label"] = f"Boss ({death_key})"
                 collector.episodes[ep.seed_idx] = {
                     "seed_idx": ep.seed_idx,
@@ -1861,32 +1816,28 @@ def _build_report(
         if o["buyable_mask"] and not o["bought"]
     ][:20]
 
-    shop_exits = [
-        v
-        for v in collector.shop_visits
-        if v["exit_action"] is not None
+    shop_exits = [v for v in collector.shop_visits if v["exit_action"] is not None]
+    exits_ge10 = [
+        v for v in shop_exits if v["exit_dollars"] is not None and int(v["exit_dollars"]) >= 10
     ]
-    exits_ge10 = [v for v in shop_exits if v["exit_dollars"] is not None and int(v["exit_dollars"]) >= 10]
     exits_ge10_amask18_false = [v for v in exits_ge10 if v["exit_amask18"] is False]
     exits_cap = [v for v in shop_exits if v["exit_cap_reached"]]
-    exits_cap_ge10 = [v for v in exits_cap if v["exit_dollars"] is not None and int(v["exit_dollars"]) >= 10]
-    exits_cap_ge10_amask18_false = [
-        v for v in exits_cap_ge10 if v["exit_amask18"] is False
+    exits_cap_ge10 = [
+        v for v in exits_cap if v["exit_dollars"] is not None and int(v["exit_dollars"]) >= 10
     ]
+    exits_cap_ge10_amask18_false = [v for v in exits_cap_ge10 if v["exit_amask18"] is False]
     cap_override_visits = [v for v in shop_exits if v["exit_cap_override"]]
     cap_override_ge10 = [
-        v for v in cap_override_visits if v["exit_dollars"] is not None and int(v["exit_dollars"]) >= 10
+        v
+        for v in cap_override_visits
+        if v["exit_dollars"] is not None and int(v["exit_dollars"]) >= 10
     ]
     exits_ge10_amask18_true = [v for v in exits_ge10 if v["exit_amask18"] is True]
     exits_ge10_action19_amask18_true = [
-        v
-        for v in exits_ge10
-        if v["exit_action"] == 19 and v["exit_amask18"] is True
+        v for v in exits_ge10 if v["exit_action"] == 19 and v["exit_amask18"] is True
     ]
     exits_ge10_action19_amask18_false = [
-        v
-        for v in exits_ge10
-        if v["exit_action"] == 19 and v["exit_amask18"] is False
+        v for v in exits_ge10 if v["exit_action"] == 19 and v["exit_amask18"] is False
     ]
     cap_reached_visits = [
         v for v in shop_exits if int(v.get("exit_rerolls", 0) or 0) >= SHOP_REROLLS_SAFETY_BOUND
@@ -1913,11 +1864,7 @@ def _build_report(
     buy_decs = [d for d in shop_decs if 6 <= d["action"] <= 13]
     reroll_decs = [d for d in shop_decs if d["action"] == 18]
     missed_target_decs = [d for d in shop_decs if d["missed_buyable_target"]]
-    next_richer_decs = [
-        d
-        for d in next_decs
-        if int(d["dollars"]) >= 10 and bool(d["amask18"])
-    ]
+    next_richer_decs = [d for d in next_decs if int(d["dollars"]) >= 10 and bool(d["amask18"])]
 
     def _top1_bucket(p: float) -> str:
         if p < 0.4:
@@ -1951,9 +1898,7 @@ def _build_report(
         nm = str(d["action_name"])
         missed_action_dist[nm] = missed_action_dist.get(nm, 0) + 1
     death_xmult_zero = [d for d in loss_details if int(d["xmult_count_last"]) == 0]
-    death_hands_left_1 = [
-        d for d in loss_details if int(d["hands_left_last_state"]) == 1
-    ]
+    death_hands_left_1 = [d for d in loss_details if int(d["hands_left_last_state"]) == 1]
     all_top1 = [d["top1"] for d in shop_decs]
     all_gap = [d["gap"] for d in shop_decs]
     all_ent = [d["entropy"] for d in shop_decs]
@@ -2079,14 +2024,10 @@ def _build_report(
                 ),
                 "visits_reaching_3_rerolls": len(cap_reached_visits),
                 "visits_reaching_safety_bound": len(cap_reached_visits),
-                "pct_visits_reaching_3_rerolls": _rate(
-                    len(cap_reached_visits), len(shop_exits)
-                ),
+                "pct_visits_reaching_3_rerolls": _rate(len(cap_reached_visits), len(shop_exits)),
                 "exits_cap_reached": len(exits_cap),
                 "exits_cap_reached_dollars_ge_10": len(exits_cap_ge10),
-                "exits_cap_reached_dollars_ge_10_amask18_false": len(
-                    exits_cap_ge10_amask18_false
-                ),
+                "exits_cap_reached_dollars_ge_10_amask18_false": len(exits_cap_ge10_amask18_false),
                 "pct_shop_visits_cap_reached_dollars_ge_10": _rate(
                     len(exits_cap_ge10), len(collector.shop_visits)
                 ),
@@ -2136,19 +2077,17 @@ def _build_report(
                 "mean_discards_left_at_death": _mean(
                     [float(d["discards_left"]) for d in loss_details], 3
                 ),
-                "discards_left_distribution": dict(sorted(disc_hist.items(), key=lambda kv: int(kv[0]))),
+                "discards_left_distribution": dict(
+                    sorted(disc_hist.items(), key=lambda kv: int(kv[0]))
+                ),
             },
             "death_hands_left": {
                 "distribution": _count_distribution(
                     [int(d["hands_left"] or 0) for d in loss_details]
                 ),
-                "mean": _mean(
-                    [float(d["hands_left"] or 0) for d in loss_details], 3
-                ),
+                "mean": _mean([float(d["hands_left"] or 0) for d in loss_details], 3),
                 "last_state_hands_left_1_count": len(death_hands_left_1),
-                "last_state_hands_left_1_pct": _rate(
-                    len(death_hands_left_1), len(losses)
-                ),
+                "last_state_hands_left_1_pct": _rate(len(death_hands_left_1), len(losses)),
             },
             "death_xmult": {
                 "mean_xmult_count_last": _mean(
@@ -2209,9 +2148,7 @@ def _build_report(
                 },
                 "next_round_with_dollars_ge_10_and_amask18": {
                     "decisions": len(next_richer_decs),
-                    "mean_top1_prob": _mean(
-                        [d["top1"] for d in next_richer_decs], 4
-                    ),
+                    "mean_top1_prob": _mean([d["top1"] for d in next_richer_decs], 4),
                     "pct_top1_ge_0_7": _rate(
                         sum(1 for d in next_richer_decs if float(d["top1"]) >= 0.7),
                         len(next_richer_decs),
@@ -2223,9 +2160,7 @@ def _build_report(
                 "mean_top1_prob": _mean(missed_top1, 4),
                 "median_top1_prob": _quantiles(missed_top1).get("p50"),
                 "top1_ge_0_7_count": len(missed_confident),
-                "top1_ge_0_7_pct": _rate(
-                    len(missed_confident), len(missed_target_decs)
-                ),
+                "top1_ge_0_7_pct": _rate(len(missed_confident), len(missed_target_decs)),
                 "action_distribution": missed_action_dist,
             },
             "effective_next_round": {
@@ -2233,13 +2168,11 @@ def _build_report(
                 "mean_top1_prob": _mean([d["top1"] for d in effective_next_decs], 4),
                 "mean_dollars": _mean([float(d["dollars"]) for d in effective_next_decs], 3),
             },
-            "action_distribution": _count_distribution(
-                [d["action_name"] for d in shop_decs]
-            ),
+            "action_distribution": _count_distribution([d["action_name"] for d in shop_decs]),
         },
         "area4_traces": {
             "trace_file": str(args.out_traces),
-            "selection_rule": "losses with final ante 4..6 stratified across ante and score-ratio buckets",
+            "selection_rule": "losses with final ante 4..6 stratified across ante and score-ratio buckets",  # noqa: E501
         },
     }
     return report
@@ -2260,13 +2193,9 @@ def _count_distribution(values: list[Any]) -> dict[str, int]:
     return dict(sorted(out.items(), key=_sort_key))
 
 
-def _select_trace_episodes(
-    collector: AuditCollector, n_traces: int
-) -> list[dict[str, Any]]:
+def _select_trace_episodes(collector: AuditCollector, n_traces: int) -> list[dict[str, Any]]:
     losses = [
-        e
-        for e in sorted(collector.episodes.values(), key=lambda x: x["seed_idx"])
-        if not e["won"]
+        e for e in sorted(collector.episodes.values(), key=lambda x: x["seed_idx"]) if not e["won"]
     ]
     candidates = [e for e in losses if 4 <= int(e["ante"]) <= 6]
     if len(candidates) < n_traces:
@@ -2317,18 +2246,18 @@ def _render_traces_md(
     lines: list[str] = []
     lines.append("# Gold Loss Forensic Traces (Entity-Token Policy)")
     lines.append("")
+    lines.append(f"- Checkpoint: `{_display_path(args.checkpoint, root)}`")
     lines.append(
-        f"- Checkpoint: `{_display_path(args.checkpoint, root)}`"
-    )
-    lines.append(
-        f"- Seeds: `{args.seed_prefix}{args.seed_start}..{args.seed_prefix}{int(args.seed_start) + int(args.games) - 1}` "
+        f"- Seeds: `{args.seed_prefix}{args.seed_start}..{args.seed_prefix}{int(args.seed_start) + int(args.games) - 1}` "  # noqa: E501
         f"(stake={args.stake}, deterministic greedy, `stop_on_win`, `max_steps={args.max_steps}`)"
     )
     lines.append(
-        f"- Selected: {len(selected)} losses in Ante 4-6 (stratified by ante and score-ratio bucket)."
+        f"- Selected: {len(selected)} losses in Ante 4-6 (stratified by ante and score-ratio bucket)."  # noqa: E501
     )
     lines.append("")
-    lines.append("Format per round: `[Ante/Blind | 보유 $ | 보유 조커(스티커)]`, combat summary, shop offers & chosen action, and achieved/target blind score.")
+    lines.append(
+        "Format per round: `[Ante/Blind | 보유 $ | 보유 조커(스티커)]`, combat summary, shop offers & chosen action, and achieved/target blind score."  # noqa: E501
+    )
     lines.append("")
     for gi, ep in enumerate(selected, start=1):
         outcome = ep["outcome"]
@@ -2342,29 +2271,30 @@ def _render_traces_md(
         lines.append(
             f"## Game {gi} — `{ep['seed']}` | Loss | Final Ante {ep['ante']} | "
             f"Blind: {death_blind} | "
-            f"Death score `{float(death.get('final_score', 0.0)):.0f} / {float(death.get('blind_chips', 0.0)):.0f}` "
+            f"Death score `{float(death.get('final_score', 0.0)):.0f} / {float(death.get('blind_chips', 0.0)):.0f}` "  # noqa: E501
             f"({ratio * 100:.1f}%) | hands_left {death.get('hands_left', '?')}"
         )
         last = ep.get("last_state") or {}
         if last:
-            cons_txt = ", ".join(
-                f"{c['key']}({c['subtype_name']})" for c in (last.get("consumables") or [])
-            ) or "없음"
+            cons_txt = (
+                ", ".join(
+                    f"{c['key']}({c['subtype_name']})" for c in (last.get("consumables") or [])
+                )
+                or "없음"
+            )
             lines.append(
                 f"- Death pre-action state: phase=`{last.get('phase')}`, $={last.get('dollars')}, "
                 f"hands_left={last.get('hands_left')}, discards_left={last.get('discards_left')}, "
                 f"action=`{last.get('action_name')}`, 미사용 소모품: [{cons_txt}]"
             )
-            lines.append(
-                f"- Death jokers: {_joker_display(last.get('jokers') or [])}"
-            )
+            lines.append(f"- Death jokers: {_joker_display(last.get('jokers') or [])}")
         lines.append("")
         for r in ep["trace_rounds"]:
             final_death = r.get("final_death")
             if final_death is not None:
                 sr = float(final_death["score_ratio"])
                 score_str = (
-                    f"{float(final_death['final_score']):.0f} / {float(final_death['blind_chips']):.0f} "
+                    f"{float(final_death['final_score']):.0f} / {float(final_death['blind_chips']):.0f} "  # noqa: E501
                     f"({sr * 100:.1f}%, LOSS)"
                 )
             elif r.get("cleared"):
@@ -2393,12 +2323,12 @@ def _render_traces_md(
                 )
             comb = r.get("combat") or {}
             lines.append(
-                f"### [{r['ante']}/{r['blind_label']}] | 보유 $ {r.get('start_dollars', '?')} → ${r.get('end_dollars', '?')} | "
+                f"### [{r['ante']}/{r['blind_label']}] | 보유 $ {r.get('start_dollars', '?')} → ${r.get('end_dollars', '?')} | "  # noqa: E501
                 f"조커: {_joker_display(r.get('jokers_end') or [])}"
             )
             lines.append(
                 f"- 전투: PlayHand {comb.get('play_hand', 0)}, Discard {comb.get('discard', 0)}, "
-                f"UseConsumable {comb.get('use_consumable', 0)}, decisions {comb.get('decisions', 0)} | "
+                f"UseConsumable {comb.get('use_consumable', 0)}, decisions {comb.get('decisions', 0)} | "  # noqa: E501
                 f"달성/목표: {score_str}"
             )
             pack_decs = r.get("pack_decisions") or []
@@ -2407,7 +2337,7 @@ def _render_traces_md(
                 for pd in pack_decs:
                     items_txt = " ; ".join(pd.get("display") or []) or "(없음)"
                     lines.append(
-                        f"  - ${pd['dollars']} | 팩 진열: {items_txt} | 선택: **{pd['action_name']}** "
+                        f"  - ${pd['dollars']} | 팩 진열: {items_txt} | 선택: **{pd['action_name']}** "  # noqa: E501
                         f"(top1={pd['top1']:.3f}, gap={pd['gap']:.3f})"
                     )
             shops = r.get("shops") or []
@@ -2415,7 +2345,7 @@ def _render_traces_md(
                 lines.append("- 상점: 없음")
             for shop in shops:
                 lines.append(
-                    f"- 상점 (visit {shop['visit_id']}, start ${shop.get('start_dollars')} → exit ${shop.get('exit_dollars')}, "
+                    f"- 상점 (visit {shop['visit_id']}, start ${shop.get('start_dollars')} → exit ${shop.get('exit_dollars')}, "  # noqa: E501
                     f"exit={shop.get('exit_action_name') or shop.get('exit_action')}, "
                     f"rerolls {shop.get('exit_rerolls')}):"
                 )
@@ -2427,18 +2357,15 @@ def _render_traces_md(
                     if 6 <= act_idx <= 13:
                         buy_idx = act_idx - 6 if act_idx <= 9 else act_idx - 10
                         for item in d.get("offers") or []:
-                            if (
-                                item.get("kind") == "shop_item"
-                                and int(item.get("shop_index", -1)) == int(buy_idx)
-                            ):
+                            if item.get("kind") == "shop_item" and int(
+                                item.get("shop_index", -1)
+                            ) == int(buy_idx):
                                 chosen_target = f" → {item.get('key')}"
                                 break
                     elif act_idx in (16, 17):
                         bidx = act_idx - 16
                         boosters = [
-                            x
-                            for x in (d.get("offers") or [])
-                            if x.get("kind") == "booster"
+                            x for x in (d.get("offers") or []) if x.get("kind") == "booster"
                         ]
                         if 0 <= bidx < len(boosters):
                             chosen_target = f" → {boosters[bidx].get('key')}"

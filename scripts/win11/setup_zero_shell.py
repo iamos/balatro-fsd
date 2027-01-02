@@ -267,7 +267,7 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
         state_source = "exporter"
     try:
         exporter_port = int(config.get("exporter_port", 47830))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         exporter_port = 47830
     if exporter_port < 1 or exporter_port > 65535:
         exporter_port = 47830
@@ -304,9 +304,7 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
         "--exporter-port",
         str(exporter_port),
     ]
-    if state_source == "exporter" and _coerce_bool(
-        config.get("live_overlap_pimc"), False
-    ):
+    if state_source == "exporter" and _coerce_bool(config.get("live_overlap_pimc"), False):
         args.append("--live-overlap-pimc")
     if auto_restart:
         args.append("--auto-restart")
@@ -377,7 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Inference device (default: auto).",
     )
-    parser.add_argument("--delay-ms", type=int, default=400, help="Auto mode delay ms (default: 400).")
+    parser.add_argument(
+        "--delay-ms", type=int, default=400, help="Auto mode delay ms (default: 400)."
+    )
     parser.add_argument("--deck", default="RED", help="Auto-restart deck (default: RED).")
     parser.add_argument("--stake", default="WHITE", help="Auto-restart stake (default: WHITE).")
     parser.add_argument(

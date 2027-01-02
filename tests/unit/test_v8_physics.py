@@ -12,20 +12,21 @@ HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 if HAS_NUMPY:
     import numpy as np
 
-from balatro_fsd._native import (
+from balatro_fsd._native import (  # noqa: E402
     NativeEvalArena,
     NativeHybridVecEnv,
     encode_entity_tokens_json,
     estimate_boss_impact_json,
     hybrid_obs_dim,
 )
-from balatro_fsd.training.encoder import (
+
+from balatro_fsd.training.encoder import (  # noqa: E402
     ENTITY_DIM,
     GLOBAL_DIM,
     MAX_ENTITIES,
     encode_hybrid_obs_and_mask,
 )
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.token_encoder import (  # noqa: E402
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM,
     GLOBAL_TOKEN_DIM_V8,
@@ -34,7 +35,6 @@ from balatro_fsd.training.token_encoder import (
     GROUP_DIMS_V8,
     GROUP_FLAT_DIM_V8,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
     POKER_HAND_NAMES,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
@@ -116,16 +116,61 @@ def _sample_snapshot() -> dict:
                 },
             ],
             "consumables": [
-                {"index": 0, "sort_id": 3, "key": "c_hermit", "name": "The Hermit", "set": "Tarot", "sell_cost": 2}
+                {
+                    "index": 0,
+                    "sort_id": 3,
+                    "key": "c_hermit",
+                    "name": "The Hermit",
+                    "set": "Tarot",
+                    "sell_cost": 2,
+                }
             ],
             "shop_items": [
-                {"index": 0, "key": "j_joker", "name": "Joker", "set": "Joker", "cost": 5, "edition": None, "mult_val": 4.0, "x_mult_val": 1.0, "eternal": False, "perishable": False, "rental": False, "perish_tally": 0.0},
-                {"index": 1, "key": "j_credit_card", "name": "Credit Card", "set": "Joker", "cost": 2, "edition": None, "x_mult_val": 1.0, "eternal": False, "perishable": False, "rental": False, "perish_tally": 0.0},
+                {
+                    "index": 0,
+                    "key": "j_joker",
+                    "name": "Joker",
+                    "set": "Joker",
+                    "cost": 5,
+                    "edition": None,
+                    "mult_val": 4.0,
+                    "x_mult_val": 1.0,
+                    "eternal": False,
+                    "perishable": False,
+                    "rental": False,
+                    "perish_tally": 0.0,
+                },
+                {
+                    "index": 1,
+                    "key": "j_credit_card",
+                    "name": "Credit Card",
+                    "set": "Joker",
+                    "cost": 2,
+                    "edition": None,
+                    "x_mult_val": 1.0,
+                    "eternal": False,
+                    "perishable": False,
+                    "rental": False,
+                    "perish_tally": 0.0,
+                },
             ],
             "shop_vouchers": [],
             "shop_boosters": [],
             "pack_cards": [
-                {"index": 0, "key": "j_joker", "name": "Joker", "set": "Joker", "cost": 0, "edition": None, "mult_val": 4.0, "x_mult_val": 1.0, "eternal": False, "perishable": False, "rental": False, "perish_tally": 0.0}
+                {
+                    "index": 0,
+                    "key": "j_joker",
+                    "name": "Joker",
+                    "set": "Joker",
+                    "cost": 0,
+                    "edition": None,
+                    "mult_val": 4.0,
+                    "x_mult_val": 1.0,
+                    "eternal": False,
+                    "perishable": False,
+                    "rental": False,
+                    "perish_tally": 0.0,
+                }
             ],
         }
     )
@@ -195,9 +240,7 @@ class V8PhysicsLayoutTest(unittest.TestCase):
         self.assertEqual(normalize_obs_version("v9_all_deck"), "v9_all_deck")
         self.assertEqual(normalize_obs_version("entity_token_v9_all_deck"), "v9_all_deck")
         self.assertEqual(normalize_obs_version("v9"), "v9_all_deck")
-        self.assertEqual(
-            normalize_obs_version("v11"), "v11_zero_drop_p2"
-        )
+        self.assertEqual(normalize_obs_version("v11"), "v11_zero_drop_p2")
         with self.assertRaises(ValueError):
             normalize_obs_version("v12")
         self.assertEqual(GLOBAL_TOKEN_DIM, 186)
@@ -205,40 +248,42 @@ class V8PhysicsLayoutTest(unittest.TestCase):
         self.assertEqual(GLOBAL_TOKEN_DIM_V9, 211)
         self.assertEqual(TOKEN_SEQ_LEN, 49)
         self.assertEqual(ENTITY_SLOTS, 48)
-        self.assertEqual(GROUP_DIMS, {
-            "hand": 8,
-            "jokers": 11,
-            "consumables": 1,
-            "shop": 12,
-            "pack": 11,
-            "boss": 64,
-            "hand_levels": 60,
-            "deck_summary": 68,
-            "vouchers": 33,
-            "tags": 48,
-        })
-        self.assertEqual(GROUP_DIMS_V8, {
-            "hand": 8,
-            "jokers": 15,
-            "consumables": 1,
-            "shop": 16,
-            "pack": 15,
-            "boss": 75,
-            "hand_levels": 84,
-            "deck_summary": 100,
-            "vouchers": 33,
-            "tags": 48,
-        })
-        self.assertEqual(GROUP_FLAT_DIM_V8, 825)
-        out = encode_entity_tokens(
-            _sample_snapshot(), obs_version="v8_physics", physics=_physics()
+        self.assertEqual(
+            GROUP_DIMS,
+            {
+                "hand": 8,
+                "jokers": 11,
+                "consumables": 1,
+                "shop": 12,
+                "pack": 11,
+                "boss": 64,
+                "hand_levels": 60,
+                "deck_summary": 68,
+                "vouchers": 33,
+                "tags": 48,
+            },
         )
+        self.assertEqual(
+            GROUP_DIMS_V8,
+            {
+                "hand": 8,
+                "jokers": 15,
+                "consumables": 1,
+                "shop": 16,
+                "pack": 15,
+                "boss": 75,
+                "hand_levels": 84,
+                "deck_summary": 100,
+                "vouchers": 33,
+                "tags": 48,
+            },
+        )
+        self.assertEqual(GROUP_FLAT_DIM_V8, 825)
+        out = encode_entity_tokens(_sample_snapshot(), obs_version="v8_physics", physics=_physics())
         self.assertEqual(len(out["global"]), 190)
         self.assertEqual(len(out["pad_mask"]), 49)
         for name in TOKEN_GROUPS:
-            self.assertEqual(
-                len(out["groups"][name][0]), GROUP_DIMS_V8[name], f"{name} dim"
-            )
+            self.assertEqual(len(out["groups"][name][0]), GROUP_DIMS_V8[name], f"{name} dim")
             self.assertEqual(len(out["groups"][name]), GROUP_MAX_SLOTS[name])
 
     def test_economy_pack_ghost_spectral_and_ante_scaling_parity(self) -> None:
@@ -425,10 +470,7 @@ class V8PhysicsLayoutTest(unittest.TestCase):
             self.assertEqual(rs_g.shape, (211,))
             self.assertTrue(np.array_equal(g9.view(np.uint32), rs_g.view(np.uint32)), key)
             py_grp = np.concatenate(
-                [
-                    np.asarray(py_v9["groups"][n], dtype=np.float32).reshape(-1)
-                    for n in TOKEN_GROUPS
-                ]
+                [np.asarray(py_v9["groups"][n], dtype=np.float32).reshape(-1) for n in TOKEN_GROUPS]
             )
             self.assertEqual(np.asarray(rs_group).shape, (825,))
             self.assertTrue(
@@ -453,22 +495,46 @@ class V8PhysicsLayoutTest(unittest.TestCase):
         rule_cases = (
             (
                 "b_plasma",
-                {"no_interest": False, "ante_scaling": 2.0, "money_per_hand": 1, "money_per_discard": 0, "spectral_rate": 0.0},
+                {
+                    "no_interest": False,
+                    "ante_scaling": 2.0,
+                    "money_per_hand": 1,
+                    "money_per_discard": 0,
+                    "spectral_rate": 0.0,
+                },
                 [0.0, 1.0, 0.5, 0.0, 0.0, 1.0],
             ),
             (
                 "b_green",
-                {"no_interest": True, "ante_scaling": 1.0, "money_per_hand": 2, "money_per_discard": 1, "spectral_rate": 0.0},
+                {
+                    "no_interest": True,
+                    "ante_scaling": 1.0,
+                    "money_per_hand": 2,
+                    "money_per_discard": 1,
+                    "spectral_rate": 0.0,
+                },
                 [1.0, 0.5, 1.0, 1.0, 0.0, 0.0],
             ),
             (
                 "b_ghost",
-                {"no_interest": False, "ante_scaling": 1.0, "money_per_hand": 1, "money_per_discard": 0, "spectral_rate": 2.0},
+                {
+                    "no_interest": False,
+                    "ante_scaling": 1.0,
+                    "money_per_hand": 1,
+                    "money_per_discard": 0,
+                    "spectral_rate": 2.0,
+                },
                 [0.0, 0.5, 0.5, 0.0, 1.0, 0.0],
             ),
             (
                 "Plasma Deck",
-                {"no_interest": False, "ante_scaling": 2.0, "money_per_hand": 1, "money_per_discard": 0, "spectral_rate": 0.0},
+                {
+                    "no_interest": False,
+                    "ante_scaling": 2.0,
+                    "money_per_hand": 1,
+                    "money_per_discard": 0,
+                    "spectral_rate": 0.0,
+                },
                 [0.0, 1.0, 0.5, 0.0, 0.0, 1.0],
             ),
         )
@@ -483,14 +549,18 @@ class V8PhysicsLayoutTest(unittest.TestCase):
                 "v9_all_deck",
                 json.dumps(physics),
             )
-            self.assertEqual(
-                [float(v) for v in rs_global[205:211]], expected_rules, back
-            )
+            self.assertEqual([float(v) for v in rs_global[205:211]], expected_rules, back)
         # v7/v8 active prefixes are untouched by v9.
         snap = _sample_snapshot()
         self.assertEqual(len(encode_entity_tokens(snap)["global"]), 186)
-        self.assertEqual(len(encode_entity_tokens(snap, obs_version="v8_physics", physics=physics)["global"]), 190)
-        self.assertEqual(len(encode_entity_tokens(snap, obs_version="v9_all_deck", physics=physics)["global"]), 211)
+        self.assertEqual(
+            len(encode_entity_tokens(snap, obs_version="v8_physics", physics=physics)["global"]),
+            190,
+        )
+        self.assertEqual(
+            len(encode_entity_tokens(snap, obs_version="v9_all_deck", physics=physics)["global"]),
+            211,
+        )
 
     def test_v7_default_still_186_and_666(self) -> None:
         snap = _sample_snapshot()
@@ -563,18 +633,18 @@ class V8PhysicsLayoutTest(unittest.TestCase):
 
         # Boss context: 64..68 play/discard only, 69..74 all phases.
         boss = out["groups"]["boss"][0]
-        l = math.log1p
-        self.assertAlmostEqual(boss[64], l(1200.0) / 16.0, places=6)
-        self.assertAlmostEqual(boss[65], l(32.0) / 16.0, places=6)
+        log1p = math.log1p
+        self.assertAlmostEqual(boss[64], log1p(1200.0) / 16.0, places=6)
+        self.assertAlmostEqual(boss[65], log1p(32.0) / 16.0, places=6)
         self.assertEqual(boss[66], 1.0)
         self.assertAlmostEqual(
             boss[67],
-            max(-10.0, min(10.0, l(1500.0) - l(900.0))) / 5.0,
+            max(-10.0, min(10.0, log1p(1500.0) - log1p(900.0))) / 5.0,
             places=6,
         )
         self.assertAlmostEqual(
             boss[68],
-            max(-10.0, min(10.0, l(1500.0) - l(450.0))) / 5.0,
+            max(-10.0, min(10.0, log1p(1500.0) - log1p(450.0))) / 5.0,
             places=6,
         )
         # Boss targets: White Stake ante 4 base = 1000? stake 8 uses scaling 3, compute via helper.
@@ -583,14 +653,14 @@ class V8PhysicsLayoutTest(unittest.TestCase):
         base4 = _blind_amount(_stake_scaling_level(8), 4)
         base5 = _blind_amount(_stake_scaling_level(8), 5)
         base8 = _blind_amount(_stake_scaling_level(8), 8)
-        self.assertAlmostEqual(boss[69], l(base4 * 4.0) / 16.0, places=6)
-        self.assertAlmostEqual(boss[70], l(base5 * 2.0) / 16.0, places=6)
-        self.assertAlmostEqual(boss[71], l(base8 * 2.0) / 16.0, places=5)
+        self.assertAlmostEqual(boss[69], log1p(base4 * 4.0) / 16.0, places=6)
+        self.assertAlmostEqual(boss[70], log1p(base5 * 2.0) / 16.0, places=6)
+        self.assertAlmostEqual(boss[71], log1p(base8 * 2.0) / 16.0, places=5)
         self.assertAlmostEqual(
-            boss[72], max(-10.0, min(10.0, l(1500.0) - l(base4 * 4.0))) / 5.0, places=5
+            boss[72], max(-10.0, min(10.0, log1p(1500.0) - log1p(base4 * 4.0))) / 5.0, places=5
         )
         self.assertAlmostEqual(
-            boss[73], max(-10.0, min(10.0, l(1500.0) - l(base5 * 2.0))) / 5.0, places=5
+            boss[73], max(-10.0, min(10.0, log1p(1500.0) - log1p(base5 * 2.0))) / 5.0, places=5
         )
         self.assertAlmostEqual(boss[74], (8.0 - 4.0) / 8.0, places=6)
         # 64..68 are zero in non-play phases (shop).
@@ -653,10 +723,8 @@ class V8PhysicsLayoutTest(unittest.TestCase):
         self.assertEqual(len(hl), 84)
         for h_idx in range(12):
             h = snap["poker_hands"][h_idx]
-            self.assertAlmostEqual(hl[60 + h_idx * 2], l(h["chips"]) / 16.0, places=6)
-            self.assertAlmostEqual(
-                hl[60 + h_idx * 2 + 1], l(h["mult"]) / 16.0, places=6
-            )
+            self.assertAlmostEqual(hl[60 + h_idx * 2], log1p(h["chips"]) / 16.0, places=6)
+            self.assertAlmostEqual(hl[60 + h_idx * 2 + 1], log1p(h["mult"]) / 16.0, places=6)
 
         # Deck summary: 32 appended dims.
         deck = out["groups"]["deck_summary"][0]
@@ -725,9 +793,7 @@ class V8RuntimeParityTest(unittest.TestCase):
             )
         )
         self.assertTrue(
-            np.array_equal(
-                np.asarray(py["pad_mask"], dtype=bool), np.asarray(rs_pad, dtype=bool)
-            )
+            np.array_equal(np.asarray(py["pad_mask"], dtype=bool), np.asarray(rs_pad, dtype=bool))
         )
 
     def test_v9_native_arena_and_env_token_buffers(self) -> None:
@@ -762,9 +828,7 @@ class V8RuntimeParityTest(unittest.TestCase):
         )
         self.assertEqual(g[0, 205:211].tolist(), [0.0, 1.0, 0.5, 0.0, 0.0, 1.0])
         with self.assertRaises(ValueError):
-            arena.write_token_batch_into(
-                np.empty((1, 190), dtype=np.float32), grp, cat, pad
-            )
+            arena.write_token_batch_into(np.empty((1, 190), dtype=np.float32), grp, cat, pad)
         env = NativeHybridVecEnv(
             n_envs=1,
             n_threads=1,
@@ -895,9 +959,7 @@ class V8AttentionVisibilityTest(unittest.TestCase):
         self.assertEqual(model.global_token_dim, 190)
         self.assertEqual(model.group_dims["boss"], 75)
         g = torch.tensor([payload["global"]], dtype=torch.float32)
-        groups = [
-            torch.tensor([payload["groups"][n]], dtype=torch.float32) for n in TOKEN_GROUPS
-        ]
+        groups = [torch.tensor([payload["groups"][n]], dtype=torch.float32) for n in TOKEN_GROUPS]
         cats = torch.tensor([payload["cat_ids"]], dtype=torch.long)
         pad = torch.tensor([payload["pad_mask"]], dtype=torch.bool)
         self.assertEqual(pad[0, 47:49].tolist(), [True, True])
@@ -947,9 +1009,7 @@ class V8AttentionVisibilityTest(unittest.TestCase):
         self.assertEqual(model.global_token_dim, 186)
         self.assertEqual(model.group_dims["boss"], 64)
         g = torch.tensor([payload["global"]], dtype=torch.float32)
-        groups = [
-            torch.tensor([payload["groups"][n]], dtype=torch.float32) for n in TOKEN_GROUPS
-        ]
+        groups = [torch.tensor([payload["groups"][n]], dtype=torch.float32) for n in TOKEN_GROUPS]
         cats = torch.tensor([payload["cat_ids"]], dtype=torch.long)
         pad = torch.tensor([payload["pad_mask"]], dtype=torch.bool)
         captured: dict[str, torch.Tensor] = {}

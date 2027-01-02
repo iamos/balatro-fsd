@@ -22,8 +22,9 @@ import json
 import math
 import struct
 import unittest
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from balatro_fsd.strategy.combat_physics import (
     build_physics_summary_py,
@@ -42,9 +43,7 @@ try:
     from balatro_fsd import _native as _native_module
 except Exception:  # pragma: no cover - native module is built separately
     _native_module = None
-HAS_NATIVE_PHYSICS = _native_module is not None and hasattr(
-    _native_module, "physics_summary_json"
-)
+HAS_NATIVE_PHYSICS = _native_module is not None and hasattr(_native_module, "physics_summary_json")
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "tests" / "fixtures"
@@ -221,9 +220,7 @@ def _summary(
     boss_detail: dict[str, Any] | None = None,
     probe_detail: dict[str, Any] | None = None,
 ) -> list[float]:
-    return build_physics_summary_py(
-        snapshot, combat, play_summary, boss_detail, probe_detail
-    )
+    return build_physics_summary_py(snapshot, combat, play_summary, boss_detail, probe_detail)
 
 
 def _expected_h3_slots(snapshot: dict[str, Any]) -> dict[int, float]:
@@ -234,22 +231,12 @@ def _expected_h3_slots(snapshot: dict[str, Any]) -> dict[int, float]:
     perishables = [j for j in jokers if j.get("perishable")]
     rental_count = len(rentals)
     rental_rate = float(snapshot.get("rental_rate") or 0.0)
-    slots[50] = (
-        _clamp(rental_count * max(rental_rate, 0.0), 0.0, 30.0) / 10.0
-    )
-    tallies = [
-        float(j.get("perish_tally", 0.0) or 0.0) for j in perishables
-    ]
-    slots[51] = (
-        1.0 if any(0.0 < tally <= 1.0 for tally in tallies) else 0.0
-    )
+    slots[50] = _clamp(rental_count * max(rental_rate, 0.0), 0.0, 30.0) / 10.0
+    tallies = [float(j.get("perish_tally", 0.0) or 0.0) for j in perishables]
+    slots[51] = 1.0 if any(0.0 < tally <= 1.0 for tally in tallies) else 0.0
     slots[52] = _clamp(float(rental_count), 0.0, 10.0) / 5.0
     slots[53] = _clamp(float(len(perishables)), 0.0, 10.0) / 5.0
-    slots[54] = (
-        0.0
-        if not tallies
-        else _clamp(min(tallies), 0.0, 5.0) / 5.0
-    )
+    slots[54] = 0.0 if not tallies else _clamp(min(tallies), 0.0, 5.0) / 5.0
 
     no_interest = bool(snapshot.get("no_interest", False))
     interest_cap = float(snapshot.get("interest_cap", 0) or 0.0)
@@ -264,19 +251,11 @@ def _expected_h3_slots(snapshot: dict[str, Any]) -> dict[int, float]:
     slots[55] = _clamp(held, 0.0, 20.0) / 10.0
     slots[56] = 1.0 if no_interest else 0.0
     slots[57] = _clamp(interest_cap, 0.0, 200.0) / 100.0
-    slots[58] = (
-        _clamp(float(snapshot.get("free_rerolls", 0) or 0.0), 0.0, 3.0) / 3.0
-    )
-    slots[59] = (
-        _clamp(float(snapshot.get("reroll_cost", 0) or 0.0), 0.0, 30.0) / 15.0
-    )
+    slots[58] = _clamp(float(snapshot.get("free_rerolls", 0) or 0.0), 0.0, 3.0) / 3.0
+    slots[59] = _clamp(float(snapshot.get("reroll_cost", 0) or 0.0), 0.0, 30.0) / 15.0
     slots[60] = 1.0 if snapshot.get("shop_free") else 0.0
-    slots[61] = (
-        _clamp(float(snapshot.get("pack_choices_left", 0) or 0.0), 0.0, 4.0) / 2.0
-    )
-    slots[62] = (
-        _clamp(float(snapshot.get("hand_size", 0) or 0.0), 0.0, 24.0) / 12.0
-    )
+    slots[61] = _clamp(float(snapshot.get("pack_choices_left", 0) or 0.0), 0.0, 4.0) / 2.0
+    slots[62] = _clamp(float(snapshot.get("hand_size", 0) or 0.0), 0.0, 24.0) / 12.0
     consumable_limit = float(snapshot.get("consumable_limit", 0) or 0.0)
     consumables = snapshot.get("consumables") or []
     free_consumables = max(consumable_limit - len(consumables), 0.0)
@@ -326,12 +305,12 @@ def _assert_single_perturbation(
     _assert_between(testcase, base_snapshot, after_snapshot, expected_changes, label)
 
 
-def _native_summary(
-    snapshot: dict[str, Any], combat: dict[str, Any] | None = None
-) -> list[float]:
+def _native_summary(snapshot: dict[str, Any], combat: dict[str, Any] | None = None) -> list[float]:
     assert _native_module is not None
     combat_json = json.dumps(combat) if combat is not None else None
-    return [float(v) for v in _native_module.physics_summary_json(json.dumps(snapshot), combat_json)]
+    return [
+        float(v) for v in _native_module.physics_summary_json(json.dumps(snapshot), combat_json)
+    ]
 
 
 def _assert_parity_bits(
@@ -480,9 +459,7 @@ class PublicStatePerturbationL1Test(unittest.TestCase):
         ]
         for label, mutate, changes in cases:
             with self.subTest(case=label):
-                _assert_single_perturbation(
-                    self, base, mutate, changes, f"L1 {label}"
-                )
+                _assert_single_perturbation(self, base, mutate, changes, f"L1 {label}")
 
 
 class H3ReservedSlotWave3Test(unittest.TestCase):
@@ -540,9 +517,7 @@ class H3ReservedSlotWave3Test(unittest.TestCase):
         clamped = _summary(clamp_snap)
         expected_clamped = _expected_h3_slots(clamp_snap)
         for idx in range(50, PHYSICS_SUMMARY_DIM):
-            self.assertEqual(
-                clamped[idx], expected_clamped[idx], f"clamped H3 slot {idx}"
-            )
+            self.assertEqual(clamped[idx], expected_clamped[idx], f"clamped H3 slot {idx}")
         self.assertEqual(clamped[50], _f32(3.0))  # clamp(12*3, 30)/10
         self.assertEqual(clamped[52], _f32(2.0))  # clamp(12, 10)/5
         self.assertEqual(clamped[53], _f32(2.0))  # clamp(12, 10)/5
@@ -615,9 +590,7 @@ class H3ReservedSlotWave3Test(unittest.TestCase):
 
     def test_h3_l1_perishable_slots_51_53_54(self) -> None:
         snap4 = copy.deepcopy(self.base)
-        snap4["jokers"] = [
-            _joker("j_perishable", index=0, perishable=True, perish_tally=4.0)
-        ]
+        snap4["jokers"] = [_joker("j_perishable", index=0, perishable=True, perish_tally=4.0)]
         before4 = _summary(snap4)
         self.assertEqual(before4[49], _f32(4.0 / 8.0))
         self.assertEqual(before4[51], _f32(0.0))
@@ -626,14 +599,10 @@ class H3ReservedSlotWave3Test(unittest.TestCase):
 
         snap3 = copy.deepcopy(snap4)
         snap3["jokers"][0]["perish_tally"] = 3.0
-        _assert_between(
-            self, snap4, snap3, {54: (0.8, 0.6)}, "H3 perish tally 4 -> 3"
-        )
+        _assert_between(self, snap4, snap3, {54: (0.8, 0.6)}, "H3 perish tally 4 -> 3")
         snap2 = copy.deepcopy(snap3)
         snap2["jokers"][0]["perish_tally"] = 2.0
-        _assert_between(
-            self, snap3, snap2, {54: (0.6, 0.4)}, "H3 perish tally 3 -> 2"
-        )
+        _assert_between(self, snap3, snap2, {54: (0.6, 0.4)}, "H3 perish tally 3 -> 2")
         snap1 = copy.deepcopy(snap2)
         snap1["jokers"][0]["perish_tally"] = 1.0
         _assert_between(
@@ -722,9 +691,7 @@ class H3ReservedSlotWave3Test(unittest.TestCase):
 
     def test_h3_l1_interest_slots_55_56_57(self) -> None:
         cap_binding = copy.deepcopy(self.base)
-        cap_binding.update(
-            {"dollars": 30, "interest_amount": 1, "interest_cap": 25}
-        )
+        cap_binding.update({"dollars": 30, "interest_amount": 1, "interest_cap": 25})
         cap_unbound = copy.deepcopy(cap_binding)
         cap_unbound["interest_cap"] = 50
         _assert_between(
@@ -773,9 +740,7 @@ class H3ReservedSlotWave3Test(unittest.TestCase):
             "H3 dollars 20 -> 30 with cap tick binding",
         )
         held_clamp = copy.deepcopy(self.base)
-        held_clamp.update(
-            {"dollars": 50, "interest_amount": 10, "interest_cap": 25}
-        )
+        held_clamp.update({"dollars": 50, "interest_amount": 10, "interest_cap": 25})
         self.assertEqual(_summary(held_clamp)[55], _f32(2.0))
 
     def test_h3_l1_reroll_shop_pack_hand_consumable_slots_58_63(self) -> None:
@@ -987,9 +952,7 @@ class SummaryWithFixedHintsL2Test(unittest.TestCase):
         put(15, _log1p_scaled(chips_remaining, 20.0))
         put(
             16,
-            1.0
-            if (False or (3000.0 > 0.0 and 120.0 + 2500.0 >= 3000.0))
-            else 0.0,
+            1.0 if (False or (3000.0 > 0.0 and 120.0 + 2500.0 >= 3000.0)) else 0.0,
         )
         put(17, _log1p_scaled(1000.0, 20.0))
         put(18, _log1p_scaled(500.0, 20.0))
@@ -1158,9 +1121,7 @@ class HiddenStateNonLeakageNTest(unittest.TestCase):
             ),
         ]
         base_detail = compute_physics_probe_py(base)
-        base_summary = _summary(
-            base, None, None, None, probe_detail=base_detail[1]
-        )
+        base_summary = _summary(base, None, None, None, probe_detail=base_detail[1])
         base_probe = base_detail
         # Repeat calls are deterministic.
         self.assertEqual(
@@ -1174,18 +1135,14 @@ class HiddenStateNonLeakageNTest(unittest.TestCase):
                 variant["blind"] = dict(variant["blind"])
                 variant["blind"]["hidden_next_blind"] = "bl_wall"
                 variant["jokers"][0]["secret_counter"] = 123
-                out = _summary(
-                    variant, None, None, None, probe_detail=base_detail[1]
-                )
+                out = _summary(variant, None, None, None, probe_detail=base_detail[1])
                 self.assertEqual(out, base_summary, label)
                 hint, detail = compute_physics_probe_py(variant)
                 self.assertEqual(detail, base_probe[1], label)
                 self.assertEqual(hint, base_probe[0], label)
 
 
-@unittest.skipUnless(
-    HAS_NATIVE_PHYSICS, "balatro_fsd._native physics_summary_json unavailable"
-)
+@unittest.skipUnless(HAS_NATIVE_PHYSICS, "balatro_fsd._native physics_summary_json unavailable")
 class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
     def test_p_fixture_physics_summary_parity_f32_exact(self) -> None:
         for name in (
@@ -1409,9 +1366,7 @@ class SyntheticPhysicsSkipSensitivitySTest(unittest.TestCase):
         global_feats = torch.zeros(bsz, int(model.global_token_dim))
         global_feats[0, 1] = 1.0  # SelectingHand/combat phase
         groups = [
-            torch.zeros(
-                bsz, int(model.group_max_slots[name]), int(model.group_dims[name])
-            )
+            torch.zeros(bsz, int(model.group_max_slots[name]), int(model.group_dims[name]))
             for name in model.token_groups
         ]
         cats = torch.zeros(
@@ -1436,12 +1391,8 @@ class SyntheticPhysicsSkipSensitivitySTest(unittest.TestCase):
             ):
                 self.assertIsNotNone(head)
                 head.weight.zero_()
-            base_out = model(
-                global_feats, groups, cats, pad, physics_summary=zero_ps
-            )
-            zero_out = model(
-                global_feats, groups, cats, pad, physics_summary=perturb_ps
-            )
+            base_out = model(global_feats, groups, cats, pad, physics_summary=zero_ps)
+            zero_out = model(global_feats, groups, cats, pad, physics_summary=perturb_ps)
             for key in ("policy_logits", "value", "p_win_logit", "ante_pred"):
                 self.assertTrue(
                     torch.equal(base_out[key], zero_out[key]),
@@ -1450,12 +1401,8 @@ class SyntheticPhysicsSkipSensitivitySTest(unittest.TestCase):
 
             model.value_skip_combat.weight[0, slot] = 1.0
             model.pointer_type_skip_combat.weight[:, slot] = 1.0
-            base_out = model(
-                global_feats, groups, cats, pad, physics_summary=zero_ps
-            )
-            linear_out = model(
-                global_feats, groups, cats, pad, physics_summary=perturb_ps
-            )
+            base_out = model(global_feats, groups, cats, pad, physics_summary=zero_ps)
+            linear_out = model(global_feats, groups, cats, pad, physics_summary=perturb_ps)
             value_delta = (linear_out["value"] - base_out["value"]).float()
             self.assertTrue(
                 torch.allclose(
@@ -1466,9 +1413,7 @@ class SyntheticPhysicsSkipSensitivitySTest(unittest.TestCase):
                 ),
                 f"value skip weight=1 delta={value_delta.tolist()}",
             )
-            policy_delta = (
-                linear_out["policy_logits"] - base_out["policy_logits"]
-            ).float()
+            policy_delta = (linear_out["policy_logits"] - base_out["policy_logits"]).float()
             self.assertTrue(
                 torch.allclose(
                     policy_delta,

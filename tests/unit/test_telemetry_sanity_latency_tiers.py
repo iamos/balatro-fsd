@@ -92,9 +92,7 @@ def _eval_side(
     latency_p95_ms: float = 31.0,
     latency_tiers: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    outcomes = [
-        {"seed": f"GOLD_BENCH_{i}", "won": i < wins} for i in range(games)
-    ]
+    outcomes = [{"seed": f"GOLD_BENCH_{i}", "won": i < wins} for i in range(games)]
     side: dict[str, Any] = {
         "games": games,
         "wins": wins,
@@ -106,7 +104,11 @@ def _eval_side(
         "nan_count": 0,
         "inf_count": 0,
         "latency_p95_ms": latency_p95_ms,
-        "sla": {"passed": latency_p95_ms <= 100.0, "observed_ms": latency_p95_ms, "budget_ms": 100.0},
+        "sla": {
+            "passed": latency_p95_ms <= 100.0,
+            "observed_ms": latency_p95_ms,
+            "budget_ms": 100.0,
+        },
         "effort_metrics": {
             "final_blind_score_ratio": {"mean": 0.55},
             "final_hand_effort_current": {"mean": 0.88},
@@ -159,9 +161,7 @@ class TestTelemetrySanityLatencyTiers(unittest.TestCase):
             t1_rpc_p95_ms=2.0 - 5e-7,
             t1_rpc_p99_ms=2.0 - 8e-7,
         )
-        self.assertEqual(
-            telemetry_sanity_check({"latency_tiers": ok})["status"], "PASS"
-        )
+        self.assertEqual(telemetry_sanity_check({"latency_tiers": ok})["status"], "PASS")
         # Violating monotonicity -> WARN.
         bad = _valid_live_tiers(
             t2_policy_p50_ms=15.0,
@@ -281,7 +281,9 @@ class TestTelemetrySanityLatencyTiers(unittest.TestCase):
         self.assertIn("warns=t1_rpc_p95_ms,t2_policy_p95_ms", rendered)
 
         # Hard SLA > 100ms MUST still REJECT.
-        cand_sla_fail = _eval_side(wins=160, latency_p95_ms=105.0, latency_tiers=_valid_live_tiers())
+        cand_sla_fail = _eval_side(
+            wins=160, latency_p95_ms=105.0, latency_tiers=_valid_live_tiers()
+        )
         gate_fail = evaluate_promotion_gate(base_plain, cand_sla_fail)
         self.assertEqual(gate_fail["verdict"], "REJECT")
 

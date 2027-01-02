@@ -216,13 +216,10 @@ class ModelInvariantsUnitTest(unittest.TestCase):
                     s, e = ranges[name]
                     slot_pad = pad[:, s:e]  # (B, slots)
                     noise = (
-                        torch.randint(0, 2, pert_groups[idx].shape, generator=gen).float()
-                        * 2.0
+                        torch.randint(0, 2, pert_groups[idx].shape, generator=gen).float() * 2.0
                         - 1.0
                     ) * 1.0e4
-                    pert_groups[idx] = torch.where(
-                        slot_pad.unsqueeze(-1), noise, pert_groups[idx]
-                    )
+                    pert_groups[idx] = torch.where(slot_pad.unsqueeze(-1), noise, pert_groups[idx])
                     cat_noise = torch.zeros_like(pert_cat[:, s - 1 : e - 1])
                     if model.cat_embeddings is not None:
                         for f_i, emb in enumerate(model.cat_embeddings):
@@ -291,13 +288,9 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             k = len(p_local)
             idx_t = torch.tensor(p_local, dtype=torch.long)
             perm_groups[gi][:, :k] = batch["groups"][gi][:, idx_t]
-            perm_cat[:, s - 1 : s - 1 + k] = batch["cat_ids"][:, s - 1 : s - 1 + k][
-                :, idx_t
-            ]
+            perm_cat[:, s - 1 : s - 1 + k] = batch["cat_ids"][:, s - 1 : s - 1 + k][:, idx_t]
             perm_pad[:, s : s + k] = batch["pad_mask"][:, s : s + k][:, idx_t]
-            perm_ent_mask[:, :, s : s + k] = batch["entity_mask"][:, :, s : s + k][
-                :, :, idx_t
-            ]
+            perm_ent_mask[:, :, s : s + k] = batch["entity_mask"][:, :, s : s + k][:, :, idx_t]
             seq_perm[s : s + k] = s + idx_t
 
         perm_batch = {
@@ -311,9 +304,7 @@ class ModelInvariantsUnitTest(unittest.TestCase):
 
         for key in ("policy_logits", "value", "value_logits", "p_win_calib_logit"):
             diff = float((base_out[key] - perm_out[key]).abs().max().item())
-            self.assertLessEqual(
-                diff, 1e-5, msg=f"key={key} permutation invariance diff={diff}"
-            )
+            self.assertLessEqual(diff, 1e-5, msg=f"key={key} permutation invariance diff={diff}")
 
         # Equivariance: permuted entity logits must match base logits gathered by seq_perm.
         expected_ent = base_out["pointer_entity_logits"][:, :, seq_perm]
@@ -355,7 +346,9 @@ class ModelInvariantsUnitTest(unittest.TestCase):
             pos_model,
             {**batch, "groups": j_groups, "cat_ids": j_cat, "entity_mask": j_ent},
         )
-        pos_delta = float((pos_base["policy_logits"] - pos_perm["policy_logits"]).abs().max().item())
+        pos_delta = float(
+            (pos_base["policy_logits"] - pos_perm["policy_logits"]).abs().max().item()
+        )
         self.assertGreater(
             pos_delta,
             1e-6,

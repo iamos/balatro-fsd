@@ -136,9 +136,27 @@ def _make_pv_selecting_hand(
             "mouth_hand": None,
         },
         "blinds": {
-            "Small": {"key": "bl_small", "state": "Current", "chips": 300, "tag": None, "orbital_hand": None},
-            "Big": {"key": "bl_big", "state": "Upcoming", "chips": 450, "tag": None, "orbital_hand": None},
-            "Boss": {"key": "bl_goad", "state": "Upcoming", "chips": 600, "tag": None, "orbital_hand": None},
+            "Small": {
+                "key": "bl_small",
+                "state": "Current",
+                "chips": 300,
+                "tag": None,
+                "orbital_hand": None,
+            },
+            "Big": {
+                "key": "bl_big",
+                "state": "Upcoming",
+                "chips": 450,
+                "tag": None,
+                "orbital_hand": None,
+            },
+            "Boss": {
+                "key": "bl_goad",
+                "state": "Upcoming",
+                "chips": 600,
+                "tag": None,
+                "orbital_hand": None,
+            },
         },
         "hands": hands,
         "vouchers": [],
@@ -208,8 +226,7 @@ def _make_bb_selecting_hand(
     enhancement: str | None = "LUCKY",
 ) -> dict[str, Any]:
     hands = {
-        name: {"level": 1, "chips": 10.0, "mult": 10.0, "played": 0}
-        for name in POKER_HAND_NAMES
+        name: {"level": 1, "chips": 10.0, "mult": 10.0, "played": 0} for name in POKER_HAND_NAMES
     }
     card: dict[str, Any] = {
         "id": 1,
@@ -747,7 +764,9 @@ class TestExtractedBridgeRulesParity(unittest.TestCase):
         self.assertEqual(ab["yorick_discards"], 12.0)
         self.assertEqual(ab["to_do_poker_hand"], "Two Pair")
         self.assertTrue(ab["couponed"])
-        self.assertEqual(br.joker_ability_fields(None, hidden=True), br.default_joker_ability_fields())
+        self.assertEqual(
+            br.joker_ability_fields(None, hidden=True), br.default_joker_ability_fields()
+        )
 
         # Base chips: PlayerView bonus mode vs BalatroBot enhancement-default mode vs explicit.
         self.assertEqual(
@@ -802,9 +821,7 @@ class TestExtractedBridgeRulesParity(unittest.TestCase):
             "hand": [{"index": 0, "rank": "Ace", "suit": "Hearts", "edition": None}],
         }
         # Always usable planet in shop, blocked when debuffed.
-        self.assertTrue(
-            br.consumable_usable({"key": "c_mercury"}, snap, "shop", **base_kw)
-        )
+        self.assertTrue(br.consumable_usable({"key": "c_mercury"}, snap, "shop", **base_kw))
         self.assertFalse(
             br.consumable_usable(
                 {"key": "c_mercury"}, snap, "shop", raw_card={"debuff": True}, **base_kw
@@ -815,16 +832,28 @@ class TestExtractedBridgeRulesParity(unittest.TestCase):
         )
         # Aura allowed only in pack_opening with compatible pack_kind (or None).
         self.assertFalse(
-            br.consumable_usable({"key": "c_aura"}, snap, "selecting_hand", for_pack=False, **base_kw)
+            br.consumable_usable(
+                {"key": "c_aura"}, snap, "selecting_hand", for_pack=False, **base_kw
+            )
         )
         self.assertFalse(
             br.consumable_usable(
-                {"key": "c_aura"}, snap, "pack_opening", pack_kind="Buffoon", for_pack=True, **base_kw
+                {"key": "c_aura"},
+                snap,
+                "pack_opening",
+                pack_kind="Buffoon",
+                for_pack=True,
+                **base_kw,
             )
         )
         self.assertTrue(
             br.consumable_usable(
-                {"key": "c_aura"}, snap, "pack_opening", pack_kind="Spectral", for_pack=True, **base_kw
+                {"key": "c_aura"},
+                snap,
+                "pack_opening",
+                pack_kind="Spectral",
+                for_pack=True,
+                **base_kw,
             )
         )
         self.assertTrue(
@@ -920,9 +949,7 @@ class TestExtractedBridgeRulesParity(unittest.TestCase):
     def test_orbital_visibility_phase_flags_and_legal_count(self) -> None:
         self.assertIsNone(br.orbital_hand_public("Flush", "tag_coupon"))
         self.assertEqual(br.orbital_hand_public("  Flush  ", "tag_orbital"), "Flush")
-        self.assertEqual(
-            br.orbital_hand_public({"name": "Pair"}, "tag_orbital"), "Pair"
-        )
+        self.assertEqual(br.orbital_hand_public({"name": "Pair"}, "tag_orbital"), "Pair")
         self.assertEqual(
             br.orbital_hand_public("  Flush  ", "tag_orbital", strip_whitespace=False),
             "  Flush  ",
@@ -1020,7 +1047,7 @@ class TestRlPolicyLiveFrameWrapperContract(unittest.TestCase):
         assert init_fn is not None
         kwonly_defaults = {
             arg.arg: default
-            for arg, default in zip(init_fn.args.kwonlyargs, init_fn.args.kw_defaults)
+            for arg, default in zip(init_fn.args.kwonlyargs, init_fn.args.kw_defaults, strict=False)
         }
         self.assertIn("use_native_live_frame_json", kwonly_defaults)
         default_node = kwonly_defaults["use_native_live_frame_json"]
@@ -1065,7 +1092,14 @@ class TestRlPolicyLiveFrameWrapperContract(unittest.TestCase):
             lambda p: p.pop("combat"),
             lambda p: p.update({"has_live_game": "yes"}),
             lambda p: p.update({"global": "not-a-list"}),
-            lambda p: p.update({"boss_impact": {"boss_score_ratio": float("nan"), "boss_expected_hands_ratio": 0.0}}),
+            lambda p: p.update(
+                {
+                    "boss_impact": {
+                        "boss_score_ratio": float("nan"),
+                        "boss_expected_hands_ratio": 0.0,
+                    }
+                }
+            ),
             lambda p: p.update({"pointer_mask": [1, 2, 3]}),
         ):
             copy_p = dict(valid_payload)
@@ -1119,9 +1153,7 @@ class TestRlPolicyLiveFrameWrapperContract(unittest.TestCase):
         self.assertIsNone(wrapper({}, enabled=True, native_fn=boom))
         self.assertIsNone(wrapper({}, enabled=True, native_fn=lambda *_a, **_k: 123))
         self.assertIsNone(wrapper({}, enabled=True, native_fn=lambda *_a, **_k: "{bad json"))
-        self.assertIsNone(
-            wrapper({}, obs_version="v7", enabled=True, native_fn=fake_native)
-        )
+        self.assertIsNone(wrapper({}, obs_version="v7", enabled=True, native_fn=fake_native))
 
 
 if __name__ == "__main__":

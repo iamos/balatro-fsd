@@ -253,8 +253,8 @@ class Win11StandaloneFinishAnchorTest(unittest.TestCase):
         bad_toml = self.tmp / "lovely.toml"
         bad_toml.write_text(
             '[manifest]\nversion = "1.0.0"\ndump_lua = true\npriority = 100\n\n'
-            '[[patches]]\n[patches.module]\nsource = "Mod.lua"\nbefore = "main.lua"\nname = "mod"\n\n'
-            '[[patches]]\n[patches.pattern]\ntarget = "main.lua"\npattern = "function love.draw()"\n'
+            '[[patches]]\n[patches.module]\nsource = "Mod.lua"\nbefore = "main.lua"\nname = "mod"\n\n'  # noqa: E501
+            '[[patches]]\n[patches.pattern]\ntarget = "main.lua"\npattern = "function love.draw()"\n'  # noqa: E501
             'position = "after"\npayload = "require(\\"mod\\")"\ntimes = 2\n',
             encoding="utf-8",
         )
@@ -470,7 +470,9 @@ class Win11StandaloneFinishPreflightTest(unittest.TestCase):
         )
         self.assertEqual(missing_res.status, "fail")
         self.assertIn("version.dll", missing_res.message)
-        self.assertIn("BALATRO_FSD_LOVELY_LOADER_DLL=version.dll", missing_res.details["remediation"])
+        self.assertIn(
+            "BALATRO_FSD_LOVELY_LOADER_DLL=version.dll", missing_res.details["remediation"]
+        )
 
         # Using version.dll override passes primary check and emits non-default override warn.
         report_alt = self._run(

@@ -24,9 +24,9 @@ from balatro_fsd.bridge.balatrobot_adapter import (
 from balatro_fsd.schema import ActionDecision, OperationMode
 from tests.unit.test_balatrobot_adapter import (
     MockBalatrobotServer,
-    _MockRPCError,
     _base_gamestate,
     _hand_cards_from_fixture,
+    _MockRPCError,
 )
 
 REPO = Path(__file__).resolve().parents[2]

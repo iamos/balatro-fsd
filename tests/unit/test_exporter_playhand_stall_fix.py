@@ -41,7 +41,9 @@ from balatro_fsd.schema import ActionDecision, OperationMode
 
 def _load_agent_module() -> Any:
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "run_balatrobot_agent.py"
-    spec = importlib.util.spec_from_file_location("run_balatrobot_agent_stall_fix_test", script_path)
+    spec = importlib.util.spec_from_file_location(
+        "run_balatrobot_agent_stall_fix_test", script_path
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -50,10 +52,7 @@ def _load_agent_module() -> Any:
 
 
 _FIXTURE_SHOP = (
-    Path(__file__).resolve().parents[1]
-    / "fixtures"
-    / "player_view"
-    / "player_view_shop.json"
+    Path(__file__).resolve().parents[1] / "fixtures" / "player_view" / "player_view_shop.json"
 )
 
 
@@ -217,9 +216,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                 return self.t
 
         clock = _Clock()
-        barrier = ActionBarrierFSM(
-            commit_timeout_s=3.0, settle_timeout_s=5.0, clock=clock
-        )
+        barrier = ActionBarrierFSM(commit_timeout_s=3.0, settle_timeout_s=5.0, clock=clock)
         post_view = _make_selecting_hand_view(hands_left=3, chips=120, state_epoch=2)
         receiver = _FakeReceiver([post_view], alive=True)
         client = _FakeRpcClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
@@ -311,9 +308,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                     receiver_factory=lambda _cfg, _receiver=receiver: _receiver,
                 )
                 self.addCleanup(source.close)
-                source.action_barrier.begin_dispatch(
-                    action_kind, pre_view, pre_view["fsd_meta"]
-                )
+                source.action_barrier.begin_dispatch(action_kind, pre_view, pre_view["fsd_meta"])
                 source.action_barrier.mark_dispatched()
 
                 t0 = time.monotonic()
@@ -346,9 +341,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
         )
         self.addCleanup(source.close)
 
-        source.action_barrier.begin_dispatch(
-            "PlayHand", pre_view, pre_view["fsd_meta"]
-        )
+        source.action_barrier.begin_dispatch("PlayHand", pre_view, pre_view["fsd_meta"])
         source.action_barrier.mark_dispatched()
 
         sample = source.fetch()
@@ -370,9 +363,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
             receiver_factory=lambda _cfg: stale_only_receiver,
         )
         self.addCleanup(source2.close)
-        source2.action_barrier.begin_dispatch(
-            "PlayHand", pre_view, pre_view["fsd_meta"]
-        )
+        source2.action_barrier.begin_dispatch("PlayHand", pre_view, pre_view["fsd_meta"])
         source2.action_barrier.mark_dispatched()
 
         t0 = time.monotonic()
@@ -390,9 +381,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
             with self.subTest(action_kind=action_kind):
                 pre_view = _make_selecting_hand_view(hands_left=4, state_epoch=3)
                 receiver = _FakeReceiver([], alive=True)
-                client = _FakeRpcClient(
-                    {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1}
-                )
+                client = _FakeRpcClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
                 source = LiveStateSource(
                     state_source=STATE_SOURCE_EXPORTER,
                     client=client,
@@ -403,9 +392,7 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                 )
                 self.addCleanup(source.close)
                 self.assertEqual(source.action_barrier.commit_timeout_s, 3.0)
-                source.action_barrier.begin_dispatch(
-                    action_kind, pre_view, pre_view["fsd_meta"]
-                )
+                source.action_barrier.begin_dispatch(action_kind, pre_view, pre_view["fsd_meta"])
                 source.action_barrier.mark_dispatched()
 
                 t0 = time.monotonic()
@@ -416,7 +403,9 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                 self.assertGreaterEqual(elapsed_s, EXPORTER_POST_RPC_COMMIT_TIMEOUT_S - 0.1)
                 self.assertTrue(sample.fallback_used)
                 self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
-                self.assertIn("no new PlayerView received before timeout", sample.fallback_reason or "")
+                self.assertIn(
+                    "no new PlayerView received before timeout", sample.fallback_reason or ""
+                )
                 self.assertEqual(client.calls, [("gamestate", None)])
 
     def test_agent_reconcile_advances_barrier_and_preserves_t1_telemetry(self) -> None:
@@ -476,7 +465,9 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                 self.obs_version = "v9_all_deck"
                 self.used_ema = True
 
-            def decide(self, snapshot: dict[str, Any], _mask: dict[str, Any], **_kwargs: Any) -> ActionDecision:
+            def decide(
+                self, snapshot: dict[str, Any], _mask: dict[str, Any], **_kwargs: Any
+            ) -> ActionDecision:
                 _ = snapshot
                 return ActionDecision(
                     schema_version="1.0.0",
@@ -502,7 +493,9 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
             stdout = io.StringIO()
             stderr = io.StringIO()
             with (
-                mock.patch.dict(sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}),
+                mock.patch.dict(
+                    sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}
+                ),
                 mock.patch.object(agent, "BalatroBotRPCClient", lambda **_kwargs: client),
                 mock.patch.object(agent, "LiveStateSource", _make_source),
                 mock.patch.object(agent, "ACTION_TRANSITION_IMMEDIATE_ERROR_FRACTION", 0.0),
@@ -541,10 +534,20 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
 
             self.assertEqual(code, 0, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
             # 2 play calls * ~0.55s each = ~1.1s total; MUST be well below 3.0s stall!
-            self.assertLess(elapsed_s, 2.5, f"unexpected stall: {elapsed_s:.3f}s stderr={stderr.getvalue()}")
-            self.assertEqual(client.gamestate_calls, 0, f"unexpected gamestate fallback: stderr={stderr.getvalue()}")
+            self.assertLess(
+                elapsed_s, 2.5, f"unexpected stall: {elapsed_s:.3f}s stderr={stderr.getvalue()}"
+            )
+            self.assertEqual(
+                client.gamestate_calls,
+                0,
+                f"unexpected gamestate fallback: stderr={stderr.getvalue()}",
+            )
             self.assertEqual(client.play_calls, 2)
-            rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            rows = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
             step_rows = [r for r in rows if r.get("action")]
             self.assertEqual(len(step_rows), 2, rows)
             self.assertTrue(step_rows[0]["action_transition_reconciled"])
@@ -625,7 +628,9 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                 self.obs_version = "v9_all_deck"
                 self.used_ema = True
 
-            def decide(self, _snapshot: dict[str, Any], _mask: dict[str, Any], **_kwargs: Any) -> ActionDecision:
+            def decide(
+                self, _snapshot: dict[str, Any], _mask: dict[str, Any], **_kwargs: Any
+            ) -> ActionDecision:
                 return ActionDecision(
                     schema_version="1.0.0",
                     mode=OperationMode.FSD,
@@ -650,7 +655,9 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
             stdout = io.StringIO()
             stderr = io.StringIO()
             with (
-                mock.patch.dict(sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}),
+                mock.patch.dict(
+                    sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}
+                ),
                 mock.patch.object(agent, "BalatroBotRPCClient", lambda **_kwargs: client),
                 mock.patch.object(agent, "LiveStateSource", _make_source),
                 mock.patch.object(agent, "ACTION_TRANSITION_IMMEDIATE_ERROR_FRACTION", 0.0),
@@ -685,7 +692,11 @@ class ExporterPlayHandStallFixTest(unittest.TestCase):
                     ]
                 )
             self.assertEqual(code, 0, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
-            rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            rows = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
             step_rows = [r for r in rows if r.get("action")]
             self.assertEqual(len(step_rows), 1, rows)
             self.assertTrue(step_rows[0]["action_transition_reconciled"])

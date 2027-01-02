@@ -80,7 +80,19 @@ class Final5sOptParityTest(unittest.TestCase):
             card_allowed[r, r % POINTER_NUM_CARD_ENTITIES] = 0x3F
             if r % 3 == 0:
                 card_forced[r, r % POINTER_NUM_CARD_ENTITIES] = 1 << (r % 4)
-        return g, groups, cats, pad, at_mask, ent_mask, card_active, card_min, card_max, card_allowed, card_forced
+        return (
+            g,
+            groups,
+            cats,
+            pad,
+            at_mask,
+            ent_mask,
+            card_active,
+            card_min,
+            card_max,
+            card_allowed,
+            card_forced,
+        )
 
     def test_pointer_card_choice_mask_bitmask_matches_reference(self) -> None:
         import torch
@@ -112,8 +124,7 @@ class Final5sOptParityTest(unittest.TestCase):
             forced_bool = ((forced.unsqueeze(1) >> bit_pos) & 1) == 1
             remaining_bool = ((remaining.unsqueeze(1) >> bit_pos) & 1) == 1
             remaining_higher = (
-                remaining_bool.flip(1).long().cumsum(dim=1).flip(1)
-                - remaining_bool.long()
+                remaining_bool.flip(1).long().cumsum(dim=1).flip(1) - remaining_bool.long()
             )
             enough_after = (chosen_count.unsqueeze(1) + 1 + remaining_higher) >= min_k.unsqueeze(1)
             enough_forced = (
@@ -139,19 +150,14 @@ class Final5sOptParityTest(unittest.TestCase):
 
         shape = (5, 13, 17)
         g1 = torch.Generator().manual_seed(999)
-        all_u = torch.empty(shape, dtype=torch.float32).uniform_(
-            1e-6, 1.0 - 1e-6, generator=g1
-        )
+        all_u = torch.empty(shape, dtype=torch.float32).uniform_(1e-6, 1.0 - 1e-6, generator=g1)
         g2 = torch.Generator().manual_seed(999)
         parts = [
-            torch.empty(shape[1:], dtype=torch.float32).uniform_(
-                1e-6, 1.0 - 1e-6, generator=g2
-            )
+            torch.empty(shape[1:], dtype=torch.float32).uniform_(1e-6, 1.0 - 1e-6, generator=g2)
             for _ in range(shape[0])
         ]
         seq = torch.stack(parts, dim=0)
         self.assertTrue(torch.equal(all_u, seq))
-
 
     def test_pointer_card_step_logits_bmm_matches_einsum(self) -> None:
         import torch
@@ -164,14 +170,13 @@ class Final5sOptParityTest(unittest.TestCase):
         prev_sum = torch.randn((bsz, d), generator=gen)
         for step_idx in range(5):
             got = model._pointer_card_step_logits(q, prev_sum, hand_key, step_idx)
-            scale = d ** -0.5
+            scale = d**-0.5
             step_emb = model.pointer_card_step_embed.weight[step_idx].to(dtype=q.dtype)
             q_ref = q + step_emb + model.pointer_card_prev(prev_sum)
             hand_logits = torch.einsum("bd,bnd->bn", q_ref, hand_key) * scale
-            stop_logit = (
-                (q_ref * model.pointer_card_stop_key.to(dtype=q.dtype)).sum(dim=-1, keepdim=True)
-                * scale
-            )
+            stop_logit = (q_ref * model.pointer_card_stop_key.to(dtype=q.dtype)).sum(
+                dim=-1, keepdim=True
+            ) * scale
             ref = torch.cat([hand_logits, stop_logit], dim=-1)
             # `bmm` (optimized path) and `einsum` (reference) contract the same
             # fp32 dot dimension but may lower to different BLAS/GEMM accumulation
@@ -346,13 +351,13 @@ class Final5sOptParityTest(unittest.TestCase):
 
     def test_native_compact_infos_full_infos_false(self) -> None:
         import numpy as np
-
         from balatro_fsd._native import NativeHybridVecEnv
+
         from balatro_fsd.training.encoder import HYBRID_OBS_DIM
         from balatro_fsd.training.token_encoder import ENTITY_SLOTS
         from balatro_fsd.training.token_online import (
-            GROUP_FLAT_DIM,
             GLOBAL_TOKEN_DIM,
+            GROUP_FLAT_DIM,
             NUM_CAT_FIELDS,
             TOKEN_SEQ_LEN,
         )
@@ -381,7 +386,8 @@ class Final5sOptParityTest(unittest.TestCase):
         infos = env.step_batch_zero_copy_tokens(
             actions, obs, masks, rew, dones, g, grp, cat.reshape(n, -1), pad, full_infos=False
         )
-        # max_steps=1 truncates all rows: compact list must contain only non-empty rows with indices.
+        # max_steps=1 truncates all rows: compact list must contain only non-empty rows with
+        # indices.
         self.assertEqual(len(infos), int(np.count_nonzero(dones)))
         for info in infos:
             self.assertIn("_env_index", info)

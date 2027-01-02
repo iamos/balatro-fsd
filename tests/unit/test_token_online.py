@@ -199,10 +199,7 @@ class TokenOnlineUnitTest(unittest.TestCase):
             )
 
         g = torch.randn(2, GLOBAL_TOKEN_DIM)
-        groups = [
-            torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS[name])
-            for name in TOKEN_GROUPS
-        ]
+        groups = [torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS[name]) for name in TOKEN_GROUPS]
         cats = torch.zeros(2, TOKEN_SEQ_LEN - 1, 7, dtype=torch.long)
         pad = torch.zeros(2, TOKEN_SEQ_LEN, dtype=torch.bool)
 
@@ -254,10 +251,7 @@ class TokenOnlineUnitTest(unittest.TestCase):
             policy_head_mode="phase_multi",
         )
         g = torch.randn(3, GLOBAL_TOKEN_DIM)
-        groups = [
-            torch.randn(3, GROUP_MAX_SLOTS[name], GROUP_DIMS[name])
-            for name in TOKEN_GROUPS
-        ]
+        groups = [torch.randn(3, GROUP_MAX_SLOTS[name], GROUP_DIMS[name]) for name in TOKEN_GROUPS]
         cats = torch.zeros(3, TOKEN_SEQ_LEN - 1, 7, dtype=torch.long)
         pad = torch.zeros(3, TOKEN_SEQ_LEN, dtype=torch.bool)
         priv = torch.randn(3, PRIV_DIM)
@@ -290,26 +284,16 @@ class TokenOnlineUnitTest(unittest.TestCase):
             out0 = privileged(g, groups, cats, pad)
             out_priv = privileged(g, groups, cats, pad, privileged=priv)
             # Function-preserving transplant: value equals public value_head at init.
-            self.assertTrue(
-                torch.equal(out_priv["value"], pub["value"])
-            )
-            self.assertTrue(
-                torch.equal(out_priv["policy_logits"], pub["policy_logits"])
-            )
+            self.assertTrue(torch.equal(out_priv["value"], pub["value"]))
+            self.assertTrue(torch.equal(out_priv["policy_logits"], pub["policy_logits"]))
             self.assertTrue(torch.equal(out_priv["value"], out0["value"]))
             # Perturb the privileged residual: value changes, actor logits stay bit-exact.
             privileged.critic_mlp.residual[-1].weight.normal_(0.0, 0.1)
             out_priv2 = privileged(g, groups, cats, pad, privileged=priv)
-            max_logit_diff = (
-                out_priv2["policy_logits"] - pub["policy_logits"]
-            ).abs().max().item()
+            max_logit_diff = (out_priv2["policy_logits"] - pub["policy_logits"]).abs().max().item()
             self.assertEqual(max_logit_diff, 0.0)
-            self.assertGreater(
-                (out_priv2["value"] - out0["value"]).abs().max().item(), 0.0
-            )
-            self.assertTrue(
-                torch.equal(out_priv2["policy_logits"], pub["policy_logits"])
-            )
+            self.assertGreater((out_priv2["value"] - out0["value"]).abs().max().item(), 0.0)
+            self.assertTrue(torch.equal(out_priv2["policy_logits"], pub["policy_logits"]))
 
         # Value-only loss with privileged features must not touch trunk/actor/p_win/ante.
         privileged.train()
@@ -387,9 +371,8 @@ class TokenOnlineUnitTest(unittest.TestCase):
             TOKEN_GROUPS,
             TOKEN_SEQ_LEN,
         )
-        from balatro_fsd.training.token_online import TokenRolloutBuffer
-
         from balatro_fsd.training.token_model import PRIV_DIM
+        from balatro_fsd.training.token_online import TokenRolloutBuffer
 
         buf = TokenRolloutBuffer(2)
         tokens = {
@@ -428,7 +411,10 @@ class TokenOnlineUnitTest(unittest.TestCase):
         self.assertEqual(tuple(batch["pad_mask"].shape), (2, TOKEN_SEQ_LEN))
         self.assertEqual(tuple(batch["privileged"].shape), (2, PRIV_DIM))
         self.assertTrue(
-            np.array_equal(batch["privileged"].numpy(), np.asarray([[0.0], [1.0]]) * np.ones((1, PRIV_DIM), dtype=np.float32))
+            np.array_equal(
+                batch["privileged"].numpy(),
+                np.asarray([[0.0], [1.0]]) * np.ones((1, PRIV_DIM), dtype=np.float32),
+            )
         )
         self.assertEqual(tuple(batch["action_mask"].shape), (2, 36))
 
@@ -466,10 +452,7 @@ class TokenOnlineUnitTest(unittest.TestCase):
         self.assertLess(play_params, 60_000)
         self.assertLess(play_params + disc_params, 120_000)
         g = torch.randn(2, GLOBAL_TOKEN_DIM)
-        groups = [
-            torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS[name])
-            for name in TOKEN_GROUPS
-        ]
+        groups = [torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS[name]) for name in TOKEN_GROUPS]
         cats = torch.zeros(2, TOKEN_SEQ_LEN - 1, 7, dtype=torch.long)
         pad = torch.zeros(2, TOKEN_SEQ_LEN, dtype=torch.bool)
         hand_start = 1
@@ -549,9 +532,7 @@ class TokenOnlineUnitTest(unittest.TestCase):
             disc_counts=disc_counts,
         )
         out_grad["play_subset_logits"][0, :2].pow(2).mean().backward()
-        self.assertGreater(
-            float(model.play_scorer.out.weight.grad.abs().sum()), 0.0
-        )
+        self.assertGreater(float(model.play_scorer.out.weight.grad.abs().sum()), 0.0)
         model.zero_grad(set_to_none=True)
         out_grad2 = model(
             g,
@@ -566,9 +547,7 @@ class TokenOnlineUnitTest(unittest.TestCase):
             disc_counts=disc_counts,
         )
         out_grad2["disc_subset_logits"][0, :1].pow(2).mean().backward()
-        self.assertGreater(
-            float(model.disc_scorer.out.weight.grad.abs().sum()), 0.0
-        )
+        self.assertGreater(float(model.disc_scorer.out.weight.grad.abs().sum()), 0.0)
 
     def test_v16_checkpoint_subset_scorer_preserves_macro_logits(self) -> None:
         from pathlib import Path
@@ -604,10 +583,7 @@ class TokenOnlineUnitTest(unittest.TestCase):
         head.eval()
         torch.manual_seed(5)
         g = torch.randn(2, GLOBAL_TOKEN_DIM)
-        groups = [
-            torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS[name])
-            for name in TOKEN_GROUPS
-        ]
+        groups = [torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS[name]) for name in TOKEN_GROUPS]
         cats = torch.zeros(2, TOKEN_SEQ_LEN - 1, 7, dtype=torch.long)
         pad = torch.zeros(2, TOKEN_SEQ_LEN, dtype=torch.bool)
         pad[:, 1 + 10 : 1 + 16] = True
@@ -633,9 +609,7 @@ class TokenOnlineUnitTest(unittest.TestCase):
                 disc_feats=disc_feats,
                 disc_counts=disc_counts,
             )
-        max_logit_diff = float(
-            (out0["policy_logits"] - out1["policy_logits"]).abs().max()
-        )
+        max_logit_diff = float((out0["policy_logits"] - out1["policy_logits"]).abs().max())
         self.assertEqual(max_logit_diff, 0.0)
 
     def test_subset_helpers_sample_logprob_and_entropy(self) -> None:

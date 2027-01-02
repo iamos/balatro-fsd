@@ -64,7 +64,9 @@ def _make_hand_card(idx: int, rank: str, suit: str, base_chips: float) -> dict[s
     }
 
 
-def _make_selecting_snapshot(cards: list[tuple[str, str, float]], *, blind_chips: float = 300.0) -> tuple[dict[str, Any], dict[str, Any]]:
+def _make_selecting_snapshot(
+    cards: list[tuple[str, str, float]], *, blind_chips: float = 300.0
+) -> tuple[dict[str, Any], dict[str, Any]]:
     fx = _load_fixture("selecting_hand")
     snap = copy.deepcopy(fx["snapshot"])
     mask = copy.deepcopy(fx["mask"])
@@ -156,12 +158,12 @@ class RLPolicyParityAndRolloutTest(unittest.TestCase):
     def test_zero_ulp_parity_vs_rust_native_and_eval_path(self) -> None:
         import numpy as np
         import torch
-
         from balatro_fsd._native import (
             NativeEvalArena,
             encode_entity_tokens_json,
             estimate_boss_impact_json,
         )
+
         from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
         from balatro_fsd.training.encoder import GLOBAL_DIM, encode_hybrid_obs_and_mask
         from balatro_fsd.training.token_encoder import (
@@ -284,7 +286,9 @@ class RLPolicyParityAndRolloutTest(unittest.TestCase):
         at_bits = np.arange(17, dtype=np.uint32)
         at_mask_t = torch.from_numpy(((atm[:, None] >> at_bits[None, :]) & 1).astype(bool))
         ent_shifts = np.arange(49, dtype=np.uint64)
-        ent_mask_t = torch.from_numpy(((entm[:, :, None] >> ent_shifts[None, None, :]) & 1).astype(bool))
+        ent_mask_t = torch.from_numpy(
+            ((entm[:, :, None] >> ent_shifts[None, None, :]) & 1).astype(bool)
+        )
         ps_t = torch.from_numpy(np.ascontiguousarray(psf[:, : policy.physics_skip_dim]))
         pm_t = torch.from_numpy(np.ascontiguousarray(pm, dtype=np.int64))
         pf_t = torch.from_numpy(np.ascontiguousarray(pf, dtype=np.float32))
@@ -326,7 +330,9 @@ class RLPolicyParityAndRolloutTest(unittest.TestCase):
             disc_feats=df_t,
             disc_counts=dc_t,
         )
-        max_macro_diff = float((ref_out["policy_logits"] - pol_out["policy_logits"]).abs().max().item())
+        max_macro_diff = float(
+            (ref_out["policy_logits"] - pol_out["policy_logits"]).abs().max().item()
+        )
         max_play_diff = float(
             (ref_out["play_subset_logits"] - pol_out["play_subset_logits"]).abs().max().item()
         )
@@ -339,12 +345,16 @@ class RLPolicyParityAndRolloutTest(unittest.TestCase):
         self.assertEqual(max_disc_diff, 0.0)
         self.assertEqual(max_val_diff, 0.0)
 
-        ref_at = int(ref_out["policy_logits"].float().masked_fill(~at_mask_t, -1e9).argmax(dim=-1)[0].item())
+        ref_at = int(
+            ref_out["policy_logits"].float().masked_fill(~at_mask_t, -1e9).argmax(dim=-1)[0].item()
+        )
         pol_at = int(pol_sample["action_types"][0].item())
         self.assertEqual(ref_at, pol_at)
         self.assertEqual(
             policy._p_win_from_out(pol_out),
-            float(torch.clamp(ref_out.get("value_pub", ref_out["value"])[0].float(), 0.0, 1.0).item()),
+            float(
+                torch.clamp(ref_out.get("value_pub", ref_out["value"])[0].float(), 0.0, 1.0).item()
+            ),
         )
 
     def test_white_stake_real_hands_no_high_card_stuck(self) -> None:
@@ -393,14 +403,22 @@ class RLPolicyParityAndRolloutTest(unittest.TestCase):
                 decision.action, ["Discard", [0, 1, 2, 3, 4]], f"{name}: stuck Discard [0,1,2,3,4]"
             )
             if name in ("flush", "full_house"):
-                self.assertEqual(decision.action[0], "PlayHand", f"{name}: expected PlayHand, got {decision.action}")
-                self.assertGreaterEqual(len(decision.action[1]), 5, f"{name}: expected 5-card hand, got {decision.action}")
+                self.assertEqual(
+                    decision.action[0],
+                    "PlayHand",
+                    f"{name}: expected PlayHand, got {decision.action}",
+                )
+                self.assertGreaterEqual(
+                    len(decision.action[1]),
+                    5,
+                    f"{name}: expected 5-card hand, got {decision.action}",
+                )
 
     def test_20_game_red_deck_white_stake_cpu_rollout(self) -> None:
         import numpy as np
         import torch
-
         from balatro_fsd._native import NativeEvalArena
+
         from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
         from balatro_fsd.training.token_encoder import (
             ENTITY_SLOTS,
@@ -478,7 +496,9 @@ class RLPolicyParityAndRolloutTest(unittest.TestCase):
                 pad_t,
                 action_type_mask=at_mask_t,
                 entity_mask=ent_mask_t,
-                physics_summary=torch.from_numpy(np.ascontiguousarray(psf[:k, : policy.physics_skip_dim])),
+                physics_summary=torch.from_numpy(
+                    np.ascontiguousarray(psf[:k, : policy.physics_skip_dim])
+                ),
                 play_masks=torch.from_numpy(np.ascontiguousarray(pm[:k], dtype=np.int64)),
                 play_feats=torch.from_numpy(np.ascontiguousarray(pf[:k], dtype=np.float32)),
                 play_counts=torch.from_numpy(np.ascontiguousarray(pc[:k], dtype=np.int64)),

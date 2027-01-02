@@ -1,16 +1,17 @@
-"""Unit tests for v37a: decoupled undiscounted p_win_head, mean_pool readout skip, and sub_ent floor defense."""
+"""Unit tests for v37a: decoupled undiscounted p_win_head, mean_pool readout skip, and sub_ent floor defense."""  # noqa: E501
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 try:
     import numpy as np
     import torch
     import torch.nn.functional as F
+
     from balatro_fsd.diagnostics.repr_health import (
         ReprHealthCollector,
         ValueCalibrationTracker,
@@ -79,9 +80,7 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
     def test_v36b_ema_warmstart_zero_ulp(self) -> None:
         if not V36B_CKPT.exists():
             self.skipTest(f"missing checkpoint {V36B_CKPT}")
-        m_base, _cfg0, _, _, _, _ = load_token_checkpoint(
-            V36B_CKPT, device="cpu", use_ema=True
-        )
+        m_base, _cfg0, _, _, _, _ = load_token_checkpoint(V36B_CKPT, device="cpu", use_ema=True)
         m_v37, cfg1, _, _, _, _ = load_token_checkpoint(
             V36B_CKPT,
             device="cpu",
@@ -95,9 +94,7 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
         self.assertEqual(float(m_v37.mean_pool_val_skip.weight.abs().max().item()), 0.0)
         self.assertEqual(float(m_v37.p_win_calib_head[-1].weight.abs().max().item()), 0.0)
         self.assertEqual(float(m_v37.p_win_calib_head[-1].bias.abs().max().item()), 0.0)
-        self.assertEqual(
-            compute_readout_skip_l2_ratios(m_v37), {"pol": 0.0, "val": 0.0}
-        )
+        self.assertEqual(compute_readout_skip_l2_ratios(m_v37), {"pol": 0.0, "val": 0.0})
 
         g, groups, cats, pad, phys, priv = _make_dummy_inputs(m_base, batch_size=8)
         with torch.no_grad():
@@ -188,9 +185,9 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
         rewards_bonus = np.array(
             [
                 [0.0, -0.01],  # coef=0.01 negative penalty -> loss
-                [0.0, -0.5],   # large negative penalty -> loss
-                [0.0, 1.0],    # win reward -> win
-                [0.0, -1.0],   # refused loss -> loss
+                [0.0, -0.5],  # large negative penalty -> loss
+                [0.0, 1.0],  # win reward -> win
+                [0.0, -1.0],  # refused loss -> loss
             ],
             dtype=np.float32,
         )
@@ -200,19 +197,15 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
         np.testing.assert_array_equal(v_b[:, 0], [1.0, 1.0, 1.0, 1.0])
         # Full-MC advantage stays <= 0 on all lost terminals (including penalty/refusal).
         pwin = np.full((4, 2), 0.4, dtype=np.float32)
-        adv_b, valid_b = compute_mc_pwin_advantages_2d(
-            dones_bonus, rewards_bonus, pwin
-        )
+        adv_b, valid_b = compute_mc_pwin_advantages_2d(dones_bonus, rewards_bonus, pwin)
         np.testing.assert_array_equal(valid_b[:, 1], [1.0, 1.0, 1.0, 1.0])
         self.assertTrue(np.all(adv_b[[0, 1, 3], 1] <= 0.0))
         np.testing.assert_allclose(adv_b[:, 1], [-0.4, -0.4, 0.6, -0.4], atol=1e-6)
         # Aux survival targets treat loss-terminal bonus as a loss (not win).
         global_2d = np.zeros((4, 2, 211), dtype=np.float32)
         global_2d[:, :, 6] = 0.25  # ante 2
-        global_2d[:, :, 7] = 0.5   # round 12
-        aux_t, aux_v = compute_aux_survival_targets_2d(
-            global_2d, dones_bonus, rewards_bonus
-        )
+        global_2d[:, :, 7] = 0.5  # round 12
+        aux_t, aux_v = compute_aux_survival_targets_2d(global_2d, dones_bonus, rewards_bonus)
         np.testing.assert_array_equal(aux_t[0, :, :], np.zeros((2, 2)))
         np.testing.assert_array_equal(aux_t[1, :, :], np.zeros((2, 2)))
         np.testing.assert_array_equal(aux_t[3, :, :], np.zeros((2, 2)))
@@ -224,14 +217,10 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
         model.zero_grad(set_to_none=True)
         out = model(g, groups, cats, pad, physics_summary=phys, privileged=priv)
         y = torch.tensor([1, 1, 1, 1, 0, 0, 0, 0], dtype=torch.float32)
-        pw_loss = F.binary_cross_entropy_with_logits(
-            out["p_win_calib_logit"].float(), y
-        )
+        pw_loss = F.binary_cross_entropy_with_logits(out["p_win_calib_logit"].float(), y)
         self.assertEqual(pw_loss.dtype, torch.float32)
         pw_loss.backward()
-        self.assertGreater(
-            float(model.p_win_calib_head[-1].weight.grad.abs().max().item()), 0.0
-        )
+        self.assertGreater(float(model.p_win_calib_head[-1].weight.grad.abs().max().item()), 0.0)
 
         # Activate readout skips and check zero privileged leak.
         with torch.no_grad():
@@ -268,9 +257,7 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
         # ValueCalibrationTracker produces expected ECE on well-calibrated vs miscalibrated p_win.
         tr_good = ValueCalibrationTracker(num_bins=10)
         tr_good.record_batch(["s0", "s1"], np.asarray([0.99, 0.01], dtype=np.float32))
-        ece_good = tr_good.finalize(
-            [{"seed": "s0", "won": True}, {"seed": "s1", "won": False}]
-        )
+        ece_good = tr_good.finalize([{"seed": "s0", "won": True}, {"seed": "s1", "won": False}])
         self.assertLess(ece_good, 0.02)
 
     def test_subset_ent_floor_defense(self) -> None:
@@ -323,9 +310,7 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
             model.p_win_calib_head[-1].bias.fill_(1.38629436)  # sigmoid ~= 0.80
         with tempfile.TemporaryDirectory() as td:
             out_pt = Path(td) / "v37a_rt.pt"
-            save_token_checkpoint(
-                out_pt, model, cfg, stats=stats, online_state=online
-            )
+            save_token_checkpoint(out_pt, model, cfg, stats=stats, online_state=online)
             pol_new = TokenTransformerPolicy(out_pt, device="cpu", use_ema=True)
             self.assertTrue(pol_new.use_p_win_head)
             self.assertTrue(pol_new.use_mean_pool_readout_skip)

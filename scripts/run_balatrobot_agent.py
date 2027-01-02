@@ -18,6 +18,7 @@ import contextlib
 import errno
 import importlib
 import json
+import logging
 import math
 import os
 import socket
@@ -136,6 +137,8 @@ from balatro_fsd.strategy.joker_reorder import (
     format_joker_reorder_log,
 )
 
+_LOG = logging.getLogger(__name__)
+
 HUD_STATE_FILENAME = "fsd_hud_state.json"
 HUD_CONTROL_FILENAME = "fsd_hud_control.json"
 MAX_HUD_CONTROL_BYTES = 64 * 1024
@@ -250,6 +253,8 @@ def _overlay_hold_reason(
     if meta.get("settings_paused") is True and str(phase or "") in _ACTIVE_SNAPSHOT_PHASES:
         return "settings_paused"
     return None
+
+
 _TRANSITIONING_HUD_STATUSES = frozenset(
     {
         "THINKING",
@@ -473,9 +478,7 @@ class HudStickyDecisionState:
             p_win_delta = self.p_win_delta if transitioning else None
 
         resolved_est = (
-            est_score
-            if est_score is not None
-            else (self.est_score if transitioning else None)
+            est_score if est_score is not None else (self.est_score if transitioning else None)
         )
         resolved_chips = chips if chips is not None else self.chips
         resolved_blind = blind_chips if blind_chips is not None else self.blind_chips
@@ -502,6 +505,7 @@ class HudStickyDecisionState:
             "is_stale_decision": bool(transitioning and has_sticky),
         }
 
+
 _active_live_logger: Any = None
 
 
@@ -525,18 +529,18 @@ def _record_active_live_logger_unhandled(exc_info: Any) -> None:
         if callable(handler):
             try:
                 handler(*exc_info)
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L529: %s", _exc)
         try:
             drain = getattr(logger, "drain", None)
             if callable(drain):
                 drain(timeout=None)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L535: %s", _exc)
         try:
             logger.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L539: %s", _exc)
     finally:
         _clear_active_live_logger(logger)
 
@@ -593,7 +597,7 @@ def _tcp_probe_host_port(host: str, port: int, timeout_s: float) -> bool:
     try:
         with socket.create_connection((str(host), int(port)), timeout=float(timeout_s)):
             return True
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
 
 
@@ -623,17 +627,15 @@ def _probe_game_reachability(
 
     exporter_ok = False
     receiver = (
-        getattr(live_state_source, "_receiver", None)
-        if live_state_source is not None
-        else None
+        getattr(live_state_source, "_receiver", None) if live_state_source is not None else None
     )
     if str(state_source) == STATE_SOURCE_EXPORTER and receiver is not None:
         prune_fn = getattr(receiver, "prune_disconnected_clients", None)
         if callable(prune_fn):
             try:
                 prune_fn()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _exc:  # noqa: BLE001
+                _LOG.debug("suppressed non-fatal error at L634: %s", _exc)
         try:
             clients = getattr(receiver, "active_client_count", None)
             if clients is None:
@@ -649,13 +651,11 @@ def _probe_game_reachability(
                     age = age_fn()
                     if age is not None and float(age) < GAME_CLOSED_WATCHDOG_S:
                         exporter_ok = True
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _LOG.debug("suppressed non-fatal error at L651: %s", _exc)
     else:
         try:
-            exporter_ok = bool(
-                connect_probe(str(exporter_host), int(exporter_port), timeout_s)
-            )
+            exporter_ok = bool(connect_probe(str(exporter_host), int(exporter_port), timeout_s))
         except Exception:  # noqa: BLE001
             exporter_ok = False
     return rpc_ok, exporter_ok
@@ -698,9 +698,7 @@ def _round_eval_cash_block_reason(
     """Decide whether round_eval CashOut must still wait or can proceed."""
     if cash_key in cash_out_sent_keys:
         return "cash_out_already_sent"
-    settle_elapsed = (
-        now_round_eval - round_eval_since if round_eval_since is not None else 0.0
-    )
+    settle_elapsed = now_round_eval - round_eval_since if round_eval_since is not None else 0.0
     if exporter_round_eval_ready is not None:
         if not exporter_round_eval_ready:
             # Explicit exporter readiness=false must keep waiting/transition-
@@ -734,7 +732,7 @@ def _is_terminal_round_eval_snapshot(
     if verified_win:
         try:
             ante_now = int(snapshot.get("ante") or 1)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             ante_now = 1
         return ante_now >= 8
     return False
@@ -758,7 +756,7 @@ def _is_active_nonterminal_raw_state(
                 raw_ante = gamestate.get("ante")
             try:
                 ante_num = int(raw_ante) if raw_ante is not None else 0
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 ante_num = 0
             if ante_num >= 8:
                 return False
@@ -843,9 +841,7 @@ def _transition_wait_reason(
     phase_ready = meta.get("phase_ready")
     phase_ready_bool = phase_ready if isinstance(phase_ready, bool) else None
     round_eval_ready = meta.get("round_eval_ready")
-    round_eval_ready_bool = (
-        round_eval_ready if isinstance(round_eval_ready, bool) else None
-    )
+    round_eval_ready_bool = round_eval_ready if isinstance(round_eval_ready, bool) else None
     if actionable_bool is False:
         if phase_text == "round_eval" and round_eval_ready_bool is False:
             return "round_eval_not_ready"
@@ -866,17 +862,10 @@ def _transition_wait_reason(
             legal_count = raw_count
     transition_cue = bool(
         raw in _TRANSITIONAL_RAW_STATES
-        or (
-            raw
-            and expected is not None
-            and raw not in expected
-        )
+        or (raw and expected is not None and raw not in expected)
         or actionable_bool is False
         or phase_ready_bool is False
-        or (
-            phase_text == "round_eval"
-            and round_eval_ready_bool is False
-        )
+        or (phase_text == "round_eval" and round_eval_ready_bool is False)
         or meta.get("overlay_open") is True
         or meta.get("settings_paused") is True
     )
@@ -960,9 +949,7 @@ def _resolve_rpc_dead_timeout_s(args: Any) -> float:
     explicit = getattr(args, "rpc_dead_timeout_s", None)
     if explicit is not None:
         return max(0.0, float(explicit))
-    threshold_s = float(
-        getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
-    )
+    threshold_s = float(getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S))
     if threshold_s != GAME_CLOSED_WATCHDOG_S:
         # Legacy wrappers overrode --game-closed-watchdog-s and expected the old
         # 0.5..5.0s RPC-only grace coupling; keep that bounded compatibility.
@@ -1002,34 +989,25 @@ def _repair_fake_exporter_game_over(
             dict(mask) if isinstance(mask, Mapping) else None,
             False,
         )
-    fallback = (
-        fallback_phase
-        if fallback_phase in _ACTIVE_PHASE_TO_RAW_STATE
-        else "selecting_hand"
-    )
+    fallback = fallback_phase if fallback_phase in _ACTIVE_PHASE_TO_RAW_STATE else "selecting_hand"
     repaired_gamestate = dict(gamestate) if isinstance(gamestate, Mapping) else {}
     repaired_gamestate["phase"] = fallback
     if (
-        str(repaired_gamestate.get("state") or "").upper()
-        in ("", "GAME_OVER", "GAME_WON")
+        str(repaired_gamestate.get("state") or "").upper() in ("", "GAME_OVER", "GAME_WON")
         or repaired_gamestate.get("phase") == fallback
     ):
-        repaired_gamestate["state"] = _ACTIVE_PHASE_TO_RAW_STATE.get(
-            fallback, "SELECTING_HAND"
-        )
+        repaired_gamestate["state"] = _ACTIVE_PHASE_TO_RAW_STATE.get(fallback, "SELECTING_HAND")
     repaired_snapshot = dict(snapshot) if isinstance(snapshot, Mapping) else None
     repaired_mask = dict(mask) if isinstance(mask, Mapping) else None
     if isinstance(view, Mapping):
         repaired_view = dict(view)
         repaired_view["phase"] = fallback
         try:
-            new_snapshot, new_mask = PlayerViewAdapter(strict=False).translate(
-                repaired_view
-            )
+            new_snapshot, new_mask = PlayerViewAdapter(strict=False).translate(repaired_view)
             repaired_snapshot = new_snapshot
             repaired_mask = new_mask
-        except Exception:  # noqa: BLE001 - fall back to phase-only repair
-            pass
+        except Exception as _exc:  # noqa: BLE001 - fall back to phase-only repair
+            _LOG.debug("suppressed non-fatal error at L1006: %s", _exc)
     if isinstance(repaired_snapshot, dict):
         repaired_snapshot["phase"] = fallback
     if isinstance(repaired_mask, dict):
@@ -1176,7 +1154,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--menu-wait-s",
         type=float,
         default=10.0,
-        help="Max seconds to poll gamestate for MENU after menu() RPC on auto-restart (default: 10.0).",
+        help="Max seconds to poll gamestate for MENU after menu() RPC on auto-restart (default: 10.0).",  # noqa: E501
     )
     parser.add_argument(
         "--menu-poll-s",
@@ -1229,7 +1207,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wait-for-server",
         action="store_true",
-        help="Poll health endpoint until BalatroBot server is ready (up to --wait-for-server-timeout-s).",
+        help="Poll health endpoint until BalatroBot server is ready (up to --wait-for-server-timeout-s).",  # noqa: E501
     )
     parser.add_argument(
         "--wait-for-server-timeout-s",
@@ -1542,8 +1520,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=60.0,
         help=(
-            "Turbo crisis/pack grace cap in ms (default: 60; hard-capped at 80ms "
-            "by the scheduler)."
+            "Turbo crisis/pack grace cap in ms (default: 60; hard-capped at 80ms by the scheduler)."
         ),
     )
     parser.add_argument(
@@ -1565,8 +1542,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--action-dispatcher-host",
         default=DEFAULT_ACTION_DISPATCHER_HOST,
         help=(
-            "Loopback host for --action-backend lua "
-            f"(default: {DEFAULT_ACTION_DISPATCHER_HOST})."
+            f"Loopback host for --action-backend lua (default: {DEFAULT_ACTION_DISPATCHER_HOST})."
         ),
     )
     parser.add_argument(
@@ -1632,8 +1608,8 @@ def resolve_device(device: str) -> str:
     try:
         if torch.backends.mps.is_available():
             return "mps"
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L1608: %s", _exc)
     return "cpu"
 
 
@@ -1664,9 +1640,7 @@ def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
     if path is None:
         return
     with _HUD_STATE_WRITE_LOCK:
-        tmp_path = path.with_name(
-            f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-        )
+        tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         last_exc: OSError | None = None
         for attempt in range(1, HUD_STATE_WRITE_MAX_ATTEMPTS + 1):
             try:
@@ -1679,7 +1653,7 @@ def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
                         separators=(",", ":"),
                         allow_nan=False,
                     )
-                except (TypeError, ValueError, OverflowError):
+                except TypeError, ValueError, OverflowError:
                     data = json.dumps(
                         payload,
                         ensure_ascii=False,
@@ -1712,9 +1686,7 @@ def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
             _HUD_STATE_WRITE_LAST_ERROR = None
             return
         err_text = (
-            f"{type(last_exc).__name__}: {last_exc}"
-            if last_exc is not None
-            else "unknown OSError"
+            f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "unknown OSError"
         )
         if _HUD_STATE_WRITE_STREAK == 0 or err_text != _HUD_STATE_WRITE_LAST_ERROR:
             suppressed = _HUD_STATE_WRITE_SUPPRESSED
@@ -1764,9 +1736,7 @@ def read_hud_control(path: Path | None) -> dict[str, Any] | None:
     return None
 
 
-def read_hud_control_cached(
-    path: Path | None, cache: dict[str, Any]
-) -> dict[str, Any] | None:
+def read_hud_control_cached(path: Path | None, cache: dict[str, Any]) -> dict[str, Any] | None:
     """Read HUD control JSON, skipping reads when (mtime_ns, size) is unchanged."""
     if path is None:
         return None
@@ -1785,11 +1755,7 @@ def read_hud_control_cached(
     data = read_hud_control(path)
     cache["sig"] = sig
     cache["data"] = data
-    cache["seq"] = (
-        data.get("seq", data.get("updated_at"))
-        if isinstance(data, dict)
-        else None
-    )
+    cache["seq"] = data.get("seq", data.get("updated_at")) if isinstance(data, dict) else None
     return dict(data) if isinstance(data, dict) else None
 
 
@@ -1797,9 +1763,7 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-_JSONL_DURABLE_EVENTS = frozenset(
-    {"session_start", "game_over", "critical", "session_end"}
-)
+_JSONL_DURABLE_EVENTS = frozenset({"session_start", "game_over", "critical", "session_end"})
 
 
 def _jsonl_record_requires_fsync(record: Mapping[str, Any]) -> bool:
@@ -1844,8 +1808,8 @@ def _repo_git_sha() -> str:
         sha = proc.stdout.strip()
         if proc.returncode == 0 and sha:
             return sha
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L1808: %s", _exc)
     return "unknown"
 
 
@@ -1878,15 +1842,13 @@ def choose_joker_reorder_plan(
     native_should = bool(native.get("should_rearrange"))
     arithmetic_should = bool(arithmetic.get("should_rearrange"))
     native_improved = bool(native.get("improved")) or (
-        float(native.get("after_score") or 0.0)
-        > float(native.get("before_score") or 0.0) + 1e-9
+        float(native.get("after_score") or 0.0) > float(native.get("before_score") or 0.0) + 1e-9
     )
     if native_available and native_should and native_improved:
         if (
             arithmetic_available
             and arithmetic_should
-            and list(arithmetic.get("target_order") or [])
-            == list(native.get("target_order") or [])
+            and list(arithmetic.get("target_order") or []) == list(native.get("target_order") or [])
         ):
             return arithmetic
         return native
@@ -1916,7 +1878,7 @@ def _read_live_pimc_player_view(path: str | None) -> str | None:
             return None
         text = raw.decode("utf-8")
         return text if text.strip() else None
-    except (OSError, UnicodeDecodeError):
+    except OSError, UnicodeDecodeError:
         return None
 
 
@@ -1992,6 +1954,7 @@ def _make_overlap_session_factory(session_cls: Any, obs_version: str) -> Callabl
 
 def _make_overlap_cancel_factory(cancel_cls: Any) -> Callable[[], Any]:
     if cancel_cls is None:
+
         def _none() -> Any:
             return None
 
@@ -2053,10 +2016,7 @@ def _overlap_action_from_best(
     if isinstance(best, Mapping):
         if "action" in best and isinstance(best.get("action"), (list, tuple)):
             return list(best["action"])
-        if all(
-            key in best
-            for key in ("action_type", "entity_slot", "card_mask", "target_mask")
-        ):
+        if all(key in best for key in ("action_type", "entity_slot", "card_mask", "target_mask")):
             try:
                 target = (
                     int(best["action_type"]),
@@ -2064,7 +2024,7 @@ def _overlap_action_from_best(
                     int(best["card_mask"]),
                     int(best["target_mask"]),
                 )
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 target = None
             if target is not None:
                 for candidate in candidates:
@@ -2079,8 +2039,7 @@ def _overlap_action_from_best(
         return None
     if isinstance(best, (list, tuple)):
         if len(best) == 4 and all(
-            isinstance(item, (int, float)) and not isinstance(item, bool)
-            for item in best
+            isinstance(item, (int, float)) and not isinstance(item, bool) for item in best
         ):
             target = tuple(int(item) for item in best)
             for candidate in candidates:
@@ -2121,6 +2080,7 @@ def _map_overlap_scheduler_decision(
         mapped_action = _overlap_action_from_best(best, candidates)
     elif status == "fallback":
         mapped_action = _overlap_action_from_best(best, [])
+
     def _attach_guard_fields(fields: Mapping[str, Any]) -> None:
         try:
             current_extra = getattr(scheduler_decision, "extra", None)
@@ -2130,15 +2090,13 @@ def _map_overlap_scheduler_decision(
                 scheduler_decision.extra = {**dict(current_extra), **dict(fields)}
             else:
                 scheduler_decision.extra = dict(fields)
-        except Exception:  # noqa: BLE001 - telemetry must never break decision
-            pass
+        except Exception as _exc:  # noqa: BLE001 - telemetry must never break decision
+            _LOG.debug("suppressed non-fatal error at L2090: %s", _exc)
 
     baseline_action = getattr(baseline, "action", None)
 
     def _non_override_guard_fields(reason: str) -> dict[str, Any]:
-        policy_prob = policy_top_probability(
-            baseline_action, getattr(baseline, "proposals", None)
-        )
+        policy_prob = policy_top_probability(baseline_action, getattr(baseline, "proposals", None))
         raw_delta: Any = None
         if isinstance(extra, Mapping) and extra.get("search_delta") is not None:
             raw_delta = extra.get("search_delta")
@@ -2167,7 +2125,7 @@ def _map_overlap_scheduler_decision(
     if mapped_action and str(mapped_action[0]) == "Reroll":
         try:
             rerolls = int(getattr(policy, "rerolls_this_shop", 0) or 0)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             rerolls = 0
         guarded, _overridden = apply_shop_reroll_guard(
             mapped_action, phase=phase, rerolls_this_shop=min(rerolls, SHOP_REROLL_CAP)
@@ -2183,9 +2141,7 @@ def _map_overlap_scheduler_decision(
         return left == right
 
     if not _same_action(mapped_action, baseline_action):
-        policy_prob = policy_top_probability(
-            baseline_action, getattr(baseline, "proposals", None)
-        )
+        policy_prob = policy_top_probability(baseline_action, getattr(baseline, "proposals", None))
         guard = evaluate_overlap_override_guard(
             scheduler_decision,
             baseline_action=baseline_action,
@@ -2200,8 +2156,8 @@ def _map_overlap_scheduler_decision(
         try:
             scheduler_decision.search_delta = guard.search_delta
             scheduler_decision.valid_worlds = guard.valid_worlds
-        except Exception:  # noqa: BLE001 - optional attributes for duck-typed mocks
-            pass
+        except Exception as _exc:  # noqa: BLE001 - optional attributes for duck-typed mocks
+            _LOG.debug("suppressed non-fatal error at L2156: %s", _exc)
         if not guard.accepted:
             return baseline
     elif status == "ready":
@@ -2255,27 +2211,19 @@ def _overlap_decision_telemetry(
         "anim_overlap_ms": round(
             _safe_nonneg_ms(getattr(scheduler_decision, "anim_overlap_ms", 0.0)), 3
         ),
-        "dwell_pad_ms": round(
-            _safe_nonneg_ms(getattr(scheduler_decision, "dwell_pad_ms", 0.0)), 3
-        ),
+        "dwell_pad_ms": round(_safe_nonneg_ms(getattr(scheduler_decision, "dwell_pad_ms", 0.0)), 3),
         "overlap_pimc_status": str(getattr(scheduler_decision, "status", default_status)),
-        "overlap_pimc_fallback_reason": getattr(
-            scheduler_decision, "fallback_reason", None
-        ),
+        "overlap_pimc_fallback_reason": getattr(scheduler_decision, "fallback_reason", None),
         "overlap_pimc_skip_reason": getattr(scheduler_decision, "skip_reason", None),
         "overlap_pimc_chunks": int(getattr(scheduler_decision, "pimc_chunks", 0) or 0),
         "overlap_pimc_early_stopped": bool(
             getattr(scheduler_decision, "pimc_early_stopped", False)
         ),
-        "overlap_pimc_cancelled": bool(
-            getattr(scheduler_decision, "pimc_cancelled", False)
-        ),
+        "overlap_pimc_cancelled": bool(getattr(scheduler_decision, "pimc_cancelled", False)),
         "overlap_pimc_fingerprint_mismatch": bool(
             getattr(scheduler_decision, "fingerprint_mismatch", False)
         ),
-        "overlap_pimc_rollouts": int(
-            getattr(scheduler_decision, "rollouts_done", 0) or 0
-        ),
+        "overlap_pimc_rollouts": int(getattr(scheduler_decision, "rollouts_done", 0) or 0),
         "overlap_pimc_join_wait_ms": round(
             _safe_nonneg_ms(getattr(scheduler_decision, "join_wait_ms", 0.0)), 3
         ),
@@ -2297,17 +2245,12 @@ def _overlap_decision_telemetry(
     }
     extra_map = extra if isinstance(extra, Mapping) else {}
     data["overlap_pimc_valid_worlds"] = int(
-        extra_map.get(
-            "valid_worlds", getattr(scheduler_decision, "valid_worlds", 0) or 0
-        )
-        or 0
+        extra_map.get("valid_worlds", getattr(scheduler_decision, "valid_worlds", 0) or 0) or 0
     )
     search_delta_raw = extra_map.get(
         "search_delta", getattr(scheduler_decision, "search_delta", None)
     )
-    if isinstance(search_delta_raw, (int, float)) and not isinstance(
-        search_delta_raw, bool
-    ):
+    if isinstance(search_delta_raw, (int, float)) and not isinstance(search_delta_raw, bool):
         if math.isfinite(float(search_delta_raw)):
             data["overlap_pimc_search_delta"] = float(search_delta_raw)
     for guard_key in (
@@ -2335,9 +2278,7 @@ def _overlap_decision_telemetry(
     fingerprint = getattr(scheduler_decision, "fingerprint", None)
     if isinstance(fingerprint, str) and fingerprint:
         data["overlap_pimc_fingerprint"] = fingerprint[:128]
-    compute_tier = (
-        extra.get("compute_tier") if isinstance(extra, Mapping) else None
-    )
+    compute_tier = extra.get("compute_tier") if isinstance(extra, Mapping) else None
     if isinstance(compute_tier, str) and compute_tier:
         data["overlap_pimc_tier"] = compute_tier
     error = getattr(scheduler_decision, "error", None)
@@ -2359,7 +2300,7 @@ def _overlap_pimc_active_status(status: Any) -> bool:
 def _safe_nonneg_ms(value: Any) -> float:
     try:
         out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return 0.0
     return out if math.isfinite(out) and out >= 0.0 else 0.0
 
@@ -2369,7 +2310,7 @@ def _opt_nonneg_ms(value: Any) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     if not math.isfinite(out) or out < 0.0:
         return None
@@ -2474,9 +2415,7 @@ class LatencyTierCollector:
         commit_ms = _opt_nonneg_ms(fields.get("t4_commit_ms"))
         settle_ms = _opt_nonneg_ms(fields.get("t4_settle_ms"))
         if commit_ms is not None or settle_ms is not None:
-            self._samples["t4_commit_settle"].append(
-                (commit_ms or 0.0) + (settle_ms or 0.0)
-            )
+            self._samples["t4_commit_settle"].append((commit_ms or 0.0) + (settle_ms or 0.0))
         self._add("t4_ui_retry", fields.get("t4_ui_retry_wait_ms"))
 
     def rollup(self) -> dict[str, Any]:
@@ -2622,7 +2561,7 @@ def _selected_hand_targets(action: list[Any] | None) -> list[int]:
             continue
         try:
             idx = int(raw)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if idx >= 0:
             out.append(idx)
@@ -2644,7 +2583,7 @@ def _target_telemetry(
     if isinstance(model_target_info, Mapping):
         try:
             raw_mask = int(model_target_info.get("card_target_mask", 0) or 0) & 0xFFFF
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             raw_mask = 0
         raw_model_targets = model_target_info.get("hand_targets")
         if isinstance(raw_model_targets, (list, tuple)):
@@ -2714,9 +2653,9 @@ def _is_pid_alive(pid: int) -> bool:
                 return True
             finally:
                 kernel32.CloseHandle(handle)
-        except Exception:
+        except Exception as _exc:
             # Fall through to os.kill fallback when ctypes is unavailable.
-            pass
+            _LOG.debug("suppressed non-fatal error at L2653: %s", _exc)
     try:
         os.kill(int(pid), 0)
         return True
@@ -2778,7 +2717,7 @@ class SingleInstanceLock:
         try:
             existing = json.loads(raw)
             old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
-        except (ValueError, TypeError, json.JSONDecodeError):
+        except ValueError, TypeError, json.JSONDecodeError:
             old_pid = 0
         return old_pid, raw
 
@@ -2856,9 +2795,7 @@ class SingleInstanceLock:
         except OSError:
             return False
 
-    def refresh(
-        self, *, min_interval_s: float = 0.0, now: float | None = None
-    ) -> bool:
+    def refresh(self, *, min_interval_s: float = 0.0, now: float | None = None) -> bool:
         """Refresh lock heartbeat while held; never overwrites another owner's lock."""
         if not self._acquired:
             return False
@@ -2992,11 +2929,7 @@ def _restart_rpc_call(
     **kwargs: Any,
 ) -> Any:
     """Call restart ``menu``/``start``/``gamestate`` with a bounded timeout."""
-    bounded_timeout_s = (
-        _bounded_restart_rpc_timeout_s(client)
-        if timeout_s is None
-        else timeout_s
-    )
+    bounded_timeout_s = _bounded_restart_rpc_timeout_s(client) if timeout_s is None else timeout_s
     call_fn = getattr(client, "call", None)
     if callable(call_fn):
         params = {key: value for key, value in kwargs.items() if value is not None}
@@ -3048,9 +2981,7 @@ def _restart_run(
     deck_norm = normalize_deck_for_start(deck)
     stake_norm = normalize_stake_for_start(stake)
     if deck_norm is None or stake_norm is None:
-        raise ValueError(
-            f"invalid deck/stake for restart start RPC: deck={deck!r} stake={stake!r}"
-        )
+        raise ValueError(f"invalid deck/stake for restart start RPC: deck={deck!r} stake={stake!r}")
     source_phase: SessionPhase | None = None
     if from_phase is not None:
         source_phase = normalize_session_phase(from_phase)
@@ -3116,12 +3047,8 @@ def _restart_run(
                 if observed_phase is not SessionPhase.MENU:
                     source_phase = observed_phase
                     if source_phase is SessionPhase.GAME_OVER:
-                        if not validate_phase_transition(
-                            source_phase, SessionPhase.MENU
-                        ):
-                            raise ValueError(
-                                "SM-1 requires GAME_OVER -> MENU restart transition"
-                            )
+                        if not validate_phase_transition(source_phase, SessionPhase.MENU):
+                            raise ValueError("SM-1 requires GAME_OVER -> MENU restart transition")
                         menu_transition.begin(
                             "menu",
                             source_phase,
@@ -3142,23 +3069,17 @@ def _restart_run(
                     # enforcing the SM-1 GAME_OVER -> MENU-only edge.
                     return _cancelled("manual_run_detected")
                 return _cancelled(
-                    "invalid_phase_transition:"
-                    f"{source_phase.value}->{observed_phase.value}"
+                    f"invalid_phase_transition:{source_phase.value}->{observed_phase.value}"
                 )
             if _is_active_nonterminal_raw_state(gs, verified_win=verified_win):
                 return _cancelled("manual_run_detected")
             if menu_transition.active and observed_phase is not None:
                 status = menu_transition.observe(observed_phase, gs, now=now)
                 if status is InFlightStatus.MATCHED:
-                    if (
-                        source_phase is SessionPhase.GAME_OVER
-                        and not validate_phase_transition(
-                            SessionPhase.GAME_OVER, SessionPhase.MENU
-                        )
+                    if source_phase is SessionPhase.GAME_OVER and not validate_phase_transition(
+                        SessionPhase.GAME_OVER, SessionPhase.MENU
                     ):
-                        raise ValueError(
-                            "SM-1 requires GAME_OVER -> MENU restart transition"
-                        )
+                        raise ValueError("SM-1 requires GAME_OVER -> MENU restart transition")
                     menu_transition_matched = True
                 elif status is InFlightStatus.TIMED_OUT:
                     menu_transition_timed_out = True
@@ -3170,10 +3091,7 @@ def _restart_run(
             if (
                 stable_count >= required_stable
                 and (now - t_menu) >= min_cooldown
-                and (
-                    source_phase is not SessionPhase.GAME_OVER
-                    or menu_transition_matched
-                )
+                and (source_phase is not SessionPhase.GAME_OVER or menu_transition_matched)
             ):
                 in_menu = True
                 break
@@ -3200,9 +3118,7 @@ def _restart_run(
                 raise BalatroBotTransportError(
                     "SM-1 GAME_OVER -> MENU transition was not matched before start()"
                 )
-            if not validate_phase_transition(
-                SessionPhase.GAME_OVER, SessionPhase.MENU
-            ):
+            if not validate_phase_transition(SessionPhase.GAME_OVER, SessionPhase.MENU):
                 raise ValueError("SM-1 requires settled MENU after GAME_OVER")
         menu_transition.clear()
         if abort_check is not None:
@@ -3347,22 +3263,20 @@ def _native_play_subsets_from_player_view(
     fn = getattr(_native, "build_play_subsets_from_player_view_json", None)
     if not callable(fn):
         print(
-            "[balatrobot] warning: Rust _native build_play_subsets_from_player_view_json missing; falling back to Python",
+            "[balatrobot] warning: Rust _native build_play_subsets_from_player_view_json missing; falling back to Python",  # noqa: E501
             file=sys.stderr,
             flush=True,
         )
         return None
     try:
-        pv_json = (
-            player_view if isinstance(player_view, str) else json.dumps(player_view)
-        )
+        pv_json = player_view if isinstance(player_view, str) else json.dumps(player_view)
         out = json.loads(fn(pv_json, strip_jokers=bool(strip_jokers)))
         return out if isinstance(out, dict) else None
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt, SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001 - fail-safe PyO3 panic
         print(
-            f"[balatrobot] warning: Rust _native build_play_subsets_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",
+            f"[balatrobot] warning: Rust _native build_play_subsets_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",  # noqa: E501
             file=sys.stderr,
             flush=True,
         )
@@ -3383,22 +3297,20 @@ def _native_score_hand_subset_from_player_view(
     fn = getattr(_native, "score_hand_subset_from_player_view_json", None)
     if not callable(fn):
         print(
-            "[balatrobot] warning: Rust _native score_hand_subset_from_player_view_json missing; falling back to Python",
+            "[balatrobot] warning: Rust _native score_hand_subset_from_player_view_json missing; falling back to Python",  # noqa: E501
             file=sys.stderr,
             flush=True,
         )
         return None
     try:
-        pv_json = (
-            player_view if isinstance(player_view, str) else json.dumps(player_view)
-        )
+        pv_json = player_view if isinstance(player_view, str) else json.dumps(player_view)
         out = json.loads(fn(pv_json, list(indices)))
         return out if isinstance(out, dict) else None
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt, SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001 - fail-safe PyO3 panic
         print(
-            f"[balatrobot] warning: Rust _native score_hand_subset_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",
+            f"[balatrobot] warning: Rust _native score_hand_subset_from_player_view_json failed ({type(exc).__name__}: {exc}); falling back to Python",  # noqa: E501
             file=sys.stderr,
             flush=True,
         )
@@ -3431,8 +3343,8 @@ def _arithmetic_base_hand_stats(
             mult = float(combat.get("best_mult") or 0.0)
             if chips > 0.0 and mult > 0.0:
                 return chips, mult
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L3343: %s", _exc)
     rows = snapshot.get("poker_hands")
     best_score = 0.0
     best_chips = 0.0
@@ -3494,8 +3406,8 @@ def compute_arithmetic_joker_reorder(
                 and tracker_plan.get("planner") == "amber_acorn_belief"
             ):
                 return dict(tracker_plan)
-        except Exception:  # noqa: BLE001 - fall back to public arithmetic plan
-            pass
+        except Exception as _exc:  # noqa: BLE001 - fall back to public arithmetic plan
+            _LOG.debug("suppressed non-fatal error at L3406: %s", _exc)
     jokers_raw = snapshot.get("jokers") if isinstance(snapshot, Mapping) else None
     jokers = [j for j in (jokers_raw or []) if isinstance(j, Mapping)]
     n = len(jokers)
@@ -3530,9 +3442,7 @@ def compute_arithmetic_joker_reorder(
     if not (snapshot.get("hand") or []):
         return _unavailable("noop_no_hand")
     evaluations = [evaluate_joker_arithmetic(joker, snapshot) for joker in jokers]
-    if not any(
-        ev["category"] != JOKER_ARITHMETIC_CATEGORY_NEUTRAL for ev in evaluations
-    ):
+    if not any(ev["category"] != JOKER_ARITHMETIC_CATEGORY_NEUTRAL for ev in evaluations):
         return _unavailable("no_public_arithmetic")
 
     target_order = sorted(
@@ -3602,10 +3512,11 @@ def describe_action(
     pack_cards = list(snapshot.get("pack_cards") or [])
 
     if op in ("PlayHand", "Discard"):
-        indices = [int(i) for i in (action[1] if len(action) > 1 and isinstance(action[1], list) else [])]
+        indices = [
+            int(i) for i in (action[1] if len(action) > 1 and isinstance(action[1], list) else [])
+        ]
         cards_txt = " ".join(
-            _short_card_label(hand[i], i) if 0 <= i < len(hand) else f"#{i}"
-            for i in indices
+            _short_card_label(hand[i], i) if 0 <= i < len(hand) else f"#{i}" for i in indices
         )
         prefix = "Play" if op == "PlayHand" else "Discard"
         kind = "play" if op == "PlayHand" else "discard"
@@ -3751,7 +3662,7 @@ def _safe_nonneg_int_list(values: Any) -> list[int]:
             continue
         try:
             idx = int(item)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if idx >= 0:
             out.append(idx)
@@ -3782,7 +3693,7 @@ def build_action_targets(action: list[Any] | None) -> dict[str, Any]:
                 idx = int(action[1])
                 if idx >= 0:
                     targets["shop_jokers"] = [idx]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 pass
         if op == "BuyAndUse":
             targets["hand"] = _safe_nonneg_int_list(_selected_hand_targets(list(action)))
@@ -3792,7 +3703,7 @@ def build_action_targets(action: list[Any] | None) -> dict[str, Any]:
                 idx = int(action[1])
                 if idx >= 0:
                     targets["shop_booster"] = [idx]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 pass
     elif op == "RedeemVoucher":
         if len(action) >= 2 and not isinstance(action[1], bool):
@@ -3800,7 +3711,7 @@ def build_action_targets(action: list[Any] | None) -> dict[str, Any]:
                 idx = int(action[1])
                 if idx >= 0:
                     targets["shop_vouchers"] = [idx]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 pass
     elif op == "PickPackCard":
         if len(action) >= 2 and not isinstance(action[1], bool):
@@ -3808,7 +3719,7 @@ def build_action_targets(action: list[Any] | None) -> dict[str, Any]:
                 idx = int(action[1])
                 if idx >= 0:
                     targets["pack_cards"] = [idx]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 pass
         targets["hand"] = _safe_nonneg_int_list(_selected_hand_targets(list(action)))
     elif op == "UseConsumable":
@@ -3817,7 +3728,7 @@ def build_action_targets(action: list[Any] | None) -> dict[str, Any]:
                 idx = int(action[1])
                 if idx >= 0:
                     targets["consumables"] = [idx]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 pass
         targets["hand"] = _safe_nonneg_int_list(_selected_hand_targets(list(action)))
     elif op == "SellCard":
@@ -3825,7 +3736,7 @@ def build_action_targets(action: list[Any] | None) -> dict[str, Any]:
             area = str(action[1])
             try:
                 idx = int(action[2])
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 idx = -1
             if idx >= 0:
                 if area == "jokers":
@@ -3842,7 +3753,7 @@ def _clamp_prob_float(value: Any) -> float:
         return 0.0
     try:
         prob = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return 0.0
     if not math.isfinite(prob):
         return 0.0
@@ -3854,7 +3765,7 @@ def _finite_score_number(value: Any) -> float | int | None:
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     if not math.isfinite(num):
         return None
@@ -4060,16 +3971,14 @@ def _consumable_action_token(action: list[Any] | None) -> str | None:
         return None
     try:
         idx = int(action[1])
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     if idx < 0:
         return None
     return f"{op}:{idx}"
 
 
-def _record_denied_consumable_action(
-    denied: set[str], action: list[Any] | None
-) -> None:
+def _record_denied_consumable_action(denied: set[str], action: list[Any] | None) -> None:
     """Remember a refused consumable action for the current state (bounded)."""
     token = _consumable_action_token(action)
     if token is None:
@@ -4090,8 +3999,7 @@ def _gamestate_fingerprint(snapshot: dict[str, Any]) -> str:
         "chips": snapshot.get("chips"),
         "blind_chips": snapshot.get("blind_chips"),
         "hand": [
-            (c.get("sort_id"), c.get("rank"), c.get("suit"))
-            for c in (snapshot.get("hand") or [])
+            (c.get("sort_id"), c.get("rank"), c.get("suit")) for c in (snapshot.get("hand") or [])
         ],
         "jokers": [j.get("key") for j in (snapshot.get("jokers") or [])],
         "consumables": [c.get("key") for c in (snapshot.get("consumables") or [])],
@@ -4125,7 +4033,7 @@ def _chosen_play_hand_estimate(
         return fallback
     try:
         indices = [int(index) for index in chosen_action[1]]
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return fallback
     if not indices:
         return fallback
@@ -4135,7 +4043,7 @@ def _chosen_play_hand_estimate(
             score = float(native_res.get("score"))
             if math.isfinite(score) and score >= 0.0:
                 return score
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             pass
     try:
         score = float(evaluate_hand_subset(dict(snapshot), indices)[0])
@@ -4153,9 +4061,7 @@ def _is_pack_timeout_transport_error(exc: BaseException, method: str) -> bool:
     have been executed by the game, so every such failure must take the
     no-resend reconcile path. ``unsafe_to_retry`` is honored for any method.
     """
-    if method != "pack" and not bool(
-        getattr(exc, "unsafe_to_retry", False)
-    ):
+    if method != "pack" and not bool(getattr(exc, "unsafe_to_retry", False)):
         return False
     return isinstance(
         exc,
@@ -4211,9 +4117,7 @@ def _bounded_action_call_timeout_s(
     return float(timeout_s)
 
 
-def _enumerate_mask_fallbacks(
-    snapshot: dict[str, Any], mask: dict[str, Any]
-) -> list[list[Any]]:
+def _enumerate_mask_fallbacks(snapshot: dict[str, Any], mask: dict[str, Any]) -> list[list[Any]]:
     """Return ordered legal fallback actions from the canonical mask."""
     out: list[list[Any]] = []
     if mask.get("can_play_hand") and (snapshot.get("hand") or []):
@@ -4503,22 +4407,14 @@ def run_agent(argv: list[str] | None = None) -> int:
                 parser.error("--live-pimc-candidates-m must be >= 1")
             if int(args.live_pimc_worlds_k) < 1:
                 parser.error("--live-pimc-worlds-k must be >= 1")
-            total_worlds = int(args.live_pimc_candidates_m) * int(
-                args.live_pimc_worlds_k
-            )
+            total_worlds = int(args.live_pimc_candidates_m) * int(args.live_pimc_worlds_k)
             if total_worlds > 8192:
-                parser.error(
-                    "--live-pimc-candidates-m * --live-pimc-worlds-k must be <= 8192"
-                )
-            _validate_float_arg(
-                "--live-pimc-budget-ms", args.live_pimc_budget_ms, positive=True
-            )
+                parser.error("--live-pimc-candidates-m * --live-pimc-worlds-k must be <= 8192")
+            _validate_float_arg("--live-pimc-budget-ms", args.live_pimc_budget_ms, positive=True)
             if not math.isfinite(float(args.live_pimc_hard_deadline_ms)):
                 parser.error("--live-pimc-hard-deadline-ms must be a finite number")
             if float(args.live_pimc_hard_deadline_ms) < float(args.live_pimc_budget_ms):
-                parser.error(
-                    "--live-pimc-hard-deadline-ms must be >= --live-pimc-budget-ms"
-                )
+                parser.error("--live-pimc-hard-deadline-ms must be >= --live-pimc-budget-ms")
             if int(args.live_pimc_max_play_actions) < 0:
                 parser.error("--live-pimc-max-play-actions must be >= 0")
             if int(args.live_pimc_max_steps) < 1:
@@ -4533,11 +4429,7 @@ def run_agent(argv: list[str] | None = None) -> int:
                 parser.error("--live-overlap-candidates-m must be >= 1")
             if int(args.live_overlap_worlds_k) < 1:
                 parser.error("--live-overlap-worlds-k must be >= 1")
-            if (
-                int(args.live_overlap_candidates_m)
-                * int(args.live_overlap_worlds_k)
-                > 8192
-            ):
+            if int(args.live_overlap_candidates_m) * int(args.live_overlap_worlds_k) > 8192:
                 parser.error(
                     "--live-overlap-candidates-m * --live-overlap-worlds-k must be <= 8192"
                 )
@@ -4572,38 +4464,26 @@ def run_agent(argv: list[str] | None = None) -> int:
         _validate_float_arg("--menu-wait-s", args.menu_wait_s, positive=False)
         _validate_float_arg("--menu-poll-s", args.menu_poll_s, positive=False)
         _validate_float_arg("--menu-cooldown-s", args.menu_cooldown_s, positive=False)
-        _validate_float_arg(
-            "--post-start-cooldown-s", args.post_start_cooldown_s, positive=False
-        )
+        _validate_float_arg("--post-start-cooldown-s", args.post_start_cooldown_s, positive=False)
         _validate_float_arg("--pack-wait-s", args.pack_wait_s, positive=False)
         _validate_float_arg("--pack-poll-s", args.pack_poll_s, positive=True)
         _validate_float_arg(
             "--wait-for-server-timeout-s", args.wait_for_server_timeout_s, positive=False
         )
-        _validate_float_arg(
-            "--wait-for-server-poll-s", args.wait_for_server_poll_s, positive=True
-        )
+        _validate_float_arg("--wait-for-server-poll-s", args.wait_for_server_poll_s, positive=True)
         if int(args.restart_start_error_max_retries) < 1:
             parser.error("--restart-start-error-max-retries must be >= 1")
-        _validate_float_arg(
-            "--game-closed-watchdog-s", args.game_closed_watchdog_s, positive=False
-        )
+        _validate_float_arg("--game-closed-watchdog-s", args.game_closed_watchdog_s, positive=False)
         if args.rpc_dead_timeout_s is not None:
-            _validate_float_arg(
-                "--rpc-dead-timeout-s", args.rpc_dead_timeout_s, positive=False
-            )
-        _validate_float_arg(
-            "--restart-retry-base-s", args.restart_retry_base_s, positive=True
-        )
-        _validate_float_arg(
-            "--restart-retry-max-s", args.restart_retry_max_s, positive=True
-        )
+            _validate_float_arg("--rpc-dead-timeout-s", args.rpc_dead_timeout_s, positive=False)
+        _validate_float_arg("--restart-retry-base-s", args.restart_retry_base_s, positive=True)
+        _validate_float_arg("--restart-retry-max-s", args.restart_retry_max_s, positive=True)
         lock: SingleInstanceLock | None = None
         if args.single_instance_lock:
             lock = SingleInstanceLock(args.single_instance_lock)
             if not lock.acquire():
                 print(
-                    f"[balatrobot] another instance holds lock {args.single_instance_lock}; exiting.",
+                    f"[balatrobot] another instance holds lock {args.single_instance_lock}; exiting.",  # noqa: E501
                     flush=True,
                 )
                 return 0
@@ -4633,17 +4513,10 @@ def _run_agent_locked(
     lock: SingleInstanceLock | None = None,
 ) -> int:
     action_backend = str(getattr(args, "action_backend", BACKEND_BALATROBOT))
-    dispatcher_host = str(
-        getattr(args, "action_dispatcher_host", DEFAULT_ACTION_DISPATCHER_HOST)
-    )
-    dispatcher_port = int(
-        getattr(args, "action_dispatcher_port", DEFAULT_ACTION_DISPATCHER_PORT)
-    )
+    dispatcher_host = str(getattr(args, "action_dispatcher_host", DEFAULT_ACTION_DISPATCHER_HOST))
+    dispatcher_port = int(getattr(args, "action_dispatcher_port", DEFAULT_ACTION_DISPATCHER_PORT))
     effective_client_timeout_s = float(args.timeout_s)
-    if (
-        str(getattr(args, "state_source", STATE_SOURCE_BALATROBOT))
-        != STATE_SOURCE_EXPORTER
-    ):
+    if str(getattr(args, "state_source", STATE_SOURCE_BALATROBOT)) != STATE_SOURCE_EXPORTER:
         # Metadata-less default mode: one bounded RPC budget for every direct
         # backend call (health/gamestate/menu/start) as well as actions.
         effective_client_timeout_s = min(
@@ -4748,9 +4621,7 @@ def _run_agent_locked(
                 max_steps=int(args.live_pimc_max_steps),
                 mode=str(args.live_pimc_mode),
             )
-            live_pimc_controller = LivePimcController(
-                policy=policy, config=live_pimc_config
-            )
+            live_pimc_controller = LivePimcController(policy=policy, config=live_pimc_config)
         except Exception as exc:
             print(
                 f"[balatrobot] live PIMC init failed (falling back to baseline): "
@@ -4771,8 +4642,7 @@ def _run_agent_locked(
             )
         elif live_pimc_controller is not None:
             print(
-                "[balatrobot] live_pimc=fallback "
-                f"reason={live_pimc_controller.disable_reason}",
+                f"[balatrobot] live_pimc=fallback reason={live_pimc_controller.disable_reason}",
                 flush=True,
             )
 
@@ -4809,9 +4679,7 @@ def _run_agent_locked(
                         cancel_handle_factory=_make_overlap_cancel_factory(cancel_cls),
                     )
                 except Exception as exc:  # noqa: BLE001 - optional feature must degrade
-                    live_overlap_disabled_reason = (
-                        f"overlap_init_error:{type(exc).__name__}: {exc}"
-                    )
+                    live_overlap_disabled_reason = f"overlap_init_error:{type(exc).__name__}: {exc}"
                     live_overlap_scheduler = None
         if live_overlap_scheduler is not None:
             print(
@@ -5057,8 +4925,8 @@ def _run_agent_locked(
             if callable(prune_fn):
                 try:
                     prune_fn()
-                except Exception:  # noqa: BLE001 - best-effort liveness probe
-                    pass
+                except Exception as _exc:  # noqa: BLE001 - best-effort liveness probe
+                    _LOG.debug("suppressed non-fatal error at L4925: %s", _exc)
         if rx is not None and getattr(rx, "is_connected", False):
             send_fn = getattr(rx, "send_hud_state", None)
             if callable(send_fn):
@@ -5067,9 +4935,7 @@ def _run_agent_locked(
                     seq = send_fn(
                         wire_payload,
                         frame_id=int(wire_payload.get("frame_id") or 0),
-                        board_fingerprint=str(
-                            wire_payload.get("board_fingerprint") or ""
-                        ),
+                        board_fingerprint=str(wire_payload.get("board_fingerprint") or ""),
                         ui_fingerprint=str(wire_payload.get("ui_fingerprint") or ""),
                     )
                 except Exception:  # noqa: BLE001 - fall back to atomic disk state
@@ -5092,8 +4958,7 @@ def _run_agent_locked(
             write_hud_state(hud_state_path, _stamp_hud_wire_payload(payload))
         except Exception as exc:  # noqa: BLE001 - HUD I/O must never crash agent
             print(
-                "[balatrobot] HUD disk push failed (non-fatal): "
-                f"{type(exc).__name__}: {exc}",
+                f"[balatrobot] HUD disk push failed (non-fatal): {type(exc).__name__}: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -5139,10 +5004,7 @@ def _run_agent_locked(
                         _write_hud_disk_only(payload)
                     finally:
                         with hud_push_lock:
-                            if (
-                                helper_holder
-                                and hud_push_attempt_thread is helper_holder[0]
-                            ):
+                            if helper_holder and hud_push_attempt_thread is helper_holder[0]:
                                 hud_push_attempt_thread = None
                         done_event.set()
 
@@ -5182,10 +5044,7 @@ def _run_agent_locked(
                 HUD_TCP_STALL_BACKOFF_MAX_S,
                 max(HUD_TCP_STALL_BACKOFF_S, hud_tcp_stall_backoff_s * 2.0),
             )
-            if (
-                last_hud_stall_log_at <= 0.0
-                or (now_after - last_hud_stall_log_at) >= 1.0
-            ):
+            if last_hud_stall_log_at <= 0.0 or (now_after - last_hud_stall_log_at) >= 1.0:
                 last_hud_stall_log_at = now_after
                 should_log_stall = True
         if should_log_stall:
@@ -5309,120 +5168,100 @@ def _run_agent_locked(
             is_lethal=last_is_lethal,
         )
         hud_payload = {
-                "status": status,
-                "step": hud_step,
-                "p_win": sticky_fields["p_win"],
-                "p_win_delta": sticky_fields["p_win_delta"],
-                "est_score": sticky_fields["est_score"],
-                "chips": sticky_fields["chips"],
-                "blind_chips": sticky_fields["blind_chips"],
-                "is_lethal": sticky_fields["is_lethal"],
-                "last_action": last_action,
-                "action_kind": sticky_fields["action_kind"],
-                "action_label": sticky_fields["action_label"],
-                "transitioning": sticky_fields["transitioning"],
-                "is_stale_decision": sticky_fields["is_stale_decision"],
-                "target_area": last_target_area,
-                "target_indices": list(last_target_indices),
-                "hand_targets": list(last_hand_targets),
-                "target_source": last_target_source,
-                "target_mask": int(last_target_mask),
-                "rerolls_this_shop": int(last_rerolls_this_shop),
-                "reroll_guard_overridden": bool(last_reroll_guard_overridden),
-                "top_candidates": sticky_fields["top_candidates"],
-                "top_actions": sticky_fields["top_actions"],
-                "selected_action": sticky_fields["selected_action"],
-                "recent_actions": list(recent_actions),
-                "phase": last_phase,
-                "ante": last_ante,
-                "round": last_round,
-                "hands_left": last_hands_left,
-                "hand_signature": last_hand_signature,
-                "state_key": last_state_key,
-                "wins": wins,
-                "losses": losses,
-                "auto_restart": auto_restart,
-                "paused": paused,
-                "repeat_last_run": repeat_last_run,
-                "state_source": str(
-                    getattr(args, "state_source", "balatrobot")
-                ),
-                "pacing_mode": last_pacing_mode,
-                "pacing": last_pacing_mode,
-                "mode": agent_fsm.hud_mode,
-                "board_fingerprint": last_board_fingerprint,
-                "ui_fingerprint": last_ui_fingerprint,
-                "frame_id": int(last_frame_id),
-                "overlap_pimc_status": last_overlap_pimc_status,
-                "overlap_pimc_active": bool(
-                    live_overlap_scheduler is not None
-                    and _overlap_pimc_active_status(last_overlap_pimc_status)
-                ),
-                "dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
-                "dwell_active": bool(last_dwell_active),
-                "restart_suspended_reason": restart_suspended_reason,
-                "last_deck": last_deck,
-                "last_stake": last_stake,
-                "restart_pending": bool(restart_pending),
-                "restart_failure_count": int(restart_failure_count),
-                "last_restart_error": last_restart_error,
-                "restart_backoff_s": round(
-                    max(0.0, restart_backoff_until - time.monotonic()), 3
-                ),
-                "inference_ms": round(float(last_inference_ms), 2),
-                "probe_ms": round(float(last_probe_ms), 2),
-                "subset_ms": round(float(last_subset_ms), 2),
-                "model_ms": round(float(last_model_ms), 2),
-                "rpc_ms": round(float(last_rpc_ms), 2),
-                "deck": last_deck if last_deck is not None else str(args.deck),
-                "stake": last_stake if last_stake is not None else str(args.stake),
-                "joker_reorders_attempted": int(
-                    joker_reorder_stats["joker_reorders_attempted"]
-                ),
-                "joker_reorders_succeeded": int(
-                    joker_reorder_stats["joker_reorders_succeeded"]
-                ),
-                "joker_reorders_failed": int(
-                    joker_reorder_stats["joker_reorders_failed"]
-                ),
-                "joker_reorders_noop": int(joker_reorder_stats["joker_reorders_noop"]),
-                "hand_reorders_attempted": int(
-                    hand_reorder_stats["hand_reorders_attempted"]
-                ),
-                "hand_reorders_succeeded": int(
-                    hand_reorder_stats["hand_reorders_succeeded"]
-                ),
-                "hand_reorders_failed": int(
-                    hand_reorder_stats["hand_reorders_failed"]
-                ),
-                "hand_reorders_noop": int(hand_reorder_stats["hand_reorders_noop"]),
-                "lifecycle": effective_lifecycle,
-                "overlay_open": bool(lifecycle_state.get("overlay_open")),
-                "overlay_kind": str(lifecycle_state.get("overlay_kind") or ""),
-                "settings_paused": bool(lifecycle_state.get("settings_paused")),
-                "run_generation": int(lifecycle_state.get("run_generation") or 0),
-                "run_start_kind": str(lifecycle_state.get("run_start_kind") or "unknown"),
-                "run_deck": str(lifecycle_state.get("run_deck") or "--"),
-                "run_stake": str(lifecycle_state.get("run_stake") or "--"),
-                "run_challenge": str(lifecycle_state.get("run_challenge") or ""),
-                "run_won": bool(lifecycle_state.get("run_won")),
-                "run_endless": bool(lifecycle_state.get("run_endless")),
-                "win_ante": int(lifecycle_state.get("win_ante") or 8),
-                "run_seeded": False,
-                "menu_reason": str(lifecycle_state.get("menu_reason") or ""),
-                "wait_reason": str(lifecycle_state.get("wait_reason") or ""),
-                "updated_at": time.time(),
-            }
+            "status": status,
+            "step": hud_step,
+            "p_win": sticky_fields["p_win"],
+            "p_win_delta": sticky_fields["p_win_delta"],
+            "est_score": sticky_fields["est_score"],
+            "chips": sticky_fields["chips"],
+            "blind_chips": sticky_fields["blind_chips"],
+            "is_lethal": sticky_fields["is_lethal"],
+            "last_action": last_action,
+            "action_kind": sticky_fields["action_kind"],
+            "action_label": sticky_fields["action_label"],
+            "transitioning": sticky_fields["transitioning"],
+            "is_stale_decision": sticky_fields["is_stale_decision"],
+            "target_area": last_target_area,
+            "target_indices": list(last_target_indices),
+            "hand_targets": list(last_hand_targets),
+            "target_source": last_target_source,
+            "target_mask": int(last_target_mask),
+            "rerolls_this_shop": int(last_rerolls_this_shop),
+            "reroll_guard_overridden": bool(last_reroll_guard_overridden),
+            "top_candidates": sticky_fields["top_candidates"],
+            "top_actions": sticky_fields["top_actions"],
+            "selected_action": sticky_fields["selected_action"],
+            "recent_actions": list(recent_actions),
+            "phase": last_phase,
+            "ante": last_ante,
+            "round": last_round,
+            "hands_left": last_hands_left,
+            "hand_signature": last_hand_signature,
+            "state_key": last_state_key,
+            "wins": wins,
+            "losses": losses,
+            "auto_restart": auto_restart,
+            "paused": paused,
+            "repeat_last_run": repeat_last_run,
+            "state_source": str(getattr(args, "state_source", "balatrobot")),
+            "pacing_mode": last_pacing_mode,
+            "pacing": last_pacing_mode,
+            "mode": agent_fsm.hud_mode,
+            "board_fingerprint": last_board_fingerprint,
+            "ui_fingerprint": last_ui_fingerprint,
+            "frame_id": int(last_frame_id),
+            "overlap_pimc_status": last_overlap_pimc_status,
+            "overlap_pimc_active": bool(
+                live_overlap_scheduler is not None
+                and _overlap_pimc_active_status(last_overlap_pimc_status)
+            ),
+            "dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
+            "dwell_active": bool(last_dwell_active),
+            "restart_suspended_reason": restart_suspended_reason,
+            "last_deck": last_deck,
+            "last_stake": last_stake,
+            "restart_pending": bool(restart_pending),
+            "restart_failure_count": int(restart_failure_count),
+            "last_restart_error": last_restart_error,
+            "restart_backoff_s": round(max(0.0, restart_backoff_until - time.monotonic()), 3),
+            "inference_ms": round(float(last_inference_ms), 2),
+            "probe_ms": round(float(last_probe_ms), 2),
+            "subset_ms": round(float(last_subset_ms), 2),
+            "model_ms": round(float(last_model_ms), 2),
+            "rpc_ms": round(float(last_rpc_ms), 2),
+            "deck": last_deck if last_deck is not None else str(args.deck),
+            "stake": last_stake if last_stake is not None else str(args.stake),
+            "joker_reorders_attempted": int(joker_reorder_stats["joker_reorders_attempted"]),
+            "joker_reorders_succeeded": int(joker_reorder_stats["joker_reorders_succeeded"]),
+            "joker_reorders_failed": int(joker_reorder_stats["joker_reorders_failed"]),
+            "joker_reorders_noop": int(joker_reorder_stats["joker_reorders_noop"]),
+            "hand_reorders_attempted": int(hand_reorder_stats["hand_reorders_attempted"]),
+            "hand_reorders_succeeded": int(hand_reorder_stats["hand_reorders_succeeded"]),
+            "hand_reorders_failed": int(hand_reorder_stats["hand_reorders_failed"]),
+            "hand_reorders_noop": int(hand_reorder_stats["hand_reorders_noop"]),
+            "lifecycle": effective_lifecycle,
+            "overlay_open": bool(lifecycle_state.get("overlay_open")),
+            "overlay_kind": str(lifecycle_state.get("overlay_kind") or ""),
+            "settings_paused": bool(lifecycle_state.get("settings_paused")),
+            "run_generation": int(lifecycle_state.get("run_generation") or 0),
+            "run_start_kind": str(lifecycle_state.get("run_start_kind") or "unknown"),
+            "run_deck": str(lifecycle_state.get("run_deck") or "--"),
+            "run_stake": str(lifecycle_state.get("run_stake") or "--"),
+            "run_challenge": str(lifecycle_state.get("run_challenge") or ""),
+            "run_won": bool(lifecycle_state.get("run_won")),
+            "run_endless": bool(lifecycle_state.get("run_endless")),
+            "win_ante": int(lifecycle_state.get("win_ante") or 8),
+            "run_seeded": False,
+            "menu_reason": str(lifecycle_state.get("menu_reason") or ""),
+            "wait_reason": str(lifecycle_state.get("wait_reason") or ""),
+            "updated_at": time.time(),
+        }
         if live_pimc_enabled:
             hud_payload["pimc_ms"] = round(float(last_pimc_ms), 2)
             hud_payload["pimc_status"] = str(last_pimc_status)
         if last_confirm_ack_payload is not None:
-            hud_payload["confirm_ack_seq"] = int(
-                last_confirm_ack_payload.get("confirm_ack_seq", 0)
-            )
-            hud_payload["confirm_ack_fp"] = str(
-                last_confirm_ack_payload.get("confirm_ack_fp", "")
-            )
+            hud_payload["confirm_ack_seq"] = int(last_confirm_ack_payload.get("confirm_ack_seq", 0))
+            hud_payload["confirm_ack_fp"] = str(last_confirm_ack_payload.get("confirm_ack_fp", ""))
             hud_payload["confirm_ack_result"] = str(
                 last_confirm_ack_payload.get("confirm_ack_result", "")
             )
@@ -5435,9 +5274,7 @@ def _run_agent_locked(
         now_mono = time.monotonic()
         push_now: dict[str, Any] | None = None
         push_seq = 0
-        writer_alive = bool(
-            hud_heartbeat_thread is not None and hud_heartbeat_thread.is_alive()
-        )
+        writer_alive = bool(hud_heartbeat_thread is not None and hud_heartbeat_thread.is_alive())
         with hud_lock:
             if not force and (
                 compare_key == last_hud_compare_key
@@ -5488,8 +5325,7 @@ def _run_agent_locked(
                     if (
                         busy is None
                         and last_hud_write_at > 0.0
-                        and (now_mono - last_hud_write_at)
-                        < (HUD_HEARTBEAT_INTERVAL_S - 0.05)
+                        and (now_mono - last_hud_write_at) < (HUD_HEARTBEAT_INTERVAL_S - 0.05)
                     ):
                         continue
                 payload = dict(hud_latest_payload)
@@ -5501,20 +5337,17 @@ def _run_agent_locked(
                     "LAUNCHING...",
                 ):
                     payload["status"] = busy
-                    busy_transitioning = (
-                        str(busy).upper() in _TRANSITIONING_HUD_STATUSES
-                    )
+                    busy_transitioning = str(busy).upper() in _TRANSITIONING_HUD_STATUSES
                     payload["transitioning"] = busy_transitioning
                     payload["is_stale_decision"] = bool(
                         busy_transitioning
-                        and _sanitize_hud_action_label(payload.get("action_label"))
-                        != "-"
+                        and _sanitize_hud_action_label(payload.get("action_label")) != "-"
                     )
                 payload["updated_at"] = time.time()
             try:
                 _bounded_hud_push(payload)
-            except Exception:  # noqa: BLE001 - keep heartbeat thread alive
-                pass
+            except Exception as _exc:  # noqa: BLE001 - keep heartbeat thread alive
+                _LOG.debug("suppressed non-fatal error at L5346: %s", _exc)
             with hud_lock:
                 if seq > hud_written_seq:
                     hud_written_seq = seq
@@ -5537,7 +5370,7 @@ def _run_agent_locked(
             if "mode_seq" in ctrl and not isinstance(ctrl["mode_seq"], bool):
                 try:
                     incoming_mode_seq = max(0, int(ctrl["mode_seq"]))
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     incoming_mode_seq = 0
             if incoming_mode_seq > 0 and last_mode_seq > 0 and incoming_mode_seq < last_mode_seq:
                 pass  # Ignore stale out-of-order mode update
@@ -5552,7 +5385,7 @@ def _run_agent_locked(
         if "confirm_seq" in ctrl and not isinstance(ctrl["confirm_seq"], bool):
             try:
                 c_seq = int(ctrl["confirm_seq"])
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 c_seq = 0
             if c_seq > 0:
                 c_fp = str(ctrl.get("confirm_board_fp") or "")
@@ -5625,9 +5458,10 @@ def _run_agent_locked(
         if lock is None:
             return
         now_mono = time.monotonic() if now is None else float(now)
-        if last_lock_refresh_at > 0.0 and (
-            now_mono - last_lock_refresh_at
-        ) < HUD_HEARTBEAT_INTERVAL_S:
+        if (
+            last_lock_refresh_at > 0.0
+            and (now_mono - last_lock_refresh_at) < HUD_HEARTBEAT_INTERVAL_S
+        ):
             return
         last_lock_refresh_at = now_mono
         lock.refresh(min_interval_s=HUD_HEARTBEAT_INTERVAL_S, now=now_mono)
@@ -5636,9 +5470,11 @@ def _run_agent_locked(
         nonlocal last_heartbeat_tick_at
         _watchdog_tick()
         now_mono = time.monotonic() if now is None else float(now)
-        if not force and last_heartbeat_tick_at > 0.0 and (
-            now_mono - last_heartbeat_tick_at
-        ) < HUD_HEARTBEAT_INTERVAL_S:
+        if (
+            not force
+            and last_heartbeat_tick_at > 0.0
+            and (now_mono - last_heartbeat_tick_at) < HUD_HEARTBEAT_INTERVAL_S
+        ):
             return
         last_heartbeat_tick_at = now_mono
         _sync_hud_control()
@@ -5664,11 +5500,7 @@ def _run_agent_locked(
             time.sleep(interval)
 
     def _auto_wait_s(min_s: float = IDLE_BACKOFF_MIN_S) -> float:
-        delay_s = (
-            args.delay_ms / 1000.0
-            if args.mode == "auto" and not _is_turbo_pacing()
-            else 0.0
-        )
+        delay_s = args.delay_ms / 1000.0 if args.mode == "auto" and not _is_turbo_pacing() else 0.0
         wait = max(min_s, delay_s)
         if args.mode == "auto" and not _is_turbo_pacing():
             wait = max(wait, AUTO_MIN_POLL_INTERVAL_S)
@@ -5690,15 +5522,11 @@ def _run_agent_locked(
             return
         now_mono = time.monotonic()
         if last_gamestate_poll_at > 0.0:
-            remaining = AUTO_MIN_POLL_INTERVAL_S - (
-                now_mono - last_gamestate_poll_at
-            )
+            remaining = AUTO_MIN_POLL_INTERVAL_S - (now_mono - last_gamestate_poll_at)
             if remaining > 0.0:
                 t_sl0 = time.perf_counter()
                 time.sleep(remaining)
-                last_poll_sleep_ms = _safe_nonneg_ms(
-                    (time.perf_counter() - t_sl0) * 1000.0
-                )
+                last_poll_sleep_ms = _safe_nonneg_ms((time.perf_counter() - t_sl0) * 1000.0)
         last_gamestate_poll_at = time.monotonic()
 
     def _sleep_with_heartbeat(seconds: float) -> None:
@@ -5784,12 +5612,8 @@ def _run_agent_locked(
                     "raw_state": raw_state,
                     "last_deck": deck,
                     "last_stake": stake,
-                    "transition_in_progress": bool(
-                        transition_state.transition_in_progress
-                    ),
-                    "post_start_cooldown": bool(
-                        transition_state.in_post_start_cooldown()
-                    ),
+                    "transition_in_progress": bool(transition_state.transition_in_progress),
+                    "post_start_cooldown": bool(transition_state.in_post_start_cooldown()),
                 },
             )
             return "blocked"
@@ -5808,9 +5632,7 @@ def _run_agent_locked(
                         "poll_step": poll_step,
                         "action": None,
                         "wait": (
-                            "paused_no_restart"
-                            if abort_reason == "paused"
-                            else "auto_restart_off"
+                            "paused_no_restart" if abort_reason == "paused" else "auto_restart_off"
                         ),
                         "reason": reason,
                         "raw_state": raw_state,
@@ -5857,9 +5679,7 @@ def _run_agent_locked(
                     },
                 )
                 return "failed"
-            if _is_active_nonterminal_raw_state(
-                gs, verified_win=verified_win_latched
-            ):
+            if _is_active_nonterminal_raw_state(gs, verified_win=verified_win_latched):
                 print(
                     "[balatrobot] manual new run detected during restart wait; "
                     "cancelling scheduled auto-restart.",
@@ -5895,9 +5715,7 @@ def _run_agent_locked(
                 menu_poll_s=float(args.menu_poll_s),
                 menu_stable_polls=int(getattr(args, "menu_stable_polls", 2)),
                 menu_cooldown_s=float(getattr(args, "menu_cooldown_s", 0.5)),
-                min_poll_interval_s=(
-                    AUTO_MIN_POLL_INTERVAL_S if args.mode == "auto" else 0.0
-                ),
+                min_poll_interval_s=(AUTO_MIN_POLL_INTERVAL_S if args.mode == "auto" else 0.0),
                 transition_state=transition_state,
                 abort_check=_restart_abort_reason,
                 from_phase=raw_state,
@@ -5982,12 +5800,8 @@ def _run_agent_locked(
                     "last_deck": last_deck,
                     "last_stake": last_stake,
                     "repeat_last_run": repeat_last_run,
-                    "transition_in_progress": bool(
-                        transition_state.transition_in_progress
-                    ),
-                    "post_start_cooldown": bool(
-                        transition_state.in_post_start_cooldown()
-                    ),
+                    "transition_in_progress": bool(transition_state.transition_in_progress),
+                    "post_start_cooldown": bool(transition_state.in_post_start_cooldown()),
                 },
             )
             return "failed"
@@ -6028,9 +5842,7 @@ def _run_agent_locked(
                         "poll_step": poll_step,
                         "action": None,
                         "wait": (
-                            "paused_no_restart"
-                            if cancel_reason == "paused"
-                            else "auto_restart_off"
+                            "paused_no_restart" if cancel_reason == "paused" else "auto_restart_off"
                         ),
                         "reason": reason,
                         "raw_state": raw_state,
@@ -6053,12 +5865,8 @@ def _run_agent_locked(
                     "raw_state": raw_state,
                     "last_deck": last_deck,
                     "last_stake": last_stake,
-                    "transition_in_progress": bool(
-                        transition_state.transition_in_progress
-                    ),
-                    "post_start_cooldown": bool(
-                        transition_state.in_post_start_cooldown()
-                    ),
+                    "transition_in_progress": bool(transition_state.transition_in_progress),
+                    "post_start_cooldown": bool(transition_state.in_post_start_cooldown()),
                 },
             )
             return "blocked"
@@ -6078,8 +5886,7 @@ def _run_agent_locked(
         action_barrier.notify_transition_start("new_run")
         _note_rpc_success()
         print(
-            f"[balatrobot] auto-restarted run deck={deck} stake={stake} "
-            f"(W={wins}/L={losses}).",
+            f"[balatrobot] auto-restarted run deck={deck} stake={stake} (W={wins}/L={losses}).",
             flush=True,
         )
         return "restarted"
@@ -6099,16 +5906,13 @@ def _run_agent_locked(
             "round_eval",
             "shop",
             "pack_opening",
-        ) or _is_terminal_round_eval_snapshot(
-            snapshot, verified_win=verified_win_latched
-        ):
+        ) or _is_terminal_round_eval_snapshot(snapshot, verified_win=verified_win_latched):
             return
         deck_norm, stake_norm = run_identity_from_snapshot(snapshot)
         if deck_norm != last_deck or stake_norm != last_stake:
             if deck_norm is not None and stake_norm is not None:
                 print(
-                    f"[balatrobot] last run identity updated: "
-                    f"deck={deck_norm} stake={stake_norm}",
+                    f"[balatrobot] last run identity updated: deck={deck_norm} stake={stake_norm}",
                     flush=True,
                 )
             else:
@@ -6170,19 +5974,13 @@ def _run_agent_locked(
         exporter_host=str(getattr(args, "exporter_host", "127.0.0.1")),
         exporter_port=int(getattr(args, "exporter_port", 47830)),
         exporter_fallback_path=getattr(args, "exporter_fallback_path", None),
-        exporter_receive_timeout_s=float(
-            getattr(args, "exporter_receive_timeout_s", 1.0)
-        ),
-        fallback_to_balatrobot=bool(
-            getattr(args, "exporter_fallback_balatrobot", True)
-        ),
+        exporter_receive_timeout_s=float(getattr(args, "exporter_receive_timeout_s", 1.0)),
+        fallback_to_balatrobot=bool(getattr(args, "exporter_fallback_balatrobot", True)),
         log=lambda message: print(message, file=sys.stderr, flush=True),
     )
     action_barrier = getattr(live_state_source, "action_barrier", None)
     if not isinstance(action_barrier, ActionBarrierFSM):
-        action_barrier = ActionBarrierFSM(
-            log=lambda msg: print(msg, file=sys.stderr, flush=True)
-        )
+        action_barrier = ActionBarrierFSM(log=lambda msg: print(msg, file=sys.stderr, flush=True))
     if action_barrier._log is None:
         action_barrier._log = lambda msg: print(msg, file=sys.stderr, flush=True)
     if live_state_source.state_source == "exporter":
@@ -6211,9 +6009,7 @@ def _run_agent_locked(
         return rpc_ok, exporter_ok
 
     rpc_dead_timeout_s = _resolve_rpc_dead_timeout_s(args)
-    game_closed_timeout_s = float(
-        getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
-    )
+    game_closed_timeout_s = float(getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S))
     health_machine = BridgeHealthMachine(
         probe_fn=_watchdog_probe_fn,
         clock_fn=lambda: time.monotonic(),
@@ -6249,9 +6045,7 @@ def _run_agent_locked(
                 f">={health_machine.game_closed_timeout_s:.1f}s"
             )
 
-    def _watchdog_tick(
-        *, force: bool = False, now: float | None = None
-    ) -> BridgeHealthSnapshot:
+    def _watchdog_tick(*, force: bool = False, now: float | None = None) -> BridgeHealthSnapshot:
         snapshot = health_machine.probe(now=now, force=force)
         _handle_health_snapshot(snapshot)
         return snapshot
@@ -6322,11 +6116,10 @@ def _run_agent_locked(
             if live_log is not None:
                 try:
                     live_log.close()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L6116: %s", _exc)
             print(
-                f"[balatrobot] auto live log init failed (non-fatal): "
-                f"{type(exc).__name__}: {exc}",
+                f"[balatrobot] auto live log init failed (non-fatal): {type(exc).__name__}: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -6453,18 +6246,14 @@ def _run_agent_locked(
             record["resync_error"] = resync_error
         _append_jsonl(args.log_jsonl, record)
 
-    def _end_live_log_run(
-        *, clean_exit: bool = True, write_session_end: bool = True
-    ) -> None:
+    def _end_live_log_run(*, clean_exit: bool = True, write_session_end: bool = True) -> None:
         nonlocal live_log_run_open, log_run_deck, log_run_stake
         nonlocal log_run_seed, log_last_blind_name, log_last_blind_key
         nonlocal log_seen_progress, log_prev_is_start, log_last_phase
         if live_log is not None and live_log_run_open:
             if write_session_end:
                 try:
-                    live_log.write_session_end(
-                        clean_exit=clean_exit, seed=log_run_seed
-                    )
+                    live_log.write_session_end(clean_exit=clean_exit, seed=log_run_seed)
                 except Exception as exc:
                     print(
                         f"[balatrobot] live log session_end failed (non-fatal): "
@@ -6506,20 +6295,18 @@ def _run_agent_locked(
         if (
             live_log is None
             or phase_now == "game_over"
-            or _is_terminal_round_eval_snapshot(
-                snapshot, verified_win=verified_win_latched
-            )
+            or _is_terminal_round_eval_snapshot(snapshot, verified_win=verified_win_latched)
         ):
             return
         if not deck_norm or not stake_norm:
             return
         try:
             ante_num = int(snapshot.get("ante") or 1)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             ante_num = 1
         try:
             round_num = int(snapshot.get("round") or 0)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             round_num = 0
         is_run_start = ante_num == 1 and round_num == 0
 
@@ -6550,10 +6337,7 @@ def _run_agent_locked(
             log_run_seed = incoming_seed
             log_last_blind_name = None
             log_last_blind_key = None
-            log_seen_progress = (
-                not is_run_start
-                or phase_now not in ("", "blind_select")
-            )
+            log_seen_progress = not is_run_start or phase_now not in ("", "blind_select")
             log_prev_is_start = is_run_start
             log_last_phase = phase_now
 
@@ -6561,9 +6345,7 @@ def _run_agent_locked(
             _open_new()
             return
 
-        identity_changed = (
-            deck_norm != log_run_deck or stake_norm != log_run_stake
-        )
+        identity_changed = deck_norm != log_run_deck or stake_norm != log_run_stake
         phase_restart_into_start = (
             is_run_start
             and log_prev_is_start is True
@@ -6572,9 +6354,7 @@ def _run_agent_locked(
             and log_last_phase not in (None, "blind_select")
         )
         new_run_start = (
-            is_run_start
-            and log_prev_is_start is False
-            and log_seen_progress
+            is_run_start and log_prev_is_start is False and log_seen_progress
         ) or phase_restart_into_start
         if (identity_changed and log_seen_progress) or new_run_start:
             _end_live_log_run(clean_exit=True)
@@ -6633,7 +6413,7 @@ def _run_agent_locked(
             if not isinstance(meta, Mapping) or "endless" not in meta:
                 try:
                     ante_now = int(snapshot.get("ante") or 1)
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     ante_now = 1
                 lifecycle_state["run_endless"] = bool(
                     run_won and ante_now > int(lifecycle_state.get("win_ante") or 8)
@@ -6662,15 +6442,15 @@ def _run_agent_locked(
         nonlocal run_active
         try:
             action_barrier.force_reset()
-        except Exception:  # noqa: BLE001 - boundary reset must stay best-effort
-            pass
+        except Exception as _exc:  # noqa: BLE001 - boundary reset must stay best-effort
+            _LOG.debug("suppressed non-fatal error at L6442: %s", _exc)
         rejected_actions.clear()
         denied_consumable_actions.clear()
         if live_overlap_scheduler is not None:
             try:
                 live_overlap_scheduler.reset()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _exc:  # noqa: BLE001
+                _LOG.debug("suppressed non-fatal error at L6449: %s", _exc)
         overlap_payload_cache.clear()
         last_overlap_extra = {}
         state_fp_local = ""
@@ -6678,14 +6458,12 @@ def _run_agent_locked(
             state_fp_local = _gamestate_fingerprint(dict(snapshot))
         if isinstance(meta, Mapping):
             last_board_fingerprint = str(
-                meta.get("board_fingerprint")
-                or meta.get("state_fingerprint")
-                or state_fp_local
+                meta.get("board_fingerprint") or meta.get("state_fingerprint") or state_fp_local
             )
             last_ui_fingerprint = str(meta.get("ui_fingerprint") or "")
             try:
                 last_frame_id = int(meta.get("frame_id") or 0)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 last_frame_id = 0
         else:
             last_board_fingerprint = state_fp_local
@@ -6730,8 +6508,7 @@ def _run_agent_locked(
         if deck_norm is not None and stake_norm is not None:
             if deck_norm != last_deck or stake_norm != last_stake:
                 print(
-                    f"[balatrobot] new run identity synced: "
-                    f"deck={deck_norm} stake={stake_norm}",
+                    f"[balatrobot] new run identity synced: deck={deck_norm} stake={stake_norm}",
                     flush=True,
                 )
             last_deck, last_stake = deck_norm, stake_norm
@@ -6803,8 +6580,7 @@ def _run_agent_locked(
         raw_kind = meta.get("run_start_kind")
         kind = (
             raw_kind
-            if isinstance(raw_kind, str)
-            and raw_kind in ("new", "continue", "unknown")
+            if isinstance(raw_kind, str) and raw_kind in ("new", "continue", "unknown")
             else "unknown"
         )
         raw_digest = meta.get("run_digest")
@@ -6817,18 +6593,10 @@ def _run_agent_locked(
         prev_ante = ident.get("last_ante")
         prev_round = ident.get("last_round")
         phase_regressed = False
-        if (
-            cur_ante is not None
-            and isinstance(prev_ante, int)
-            and cur_ante <= prev_ante
-        ):
+        if cur_ante is not None and isinstance(prev_ante, int) and cur_ante <= prev_ante:
             if cur_ante < prev_ante:
                 phase_regressed = True
-            elif (
-                cur_round is not None
-                and isinstance(prev_round, int)
-                and cur_round < prev_round
-            ):
+            elif cur_round is not None and isinstance(prev_round, int) and cur_round < prev_round:
                 phase_regressed = True
         outcome = "preserve"
         if not ident.get("initialized"):
@@ -6867,11 +6635,7 @@ def _run_agent_locked(
                 and prev_digest is None
                 and kind != "continue"
                 and phase_regressed
-                and (
-                    public_id is None
-                    or prev_public is None
-                    or public_id == prev_public
-                )
+                and (public_id is None or prev_public is None or public_id == prev_public)
             ):
                 # Digest-less legacy/mock fallback: a generation bump alone is
                 # not a new run (e.g. a replaced mock G.GAME table). Require a
@@ -6936,9 +6700,7 @@ def _run_agent_locked(
         summ = summary or {}
         rec: dict[str, Any] = {
             "step": step,
-            "state_source": str(
-                getattr(live_state_source, "state_source", "balatrobot")
-            ),
+            "state_source": str(getattr(live_state_source, "state_source", "balatrobot")),
             "phase": summ.get("phase"),
             "ante": summ.get("ante"),
             "round": summ.get("round"),
@@ -6947,9 +6709,7 @@ def _run_agent_locked(
             "p_win": p_win,
             "action": action,
             "est_score": est_score,
-            "pimc_ms": round(_safe_nonneg_ms(pimc_ms), 3)
-            if live_pimc_enabled
-            else 0.0,
+            "pimc_ms": round(_safe_nonneg_ms(pimc_ms), 3) if live_pimc_enabled else 0.0,
             "pimc_status": str(pimc_status) if live_pimc_enabled else "-",
             "pacing_mode": last_pacing_mode,
             "anim_overlap_ms": round(_safe_nonneg_ms(last_anim_overlap_ms), 3),
@@ -6957,18 +6717,12 @@ def _run_agent_locked(
             "overlap_pimc_status": last_overlap_pimc_status,
             "infer_ms": _rounded_ms_or_none(infer_ms),
             "infer_with_pad_ms": _rounded_ms_or_none(infer_with_pad_ms),
-            "infer_cold_start": (
-                bool(infer_cold_start) if infer_cold_start is not None else None
-            ),
+            "infer_cold_start": (bool(infer_cold_start) if infer_cold_start is not None else None),
             "infer_passes_for_step": (
-                int(infer_passes_for_step)
-                if infer_passes_for_step is not None
-                else None
+                int(infer_passes_for_step) if infer_passes_for_step is not None else None
             ),
             "infer_first_pass_ms": _rounded_ms_or_none(infer_first_pass_ms),
-            "infer_first_pass_with_pad_ms": _rounded_ms_or_none(
-                infer_first_pass_with_pad_ms
-            ),
+            "infer_first_pass_with_pad_ms": _rounded_ms_or_none(infer_first_pass_with_pad_ms),
             "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
             "action_rpc_ms": _rounded_ms_or_none(action_rpc_ms),
             "step_total_ms": _rounded_ms_or_none(step_total_ms),
@@ -6996,11 +6750,7 @@ def _run_agent_locked(
         )
         hud_heartbeat_thread.start()
         hud_wake_event.set()
-    _emit_hud(
-        _wait_status()
-        if repeat_last_run
-        else ("PAUSED" if paused else "RUNNING")
-    )
+    _emit_hud(_wait_status() if repeat_last_run else ("PAUSED" if paused else "RUNNING"))
     state_sample: Any = None
     overlap_pending_key: str | None = None
     overlap_pending_since = 0.0
@@ -7015,9 +6765,7 @@ def _run_agent_locked(
     transition_wait_last_log_at = 0.0
     transition_wait_last_logged_backoff: float | None = None
 
-    def _next_transition_backoff(
-        key: tuple[Any, ...], *, now_mono: float
-    ) -> tuple[float, bool]:
+    def _next_transition_backoff(key: tuple[Any, ...], *, now_mono: float) -> tuple[float, bool]:
         nonlocal transition_wait_key, transition_wait_backoff_s
         nonlocal transition_wait_last_log_at, transition_wait_last_logged_backoff
         if key != transition_wait_key:
@@ -7035,8 +6783,7 @@ def _run_agent_locked(
         backoff = transition_wait_backoff_s
         should_log = (
             transition_wait_last_log_at <= 0.0
-            or (now_mono - transition_wait_last_log_at)
-            >= WAIT_TRANSITION_LOG_INTERVAL_S
+            or (now_mono - transition_wait_last_log_at) >= WAIT_TRANSITION_LOG_INTERVAL_S
             or transition_wait_last_logged_backoff != backoff
         )
         if should_log:
@@ -7077,22 +6824,14 @@ def _run_agent_locked(
                 pre_snapshot = state_sample.snapshot
                 pre_mask = state_sample.mask
                 if not bool(getattr(state_sample, "cached_replay", False)):
-                    sample_source = str(
-                        getattr(state_sample, "source", STATE_SOURCE_BALATROBOT)
-                    )
+                    sample_source = str(getattr(state_sample, "source", STATE_SOURCE_BALATROBOT))
                     if sample_source == STATE_SOURCE_BALATROBOT:
                         rpc_call_failure_latched = False
-                        _observe_health(
-                            rpc_ok=True, exporter_ok=health_machine.exporter_ok
-                        )
+                        _observe_health(rpc_ok=True, exporter_ok=health_machine.exporter_ok)
                     else:
-                        _observe_health(
-                            rpc_ok=health_machine.rpc_ok, exporter_ok=True
-                        )
+                        _observe_health(rpc_ok=health_machine.rpc_ok, exporter_ok=True)
                 elif _exporter_receiver_has_live_client(live_state_source):
-                    _observe_health(
-                        rpc_ok=health_machine.rpc_ok, exporter_ok=True
-                    )
+                    _observe_health(rpc_ok=health_machine.rpc_ok, exporter_ok=True)
                 _anomaly_call("observe_rpc_success")
             except LiveStateUnavailableError as exc:
                 print(f"[balatrobot] state source unavailable: {exc}", file=sys.stderr)
@@ -7107,27 +6846,18 @@ def _run_agent_locked(
                 )
                 obs = _watchdog_tick(force=True)
                 has_exporter_feed = (
-                    (
-                        getattr(live_state_source, "receiver", None)
-                        if hasattr(live_state_source, "receiver")
-                        else getattr(live_state_source, "_receiver", None)
-                    )
-                    is not None
-                    or getattr(live_state_source, "_latest_player_view", None)
-                    is not None
-                )
+                    getattr(live_state_source, "receiver", None)
+                    if hasattr(live_state_source, "receiver")
+                    else getattr(live_state_source, "_receiver", None)
+                ) is not None or getattr(live_state_source, "_latest_player_view", None) is not None
                 if obs.state is BridgeHealthState.EXPORTER_DEGRADED:
-                    time.sleep(
-                        max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
-                    )
+                    time.sleep(max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5)))
                     continue
                 if has_exporter_feed and obs.state in (
                     BridgeHealthState.RPC_DEAD_GAME_ALIVE,
                     BridgeHealthState.GAME_CLOSED,
                 ):
-                    time.sleep(
-                        max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
-                    )
+                    time.sleep(max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5)))
                     continue
                 exit_code = 1
                 break
@@ -7203,12 +6933,7 @@ def _run_agent_locked(
                         wait_s,
                         min(0.2, max(IDLE_BACKOFF_MIN_S, rem_cd)),
                     )
-                if (
-                    restart_pending
-                    and auto_restart
-                    and not paused
-                    and now < restart_backoff_until
-                ):
+                if restart_pending and auto_restart and not paused and now < restart_backoff_until:
                     wait_s = max(wait_s, max(0.0, restart_backoff_until - now))
                 if not auto_restart:
                     wait_label = "waiting_for_run"
@@ -7220,21 +6945,11 @@ def _run_agent_locked(
                             "no start/menu RPC sent)",
                             flush=True,
                         )
-                elif (
-                    raw_state == "MENU"
-                    and repeat_last_run
-                    and not (last_deck and last_stake)
-                ):
+                elif raw_state == "MENU" and repeat_last_run and not (last_deck and last_stake):
                     wait_label = "waiting_for_last_run_identity"
                 elif restart_suspended_reason is not None:
-                    wait_label = (
-                        f"auto_restart_suspended_{restart_suspended_reason}"
-                    )
-                elif (
-                    raw_state == "MENU"
-                    and repeat_last_run
-                    and restart_pending
-                ):
+                    wait_label = f"auto_restart_suspended_{restart_suspended_reason}"
+                elif raw_state == "MENU" and repeat_last_run and restart_pending:
                     wait_label = "restart_pending_backoff"
                 else:
                     wait_label = f"raw_state_{raw_state.lower()}"
@@ -7283,9 +6998,7 @@ def _run_agent_locked(
                                 "repeat_last_run": repeat_last_run,
                                 "auto_restart": auto_restart,
                                 "paused": paused,
-                                "run_generation": int(
-                                    lifecycle_state.get("run_generation") or 0
-                                ),
+                                "run_generation": int(lifecycle_state.get("run_generation") or 0),
                                 "overlay_kind": "",
                                 "menu_reason": "manual",
                                 "dry_run": bool(args.dry_run),
@@ -7311,7 +7024,9 @@ def _run_agent_locked(
                     lifecycle_state["settings_paused"] = False
                     lifecycle_state["wait_reason"] = (
                         "waiting_for_run"
-                        if not auto_restart or wait_label in (
+                        if not auto_restart
+                        or wait_label
+                        in (
                             "waiting_for_run",
                             "waiting_for_last_run_identity",
                             "restart_pending_backoff",
@@ -7360,9 +7075,7 @@ def _run_agent_locked(
                             _sleep_with_heartbeat(wait_s)
                             continue
                         _emit_hud(_wait_status())
-                        backoff_rem = max(
-                            0.0, restart_backoff_until - time.monotonic()
-                        )
+                        backoff_rem = max(0.0, restart_backoff_until - time.monotonic())
                         _sleep_with_heartbeat(max(wait_s, backoff_rem))
                         continue
                     _append_jsonl(
@@ -7375,9 +7088,7 @@ def _run_agent_locked(
                             "action": None,
                             "wait": wait_label,
                             "run_state": (
-                                WAITING_FOR_RUN_STATE
-                                if not auto_restart
-                                else "AUTO_RESTART"
+                                WAITING_FOR_RUN_STATE if not auto_restart else "AUTO_RESTART"
                             ),
                             "last_deck": last_deck,
                             "last_stake": last_stake,
@@ -7386,9 +7097,7 @@ def _run_agent_locked(
                             "restart_suspended_reason": restart_suspended_reason,
                             "auto_restart": auto_restart,
                             "paused": paused,
-                            "transition_in_progress": bool(
-                                transition_state.transition_in_progress
-                            ),
+                            "transition_in_progress": bool(transition_state.transition_in_progress),
                             "post_start_cooldown": bool(in_cooldown),
                             "dry_run": bool(args.dry_run),
                         },
@@ -7436,12 +7145,8 @@ def _run_agent_locked(
                             "action": None,
                             "startup_transition": "menu_start",
                             "transition_started": restart_status == "restarted",
-                            "transition_in_progress": bool(
-                                transition_state.transition_in_progress
-                            ),
-                            "post_start_cooldown": bool(
-                                transition_state.in_post_start_cooldown()
-                            ),
+                            "transition_in_progress": bool(transition_state.transition_in_progress),
+                            "post_start_cooldown": bool(transition_state.in_post_start_cooldown()),
                             "dry_run": bool(args.dry_run),
                         },
                     )
@@ -7452,9 +7157,7 @@ def _run_agent_locked(
                         "waiting_identity",
                     ):
                         _emit_hud(_wait_status())
-                        backoff_rem = max(
-                            0.0, restart_backoff_until - time.monotonic()
-                        )
+                        backoff_rem = max(0.0, restart_backoff_until - time.monotonic())
                         _sleep_with_heartbeat(max(wait_s, backoff_rem))
                     elif restart_status == "cancelled_manual":
                         handled_terminal_fp = None
@@ -7477,9 +7180,7 @@ def _run_agent_locked(
                         "action": None,
                         "wait": wait_label,
                         "run_state": (
-                            WAITING_FOR_RUN_STATE
-                            if not auto_restart
-                            else "AUTO_RESTART"
+                            WAITING_FOR_RUN_STATE if not auto_restart else "AUTO_RESTART"
                         ),
                         "last_deck": last_deck,
                         "last_stake": last_stake,
@@ -7488,9 +7189,7 @@ def _run_agent_locked(
                         "restart_suspended_reason": restart_suspended_reason,
                         "auto_restart": auto_restart,
                         "paused": paused,
-                        "transition_in_progress": bool(
-                            transition_state.transition_in_progress
-                        ),
+                        "transition_in_progress": bool(transition_state.transition_in_progress),
                         "post_start_cooldown": bool(in_cooldown),
                         "dry_run": bool(args.dry_run),
                     },
@@ -7548,8 +7247,7 @@ def _run_agent_locked(
                 break
 
             if (
-                str(getattr(args, "state_source", "balatrobot"))
-                == STATE_SOURCE_EXPORTER
+                str(getattr(args, "state_source", "balatrobot")) == STATE_SOURCE_EXPORTER
                 and str(snapshot.get("phase") or "") == "game_over"
                 and (
                     exporter_game_over_is_nonterminal(
@@ -7559,9 +7257,7 @@ def _run_agent_locked(
                 )
             ):
                 fallback_phase = (
-                    last_phase
-                    if last_phase in _ACTIVE_SNAPSHOT_PHASES
-                    else "selecting_hand"
+                    last_phase if last_phase in _ACTIVE_SNAPSHOT_PHASES else "selecting_hand"
                 )
                 repaired_gamestate, repaired_snapshot, repaired_mask, _was_fake = (
                     _repair_fake_exporter_game_over(
@@ -7593,11 +7289,7 @@ def _run_agent_locked(
             _process_run_identity(
                 snapshot,
                 state_fsd_meta,
-                (
-                    getattr(state_sample, "player_view", None)
-                    if state_sample is not None
-                    else None
-                ),
+                (getattr(state_sample, "player_view", None) if state_sample is not None else None),
             )
             _observe_run_identity_and_cancel(snapshot, step=step, raw_state=raw_state)
             log_deck_norm, log_stake_norm = run_identity_from_snapshot(snapshot)
@@ -7650,27 +7342,21 @@ def _run_agent_locked(
                     try:
                         _pace_auto_state_poll()
                         pack_sample = live_state_source.fetch()
-                        _rt_after_pack = getattr(
-                            live_state_source, "last_recv_timing", None
-                        )
+                        _rt_after_pack = getattr(live_state_source, "last_recv_timing", None)
                         if isinstance(_rt_after_pack, Mapping):
                             step_recv_timing = dict(_rt_after_pack)
                         state_sample = pack_sample
                         gamestate = pack_sample.gamestate
                         pack_pre_snapshot = pack_sample.snapshot
                         pack_pre_mask = pack_sample.mask
-                        if (
-                            str(
-                                getattr(
-                                    pack_sample,
-                                    "source",
-                                    STATE_SOURCE_BALATROBOT,
-                                )
+                        if str(
+                            getattr(
+                                pack_sample,
+                                "source",
+                                STATE_SOURCE_BALATROBOT,
                             )
-                            == STATE_SOURCE_BALATROBOT
-                            and not bool(
-                                getattr(pack_sample, "cached_replay", False)
-                            )
+                        ) == STATE_SOURCE_BALATROBOT and not bool(
+                            getattr(pack_sample, "cached_replay", False)
                         ):
                             _note_rpc_success()
                         _anomaly_call("observe_rpc_success")
@@ -7748,11 +7434,7 @@ def _run_agent_locked(
                         base_s = (
                             pack_poll_s
                             if _is_turbo_pacing()
-                            else (
-                                args.delay_ms / 1000.0
-                                if args.delay_ms > 0
-                                else pack_poll_s
-                            )
+                            else (args.delay_ms / 1000.0 if args.delay_ms > 0 else pack_poll_s)
                         )
                         if _is_turbo_pacing():
                             if base_s > 0.0:
@@ -7781,9 +7463,7 @@ def _run_agent_locked(
             last_ante = int(summary.get("ante") or 1)
             last_round = int(summary.get("round") or 0)
             hands_left_raw = summary.get("hands_left")
-            if isinstance(hands_left_raw, (int, float)) and not isinstance(
-                hands_left_raw, bool
-            ):
+            if isinstance(hands_left_raw, (int, float)) and not isinstance(hands_left_raw, bool):
                 last_hands_left = int(hands_left_raw)
             else:
                 last_hands_left = None
@@ -7800,9 +7480,7 @@ def _run_agent_locked(
                 ante=last_ante,
                 round=last_round,
             )
-            if state_sample is not None and bool(
-                getattr(state_sample, "fallback_used", False)
-            ):
+            if state_sample is not None and bool(getattr(state_sample, "fallback_used", False)):
                 _anomaly_call(
                     "observe_exporter_fallback",
                     getattr(state_sample, "fallback_reason", None),
@@ -7863,16 +7541,9 @@ def _run_agent_locked(
             if state_sample is not None:
                 sample_view = getattr(state_sample, "player_view", None)
                 if isinstance(sample_view, Mapping) and "round_eval_ready" in sample_view:
-                    exporter_round_eval_ready = bool(
-                        sample_view.get("round_eval_ready")
-                    )
-                elif (
-                    isinstance(state_fsd_meta, Mapping)
-                    and "round_eval_ready" in state_fsd_meta
-                ):
-                    exporter_round_eval_ready = bool(
-                        state_fsd_meta.get("round_eval_ready")
-                    )
+                    exporter_round_eval_ready = bool(sample_view.get("round_eval_ready"))
+                elif isinstance(state_fsd_meta, Mapping) and "round_eval_ready" in state_fsd_meta:
+                    exporter_round_eval_ready = bool(state_fsd_meta.get("round_eval_ready"))
             effective_pacing, _pacing_override = _effective_pacing_for(state_fsd_meta)
             last_pacing_mode = effective_pacing
             sample_src = str(
@@ -7887,9 +7558,7 @@ def _run_agent_locked(
                     timed_out_mutation = None
                     action_barrier.force_reset()
                 else:
-                    lease_hold = _overlay_hold_reason(
-                        state_fsd_meta, phase_now, terminal_outcome
-                    )
+                    lease_hold = _overlay_hold_reason(state_fsd_meta, phase_now, terminal_outcome)
                     lease_settled = (
                         lease_hold is None
                         and not paused
@@ -7915,9 +7584,7 @@ def _run_agent_locked(
                         if action_barrier.state is BarrierState.DISPATCHING:
                             action_barrier.mark_dispatched()
                         action_barrier.force_reset()
-                        inv_fn = getattr(
-                            live_state_source, "invalidate_cached_view", None
-                        )
+                        inv_fn = getattr(live_state_source, "invalidate_cached_view", None)
                         if callable(inv_fn):
                             with contextlib.suppress(Exception):
                                 inv_fn()
@@ -7934,16 +7601,12 @@ def _run_agent_locked(
             if terminal_outcome is not None:
                 action_barrier.force_reset()
             elif action_barrier.is_blocking:
-                barrier_state = action_barrier.observe(
-                    snapshot, state_fsd_meta, source=sample_src
-                )
+                barrier_state = action_barrier.observe(snapshot, state_fsd_meta, source=sample_src)
                 if barrier_state is BarrierState.RECOVERING:
                     if action_barrier.begin_recovery_attempt(
                         snapshot, state_fsd_meta, source=sample_src
                     ):
-                        inv_fn = getattr(
-                            live_state_source, "invalidate_cached_view", None
-                        )
+                        inv_fn = getattr(live_state_source, "invalidate_cached_view", None)
                         if callable(inv_fn):
                             with contextlib.suppress(Exception):
                                 inv_fn()
@@ -7973,12 +7636,12 @@ def _run_agent_locked(
                     loop_budget_step = max(0, loop_budget_step - 1)
                     time.sleep(0.02)
                     continue
-            overlay_hold = _overlay_hold_reason(
-                state_fsd_meta, phase_now, terminal_outcome
-            )
+            overlay_hold = _overlay_hold_reason(state_fsd_meta, phase_now, terminal_outcome)
             if overlay_hold is not None:
-                lifecycle_state["overlay_open"] = True if overlay_hold == "overlay_open" else bool(
-                    lifecycle_state.get("overlay_open")
+                lifecycle_state["overlay_open"] = (
+                    True
+                    if overlay_hold == "overlay_open"
+                    else bool(lifecycle_state.get("overlay_open"))
                 )
                 lifecycle_state["lifecycle"] = "overlay"
                 lifecycle_state["wait_reason"] = "overlay_hold"
@@ -8009,20 +7672,14 @@ def _run_agent_locked(
                             "action": None,
                             "wait": "overlay_hold",
                             "reason": overlay_hold,
-                            "overlay_kind": str(
-                                lifecycle_state.get("overlay_kind") or ""
-                            ),
-                            "run_generation": int(
-                                lifecycle_state.get("run_generation") or 0
-                            ),
+                            "overlay_kind": str(lifecycle_state.get("overlay_kind") or ""),
+                            "run_generation": int(lifecycle_state.get("run_generation") or 0),
                             "dry_run": bool(args.dry_run),
                         },
                     )
                 if args.dry_run:
                     break
-                _sleep_with_heartbeat(
-                    min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.05)
-                )
+                _sleep_with_heartbeat(min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.05))
                 continue
             last_anim_overlap_ms = 0.0
             last_dwell_pad_ms = 0.0
@@ -8036,19 +7693,15 @@ def _run_agent_locked(
                 else:
                     if isinstance(state_fsd_meta, Mapping):
                         last_overlap_pimc_status = "fallback_no_player_view"
-                        last_overlap_extra = {
-                            "overlap_pimc_fallback_reason": "no_player_view"
-                        }
+                        last_overlap_extra = {"overlap_pimc_fallback_reason": "no_player_view"}
                     else:
                         last_overlap_pimc_status = "fallback_no_fsd_meta"
-                        last_overlap_extra = {
-                            "overlap_pimc_fallback_reason": "no_fsd_meta"
-                        }
+                        last_overlap_extra = {"overlap_pimc_fallback_reason": "no_fsd_meta"}
                     try:
                         if live_overlap_scheduler.has_active_job:
                             live_overlap_scheduler.reset()
-                    except Exception:  # noqa: BLE001 - degrade safely
-                        pass
+                    except Exception as _exc:  # noqa: BLE001 - degrade safely
+                        _LOG.debug("suppressed non-fatal error at L7700: %s", _exc)
             elif live_overlap_requested:
                 last_overlap_pimc_status = "fallback"
                 last_overlap_extra = {
@@ -8097,9 +7750,7 @@ def _run_agent_locked(
                                 "wait": cash_block_reason,
                                 "transition_wait": WAIT_TRANSITION_LABEL,
                                 "backoff_s": (
-                                    round(cash_backoff_s, 3)
-                                    if cash_backoff_s is not None
-                                    else None
+                                    round(cash_backoff_s, 3) if cash_backoff_s is not None else None
                                 ),
                                 "phase": "round_eval",
                                 "ante": last_ante,
@@ -8112,13 +7763,9 @@ def _run_agent_locked(
                                 ),
                                 "exporter_round_eval_ready": exporter_round_eval_ready,
                                 "infer_ms": None,
-                                "gamestate_rpc_ms": _rounded_ms_or_none(
-                                    gamestate_rpc_ms
-                                ),
+                                "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
                                 "action_rpc_ms": None,
-                                "step_total_ms": _rounded_ms_or_none(
-                                    _elapsed_ms(t_step0)
-                                ),
+                                "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                                 **_overlap_record_fields(),
                             },
                         )
@@ -8148,9 +7795,7 @@ def _run_agent_locked(
                         "wait": "post_start_cooldown_terminal_suppressed",
                         "raw_state": raw_state,
                         "terminal_outcome": terminal_outcome,
-                        "transition_in_progress": bool(
-                            transition_state.transition_in_progress
-                        ),
+                        "transition_in_progress": bool(transition_state.transition_in_progress),
                         "post_start_cooldown_remaining_s": round(
                             transition_state.post_start_cooldown_remaining_s(), 3
                         ),
@@ -8213,21 +7858,14 @@ def _run_agent_locked(
                 lifecycle_state["settings_paused"] = False
                 lifecycle_state["new_run"] = False
                 lifecycle_state["wait_reason"] = (
-                    "waiting_for_run"
-                    if (not auto_restart or paused)
-                    else ""
+                    "waiting_for_run" if (not auto_restart or paused) else ""
                 )
-                terminal_fp = (
-                    f"{raw_state}|{terminal_outcome}|"
-                    f"{_gamestate_fingerprint(snapshot)}"
-                )
+                terminal_fp = f"{raw_state}|{terminal_outcome}|{_gamestate_fingerprint(snapshot)}"
                 if terminal_fp != handled_terminal_fp:
                     handled_terminal_fp = terminal_fp
                     terminal_wait_logged_fp = None
                     restart_pending = True
-                    suppress_duplicate_win = (
-                        terminal_outcome == "win" and run_win_logged
-                    )
+                    suppress_duplicate_win = terminal_outcome == "win" and run_win_logged
                     run_outcome = terminal_outcome
                     last_action = f"RUN_{run_outcome.upper()}"
                     if suppress_duplicate_win:
@@ -8261,13 +7899,9 @@ def _run_agent_locked(
                                 "model_ms": 0.0,
                                 "rpc_ms": round(gamestate_rpc_ms, 3),
                                 "infer_ms": None,
-                                "gamestate_rpc_ms": _rounded_ms_or_none(
-                                    gamestate_rpc_ms
-                                ),
+                                "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
                                 "action_rpc_ms": None,
-                                "step_total_ms": _rounded_ms_or_none(
-                                    _elapsed_ms(t_step0)
-                                ),
+                                "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                                 "dry_run": bool(args.dry_run),
                                 "terminal": True,
                                 "outcome": run_outcome,
@@ -8315,9 +7949,7 @@ def _run_agent_locked(
                     _emit_hud(_wait_status() if not auto_restart else "RUNNING")
                     break
                 if paused or not auto_restart:
-                    wait_label = (
-                        "paused_no_restart" if paused else "waiting_for_run"
-                    )
+                    wait_label = "paused_no_restart" if paused else "waiting_for_run"
                     if not paused and not auto_restart and not waiting_for_run_announced:
                         waiting_for_run_announced = True
                         print(
@@ -8368,10 +8000,7 @@ def _run_agent_locked(
                                 "poll_step": poll_step,
                                 "state": summary,
                                 "action": None,
-                                "wait": (
-                                    "auto_restart_suspended_"
-                                    f"{restart_suspended_reason}"
-                                ),
+                                "wait": (f"auto_restart_suspended_{restart_suspended_reason}"),
                                 "raw_state": raw_state,
                                 "last_deck": last_deck,
                                 "last_stake": last_stake,
@@ -8383,16 +8012,8 @@ def _run_agent_locked(
                     wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                     _sleep_with_heartbeat(wait_s)
                     continue
-                target_deck = (
-                    last_deck
-                    if repeat_last_run
-                    else (cli_deck or last_deck)
-                )
-                target_stake = (
-                    last_stake
-                    if repeat_last_run
-                    else (cli_stake or last_stake)
-                )
+                target_deck = last_deck if repeat_last_run else (cli_deck or last_deck)
+                target_stake = last_stake if repeat_last_run else (cli_stake or last_stake)
                 if target_deck is None or target_stake is None:
                     if terminal_wait_logged_fp != terminal_fp:
                         terminal_wait_logged_fp = terminal_fp
@@ -8471,9 +8092,7 @@ def _run_agent_locked(
                     _sleep_with_heartbeat(wait_s)
                     continue
                 _emit_hud(_wait_status())
-                backoff_rem = max(
-                    0.0, restart_backoff_until - time.monotonic()
-                )
+                backoff_rem = max(0.0, restart_backoff_until - time.monotonic())
                 wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 if restart_status in ("failed", "backoff") and backoff_rem > 0.0:
                     wait_s = max(wait_s, backoff_rem)
@@ -8568,11 +8187,7 @@ def _run_agent_locked(
             lifecycle_state["settings_paused"] = False
             amber_acorn_tracker.observe(
                 snapshot,
-                player_view=(
-                    state_sample.player_view
-                    if state_sample is not None
-                    else None
-                ),
+                player_view=(state_sample.player_view if state_sample is not None else None),
             )
             run_active = True
             state_fp = _gamestate_fingerprint(snapshot)
@@ -8585,7 +8200,7 @@ def _run_agent_locked(
                 last_ui_fingerprint = str(state_fsd_meta.get("ui_fingerprint") or "")
                 try:
                     last_frame_id = int(state_fsd_meta.get("frame_id") or 0)
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     last_frame_id = 0
             else:
                 last_board_fingerprint = state_fp
@@ -8629,28 +8244,22 @@ def _run_agent_locked(
                 terminal_outcome=terminal_outcome,
             )
             if transition_reason is not None:
-                transition_meta = (
-                    state_fsd_meta if isinstance(state_fsd_meta, Mapping) else {}
-                )
-                transition_backoff_s, transition_should_log = (
-                    _next_transition_backoff(
-                        (
-                            str(raw_state or ""),
-                            phase_now,
-                            str(transition_meta.get("actionable")),
-                            bool(getattr(state_sample, "hold_untrusted", False)),
-                            transition_reason,
-                            summary.get("ante"),
-                            summary.get("round"),
-                        ),
-                        now_mono=time.monotonic(),
-                    )
+                transition_meta = state_fsd_meta if isinstance(state_fsd_meta, Mapping) else {}
+                transition_backoff_s, transition_should_log = _next_transition_backoff(
+                    (
+                        str(raw_state or ""),
+                        phase_now,
+                        str(transition_meta.get("actionable")),
+                        bool(getattr(state_sample, "hold_untrusted", False)),
+                        transition_reason,
+                        summary.get("ante"),
+                        summary.get("round"),
+                    ),
+                    now_mono=time.monotonic(),
                 )
                 if transition_should_log:
                     legal_count_dbg = (
-                        mask.get("legal_action_count")
-                        if isinstance(mask, Mapping)
-                        else None
+                        mask.get("legal_action_count") if isinstance(mask, Mapping) else None
                     )
                     _append_jsonl(
                         args.log_jsonl,
@@ -8667,12 +8276,8 @@ def _run_agent_locked(
                             "raw_state": raw_state,
                             "actionable": transition_meta.get("actionable"),
                             "phase_ready": transition_meta.get("phase_ready"),
-                            "round_eval_ready": transition_meta.get(
-                                "round_eval_ready"
-                            ),
-                            "hold_untrusted": bool(
-                                getattr(state_sample, "hold_untrusted", False)
-                            ),
+                            "round_eval_ready": transition_meta.get("round_eval_ready"),
+                            "hold_untrusted": bool(getattr(state_sample, "hold_untrusted", False)),
                             "legal_action_count": legal_count_dbg,
                             "dry_run": bool(args.dry_run),
                         },
@@ -8700,8 +8305,7 @@ def _run_agent_locked(
                 and agent_fsm.cached_decision is not None
                 and agent_fsm.cached_decision.decision is not None
                 and (
-                    agent_fsm.state
-                    in (AgentFSMState.AWAIT_MANUAL, AgentFSMState.AWAIT_CONFIRM)
+                    agent_fsm.state in (AgentFSMState.AWAIT_MANUAL, AgentFSMState.AWAIT_CONFIRM)
                     or (
                         agent_fsm.state == AgentFSMState.EXECUTING
                         and agent_fsm.confirm_accepted_for_board
@@ -8712,18 +8316,14 @@ def _run_agent_locked(
                 _sync_hud_control()
                 cached_dec = agent_fsm.cached_decision.decision
                 cached_auth = agent_fsm.authorize_execution(
-                    decision_should_execute=bool(
-                        getattr(cached_dec, "should_execute", True)
-                    ),
+                    decision_should_execute=bool(getattr(cached_dec, "should_execute", True)),
                     dwell_ready=True,
                 )
                 if not cached_auth.should_execute:
                     _emit_hud(agent_fsm.state.value)
                     if args.dry_run:
                         break
-                    _sleep_with_heartbeat(
-                        agent_fsm.poll_interval_s(IDLE_BACKOFF_MIN_S)
-                    )
+                    _sleep_with_heartbeat(agent_fsm.poll_interval_s(IDLE_BACKOFF_MIN_S))
                     continue
                 decision = cached_dec
                 inference_ms = float(last_inference_ms)
@@ -8732,9 +8332,7 @@ def _run_agent_locked(
                     "infer_with_pad_ms": _rounded_ms_or_none(infer_with_pad_ms),
                     "infer_cold_start": False,
                     "infer_passes_for_step": int(infer_passes_for_step),
-                    "infer_first_pass_ms": _rounded_ms_or_none(
-                        infer_first_pass_ms
-                    ),
+                    "infer_first_pass_ms": _rounded_ms_or_none(infer_first_pass_ms),
                     "infer_first_pass_with_pad_ms": _rounded_ms_or_none(
                         infer_first_pass_with_pad_ms
                     ),
@@ -8751,9 +8349,8 @@ def _run_agent_locked(
                     current_player_view = (
                         state_sample.player_view if state_sample is not None else None
                     )
-                    if (
-                        current_player_view is not None
-                        and _has_native_player_view_live_frame(policy)
+                    if current_player_view is not None and _has_native_player_view_live_frame(
+                        policy
                     ):
                         physics_hint = None
                         probe_detail = None
@@ -8799,10 +8396,7 @@ def _run_agent_locked(
                                         player_view=player_view,
                                         max_candidates=int(args.live_overlap_candidates_m),
                                     )
-                                    if (
-                                        isinstance(candidate_raw, tuple)
-                                        and len(candidate_raw) == 2
-                                    ):
+                                    if isinstance(candidate_raw, tuple) and len(candidate_raw) == 2:
                                         baseline = candidate_raw[0]
                                         candidates = list(candidate_raw[1] or [])
                                 except Exception:
@@ -8818,9 +8412,7 @@ def _run_agent_locked(
                                     probe_detail=probe_detail,
                                     player_view=player_view,
                                 )
-                            policy_timing_snapshot = getattr(
-                                policy, "last_timing_info", None
-                            )
+                            policy_timing_snapshot = getattr(policy, "last_timing_info", None)
                             cached = {
                                 "key": fp_key,
                                 "phase": phase_now,
@@ -8854,9 +8446,7 @@ def _run_agent_locked(
                         if obs_payload is None or not candidates:
                             decision = baseline
                             last_overlap_pimc_status = "fallback_no_candidates"
-                            last_overlap_extra = {
-                                "overlap_pimc_fallback_reason": "no_candidates"
-                            }
+                            last_overlap_extra = {"overlap_pimc_fallback_reason": "no_candidates"}
                         else:
                             scheduler_decision = None
                             try:
@@ -8919,9 +8509,7 @@ def _run_agent_locked(
                                     overlap_telemetry.get("overlap_pimc_status") or "on"
                                 )
                                 last_overlap_extra = dict(overlap_telemetry)
-                                overlap_err = last_overlap_extra.get(
-                                    "overlap_pimc_error"
-                                )
+                                overlap_err = last_overlap_extra.get("overlap_pimc_error")
                                 if last_overlap_pimc_status == "error" or overlap_err:
                                     print(
                                         "[balatrobot] overlap PIMC fallback "
@@ -8940,9 +8528,7 @@ def _run_agent_locked(
                                         ante=last_ante,
                                         round=last_round,
                                     )
-                                scheduler_status = str(
-                                    getattr(scheduler_decision, "status", "")
-                                )
+                                scheduler_status = str(getattr(scheduler_decision, "status", ""))
                                 if scheduler_status in ("pending", "idle"):
                                     pending_now = time.monotonic()
                                     if overlap_pending_key != phase_now:
@@ -8951,39 +8537,29 @@ def _run_agent_locked(
                                         overlap_pending_polls = 0
                                     else:
                                         overlap_pending_polls += 1
-                                    pending_elapsed = max(
-                                        0.0, pending_now - overlap_pending_since
-                                    )
+                                    pending_elapsed = max(0.0, pending_now - overlap_pending_since)
                                     if (
-                                        pending_elapsed
-                                        >= LIVE_OVERLAP_PENDING_MAX_WAIT_S
-                                        or overlap_pending_polls
-                                        >= LIVE_OVERLAP_PENDING_MAX_POLLS
+                                        pending_elapsed >= LIVE_OVERLAP_PENDING_MAX_WAIT_S
+                                        or overlap_pending_polls >= LIVE_OVERLAP_PENDING_MAX_POLLS
                                     ):
                                         try:
                                             live_overlap_scheduler.reset()
-                                        except Exception:  # noqa: BLE001
-                                            pass
+                                        except Exception as _exc:  # noqa: BLE001
+                                            _LOG.debug("suppressed non-fatal error at L8544: %s", _exc)  # noqa: E501
                                         decision = baseline
                                         overlap_pending = False
                                         overlap_pending_timeout_fallback = True
-                                        last_overlap_pimc_status = (
-                                            "fallback_pending_timeout"
-                                        )
+                                        last_overlap_pimc_status = "fallback_pending_timeout"
                                         last_overlap_extra = {
                                             **dict(last_overlap_extra),
-                                            "overlap_pimc_fallback_reason": (
-                                                "pending_timeout"
-                                            ),
+                                            "overlap_pimc_fallback_reason": ("pending_timeout"),
                                             "overlap_pimc_pending_polls": int(
                                                 overlap_pending_polls
                                             ),
                                             "overlap_pimc_pending_elapsed_ms": round(
                                                 pending_elapsed * 1000.0, 3
                                             ),
-                                            "overlap_pimc_pending_status": (
-                                                scheduler_status
-                                            ),
+                                            "overlap_pimc_pending_status": (scheduler_status),
                                         }
                                         message = (
                                             "[balatrobot] overlap PIMC "
@@ -9005,18 +8581,13 @@ def _run_agent_locked(
                                                 "wait": "overlap_pimc_pending_timeout",
                                                 "phase": phase_now,
                                                 "scheduler_status": scheduler_status,
-                                                "pending_polls": int(
-                                                    overlap_pending_polls
-                                                ),
+                                                "pending_polls": int(overlap_pending_polls),
                                                 "pending_elapsed_ms": round(
                                                     pending_elapsed * 1000.0, 3
                                                 ),
                                                 "model_action": (
                                                     list(baseline.action)
-                                                    if getattr(
-                                                        baseline, "action", None
-                                                    )
-                                                    is not None
+                                                    if getattr(baseline, "action", None) is not None
                                                     else None
                                                 ),
                                                 **_overlap_record_fields(),
@@ -9037,9 +8608,7 @@ def _run_agent_locked(
                                         snapshot=snapshot,
                                         policy=policy,
                                     )
-                                    mapped_extra = getattr(
-                                        scheduler_decision, "extra", None
-                                    )
+                                    mapped_extra = getattr(scheduler_decision, "extra", None)
                                     if isinstance(mapped_extra, Mapping):
                                         guard_fields = {
                                             key: mapped_extra[key]
@@ -9067,12 +8636,8 @@ def _run_agent_locked(
                                             overlap_telemetry.update(guard_fields)
                                             last_overlap_extra.update(guard_fields)
                                             for key, value in guard_fields.items():
-                                                overlap_telemetry[
-                                                    f"overlap_pimc_{key}"
-                                                ] = value
-                                                last_overlap_extra[
-                                                    f"overlap_pimc_{key}"
-                                                ] = value
+                                                overlap_telemetry[f"overlap_pimc_{key}"] = value
+                                                last_overlap_extra[f"overlap_pimc_{key}"] = value
                     elif live_pimc_controller is not None:
                         explicit_player_view_path = getattr(
                             args, "live_pimc_player_view_path", None
@@ -9098,9 +8663,7 @@ def _run_agent_locked(
                             # Reuse the PlayerView already received by the exporter
                             # state source (no duplicate file/network read or forward).
                             exporter_player_view = (
-                                state_sample.player_view
-                                if state_sample is not None
-                                else None
+                                state_sample.player_view if state_sample is not None else None
                             )
                             decision = live_pimc_controller.decide(
                                 snapshot,
@@ -9165,9 +8728,7 @@ def _run_agent_locked(
                         )
                         if guarded_est_score != decision.expected_score:
                             decision.expected_score = guarded_est_score
-                    infer_with_pad_ms = max(
-                        0.0, (time.perf_counter() - t_inf0) * 1000.0
-                    )
+                    infer_with_pad_ms = max(0.0, (time.perf_counter() - t_inf0) * 1000.0)
                     infer_dwell_pad_ms = _safe_nonneg_ms(last_dwell_pad_ms)
                     # Separate deliberate normal-pacing dwell padding from pure
                     # inference/compute latency.  infer_ms/inference_ms stay the
@@ -9189,9 +8750,7 @@ def _run_agent_locked(
                         "infer_with_pad_ms": _rounded_ms_or_none(infer_with_pad_ms),
                         "infer_cold_start": infer_cold_start,
                         "infer_passes_for_step": int(infer_passes_for_step),
-                        "infer_first_pass_ms": _rounded_ms_or_none(
-                            infer_first_pass_ms
-                        ),
+                        "infer_first_pass_ms": _rounded_ms_or_none(infer_first_pass_ms),
                         "infer_first_pass_with_pad_ms": _rounded_ms_or_none(
                             infer_first_pass_with_pad_ms
                         ),
@@ -9211,9 +8770,7 @@ def _run_agent_locked(
                     )
                     _anomaly_call(
                         "observe_fingerprint_mismatch",
-                        bool(
-                            last_overlap_extra.get("overlap_pimc_fingerprint_mismatch", False)
-                        )
+                        bool(last_overlap_extra.get("overlap_pimc_fingerprint_mismatch", False))
                         if isinstance(last_overlap_extra, Mapping)
                         else False,
                         step=step,
@@ -9248,9 +8805,7 @@ def _run_agent_locked(
                         "model_ms": round(model_ms, 3),
                         "rpc_ms": round(gamestate_rpc_ms, 3),
                         "infer_ms": _rounded_ms_or_none(inference_error_elapsed_ms),
-                        "infer_with_pad_ms": _rounded_ms_or_none(
-                            inference_error_with_pad_ms
-                        ),
+                        "infer_with_pad_ms": _rounded_ms_or_none(inference_error_with_pad_ms),
                         "infer_cold_start": None,
                         "infer_passes_for_step": None,
                         "infer_first_pass_ms": None,
@@ -9263,13 +8818,9 @@ def _run_agent_locked(
                         inference_error_record["pimc_ms"] = round(pimc_ms, 3)
                         inference_error_record["pimc_status"] = pimc_status
                     inference_error_record.update(
-                        _overlap_record_fields(
-                            infer_with_pad_ms=inference_error_with_pad_ms
-                        )
+                        _overlap_record_fields(infer_with_pad_ms=inference_error_with_pad_ms)
                     )
-                    inference_error_record.update(
-                        _live_physics_record_fields(policy)
-                    )
+                    inference_error_record.update(_live_physics_record_fields(policy))
                     _append_jsonl(args.log_jsonl, inference_error_record)
                     _observe_committed_infer_latency(
                         stage="inference_error",
@@ -9327,9 +8878,7 @@ def _run_agent_locked(
                         "action_rpc_ms": None,
                         "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                         "dry_run": bool(args.dry_run),
-                        **_overlap_record_fields(
-                            infer_with_pad_ms=infer_with_pad_ms
-                        ),
+                        **_overlap_record_fields(infer_with_pad_ms=infer_with_pad_ms),
                     },
                 )
                 if args.dry_run:
@@ -9398,9 +8947,7 @@ def _run_agent_locked(
                 _emit_hud("PAUSED")
                 if args.dry_run:
                     break
-                _sleep_with_heartbeat(
-                    agent_fsm.poll_interval_s(IDLE_BACKOFF_MIN_S)
-                )
+                _sleep_with_heartbeat(agent_fsm.poll_interval_s(IDLE_BACKOFF_MIN_S))
                 continue
             if agent_fsm.needs_inference(last_board_fingerprint):
                 agent_fsm.record_inference(
@@ -9416,18 +8963,14 @@ def _run_agent_locked(
             )
             if not auth.should_execute:
                 preview_action = (
-                    list(decision.action)
-                    if getattr(decision, "action", None) is not None
-                    else None
+                    list(decision.action) if getattr(decision, "action", None) is not None else None
                 )
                 preview_desc = describe_action(preview_action, snapshot)
                 preview_est = _chosen_play_hand_estimate(
                     snapshot,
                     preview_action,
                     fallback=decision.expected_score,
-                    player_view=(
-                        state_sample.player_view if state_sample is not None else None
-                    ),
+                    player_view=(state_sample.player_view if state_sample is not None else None),
                 )
                 _apply_hud_decision_preview(
                     action=preview_action,
@@ -9470,9 +9013,7 @@ def _run_agent_locked(
                     legal_candidates = 0
                     if isinstance(mask, Mapping):
                         raw_legal = mask.get("legal_action_count")
-                        if isinstance(raw_legal, int) and not isinstance(
-                            raw_legal, bool
-                        ):
+                        if isinstance(raw_legal, int) and not isinstance(raw_legal, bool):
                             legal_candidates = max(0, raw_legal)
                     if legal_candidates > 0:
                         _anomaly_call(
@@ -9509,19 +9050,13 @@ def _run_agent_locked(
                             "rpc_ms": round(gamestate_rpc_ms, 3),
                             "infer_ms": _rounded_ms_or_none(inference_ms),
                             **infer_metric_fields,
-                            "gamestate_rpc_ms": _rounded_ms_or_none(
-                                gamestate_rpc_ms
-                            ),
+                            "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
                             "action_rpc_ms": None,
-                            "step_total_ms": _rounded_ms_or_none(
-                                _elapsed_ms(t_step0)
-                            ),
+                            "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                             "dry_run": bool(args.dry_run),
                             "error": note,
                             "ui_retry": no_action_ui_retry,
-                            **_overlap_record_fields(
-                                infer_with_pad_ms=infer_with_pad_ms
-                            ),
+                            **_overlap_record_fields(infer_with_pad_ms=infer_with_pad_ms),
                             **_live_physics_record_fields(policy),
                             **(
                                 {
@@ -9564,9 +9099,7 @@ def _run_agent_locked(
                                 infer_cold_start=infer_cold_start,
                                 infer_passes_for_step=infer_passes_for_step,
                                 infer_first_pass_ms=infer_first_pass_ms,
-                                infer_first_pass_with_pad_ms=(
-                                    infer_first_pass_with_pad_ms
-                                ),
+                                infer_first_pass_with_pad_ms=(infer_first_pass_with_pad_ms),
                                 gamestate_rpc_ms=gamestate_rpc_ms,
                                 action_rpc_ms=None,
                                 step_total_ms=_elapsed_ms(t_step0),
@@ -9587,17 +9120,15 @@ def _run_agent_locked(
                     ):
                         pre_dispatch_reason = "no_blind_on_deck_refusal_cooldown"
                     else:
-                        pre_dispatch_reason = (
-                            action_barrier.pre_dispatch_block_reason(
-                                action_name,
-                                snapshot,
-                                state_fsd_meta,
-                                source=sample_src,
-                            )
+                        pre_dispatch_reason = action_barrier.pre_dispatch_block_reason(
+                            action_name,
+                            snapshot,
+                            state_fsd_meta,
+                            source=sample_src,
                         )
-                    if (
-                        overlap_pending_timeout_fallback
-                        and pre_dispatch_reason in ("phase_not_ready", "debounce_wait")
+                    if overlap_pending_timeout_fallback and pre_dispatch_reason in (
+                        "phase_not_ready",
+                        "debounce_wait",
                     ):
                         # Bounded non-absorbing fallback after overlap PIMC
                         # pending/idle timeout: do not stall forever on
@@ -9619,9 +9150,7 @@ def _run_agent_locked(
                             _set_hud_busy_status(None)
                             t_deb0 = time.perf_counter()
                             time.sleep(min(debounce_rem_s, 0.25))
-                            deb_ms = _safe_nonneg_ms(
-                                (time.perf_counter() - t_deb0) * 1000.0
-                            )
+                            deb_ms = _safe_nonneg_ms((time.perf_counter() - t_deb0) * 1000.0)
                             action_barrier.record_debounce_sleep(deb_ms)
                             now_mono = time.monotonic()
                         if not action_barrier.check_pre_dispatch(
@@ -9655,10 +9184,7 @@ def _run_agent_locked(
                             now=now_mono,
                         )
                         reason_key = f"{state_fp}|{action_name}|{pre_dispatch_reason}"
-                        if (
-                            pre_dispatch_reason
-                            == "no_blind_on_deck_refusal_cooldown"
-                        ):
+                        if pre_dispatch_reason == "no_blind_on_deck_refusal_cooldown":
                             # Deterministic refusal cooldown latch: bounded safe
                             # wait, no hot retry on unchanged unprepared state.
                             if (
@@ -9726,9 +9252,7 @@ def _run_agent_locked(
                             )
                             if wait_s > 0:
                                 time.sleep(wait_s)
-                        elif (
-                            held_s < BLIND_SELECT_PRECONDITION_HOLD_MAX_S
-                        ):
+                        elif held_s < BLIND_SELECT_PRECONDITION_HOLD_MAX_S:
                             if (
                                 blind_precondition_last_log_at <= 0.0
                                 or (now_mono - blind_precondition_last_log_at)
@@ -9753,15 +9277,9 @@ def _run_agent_locked(
                                 loop_budget_step = max(0, loop_budget_step - 1)
                             time.sleep(BLIND_SELECT_PRECONDITION_HOLD_POLL_S)
                         else:
-                            resync_ok, resync_error = (
-                                _resync_unprepared_blind_state()
-                            )
-                            blink_wait_s = (
-                                BLIND_SELECT_PRECONDITION_RESYNC_COOLDOWN_S
-                            )
-                            blind_precondition_cooldown_until = (
-                                now_mono + blink_wait_s
-                            )
+                            resync_ok, resync_error = _resync_unprepared_blind_state()
+                            blink_wait_s = BLIND_SELECT_PRECONDITION_RESYNC_COOLDOWN_S
+                            blind_precondition_cooldown_until = now_mono + blink_wait_s
                             blind_precondition_cooldown_fp = state_fp
                             action_barrier.clear_pre_dispatch_hold()
                             print(
@@ -9805,27 +9323,20 @@ def _run_agent_locked(
                 display_commands = list(commands)
                 exec_commands = list(commands)
                 is_play_hand = bool(chosen_action) and str(chosen_action[0]) == "PlayHand"
-                auto_joker_reorder = bool(
-                    getattr(args, "auto_joker_reorder", True)
-                )
-                auto_card_reorder = bool(
-                    getattr(args, "auto_card_reorder", True)
-                )
+                auto_joker_reorder = bool(getattr(args, "auto_joker_reorder", True))
+                auto_card_reorder = bool(getattr(args, "auto_card_reorder", True))
                 if auto_joker_reorder and is_play_hand:
                     if not reordered_this_state:
                         native_reorder_plan = compute_joker_reorder(snapshot)
                         arithmetic_reorder_plan = compute_arithmetic_joker_reorder(
                             snapshot,
                             tracker=(
-                                amber_acorn_tracker
-                                if amber_acorn_tracker.is_active
-                                else None
+                                amber_acorn_tracker if amber_acorn_tracker.is_active else None
                             ),
                         )
                         if (
                             isinstance(arithmetic_reorder_plan, Mapping)
-                            and arithmetic_reorder_plan.get("planner")
-                            == "amber_acorn_belief"
+                            and arithmetic_reorder_plan.get("planner") == "amber_acorn_belief"
                         ):
                             # Active Amber Acorn public deduction plan takes
                             # precedence over native/public arithmetic plans.
@@ -9849,12 +9360,8 @@ def _run_agent_locked(
                                 format_joker_reorder_log(joker_reorder_plan),
                                 flush=True,
                             )
-                            target_order = [
-                                int(i) for i in joker_reorder_plan["target_order"]
-                            ]
-                            reorder_cmd = RPCCommand(
-                                "rearrange", {"jokers": target_order}
-                            )
+                            target_order = [int(i) for i in joker_reorder_plan["target_order"]]
+                            reorder_cmd = RPCCommand("rearrange", {"jokers": target_order})
                             joker_pre_commands.append(reorder_cmd)
                             if not args.dry_run:
                                 joker_reorder_stats["joker_reorders_attempted"] += 1
@@ -9868,30 +9375,18 @@ def _run_agent_locked(
                         joker_reorder_plan = None
                 if auto_joker_reorder and auto_card_reorder and is_play_hand:
                     if not hand_reordered_this_state:
-                        hand_view = (
-                            state_sample.player_view
-                            if state_sample is not None
-                            else None
-                        )
+                        hand_view = state_sample.player_view if state_sample is not None else None
                         joker_target_for_view: list[int] | None = None
                         if (
                             isinstance(joker_reorder_plan, Mapping)
                             and bool(joker_reorder_plan.get("should_rearrange"))
-                            and isinstance(
-                                joker_reorder_plan.get("target_order"), (list, tuple)
-                            )
+                            and isinstance(joker_reorder_plan.get("target_order"), (list, tuple))
                         ):
                             joker_target_for_view = [
-                                int(i)
-                                for i in joker_reorder_plan["target_order"]
+                                int(i) for i in joker_reorder_plan["target_order"]
                             ]
-                        elif (
-                            last_reorder_state_fp == state_fp
-                            and applied_joker_target_order
-                        ):
-                            joker_target_for_view = list(
-                                applied_joker_target_order
-                            )
+                        elif last_reorder_state_fp == state_fp and applied_joker_target_order:
+                            joker_target_for_view = list(applied_joker_target_order)
                         if joker_target_for_view is not None:
                             hand_view = apply_joker_order_to_player_view(
                                 hand_view, joker_target_for_view
@@ -9907,7 +9402,7 @@ def _run_agent_locked(
                             hand_reorder_plan = compute_hand_reorder(
                                 hand_view, selected_play_indices
                             )
-                        except (KeyboardInterrupt, SystemExit):
+                        except KeyboardInterrupt, SystemExit:
                             raise
                         except BaseException as exc:  # noqa: BLE001 - fail-safe
                             hand_reorder_plan = {
@@ -9933,18 +9428,11 @@ def _run_agent_locked(
                                 format_hand_reorder_log(hand_reorder_plan),
                                 flush=True,
                             )
-                            hand_target_order = [
-                                int(i)
-                                for i in hand_reorder_plan["target_order"]
-                            ]
-                            hand_reorder_cmd = RPCCommand(
-                                "rearrange", {"hand": hand_target_order}
-                            )
+                            hand_target_order = [int(i) for i in hand_reorder_plan["target_order"]]
+                            hand_reorder_cmd = RPCCommand("rearrange", {"hand": hand_target_order})
                             hand_pre_commands.append(hand_reorder_cmd)
                             if not args.dry_run:
-                                hand_reorder_stats[
-                                    "hand_reorders_attempted"
-                                ] += 1
+                                hand_reorder_stats["hand_reorders_attempted"] += 1
                                 hand_reordered_this_state = True
                                 last_hand_reorder_state_fp = state_fp
                         else:
@@ -9960,16 +9448,12 @@ def _run_agent_locked(
                     ]
                     if not args.dry_run:
                         exec_commands = display_commands
-                desc = describe_action(
-                    chosen_action, snapshot, joker_reorder=joker_reorder_plan
-                )
+                desc = describe_action(chosen_action, snapshot, joker_reorder=joker_reorder_plan)
                 action_est_score = _chosen_play_hand_estimate(
                     snapshot,
                     chosen_action,
                     fallback=decision.expected_score,
-                    player_view=(
-                        state_sample.player_view if state_sample is not None else None
-                    ),
+                    player_view=(state_sample.player_view if state_sample is not None else None),
                 )
                 step_top_actions, step_selected_action = build_top_actions_and_selected(
                     decision,
@@ -10001,16 +9485,12 @@ def _run_agent_locked(
                 last_pimc_status = pimc_status
                 if not args.dry_run:
                     pre_status = (
-                        "PAUSED"
-                        if paused
-                        else ("DWELL" if last_dwell_active else "THINKING")
+                        "PAUSED" if paused else ("DWELL" if last_dwell_active else "THINKING")
                     )
                     _emit_hud(pre_status, force=True)
                 action_desc = _format_commands(display_commands)
                 p_win_txt = (
-                    f"{decision.p_win * 100.0:.1f}%"
-                    if decision.p_win is not None
-                    else "n/a"
+                    f"{decision.p_win * 100.0:.1f}%" if decision.p_win is not None else "n/a"
                 )
                 line = (
                     f"[step {step}] {summary['phase']} ante={summary['ante']} "
@@ -10020,7 +9500,10 @@ def _run_agent_locked(
                     f"rpc={action_desc} infer={inference_ms:.1f}ms "
                     f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
                 )
-                if str(chosen_action[0]) in ("PickPackCard", "UseConsumable") or target_telemetry["hand_targets"]:
+                if (
+                    str(chosen_action[0]) in ("PickPackCard", "UseConsumable")
+                    or target_telemetry["hand_targets"]
+                ):
                     line += (
                         f" hand_targets={json.dumps(target_telemetry['hand_targets'])}"
                         f" target_source={target_telemetry['target_source']}"
@@ -10029,7 +9512,7 @@ def _run_agent_locked(
                 if reroll_guard_info:
                     line += (
                         f" rerolls_this_shop={int(reroll_guard_info.get('rerolls_this_shop', 0))}"
-                        f" reroll_guard_overridden={bool(reroll_guard_info.get('guard_overridden', False))}"
+                        f" reroll_guard_overridden={bool(reroll_guard_info.get('guard_overridden', False))}"  # noqa: E501
                     )
                 if used_fallback:
                     line += f" fallback=({note})"
@@ -10052,9 +9535,7 @@ def _run_agent_locked(
                     last_hand_targets = list(target_telemetry["hand_targets"])
                     last_target_source = str(target_telemetry["target_source"])
                     last_target_mask = int(target_telemetry["target_mask"])
-                    last_rerolls_this_shop = int(
-                        reroll_guard_info.get("rerolls_this_shop", 0)
-                    )
+                    last_rerolls_this_shop = int(reroll_guard_info.get("rerolls_this_shop", 0))
                     last_reroll_guard_overridden = bool(
                         reroll_guard_info.get("guard_overridden", False)
                     )
@@ -10079,15 +9560,12 @@ def _run_agent_locked(
                             "method": commands[0].method,
                             "params": commands[0].params,
                             "commands": [
-                                {"method": c.method, "params": c.params}
-                                for c in display_commands
+                                {"method": c.method, "params": c.params} for c in display_commands
                             ],
                             "hand_targets": list(target_telemetry["hand_targets"]),
                             "target_source": target_telemetry["target_source"],
                             "target_mask": int(target_telemetry["target_mask"]),
-                            "rerolls_this_shop": int(
-                                reroll_guard_info.get("rerolls_this_shop", 0)
-                            ),
+                            "rerolls_this_shop": int(reroll_guard_info.get("rerolls_this_shop", 0)),
                             "reroll_guard_overridden": bool(
                                 reroll_guard_info.get("guard_overridden", False)
                             ),
@@ -10102,24 +9580,18 @@ def _run_agent_locked(
                             "subset_ms": round(subset_ms, 3),
                             "model_ms": round(model_ms, 3),
                             "rpc_ms": round(gamestate_rpc_ms, 3),
-                            "gamestate_rpc_ms": _rounded_ms_or_none(
-                                gamestate_rpc_ms
-                            ),
+                            "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
                             "action_rpc_ms": 0.0,
                             "infer_ms": _rounded_ms_or_none(inference_ms),
                             **infer_metric_fields,
-                            "step_total_ms": _rounded_ms_or_none(
-                                _elapsed_ms(t_step0)
-                            ),
+                            "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                             "dry_run": True,
                             "fallback": used_fallback,
                             "fallback_note": note,
                             "last_deck": last_deck,
                             "last_stake": last_stake,
                             "repeat_last_run": repeat_last_run,
-                            **_overlap_record_fields(
-                                infer_with_pad_ms=infer_with_pad_ms
-                            ),
+                            **_overlap_record_fields(infer_with_pad_ms=infer_with_pad_ms),
                             **_live_physics_record_fields(policy),
                             **(
                                 {
@@ -10161,9 +9633,7 @@ def _run_agent_locked(
                                 infer_cold_start=infer_cold_start,
                                 infer_passes_for_step=infer_passes_for_step,
                                 infer_first_pass_ms=infer_first_pass_ms,
-                                infer_first_pass_with_pad_ms=(
-                                    infer_first_pass_with_pad_ms
-                                ),
+                                infer_first_pass_with_pad_ms=(infer_first_pass_with_pad_ms),
                                 gamestate_rpc_ms=gamestate_rpc_ms,
                                 action_rpc_ms=0.0,
                                 step_total_ms=_elapsed_ms(t_step0),
@@ -10204,9 +9674,7 @@ def _run_agent_locked(
                         exit_code = 1
                         pack_timeout_reconcile_exhausted = True
                         break
-                    inv_pack = getattr(
-                        live_state_source, "invalidate_cached_view", None
-                    )
+                    inv_pack = getattr(live_state_source, "invalidate_cached_view", None)
                     if callable(inv_pack):
                         with contextlib.suppress(Exception):
                             inv_pack()
@@ -10216,7 +9684,7 @@ def _run_agent_locked(
                 if args.mode == "step":
                     try:
                         answer = input("Press Enter to execute (q + Enter to quit): ")
-                    except (EOFError, KeyboardInterrupt):
+                    except EOFError, KeyboardInterrupt:
                         print("\n[balatrobot] step aborted; exiting safely.")
                         return exit_code
                     if answer.strip().lower() in ("q", "quit", "exit"):
@@ -10243,16 +9711,12 @@ def _run_agent_locked(
                 ui_retry_exhausted = False
                 ui_retry_last_error: str | None = None
                 carried_ui_retry = (
-                    pending_ui_retry
-                    if used_fallback and pending_ui_retry is not None
-                    else None
+                    pending_ui_retry if used_fallback and pending_ui_retry is not None else None
                 )
                 ui_retry_max_attempts = ui_retry_max_retries + 1
                 _set_hud_busy_status("ANIMATING")
                 if chosen_action and action_barrier.is_ready:
-                    action_barrier.begin_dispatch(
-                        str(chosen_action[0]), snapshot, state_fsd_meta
-                    )
+                    action_barrier.begin_dispatch(str(chosen_action[0]), snapshot, state_fsd_meta)
                 joker_rearrange_failed_this_dispatch = False
                 for cmd in exec_commands:
                     is_reorder_cmd = (
@@ -10303,8 +9767,7 @@ def _run_agent_locked(
                         ) as exc:
                             ui_class = classify_transient_ui_error(exc)
                             blind_transition_error = (
-                                ui_class is not None
-                                and is_blind_transition_error(exc)
+                                ui_class is not None and is_blind_transition_error(exc)
                             )
                             error_name = str(getattr(exc, "error_name", "") or "")
                             error_code = getattr(exc, "code", None)
@@ -10484,8 +9947,8 @@ def _run_agent_locked(
                                         probe_gs = client.gamestate()
                                         _note_rpc_success()
                                         _anomaly_call("observe_rpc_success")
-                                        probe_snapshot, _probe_mask = (
-                                            state_translator.translate(probe_gs)
+                                        probe_snapshot, _probe_mask = state_translator.translate(
+                                            probe_gs
                                         )
                                     except Exception as probe_exc:  # noqa: BLE001
                                         last_probe_phase = "probe_error"
@@ -10497,9 +9960,7 @@ def _run_agent_locked(
                                             flush=True,
                                         )
                                         continue
-                                    last_probe_phase = str(
-                                        probe_snapshot.get("phase") or ""
-                                    )
+                                    last_probe_phase = str(probe_snapshot.get("phase") or "")
                                     probe_fp = _gamestate_fingerprint(probe_snapshot)
                                     if (
                                         probe_fp != state_fp
@@ -10568,9 +10029,7 @@ def _run_agent_locked(
                                 # timeout; grant a bounded post-timeout
                                 # reconcile window for settled proof rather
                                 # than an already-expired absolute deadline.
-                                reconcile_cap_s = float(
-                                    ACTION_TRANSITION_RECONCILE_MAX_S
-                                )
+                                reconcile_cap_s = float(ACTION_TRANSITION_RECONCILE_MAX_S)
                                 if not isinstance(state_fsd_meta, Mapping):
                                     reconcile_cap_s = min(
                                         reconcile_cap_s,
@@ -10598,9 +10057,7 @@ def _run_agent_locked(
                                             # F8 HUD pause during reconcile:
                                             # never promote/dispatch; pause the
                                             # deadline while waiting for resume.
-                                            hold_wait_s = float(
-                                                ACTION_TRANSITION_RECONCILE_POLL_S
-                                            )
+                                            hold_wait_s = float(ACTION_TRANSITION_RECONCILE_POLL_S)
                                             threading.Event().wait(hold_wait_s)
                                             reconcile_deadline += hold_wait_s
                                             continue
@@ -10636,21 +10093,15 @@ def _run_agent_locked(
                                                         "receiver is not started"
                                                         in str(probe_reason or "")
                                                     ):
-                                                        probe_sample = (
-                                                            live_state_source.fetch()
-                                                        )
+                                                        probe_sample = live_state_source.fetch()
                                                 else:
-                                                    probe_sample = (
-                                                        live_state_source.fetch()
-                                                    )
+                                                    probe_sample = live_state_source.fetch()
                                             else:
                                                 probe_sample = live_state_source.fetch()
                                         except Exception:  # noqa: BLE001
                                             probe_sample = None
                                         if probe_sample is not None:
-                                            probe_meta_for_hold = _sample_fsd_meta(
-                                                probe_sample
-                                            )
+                                            probe_meta_for_hold = _sample_fsd_meta(probe_sample)
                                             probe_snapshot_raw = getattr(
                                                 probe_sample, "snapshot", None
                                             )
@@ -10660,33 +10111,25 @@ def _run_agent_locked(
                                             probe_phase_for_hold = str(
                                                 (
                                                     probe_snapshot_raw.get("phase")
-                                                    if isinstance(
-                                                        probe_snapshot_raw, Mapping
-                                                    )
+                                                    if isinstance(probe_snapshot_raw, Mapping)
                                                     else None
                                                 )
                                                 or (
                                                     probe_gamestate_raw.get("state")
-                                                    if isinstance(
-                                                        probe_gamestate_raw, Mapping
-                                                    )
+                                                    if isinstance(probe_gamestate_raw, Mapping)
                                                     else ""
                                                 )
                                                 or ""
                                             ).lower()
-                                            if (
-                                                _overlay_hold_reason(
-                                                    probe_meta_for_hold,
-                                                    probe_phase_for_hold,
-                                                    None,
-                                                )
-                                                is not None
-                                                or bool(
-                                                    getattr(
-                                                        probe_sample,
-                                                        "hold_untrusted",
-                                                        False,
-                                                    )
+                                            if _overlay_hold_reason(
+                                                probe_meta_for_hold,
+                                                probe_phase_for_hold,
+                                                None,
+                                            ) is not None or bool(
+                                                getattr(
+                                                    probe_sample,
+                                                    "hold_untrusted",
+                                                    False,
                                                 )
                                             ):
                                                 hold_wait_s = float(
@@ -10695,21 +10138,13 @@ def _run_agent_locked(
                                                 threading.Event().wait(hold_wait_s)
                                                 reconcile_deadline += hold_wait_s
                                                 continue
-                                            probe_snapshot = getattr(
-                                                probe_sample, "snapshot", None
-                                            )
-                                            if not isinstance(
-                                                probe_snapshot, Mapping
-                                            ):
-                                                probe_gs = getattr(
-                                                    probe_sample, "gamestate", None
-                                                )
+                                            probe_snapshot = getattr(probe_sample, "snapshot", None)
+                                            if not isinstance(probe_snapshot, Mapping):
+                                                probe_gs = getattr(probe_sample, "gamestate", None)
                                                 if isinstance(probe_gs, Mapping):
                                                     try:
                                                         probe_snapshot, _ = (
-                                                            state_translator.translate(
-                                                                probe_gs
-                                                            )
+                                                            state_translator.translate(probe_gs)
                                                         )
                                                     except Exception:  # noqa: BLE001
                                                         probe_snapshot = None
@@ -10739,15 +10174,11 @@ def _run_agent_locked(
                                                         time.perf_counter() - t_cmd0
                                                     ) * 1000.0
                                                     break
-                                        remaining_s = (
-                                            reconcile_deadline - time.perf_counter()
-                                        )
+                                        remaining_s = reconcile_deadline - time.perf_counter()
                                         if remaining_s <= 0.0:
                                             break
                                         sleep_s = min(
-                                            float(
-                                                ACTION_TRANSITION_RECONCILE_POLL_S
-                                            ),
+                                            float(ACTION_TRANSITION_RECONCILE_POLL_S),
                                             remaining_s,
                                         )
                                         if sleep_s > 0.0:
@@ -10758,9 +10189,7 @@ def _run_agent_locked(
                                     if reconciled_sample is not None:
                                         rec_obs_local = (
                                             reconciled_snapshot
-                                            if isinstance(
-                                                reconciled_snapshot, Mapping
-                                            )
+                                            if isinstance(reconciled_snapshot, Mapping)
                                             else getattr(
                                                 reconciled_sample,
                                                 "snapshot",
@@ -10773,13 +10202,8 @@ def _run_agent_locked(
                                                 "gamestate",
                                                 None,
                                             )
-                                        rec_meta_local = _sample_fsd_meta(
-                                            reconciled_sample
-                                        )
-                                        if (
-                                            action_barrier.state
-                                            is BarrierState.DISPATCHING
-                                        ):
+                                        rec_meta_local = _sample_fsd_meta(reconciled_sample)
+                                        if action_barrier.state is BarrierState.DISPATCHING:
                                             action_barrier.mark_dispatched()
                                         action_barrier.observe(
                                             rec_obs_local,
@@ -10787,8 +10211,7 @@ def _run_agent_locked(
                                             source=reconciled_source,
                                         )
                                         if (
-                                            action_barrier.state
-                                            is BarrierState.IDLE_READY
+                                            action_barrier.state is BarrierState.IDLE_READY
                                             and getattr(
                                                 reconciled_sample,
                                                 "source",
@@ -10812,9 +10235,7 @@ def _run_agent_locked(
                                                     reconciled_sample,
                                                     reconciled_source,
                                                 )
-                                                skip_invalidate_after_reconcile = (
-                                                    True
-                                                )
+                                                skip_invalidate_after_reconcile = True
                                     if action_barrier.state is not BarrierState.IDLE_READY:
                                         reconciled = False
                                 if reconciled:
@@ -10839,8 +10260,7 @@ def _run_agent_locked(
                                 (BalatroBotTransportError, ActionTransportError),
                             )
                             transport_error = (
-                                f"{type(exc).__name__}: {exc} "
-                                f"(error_class={transport_class})"
+                                f"{type(exc).__name__}: {exc} (error_class={transport_class})"
                             )
                             _anomaly_call(
                                 "observe_transport_error",
@@ -10865,16 +10285,12 @@ def _run_agent_locked(
                                 joker_reorder_stats["joker_reorders_succeeded"] += 1
                                 if (
                                     isinstance(joker_reorder_plan, Mapping)
-                                    and joker_reorder_plan.get("planner")
-                                    == "amber_acorn_belief"
+                                    and joker_reorder_plan.get("planner") == "amber_acorn_belief"
                                 ):
                                     amber_acorn_tracker.apply_reorder(
                                         [
                                             int(i)
-                                            for i in (
-                                                joker_reorder_plan.get("target_order")
-                                                or []
-                                            )
+                                            for i in (joker_reorder_plan.get("target_order") or [])
                                         ]
                                     )
                             elif is_hand_reorder_cmd:
@@ -10927,24 +10343,20 @@ def _run_agent_locked(
                         ]
                     if carried_ui_retry is not None:
                         retried_action = list(
-                            carried_ui_retry.get("retried_action")
-                            or chosen_action
+                            carried_ui_retry.get("retried_action") or chosen_action
                         )
                         eventual_outcome = (
                             "fallback"
                             if not refusal_error and not transport_error
                             else "fallback_failed"
                         )
-                        total_attempts = int(
-                            carried_ui_retry.get("attempts", 0)
-                        ) + ui_retry_retries_used
-                        total_retries = int(
-                            carried_ui_retry.get("retries", 0)
-                        ) + ui_retry_retries_used
-                        error_class = (
-                            ui_retry_error_class
-                            or carried_ui_retry.get("error_class")
+                        total_attempts = (
+                            int(carried_ui_retry.get("attempts", 0)) + ui_retry_retries_used
                         )
+                        total_retries = (
+                            int(carried_ui_retry.get("retries", 0)) + ui_retry_retries_used
+                        )
+                        error_class = ui_retry_error_class or carried_ui_retry.get("error_class")
                     else:
                         retried_action = list(chosen_action)
                         if transport_error is not None:
@@ -10970,9 +10382,7 @@ def _run_agent_locked(
                         "eventual_outcome": eventual_outcome,
                         "outcome": eventual_outcome,
                         "fallback_action": (
-                            list(chosen_action)
-                            if carried_ui_retry is not None
-                            else None
+                            list(chosen_action) if carried_ui_retry is not None else None
                         ),
                     }
                 recv_timing = (
@@ -10981,16 +10391,13 @@ def _run_agent_locked(
                     else getattr(live_state_source, "last_recv_timing", None)
                 )
                 rt_map = recv_timing if isinstance(recv_timing, Mapping) else {}
-                fsd_meta_map = (
-                    state_fsd_meta if isinstance(state_fsd_meta, Mapping) else {}
-                )
+                fsd_meta_map = state_fsd_meta if isinstance(state_fsd_meta, Mapping) else {}
                 t1_recv_wait = _opt_nonneg_ms(rt_map.get("recv_wait_ms"))
                 t1_json_parse = _opt_nonneg_ms(rt_map.get("json_parse_ms"))
                 t1_translate = _opt_nonneg_ms(rt_map.get("translate_ms"))
                 t1_resync = _opt_nonneg_ms(rt_map.get("resync_ms"))
                 if any(
-                    v is not None
-                    for v in (t1_recv_wait, t1_json_parse, t1_translate, t1_resync)
+                    v is not None for v in (t1_recv_wait, t1_json_parse, t1_translate, t1_resync)
                 ):
                     t1_rpc_pure = round(
                         (t1_recv_wait or 0.0)
@@ -11000,9 +10407,7 @@ def _run_agent_locked(
                         3,
                     )
                 else:
-                    t1_rpc_pure = _opt_nonneg_ms(
-                        max(0.0, gamestate_rpc_ms - last_poll_sleep_ms)
-                    )
+                    t1_rpc_pure = _opt_nonneg_ms(max(0.0, gamestate_rpc_ms - last_poll_sleep_ms))
                 pt_map: Mapping[str, Any] = (
                     policy_timing if isinstance(policy_timing, Mapping) else {}
                 )
@@ -11029,9 +10434,7 @@ def _run_agent_locked(
                     if last_overlap_extra
                     else (pimc_ms if live_pimc_enabled else None)
                 )
-                t3_call = _opt_nonneg_ms(
-                    last_overlap_extra.get("overlap_pimc_call_ms")
-                )
+                t3_call = _opt_nonneg_ms(last_overlap_extra.get("overlap_pimc_call_ms"))
                 t3_stall = _opt_nonneg_ms(
                     last_overlap_extra.get("overlap_pimc_unhidden_stall_ms")
                     if "overlap_pimc_unhidden_stall_ms" in last_overlap_extra
@@ -11041,22 +10444,16 @@ def _run_agent_locked(
                         else None
                     )
                 )
-                t3_lock_wait = _opt_nonneg_ms(
-                    last_overlap_extra.get("overlap_pimc_lock_wait_ms")
-                )
+                t3_lock_wait = _opt_nonneg_ms(last_overlap_extra.get("overlap_pimc_lock_wait_ms"))
                 t3_pending = _opt_nonneg_ms(
                     last_overlap_extra.get("overlap_pimc_pending_elapsed_ms")
                 )
-                t3_fb_reason = str(
-                    last_overlap_extra.get("overlap_pimc_fallback_reason") or ""
-                )
+                t3_fb_reason = str(last_overlap_extra.get("overlap_pimc_fallback_reason") or "")
                 t3_is_fb = bool(
-                    t3_fb_reason
-                    or str(last_overlap_pimc_status).startswith("fallback")
+                    t3_fb_reason or str(last_overlap_pimc_status).startswith("fallback")
                 )
                 t3_is_deadline = any(
-                    tok in t3_fb_reason
-                    for tok in ("timeout", "exhausted", "deadline")
+                    tok in t3_fb_reason for tok in ("timeout", "exhausted", "deadline")
                 )
                 barrier_t = getattr(action_barrier, "last_timing", None)
                 bt_map = barrier_t if isinstance(barrier_t, Mapping) else {}
@@ -11086,9 +10483,7 @@ def _run_agent_locked(
                     "t3_pimc_call_ms": t3_call,
                     "t3_pimc_stall_ms": t3_stall,
                     "t3_pimc_lock_wait_ms": t3_lock_wait,
-                    "t3_pimc_dwell_pad_ms": round(
-                        _safe_nonneg_ms(last_dwell_pad_ms), 3
-                    ),
+                    "t3_pimc_dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
                     "t3_pimc_pending_elapsed_ms": t3_pending,
                     "t3_pimc_fallback": t3_is_fb,
                     "t3_pimc_deadline_exceeded": t3_is_deadline,
@@ -11097,23 +10492,16 @@ def _run_agent_locked(
                             "is_blind_boundary",
                             bool(
                                 chosen_action
-                                and str(chosen_action[0])
-                                in ("SelectBlind", "SkipBlind")
+                                and str(chosen_action[0]) in ("SelectBlind", "SkipBlind")
                             ),
                         )
                     ),
-                    "t4_pre_dispatch_hold_ms": _opt_nonneg_ms(
-                        bt_map.get("pre_dispatch_hold_ms")
-                    ),
-                    "t4_debounce_sleep_ms": _opt_nonneg_ms(
-                        bt_map.get("debounce_sleep_ms")
-                    ),
+                    "t4_pre_dispatch_hold_ms": _opt_nonneg_ms(bt_map.get("pre_dispatch_hold_ms")),
+                    "t4_debounce_sleep_ms": _opt_nonneg_ms(bt_map.get("debounce_sleep_ms")),
                     "t4_rpc_ack_ms": t4_rpc_ack,
                     "t4_commit_ms": _opt_nonneg_ms(bt_map.get("commit_ms")),
                     "t4_settle_ms": _opt_nonneg_ms(bt_map.get("settle_ms")),
-                    "t4_total_tempo_ms": _opt_nonneg_ms(
-                        bt_map.get("total_tempo_ms")
-                    ),
+                    "t4_total_tempo_ms": _opt_nonneg_ms(bt_map.get("total_tempo_ms")),
                     "t4_ui_retry_wait_ms": round(max(0.0, ui_wait_val), 3),
                 }
                 latency_tier_collector.record_step(tier_fields)
@@ -11130,15 +10518,12 @@ def _run_agent_locked(
                         "method": commands[0].method,
                         "params": commands[0].params,
                         "commands": [
-                            {"method": c.method, "params": c.params}
-                            for c in exec_commands
+                            {"method": c.method, "params": c.params} for c in exec_commands
                         ],
                         "hand_targets": list(target_telemetry["hand_targets"]),
                         "target_source": target_telemetry["target_source"],
                         "target_mask": int(target_telemetry["target_mask"]),
-                        "rerolls_this_shop": int(
-                            reroll_guard_info.get("rerolls_this_shop", 0)
-                        ),
+                        "rerolls_this_shop": int(reroll_guard_info.get("rerolls_this_shop", 0)),
                         "reroll_guard_overridden": bool(
                             reroll_guard_info.get("guard_overridden", False)
                         ),
@@ -11157,29 +10542,19 @@ def _run_agent_locked(
                         "action_rpc_ms": _rounded_ms_or_none(action_rpc_ms),
                         "infer_ms": _rounded_ms_or_none(inference_ms),
                         **infer_metric_fields,
-                        "step_total_ms": _rounded_ms_or_none(
-                            _elapsed_ms(t_step0)
-                        ),
+                        "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                         **tier_fields,
                         "dry_run": False,
                         "fallback": used_fallback,
                         "fallback_note": note,
                         "error": refusal_error or transport_error,
-                        "action_transition_reconciled": bool(
-                            action_transition_reconciled
-                        ),
-                        "action_transition_reconcile_polls": int(
-                            action_transition_reconcile_polls
-                        ),
+                        "action_transition_reconciled": bool(action_transition_reconciled),
+                        "action_transition_reconcile_polls": int(action_transition_reconcile_polls),
                         "ui_retry": ui_retry_telemetry,
-                        "ui_retry_attempts": int(
-                            ui_retry_telemetry["attempts"]
-                        )
+                        "ui_retry_attempts": int(ui_retry_telemetry["attempts"])
                         if ui_retry_telemetry is not None
                         else 0,
-                        "ui_retry_attempt_count": int(
-                            ui_retry_telemetry["attempts"]
-                        )
+                        "ui_retry_attempt_count": int(ui_retry_telemetry["attempts"])
                         if ui_retry_telemetry is not None
                         else 0,
                         "ui_retry_error_class": (
@@ -11188,10 +10563,7 @@ def _run_agent_locked(
                             else None
                         ),
                         "ui_retry_action": (
-                            list(
-                                ui_retry_telemetry.get("retried_action")
-                                or chosen_action
-                            )
+                            list(ui_retry_telemetry.get("retried_action") or chosen_action)
                             if ui_retry_telemetry is not None
                             else None
                         ),
@@ -11210,9 +10582,7 @@ def _run_agent_locked(
                         "last_deck": last_deck,
                         "last_stake": last_stake,
                         "repeat_last_run": repeat_last_run,
-                        **_overlap_record_fields(
-                            infer_with_pad_ms=infer_with_pad_ms
-                        ),
+                        **_overlap_record_fields(infer_with_pad_ms=infer_with_pad_ms),
                         **_live_physics_record_fields(policy),
                         **(
                             {
@@ -11230,11 +10600,7 @@ def _run_agent_locked(
                     stage=(
                         "step_refusal"
                         if refusal_error is not None
-                        else (
-                            "step_transport_error"
-                            if transport_error is not None
-                            else "step"
-                        )
+                        else ("step_transport_error" if transport_error is not None else "step")
                     ),
                     step_value=step,
                     ante_value=last_ante,
@@ -11371,9 +10737,7 @@ def _run_agent_locked(
                         # P0 safe re-evaluation loop: the timed-out mutating
                         # pack RPC is never replayed for the same public state.
                         action_succeeded = False
-                        inv_deferred = getattr(
-                            live_state_source, "invalidate_cached_view", None
-                        )
+                        inv_deferred = getattr(live_state_source, "invalidate_cached_view", None)
                         if callable(inv_deferred):
                             with contextlib.suppress(Exception):
                                 inv_deferred()
@@ -11393,19 +10757,13 @@ def _run_agent_locked(
                         if not isinstance(rec_obs, Mapping):
                             rec_obs = getattr(reconciled_sample, "gamestate", None)
                         rec_meta = _sample_fsd_meta(reconciled_sample)
-                        action_barrier.observe(
-                            rec_obs, rec_meta, source=reconciled_source
-                        )
+                        action_barrier.observe(rec_obs, rec_meta, source=reconciled_source)
                         if (
                             action_barrier.state is BarrierState.IDLE_READY
-                            and getattr(reconciled_sample, "source", None)
-                            == STATE_SOURCE_EXPORTER
-                            and getattr(reconciled_sample, "player_view", None)
-                            is not None
+                            and getattr(reconciled_sample, "source", None) == STATE_SOURCE_EXPORTER
+                            and getattr(reconciled_sample, "player_view", None) is not None
                         ):
-                            commit_fn = getattr(
-                                live_state_source, "_commit_exporter_sample", None
-                            )
+                            commit_fn = getattr(live_state_source, "_commit_exporter_sample", None)
                             if callable(commit_fn):
                                 commit_fn(reconciled_sample, reconciled_source)
                                 skip_invalidate_after_reconcile = True
@@ -11450,9 +10808,7 @@ def _run_agent_locked(
                 last_hand_targets = list(target_telemetry["hand_targets"])
                 last_target_source = str(target_telemetry["target_source"])
                 last_target_mask = int(target_telemetry["target_mask"])
-                last_rerolls_this_shop = int(
-                    reroll_guard_info.get("rerolls_this_shop", 0)
-                )
+                last_rerolls_this_shop = int(reroll_guard_info.get("rerolls_this_shop", 0))
                 last_reroll_guard_overridden = bool(
                     reroll_guard_info.get("guard_overridden", False)
                 )
@@ -11469,14 +10825,12 @@ def _run_agent_locked(
                 # ack-timeout reconciliation just committed the verified
                 # post-action settled Exporter view above).
                 if not skip_invalidate_after_reconcile:
-                    invalidate_cached = getattr(
-                        live_state_source, "invalidate_cached_view", None
-                    )
+                    invalidate_cached = getattr(live_state_source, "invalidate_cached_view", None)
                     if callable(invalidate_cached):
                         try:
                             invalidate_cached()
-                        except Exception:  # noqa: BLE001 - best-effort cache hygiene
-                            pass
+                        except Exception as _exc:  # noqa: BLE001 - best-effort cache hygiene
+                            _LOG.debug("suppressed non-fatal error at L10829: %s", _exc)
                 overlap_pending_key = None
                 overlap_pending_polls = 0
                 _emit_hud("PAUSED" if paused else "RUNNING")
@@ -11496,9 +10850,7 @@ def _run_agent_locked(
                     old_state_fp = state_fp
                     recovered = False
                     recovery_detail = ""
-                    for recovery_attempt in range(
-                        1, ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS + 1
-                    ):
+                    for recovery_attempt in range(1, ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS + 1):
                         time.sleep(ACTION_TRANSPORT_RECOVERY_INTERVAL_S)
                         _sync_hud_control()
                         _heartbeat_tick()
@@ -11523,8 +10875,7 @@ def _run_agent_locked(
                                 summary=summary,
                             )
                             recovery_detail = (
-                                f"gamestate failed: {type(recovery_exc).__name__}: "
-                                f"{recovery_exc}"
+                                f"gamestate failed: {type(recovery_exc).__name__}: {recovery_exc}"
                             )
                             print(
                                 f"[balatrobot] action transport recovery "
@@ -11536,8 +10887,8 @@ def _run_agent_locked(
                             )
                             continue
                         try:
-                            recovery_snapshot, _recovery_mask = (
-                                state_translator.translate(recovery_gs)
+                            recovery_snapshot, _recovery_mask = state_translator.translate(
+                                recovery_gs
                             )
                         except Exception as recovery_exc:  # noqa: BLE001
                             recovery_detail = (
@@ -11553,32 +10904,23 @@ def _run_agent_locked(
                                 flush=True,
                             )
                             continue
-                        recovery_phase = str(
-                            recovery_snapshot.get("phase") or ""
-                        )
+                        recovery_phase = str(recovery_snapshot.get("phase") or "")
                         recovery_fp = _gamestate_fingerprint(recovery_snapshot)
                         phase_changed = recovery_phase != old_phase
                         state_advanced = recovery_fp != old_state_fp
-                        pack_left = (
-                            old_phase == "pack_opening"
-                            and recovery_phase != "pack_opening"
-                        )
+                        pack_left = old_phase == "pack_opening" and recovery_phase != "pack_opening"
                         if timed_out_mutation is not None:
                             settled_recovery = _action_transition_observed(
                                 str(timed_out_mutation.get("old_phase") or ""),
                                 str(timed_out_mutation.get("old_fp") or ""),
                                 None,
-                                method=str(
-                                    timed_out_mutation.get("method") or ""
-                                ),
+                                method=str(timed_out_mutation.get("method") or ""),
                                 snapshot=recovery_snapshot,
                                 fsd_meta=None,
                             )
                             recovery_advanced = settled_recovery
                         else:
-                            recovery_advanced = (
-                                state_advanced or phase_changed or pack_left
-                            )
+                            recovery_advanced = state_advanced or phase_changed or pack_left
                         if recovery_advanced:
                             recovered = True
                             print(
@@ -11592,9 +10934,7 @@ def _run_agent_locked(
                                 flush=True,
                             )
                             break
-                        recovery_detail = (
-                            f"state unchanged (phase={recovery_phase})"
-                        )
+                        recovery_detail = f"state unchanged (phase={recovery_phase})"
                         print(
                             f"[balatrobot] action transport recovery "
                             f"{recovery_attempt}/"
@@ -11608,9 +10948,7 @@ def _run_agent_locked(
                         if timed_out_mutation is not None:
                             timed_out_mutation = None
                             action_barrier.force_reset()
-                        _observe_health(
-                            rpc_ok=True, exporter_ok=health_machine.exporter_ok
-                        )
+                        _observe_health(rpc_ok=True, exporter_ok=health_machine.exporter_ok)
                         last_state_fp = None
                         rejected_actions.clear()
                         denied_consumable_actions.clear()
@@ -11620,8 +10958,8 @@ def _run_agent_locked(
                         if callable(invalidate_cached):
                             try:
                                 invalidate_cached()
-                            except Exception:  # noqa: BLE001
-                                pass
+                            except Exception as _exc:  # noqa: BLE001
+                                _LOG.debug("suppressed non-fatal error at L10958: %s", _exc)
                         overlap_pending_key = None
                         overlap_pending_polls = 0
                         _emit_hud("PAUSED" if paused else "RUNNING")
@@ -11658,7 +10996,8 @@ def _run_agent_locked(
             if pack_timeout_reconcile_exhausted:
                 break
             if not action_succeeded:
-                # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
+                # Exhausted non-rejected actions for this state; re-poll next tick instead of
+                # crashing.
                 rejected_actions.clear()
                 pacing_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
                 time.sleep(min(pacing_s, 1.0))
@@ -11689,11 +11028,9 @@ def _run_agent_locked(
         live_unhandled_recorded = True
         if live_log is not None:
             try:
-                live_log.handle_unhandled_exception(
-                    type(exc), exc, exc.__traceback__
-                )
-            except Exception:
-                pass
+                live_log.handle_unhandled_exception(type(exc), exc, exc.__traceback__)
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L11029: %s", _exc)
         raise
     finally:
         _set_hud_busy_status(None)
@@ -11707,8 +11044,8 @@ def _run_agent_locked(
         if live_overlap_scheduler is not None:
             try:
                 live_overlap_scheduler.close()
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
+            except Exception as _exc:  # noqa: BLE001 - best-effort cleanup
+                _LOG.debug("suppressed non-fatal error at L11044: %s", _exc)
             finally:
                 # Final HUD payload must not retain overlap_pimc_active=true after
                 # the background scheduler has been closed for process exit.
@@ -11717,51 +11054,39 @@ def _run_agent_locked(
         if live_log is not None:
             try:
                 if live_log_run_open:
-                    clean_now = (
-                        bool(exit_code == 0) and not live_unhandled_recorded
-                    )
-                    if (
-                        not clean_now
-                        and live_anomaly is not None
-                        and not live_unhandled_recorded
-                    ):
+                    clean_now = bool(exit_code == 0) and not live_unhandled_recorded
+                    if not clean_now and live_anomaly is not None and not live_unhandled_recorded:
                         try:
                             live_anomaly.record_unclean_exit(
                                 f"agent exited with code {exit_code}",
                                 exit_code=exit_code,
                             )
-                        except Exception:
-                            pass
+                        except Exception as _exc:
+                            _LOG.debug("suppressed non-fatal error at L11061: %s", _exc)
                     try:
-                        live_log.write_session_end(
-                            clean_exit=clean_now, seed=log_run_seed
-                        )
-                    except Exception:
-                        pass
+                        live_log.write_session_end(clean_exit=clean_now, seed=log_run_seed)
+                    except Exception as _exc:
+                        _LOG.debug("suppressed non-fatal error at L11065: %s", _exc)
                     try:
                         live_log.end_run()
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _LOG.debug("suppressed non-fatal error at L11069: %s", _exc)
                     live_log_run_open = False
                     log_run_seed = None
                     log_last_blind_name = None
                     log_last_blind_key = None
-                elif (
-                    exit_code != 0
-                    and live_anomaly is not None
-                    and not live_unhandled_recorded
-                ):
+                elif exit_code != 0 and live_anomaly is not None and not live_unhandled_recorded:
                     try:
                         live_anomaly.record_unclean_exit(
                             f"agent exited with code {exit_code}",
                             exit_code=exit_code,
                         )
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _LOG.debug("suppressed non-fatal error at L11081: %s", _exc)
                 try:
                     live_log.close()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L11085: %s", _exc)
             finally:
                 _clear_active_live_logger(live_log)
         live_state_source.close()
@@ -11805,8 +11130,8 @@ def main() -> None:
             try:
                 sys.stderr.write(traceback.format_exc())
                 sys.stderr.flush()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L11130: %s", _exc)
         code = 1
     raise SystemExit(code)
 

@@ -64,12 +64,16 @@ class EntityTokenEncoderUnitTest(unittest.TestCase):
                 {"key": "c_hermit", "name": "The Hermit", "set": "Tarot", "sell_cost": 2}
             ],
             "shop_items": [
-                {"key": "j_blueprint", "name": "Blueprint", "set": "Joker", "cost": 10, "edition": "negative"},
+                {
+                    "key": "j_blueprint",
+                    "name": "Blueprint",
+                    "set": "Joker",
+                    "cost": 10,
+                    "edition": "negative",
+                },
                 {"key": "c_jupiter", "name": "Jupiter", "set": "Planet", "cost": 3},
             ],
-            "shop_vouchers": [
-                {"key": "v_telescope", "name": "Telescope", "cost": 10}
-            ],
+            "shop_vouchers": [{"key": "v_telescope", "name": "Telescope", "cost": 10}],
             "shop_boosters": [
                 {"key": "p_arcana_normal_1", "name": "Arcana Pack", "set": "Booster", "cost": 4}
             ],
@@ -137,24 +141,28 @@ class EntityTokenEncoderUnitTest(unittest.TestCase):
         out = encode_entity_tokens(snap)
         idx = {name: 0 for name in CAT_FIELDS}
         hand_cats = out["cat_ids"][0]
-        self.assertEqual(dict(zip(CAT_FIELDS, hand_cats))["subtype"], 7)  # playing card
-        self.assertEqual(dict(zip(CAT_FIELDS, hand_cats))["edition"], 3)  # polychrome
-        self.assertEqual(dict(zip(CAT_FIELDS, hand_cats))["enhancement"], 5)  # m_steel
-        self.assertEqual(dict(zip(CAT_FIELDS, hand_cats))["seal"], 1)  # red
+        self.assertEqual(
+            dict(zip(CAT_FIELDS, hand_cats, strict=False))["subtype"], 7
+        )  # playing card
+        self.assertEqual(dict(zip(CAT_FIELDS, hand_cats, strict=False))["edition"], 3)  # polychrome
+        self.assertEqual(
+            dict(zip(CAT_FIELDS, hand_cats, strict=False))["enhancement"], 5
+        )  # m_steel
+        self.assertEqual(dict(zip(CAT_FIELDS, hand_cats, strict=False))["seal"], 1)  # red
         joker_cats = out["cat_ids"][16]
-        self.assertEqual(dict(zip(CAT_FIELDS, joker_cats))["subtype"], 1)
-        self.assertEqual(dict(zip(CAT_FIELDS, joker_cats))["edition"], 2)  # holo
+        self.assertEqual(dict(zip(CAT_FIELDS, joker_cats, strict=False))["subtype"], 1)
+        self.assertEqual(dict(zip(CAT_FIELDS, joker_cats, strict=False))["edition"], 2)  # holo
         shop_cats = out["cat_ids"][16 + 10 + 4]
-        self.assertEqual(dict(zip(CAT_FIELDS, shop_cats))["subtype"], 1)
-        self.assertEqual(dict(zip(CAT_FIELDS, shop_cats))["edition"], 4)  # negative
+        self.assertEqual(dict(zip(CAT_FIELDS, shop_cats, strict=False))["subtype"], 1)
+        self.assertEqual(dict(zip(CAT_FIELDS, shop_cats, strict=False))["edition"], 4)  # negative
         voucher_cats = out["cat_ids"][16 + 10 + 4 + 2]
-        self.assertEqual(dict(zip(CAT_FIELDS, voucher_cats))["subtype"], 5)
+        self.assertEqual(dict(zip(CAT_FIELDS, voucher_cats, strict=False))["subtype"], 5)
         booster_cats = out["cat_ids"][16 + 10 + 4 + 3]
-        self.assertEqual(dict(zip(CAT_FIELDS, booster_cats))["subtype"], 6)
+        self.assertEqual(dict(zip(CAT_FIELDS, booster_cats, strict=False))["subtype"], 6)
         pack_tarot_cats = out["cat_ids"][16 + 10 + 4 + 8]
-        self.assertEqual(dict(zip(CAT_FIELDS, pack_tarot_cats))["subtype"], 2)
+        self.assertEqual(dict(zip(CAT_FIELDS, pack_tarot_cats, strict=False))["subtype"], 2)
         pack_card_cats = out["cat_ids"][16 + 10 + 4 + 8 + 1]
-        self.assertEqual(dict(zip(CAT_FIELDS, pack_card_cats))["edition"], 1)  # foil
+        self.assertEqual(dict(zip(CAT_FIELDS, pack_card_cats, strict=False))["edition"], 1)  # foil
         self.assertIsNotNone(idx)
 
     def test_truncation_counts_and_zero_overflow_at_observed_maxima(self) -> None:
@@ -429,9 +437,7 @@ class EntityTokenEncoderUnitTest(unittest.TestCase):
         self.assertEqual(g[GLOBAL_DIM + 4 :], [1.0, 1.0, 1.0, 1.0, 1.0])
         neutral = encode_entity_tokens({"phase": "shop"})["global"]
         self.assertEqual(neutral[GLOBAL_DIM + 4 :], [0.0, 0.0, 0.0, 0.0, 0.0])
-        clamped = encode_entity_tokens(
-            {"phase": "shop", "stake_scaling": 9.0}
-        )["global"]
+        clamped = encode_entity_tokens({"phase": "shop", "stake_scaling": 9.0})["global"]
         self.assertEqual(clamped[GLOBAL_DIM + 5], 1.0)
 
     def test_voucher_and_tag_context_tokens(self) -> None:
@@ -493,9 +499,7 @@ class EntityTokenModelUnitTest(unittest.TestCase):
         }
         out = encode_entity_tokens(snap)
         g = torch.tensor([out["global"]], dtype=torch.float32)
-        groups = [
-            torch.tensor([out["groups"][name]], dtype=torch.float32) for name in TOKEN_GROUPS
-        ]
+        groups = [torch.tensor([out["groups"][name]], dtype=torch.float32) for name in TOKEN_GROUPS]
         cat_ids = torch.tensor([out["cat_ids"]], dtype=torch.long)
         pad = torch.tensor([out["pad_mask"]], dtype=torch.bool)
 
@@ -507,12 +511,16 @@ class EntityTokenModelUnitTest(unittest.TestCase):
         self.assertEqual(tuple(result["value"].shape), (1,))
         loss = result["policy_logits"].sum() + result["value"].pow(2).sum()
         loss.backward()
-        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters()))
+        self.assertTrue(
+            any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+        )
 
         # Padding only adds masked slots; moving padding slots must not change the GLOBAL readout.
         out2 = encode_entity_tokens({"phase": "selecting_hand", "hand": [], "jokers": []})
         g2 = torch.tensor([out2["global"]], dtype=torch.float32)
-        groups2 = [torch.tensor([out2["groups"][name]], dtype=torch.float32) for name in TOKEN_GROUPS]
+        groups2 = [
+            torch.tensor([out2["groups"][name]], dtype=torch.float32) for name in TOKEN_GROUPS
+        ]
         cat2 = torch.tensor([out2["cat_ids"]], dtype=torch.long)
         pad2 = torch.tensor([out2["pad_mask"]], dtype=torch.bool)
         model.eval()
@@ -520,7 +528,6 @@ class EntityTokenModelUnitTest(unittest.TestCase):
             o1 = model(g, groups, cat_ids, pad)["features"]
             o2 = model(g2, groups2, cat2, pad2)["features"]
         self.assertFalse(torch.allclose(o1, o2))
-
 
     def test_padding_mask_protects_readout_and_gradients(self) -> None:
         import torch
@@ -546,8 +553,7 @@ class EntityTokenModelUnitTest(unittest.TestCase):
         )
         g = torch.tensor([payload["global"]], dtype=torch.float32)
         groups = [
-            torch.tensor([payload["groups"][name]], dtype=torch.float32)
-            for name in TOKEN_GROUPS
+            torch.tensor([payload["groups"][name]], dtype=torch.float32) for name in TOKEN_GROUPS
         ]
         cats = torch.tensor([payload["cat_ids"]], dtype=torch.long)
         pad = torch.tensor([payload["pad_mask"]], dtype=torch.bool)
@@ -599,7 +605,9 @@ class EntityTokenModelUnitTest(unittest.TestCase):
             self.assertIsNotNone(grad)
             assert grad is not None
             if slot_pad.any():
-                self.assertTrue(torch.allclose(grad[:, slot_pad, :], torch.zeros_like(grad[:, slot_pad, :])))
+                self.assertTrue(
+                    torch.allclose(grad[:, slot_pad, :], torch.zeros_like(grad[:, slot_pad, :]))
+                )
             if (~slot_pad).any():
                 real_grad += float(grad[:, ~slot_pad, :].abs().sum())
             offset += slots
@@ -691,9 +699,7 @@ class EntityTokenModelUnitTest(unittest.TestCase):
         g = torch.tensor([payload["global"]], dtype=torch.float32)
         old_g = g[..., : GLOBAL_DIM + 4]
         old_groups = [
-            torch.tensor([payload["groups"][name]], dtype=torch.float32)[
-                ..., : legacy_dims[name]
-            ]
+            torch.tensor([payload["groups"][name]], dtype=torch.float32)[..., : legacy_dims[name]]
             for name in ENTITY_TOKEN_GROUPS
         ]
         new_groups = [
@@ -772,7 +778,9 @@ class EntityTokenModelUnitTest(unittest.TestCase):
             gi = TOKEN_GROUPS.index(name)
             noisy_groups[gi] = 100.0 * torch.randn_like(noisy_groups[gi])
         noisy_cats = cats.clone()
-        slot_offset = sum(GROUP_MAX_SLOTS[n] for n in TOKEN_GROUPS[: TOKEN_GROUPS.index("vouchers")])
+        slot_offset = sum(
+            GROUP_MAX_SLOTS[n] for n in TOKEN_GROUPS[: TOKEN_GROUPS.index("vouchers")]
+        )
         noisy_cats[:, slot_offset:, :] = 1
         with torch.no_grad():
             noisy = model(g, noisy_groups, noisy_cats, pad)
@@ -809,9 +817,7 @@ class EntityTokenModelUnitTest(unittest.TestCase):
                 tags_changed[TOKEN_GROUPS.index("tags")]
             )
             moved = model(g2, tags_changed, cats2, pad2)
-        self.assertGreater(
-            float((base["features"] - moved["features"]).abs().max().item()), 1e-5
-        )
+        self.assertGreater(float((base["features"] - moved["features"]).abs().max().item()), 1e-5)
 
         # Legacy 47-token config (8 groups: 5 entity + 3 context) still loads and runs.
         legacy_names = TOKEN_GROUPS[:8]

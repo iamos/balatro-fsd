@@ -290,7 +290,7 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
             CandidateSpec(action=PointerAction(13, 18, 0, 0)),
         ]
         no_sell = [CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True)]
-        for phase_idx, phase, normal_mode in (
+        for phase_idx, phase, _normal_mode in (
             (3, "shop", "shop"),
             (4, "pack_opening", "pack"),
             (0, "blind_select", "blind"),

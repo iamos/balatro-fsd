@@ -111,8 +111,13 @@ def compute_exit_beta(
         t = min(1.0, max(0.0, float(c - wc) / float(ac)))
         beta = bf + 0.5 * (b0 - bf) * (1.0 + math.cos(math.pi * t))
     if (
-        (prev_exit_acc is not None and math.isfinite(float(prev_exit_acc)) and float(prev_exit_acc) > 0.95)
-        or (prev_sub_ent is not None and math.isfinite(float(prev_sub_ent)) and float(prev_sub_ent) < 0.80)
+        prev_exit_acc is not None
+        and math.isfinite(float(prev_exit_acc))
+        and float(prev_exit_acc) > 0.95
+    ) or (
+        prev_sub_ent is not None
+        and math.isfinite(float(prev_sub_ent))
+        and float(prev_sub_ent) < 0.80
     ):
         beta *= 0.5
     return float(max(0.0, beta))
@@ -159,8 +164,13 @@ def compute_positive_curriculum(
         rho = target * ramp_frac
     guard: str | None = None
     if (
-        (prev_exit_acc is not None and math.isfinite(float(prev_exit_acc)) and float(prev_exit_acc) > 0.95)
-        or (prev_sub_ent is not None and math.isfinite(float(prev_sub_ent)) and float(prev_sub_ent) < 0.80)
+        prev_exit_acc is not None
+        and math.isfinite(float(prev_exit_acc))
+        and float(prev_exit_acc) > 0.95
+    ) or (
+        prev_sub_ent is not None
+        and math.isfinite(float(prev_sub_ent))
+        and float(prev_sub_ent) < 0.80
     ):
         rho *= 0.5
         guard = "halved_exit_acc_or_sub_ent"
@@ -230,7 +240,9 @@ def _decode_action_type_mask_batch(mask_u32: np.ndarray, num_types: int = 17) ->
     return ((m >> bits) & np.uint32(1)) != 0
 
 
-def _decode_entity_mask_batch(mask_u64: np.ndarray, seq_len: int = POINTER_ENTITY_SEQ_LEN) -> np.ndarray:
+def _decode_entity_mask_batch(
+    mask_u64: np.ndarray, seq_len: int = POINTER_ENTITY_SEQ_LEN
+) -> np.ndarray:
     m = np.asarray(mask_u64, dtype=np.uint64)
     if m.ndim == 2:
         bits = np.arange(seq_len, dtype=np.uint64).reshape(1, 1, -1)
@@ -269,9 +281,7 @@ def _parse_dataset_weights(weights: Any) -> list[float] | None:
     return out
 
 
-_EXPECTED_GROUP_FLAT_DIMS: tuple[int, ...] = tuple(
-    sorted({GROUP_FLAT_DIM_V8, GROUP_FLAT_DIM_V10})
-)
+_EXPECTED_GROUP_FLAT_DIMS: tuple[int, ...] = tuple(sorted({GROUP_FLAT_DIM_V8, GROUP_FLAT_DIM_V10}))
 _FLOAT_DTYPE_KINDS = frozenset("f")
 _INT_DTYPE_KINDS = frozenset("iu")
 _MASK_DTYPE_KINDS = frozenset("bui")
@@ -336,8 +346,7 @@ def _load_exit_npz_data(npz_path: Path) -> dict[str, Any]:
                 return {k: payload[k] for k in payload.files}
     except Exception as exc:
         raise ValueError(
-            f"failed to load ExIt dataset NPZ {npz_path}: "
-            f"{type(exc).__name__}: {exc}"
+            f"failed to load ExIt dataset NPZ {npz_path}: {type(exc).__name__}: {exc}"
         ) from exc
 
 
@@ -425,11 +434,7 @@ class ExitDistillationDataset:
                 raise ValueError(f"recent_k must be >= 1, got {rk}")
         if weights_list is not None:
             n_full = len(raw_paths)
-            n_kept = (
-                min(rk, n_full)
-                if (rk is not None and rk < n_full)
-                else n_full
-            )
+            n_kept = min(rk, n_full) if (rk is not None and rk < n_full) else n_full
             if len(weights_list) not in (n_full, n_kept):
                 raise ValueError(
                     "exit dataset weights length must match the number of dataset paths "
@@ -457,9 +462,7 @@ class ExitDistillationDataset:
                 self._source_weights,
                 exit_seed_max_index=self.exit_seed_max_index,
             )
-        self._finish_sampling_weights(
-            weights_list=weights_list if len(raw_paths) > 1 else None
-        )
+        self._finish_sampling_weights(weights_list=weights_list if len(raw_paths) > 1 else None)
 
     def _init_single(self, path: str | Path, *, exit_seed_max_index: int) -> None:
         npz_path = _resolve_npz_path(path)
@@ -471,15 +474,10 @@ class ExitDistillationDataset:
         missing = [k for k in _DATASET_REQUIRED_ARRAYS if k not in data]
         if missing:
             raise ValueError(
-                f"ExIt dataset NPZ {npz_path}: missing required array(s): "
-                f"{', '.join(missing)}"
+                f"ExIt dataset NPZ {npz_path}: missing required array(s): {', '.join(missing)}"
             )
         n_raw = np.asarray(data["n_records"])
-        if (
-            n_raw.ndim > 1
-            or n_raw.size != 1
-            or n_raw.dtype.kind not in _INT_DTYPE_KINDS
-        ):
+        if n_raw.ndim > 1 or n_raw.size != 1 or n_raw.dtype.kind not in _INT_DTYPE_KINDS:
             raise ValueError(
                 f"ExIt dataset NPZ {npz_path}: n_records must be a scalar integer, "
                 f"got shape={n_raw.shape} dtype={n_raw.dtype}"
@@ -491,9 +489,7 @@ class ExitDistillationDataset:
 
         # Enforce strict EXIT_TRAIN_ isolation on every loaded record.
         if "seed_ids" not in data:
-            raise ValueError(
-                f"ExIt dataset NPZ is missing required seed_ids array: {npz_path}"
-            )
+            raise ValueError(f"ExIt dataset NPZ is missing required seed_ids array: {npz_path}")
         seed_ids_raw = np.asarray(data["seed_ids"])
         if seed_ids_raw.ndim != 1 or seed_ids_raw.dtype.kind not in ("U", "S"):
             raise ValueError(
@@ -510,9 +506,7 @@ class ExitDistillationDataset:
             sid = str(sid_raw)
             validate_exit_train_seed(sid, max_index=int(exit_seed_max_index))
             if any(marker in sid for marker in FORBIDDEN_SEED_MARKERS):
-                raise ValueError(
-                    f"Forbidden benchmark/holdout seed in ExIt dataset: {sid!r}"
-                )
+                raise ValueError(f"Forbidden benchmark/holdout seed in ExIt dataset: {sid!r}")
             if not sid.startswith(EXIT_TRAIN_PREFIX):
                 raise ValueError(
                     f"ExIt dataset seed must start with {EXIT_TRAIN_PREFIX!r}: {sid!r}"
@@ -745,9 +739,7 @@ class ExitDistillationDataset:
         self.best_disc_slot = best_disc_slot
         self.seed_ids = [str(c) for c in seed_ids_arr]
         self.phases = [str(c) for c in data["phases"]] if "phases" in data else []
-        self.categories = (
-            [str(c) for c in data["categories"]] if "categories" in data else []
-        )
+        self.categories = [str(c) for c in data["categories"]] if "categories" in data else []
 
         # R2 row-level optional arrays (absent in legacy NPZ).
         self.row_weight = None
@@ -790,9 +782,7 @@ class ExitDistillationDataset:
                 )
                 if row_float_key == "row_weight":
                     if bool(np.any(np.asarray(arr, dtype=np.float64) < 0.0)):
-                        raise ValueError(
-                            f"ExIt dataset NPZ {npz_path}: row_weight must be >= 0"
-                        )
+                        raise ValueError(f"ExIt dataset NPZ {npz_path}: row_weight must be >= 0")
                 setattr(self, row_float_key, np.ascontiguousarray(arr, dtype=np.float32))
         if "eb_fold" in data:
             arr = _validate_exit_array(
@@ -853,9 +843,7 @@ class ExitDistillationDataset:
                 setattr(self, row_text_key, None)
 
         # Optional GISE candidate arrays (absent in legacy hard-only v38a/v38b NPZ).
-        candidate_present = sorted(
-            str(k) for k in data if str(k).startswith("candidate_")
-        )
+        candidate_present = sorted(str(k) for k in data if str(k).startswith("candidate_"))
         if candidate_present:
             missing_cand = [k for k in _GISE_REQUIRED_KEYS if k not in data]
             if missing_cand:
@@ -1059,9 +1047,7 @@ class ExitDistillationDataset:
                 if opt_key in data:
                     opt_arr = np.ascontiguousarray(data[opt_key], dtype=np.float32)
                     if opt_arr.shape != cand_at.shape:
-                        raise ValueError(
-                            f"GISE optional array {opt_key} shape mismatch"
-                        )
+                        raise ValueError(f"GISE optional array {opt_key} shape mismatch")
                     setattr(self, opt_key, opt_arr)
                 else:
                     setattr(self, opt_key, None)
@@ -1069,9 +1055,7 @@ class ExitDistillationDataset:
                 if opt_mask_key in data:
                     opt_arr = np.ascontiguousarray(data[opt_mask_key], dtype=np.bool_)
                     if opt_arr.shape != cand_at.shape:
-                        raise ValueError(
-                            f"GISE optional array {opt_mask_key} shape mismatch"
-                        )
+                        raise ValueError(f"GISE optional array {opt_mask_key} shape mismatch")
                     setattr(self, opt_mask_key, opt_arr)
                 else:
                     setattr(self, opt_mask_key, None)
@@ -1110,8 +1094,7 @@ class ExitDistillationDataset:
         exit_seed_max_index: int,
     ) -> None:
         sources = [
-            ExitDistillationDataset(p, exit_seed_max_index=exit_seed_max_index)
-            for p in paths
+            ExitDistillationDataset(p, exit_seed_max_index=exit_seed_max_index) for p in paths
         ]
         self.npz_path = sources[0].npz_path
         self.npz_paths = [s.npz_path for s in sources]
@@ -1159,9 +1142,7 @@ class ExitDistillationDataset:
                 setattr(
                     self,
                     name,
-                    np.ascontiguousarray(
-                        np.concatenate([np.asarray(v) for v in vals], axis=0)
-                    ),
+                    np.ascontiguousarray(np.concatenate([np.asarray(v) for v in vals], axis=0)),
                 )
 
         def _concat_str(name: str) -> list[str]:
@@ -1210,7 +1191,7 @@ class ExitDistillationDataset:
                 setattr(self, attr, None)
             else:
                 parts = []
-                for s, v in zip(sources, vals):
+                for s, v in zip(sources, vals, strict=False):
                     if v is None:
                         parts.append(
                             np.full(
@@ -1231,7 +1212,7 @@ class ExitDistillationDataset:
                 setattr(self, attr, None)
             else:
                 parts = []
-                for s, v in zip(sources, vals):
+                for s, v in zip(sources, vals, strict=False):
                     if v is None:
                         parts.append(np.full((int(s.size),), fill, dtype=dtype))
                     else:
@@ -1247,7 +1228,7 @@ class ExitDistillationDataset:
                         np.zeros((int(s.size),), dtype=bool)
                         if v is None
                         else np.asarray(v, dtype=bool).reshape(-1)
-                        for s, v in zip(sources, vals)
+                        for s, v in zip(sources, vals, strict=False)
                     ],
                     axis=0,
                 )
@@ -1262,7 +1243,7 @@ class ExitDistillationDataset:
                         np.zeros((int(s.size),), dtype=np.int64)
                         if v is None
                         else np.asarray(v, dtype=np.int64).reshape(-1)
-                        for s, v in zip(sources, vals)
+                        for s, v in zip(sources, vals, strict=False)
                     ],
                     axis=0,
                 )
@@ -1273,7 +1254,7 @@ class ExitDistillationDataset:
                 setattr(self, attr, None)
             else:
                 out_s: list[str] = []
-                for s, v in zip(sources, vals):
+                for s, v in zip(sources, vals, strict=False):
                     if v is None:
                         out_s.extend("" for _ in range(int(s.size)))
                     else:
@@ -1313,30 +1294,20 @@ class ExitDistillationDataset:
             self.candidate_entity_slots = _pad_cand(
                 "candidate_entity_slots", fill=0, dtype=np.int64
             )
-            self.candidate_card_masks = _pad_cand(
-                "candidate_card_masks", fill=0, dtype=np.int64
-            )
+            self.candidate_card_masks = _pad_cand("candidate_card_masks", fill=0, dtype=np.int64)
             self.candidate_target_masks = _pad_cand(
                 "candidate_target_masks", fill=0, dtype=np.int64
             )
-            self.candidate_mean_pwin = _pad_cand(
-                "candidate_mean_pwin", fill=0.0, dtype=np.float32
-            )
-            self.candidate_se_pwin = _pad_cand(
-                "candidate_se_pwin", fill=0.0, dtype=np.float32
-            )
+            self.candidate_mean_pwin = _pad_cand("candidate_mean_pwin", fill=0.0, dtype=np.float32)
+            self.candidate_se_pwin = _pad_cand("candidate_se_pwin", fill=0.0, dtype=np.float32)
             self.candidate_prior_logp = _pad_cand(
                 "candidate_prior_logp", fill=0.0, dtype=np.float32
             )
             self.candidate_valid_mask = _pad_cand(
                 "candidate_valid_mask", fill=False, dtype=np.bool_
             )
-            self.candidate_play_slot = _pad_cand(
-                "candidate_play_slot", fill=-1, dtype=np.int64
-            )
-            self.candidate_disc_slot = _pad_cand(
-                "candidate_disc_slot", fill=-1, dtype=np.int64
-            )
+            self.candidate_play_slot = _pad_cand("candidate_play_slot", fill=-1, dtype=np.int64)
+            self.candidate_disc_slot = _pad_cand("candidate_disc_slot", fill=-1, dtype=np.int64)
             for opt_key in (
                 "candidate_final_score_ratio",
                 "candidate_clear_rate",
@@ -1349,26 +1320,18 @@ class ExitDistillationDataset:
                 "candidate_lcb_fold_b",
                 "candidate_p_holm",
             ):
-                any_present = any(
-                    getattr(s, opt_key, None) is not None for s in sources
-                )
+                any_present = any(getattr(s, opt_key, None) is not None for s in sources)
                 setattr(
                     self,
                     opt_key,
-                    _pad_cand(opt_key, fill=0.0, dtype=np.float32)
-                    if any_present
-                    else None,
+                    _pad_cand(opt_key, fill=0.0, dtype=np.float32) if any_present else None,
                 )
             for opt_mask_key in _GISE_OPTIONAL_MASK_KEYS:
-                any_present = any(
-                    getattr(s, opt_mask_key, None) is not None for s in sources
-                )
+                any_present = any(getattr(s, opt_mask_key, None) is not None for s in sources)
                 setattr(
                     self,
                     opt_mask_key,
-                    _pad_cand(opt_mask_key, fill=False, dtype=np.bool_)
-                    if any_present
-                    else None,
+                    _pad_cand(opt_mask_key, fill=False, dtype=np.bool_) if any_present else None,
                 )
 
             def _concat_1d(attr: str, fill: Any, dtype: Any) -> np.ndarray:
@@ -1418,11 +1381,7 @@ class ExitDistillationDataset:
             self.candidate_confirmed = None
 
     def _finish_sampling_weights(self, *, weights_list: list[float] | None) -> None:
-        if (
-            len(self.source_paths) == 1
-            and not self.balanced_sampling
-            and weights_list is None
-        ):
+        if len(self.source_paths) == 1 and not self.balanced_sampling and weights_list is None:
             self._sampling_weights = None
             self.sample_weights = None
             return
@@ -1437,9 +1396,7 @@ class ExitDistillationDataset:
         for size, w in zip(self.source_sizes, sw, strict=True):
             if int(size) <= 0:
                 continue
-            parts.append(
-                np.full((int(size),), float(w) / float(size), dtype=np.float64)
-            )
+            parts.append(np.full((int(size),), float(w) / float(size), dtype=np.float64))
         row_w = np.concatenate(parts) if parts else np.zeros((self.size,), dtype=np.float64)
         if self.balanced_sampling:
             counts: dict[str, int] = {}
@@ -1450,9 +1407,7 @@ class ExitDistillationDataset:
                 key = f"{ph}\x1f{cat}"
                 keys.append(key)
                 counts[key] = counts.get(key, 0) + 1
-            inv = np.asarray(
-                [1.0 / float(max(1, counts[k])) for k in keys], dtype=np.float64
-            )
+            inv = np.asarray([1.0 / float(max(1, counts[k])) for k in keys], dtype=np.float64)
             row_w = row_w * inv
         denom = float(row_w.sum())
         if not math.isfinite(denom) or denom <= 0.0:
@@ -1476,9 +1431,7 @@ class ExitDistillationDataset:
             width = slots * dim
             chunk = flat[:, offset : offset + width].reshape(len(idx), slots, dim)
             groups.append(
-                torch.from_numpy(np.ascontiguousarray(chunk)).to(
-                    device=device, dtype=torch.float32
-                )
+                torch.from_numpy(np.ascontiguousarray(chunk)).to(device=device, dtype=torch.float32)
             )
             offset += width
         return groups
@@ -1497,9 +1450,7 @@ class ExitDistillationDataset:
         elif self._sampling_weights is not None:
             probs = np.asarray(self._sampling_weights, dtype=np.float64)
             probs = probs / probs.sum()
-            idx = rng.choice(
-                self.size, size=bsz, replace=False, p=probs
-            ).astype(np.int64)
+            idx = rng.choice(self.size, size=bsz, replace=False, p=probs).astype(np.int64)
         else:
             idx = rng.choice(self.size, size=bsz, replace=False).astype(np.int64)
         batch: dict[str, torch.Tensor] = {
@@ -1515,42 +1466,42 @@ class ExitDistillationDataset:
             "action_type_mask": torch.from_numpy(
                 np.ascontiguousarray(self.action_type_mask[idx])
             ).to(device=device, dtype=torch.bool),
-            "entity_mask": torch.from_numpy(
-                np.ascontiguousarray(self.entity_mask[idx])
-            ).to(device=device, dtype=torch.bool),
-            "card_active": torch.from_numpy(
-                np.ascontiguousarray(self.card_active[idx])
-            ).to(device=device, dtype=torch.long),
-            "card_min": torch.from_numpy(
-                np.ascontiguousarray(self.card_min[idx])
-            ).to(device=device, dtype=torch.long),
-            "card_max": torch.from_numpy(
-                np.ascontiguousarray(self.card_max[idx])
-            ).to(device=device, dtype=torch.long),
-            "card_allowed": torch.from_numpy(
-                np.ascontiguousarray(self.card_allowed[idx])
-            ).to(device=device, dtype=torch.long),
-            "card_forced": torch.from_numpy(
-                np.ascontiguousarray(self.card_forced[idx])
-            ).to(device=device, dtype=torch.long),
-            "play_masks": torch.from_numpy(
-                np.ascontiguousarray(self.play_masks[idx])
-            ).to(device=device, dtype=torch.long),
-            "play_feats": torch.from_numpy(
-                np.ascontiguousarray(self.play_feats[idx])
-            ).to(device=device, dtype=torch.float32),
-            "play_counts": torch.from_numpy(
-                np.ascontiguousarray(self.play_counts[idx])
-            ).to(device=device, dtype=torch.long),
-            "disc_masks": torch.from_numpy(
-                np.ascontiguousarray(self.disc_masks[idx])
-            ).to(device=device, dtype=torch.long),
-            "disc_feats": torch.from_numpy(
-                np.ascontiguousarray(self.disc_feats[idx])
-            ).to(device=device, dtype=torch.float32),
-            "disc_counts": torch.from_numpy(
-                np.ascontiguousarray(self.disc_counts[idx])
-            ).to(device=device, dtype=torch.long),
+            "entity_mask": torch.from_numpy(np.ascontiguousarray(self.entity_mask[idx])).to(
+                device=device, dtype=torch.bool
+            ),
+            "card_active": torch.from_numpy(np.ascontiguousarray(self.card_active[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "card_min": torch.from_numpy(np.ascontiguousarray(self.card_min[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "card_max": torch.from_numpy(np.ascontiguousarray(self.card_max[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "card_allowed": torch.from_numpy(np.ascontiguousarray(self.card_allowed[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "card_forced": torch.from_numpy(np.ascontiguousarray(self.card_forced[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "play_masks": torch.from_numpy(np.ascontiguousarray(self.play_masks[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "play_feats": torch.from_numpy(np.ascontiguousarray(self.play_feats[idx])).to(
+                device=device, dtype=torch.float32
+            ),
+            "play_counts": torch.from_numpy(np.ascontiguousarray(self.play_counts[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "disc_masks": torch.from_numpy(np.ascontiguousarray(self.disc_masks[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "disc_feats": torch.from_numpy(np.ascontiguousarray(self.disc_feats[idx])).to(
+                device=device, dtype=torch.float32
+            ),
+            "disc_counts": torch.from_numpy(np.ascontiguousarray(self.disc_counts[idx])).to(
+                device=device, dtype=torch.long
+            ),
             "best_action_type": torch.from_numpy(
                 np.ascontiguousarray(self.best_action_type[idx])
             ).to(device=device, dtype=torch.long),
@@ -1560,23 +1511,19 @@ class ExitDistillationDataset:
             "best_target_mask": torch.from_numpy(
                 np.ascontiguousarray(self.best_target_mask[idx])
             ).to(device=device, dtype=torch.long),
-            "best_card_mask": torch.from_numpy(
-                np.ascontiguousarray(self.best_card_mask[idx])
-            ).to(device=device, dtype=torch.long),
-            "best_play_slot": torch.from_numpy(
-                np.ascontiguousarray(self.best_play_slot[idx])
-            ).to(device=device, dtype=torch.long),
-            "best_disc_slot": torch.from_numpy(
-                np.ascontiguousarray(self.best_disc_slot[idx])
-            ).to(device=device, dtype=torch.long),
+            "best_card_mask": torch.from_numpy(np.ascontiguousarray(self.best_card_mask[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "best_play_slot": torch.from_numpy(np.ascontiguousarray(self.best_play_slot[idx])).to(
+                device=device, dtype=torch.long
+            ),
+            "best_disc_slot": torch.from_numpy(np.ascontiguousarray(self.best_disc_slot[idx])).to(
+                device=device, dtype=torch.long
+            ),
         }
         batch["groups"] = self._slice_groups(idx, device, model)  # type: ignore[assignment]
         batch["categories"] = [
-            (
-                self.categories[int(i)]
-                if self.categories and int(i) < len(self.categories)
-                else ""
-            )
+            (self.categories[int(i)] if self.categories and int(i) < len(self.categories) else "")
             for i in idx.tolist()
         ]  # type: ignore[assignment]
         if self.physics_summary is not None:
@@ -1614,9 +1561,9 @@ class ExitDistillationDataset:
                     "candidate_count": torch.from_numpy(
                         np.ascontiguousarray(self.candidate_count[idx])
                     ).to(device=device, dtype=torch.long),
-                    "is_accepted": torch.from_numpy(
-                        np.ascontiguousarray(self.is_accepted[idx])
-                    ).to(device=device, dtype=torch.bool),
+                    "is_accepted": torch.from_numpy(np.ascontiguousarray(self.is_accepted[idx])).to(
+                        device=device, dtype=torch.bool
+                    ),
                     "best_z_score": torch.from_numpy(
                         np.ascontiguousarray(self.best_z_score[idx])
                     ).to(device=device, dtype=torch.float32),
@@ -1630,9 +1577,7 @@ class ExitDistillationDataset:
             )
             if self.candidate_final_score_ratio is not None:
                 batch["candidate_final_score_ratio"] = torch.from_numpy(
-                    np.ascontiguousarray(
-                        self.candidate_final_score_ratio[idx]
-                    )
+                    np.ascontiguousarray(self.candidate_final_score_ratio[idx])
                 ).to(device=device, dtype=torch.float32)
             if self.candidate_clear_rate is not None:
                 batch["candidate_clear_rate"] = torch.from_numpy(
@@ -1650,15 +1595,15 @@ class ExitDistillationDataset:
             ):
                 arr = getattr(self, opt_key, None)
                 if arr is not None:
-                    batch[opt_key] = torch.from_numpy(
-                        np.ascontiguousarray(arr[idx])
-                    ).to(device=device, dtype=torch.float32)
+                    batch[opt_key] = torch.from_numpy(np.ascontiguousarray(arr[idx])).to(
+                        device=device, dtype=torch.float32
+                    )
             for opt_mask_key in _GISE_OPTIONAL_MASK_KEYS:
                 arr = getattr(self, opt_mask_key, None)
                 if arr is not None:
-                    batch[opt_mask_key] = torch.from_numpy(
-                        np.ascontiguousarray(arr[idx])
-                    ).to(device=device, dtype=torch.bool)
+                    batch[opt_mask_key] = torch.from_numpy(np.ascontiguousarray(arr[idx])).to(
+                        device=device, dtype=torch.bool
+                    )
         for row_key in (
             "row_weight",
             "eb_lambda",
@@ -1674,13 +1619,13 @@ class ExitDistillationDataset:
         ):
             arr = getattr(self, row_key, None)
             if arr is not None:
-                batch[row_key] = torch.from_numpy(
-                    np.ascontiguousarray(arr[idx])
-                ).to(device=device, dtype=torch.float32)
+                batch[row_key] = torch.from_numpy(np.ascontiguousarray(arr[idx])).to(
+                    device=device, dtype=torch.float32
+                )
         if getattr(self, "eb_fold", None) is not None:
-            batch["eb_fold"] = torch.from_numpy(
-                np.ascontiguousarray(self.eb_fold[idx])
-            ).to(device=device, dtype=torch.long)
+            batch["eb_fold"] = torch.from_numpy(np.ascontiguousarray(self.eb_fold[idx])).to(
+                device=device, dtype=torch.long
+            )
         if getattr(self, "orig_candidate_index", None) is not None:
             batch["orig_candidate_index"] = torch.from_numpy(
                 np.ascontiguousarray(self.orig_candidate_index[idx])
@@ -1733,9 +1678,7 @@ def _gise_candidate_total_logprobs(
     n_types = int(policy_logits.shape[-1])
     safe_at = cand_at.clamp(0, max(0, n_types - 1))
     row_idx = torch.arange(bsz, device=device).unsqueeze(1).expand(bsz, m)
-    logp_type_all = F.log_softmax(
-        policy_logits.masked_fill(~at_mask, -1.0e9), dim=-1
-    )
+    logp_type_all = F.log_softmax(policy_logits.masked_fill(~at_mask, -1.0e9), dim=-1)
     type_lp = logp_type_all[row_idx, safe_at].float()
 
     ent_lp = torch.zeros((bsz, m), dtype=torch.float32, device=device)
@@ -1772,6 +1715,7 @@ def _gise_candidate_total_logprobs(
         and out.get("hand_pad_mask") is not None
         and "card_active" in batch
     ):
+
         def _rep(x: torch.Tensor, width: int | None = None) -> torch.Tensor:
             t = x.reshape(bsz, width).long() if width is not None else x
             return t.repeat_interleave(m, dim=0)
@@ -1809,8 +1753,22 @@ def _gise_candidate_total_logprobs(
         hvalid_rep = hand_valid.repeat_interleave(m, dim=0)
         flat_sub = torch.zeros((bsz * m,), dtype=torch.float32, device=device)
         for at_const, scorer, masks_key, feats_key, counts_key, slot_key in (
-            (_PTR_PLAY, model.play_scorer, "play_masks", "play_feats", "play_counts", "candidate_play_slot"),
-            (_PTR_DISCARD, model.disc_scorer, "disc_masks", "disc_feats", "disc_counts", "candidate_disc_slot"),
+            (
+                _PTR_PLAY,
+                model.play_scorer,
+                "play_masks",
+                "play_feats",
+                "play_counts",
+                "candidate_play_slot",
+            ),
+            (
+                _PTR_DISCARD,
+                model.disc_scorer,
+                "disc_masks",
+                "disc_feats",
+                "disc_counts",
+                "candidate_disc_slot",
+            ),
         ):
             masks_rep = batch[masks_key].repeat_interleave(m, dim=0)
             feats_rep = batch[feats_key].repeat_interleave(m, dim=0)
@@ -1836,9 +1794,8 @@ def _gise_candidate_total_logprobs(
             ).float()
             cnt_a = counts_rep.index_select(0, idx_a)
             tgt_a = slots_flat.index_select(0, idx_a)
-            s_valid = (
-                torch.arange(s_logits.shape[1], device=device).unsqueeze(0)
-                < cnt_a.unsqueeze(1)
+            s_valid = torch.arange(s_logits.shape[1], device=device).unsqueeze(0) < cnt_a.unsqueeze(
+                1
             )
             s_logp = F.log_softmax(s_logits.float().masked_fill(~s_valid, -1.0e9), dim=-1)
             chosen_lp = s_logp.gather(1, tgt_a.unsqueeze(1)).squeeze(1)
@@ -1853,9 +1810,7 @@ def _gise_candidate_total_logprobs(
         legal = legal & (cols < cnt.unsqueeze(1))
     at_legal = at_mask[row_idx, safe_at]
     legal = legal & at_legal
-    total_lp = torch.where(
-        legal, total_lp, torch.full_like(total_lp, -1.0e9)
-    )
+    total_lp = torch.where(legal, total_lp, torch.full_like(total_lp, -1.0e9))
     return total_lp.float(), legal, legal.any(dim=-1)
 
 
@@ -1892,8 +1847,7 @@ def compute_gise_soft_target(
     if not float(gise_tau) > 0.0:
         raise ValueError(f"gise_tau must be > 0, got {gise_tau}")
     paired_arrays_present = (
-        "candidate_tilde_delta_pwin" in batch
-        or "candidate_paired_delta_pwin" in batch
+        "candidate_tilde_delta_pwin" in batch or "candidate_paired_delta_pwin" in batch
     )
     use_paired_eb = (
         bool(gise_paired_eb_center)
@@ -1906,30 +1860,19 @@ def compute_gise_soft_target(
             "or candidate_paired_delta_pwin in batch"
         )
     if score_ratio_tie_tau is not None:
-        if (
-            not math.isfinite(float(score_ratio_tie_tau))
-            or float(score_ratio_tie_tau) <= 0.0
-        ):
+        if not math.isfinite(float(score_ratio_tie_tau)) or float(score_ratio_tie_tau) <= 0.0:
             raise ValueError(
-                "score_ratio_tie_tau must be finite and > 0, got "
-                f"{score_ratio_tie_tau}"
+                f"score_ratio_tie_tau must be finite and > 0, got {score_ratio_tie_tau}"
             )
     tie_metric = str(pwin_tie_metric).strip().lower()
     if bool(pwin_tie_score_ratio):
         if not math.isfinite(float(pwin_tie_eps)) or float(pwin_tie_eps) < 0.0:
             raise ValueError(f"pwin_tie_eps must be finite and >= 0, got {pwin_tie_eps}")
-        if (
-            not math.isfinite(float(pwin_tie_se_mult))
-            or float(pwin_tie_se_mult) < 0.0
-        ):
-            raise ValueError(
-                "pwin_tie_se_mult must be finite and >= 0, got "
-                f"{pwin_tie_se_mult}"
-            )
+        if not math.isfinite(float(pwin_tie_se_mult)) or float(pwin_tie_se_mult) < 0.0:
+            raise ValueError(f"pwin_tie_se_mult must be finite and >= 0, got {pwin_tie_se_mult}")
         if tie_metric not in ("score_ratio", "clear_rate"):
             raise ValueError(
-                "pwin_tie_metric must be 'score_ratio' or 'clear_rate', got "
-                f"{pwin_tie_metric!r}"
+                f"pwin_tie_metric must be 'score_ratio' or 'clear_rate', got {pwin_tie_metric!r}"
             )
         if (
             not math.isfinite(float(pwin_tie_clear_rate_min_delta))
@@ -1939,13 +1882,9 @@ def compute_gise_soft_target(
                 "pwin_tie_clear_rate_min_delta must be finite and >= 0, got "
                 f"{pwin_tie_clear_rate_min_delta}"
             )
-        if (
-            not math.isfinite(float(score_ratio_min_delta))
-            or float(score_ratio_min_delta) < 0.0
-        ):
+        if not math.isfinite(float(score_ratio_min_delta)) or float(score_ratio_min_delta) < 0.0:
             raise ValueError(
-                "score_ratio_min_delta must be finite and >= 0, got "
-                f"{score_ratio_min_delta}"
+                f"score_ratio_min_delta must be finite and >= 0, got {score_ratio_min_delta}"
             )
     cand_at = batch["candidate_action_types"].to(device=device, dtype=torch.long)
     bsz, m = int(cand_at.shape[0]), int(cand_at.shape[1])
@@ -1963,12 +1902,10 @@ def compute_gise_soft_target(
         prior = batch["candidate_prior_logp"].to(device=device, dtype=torch.float32)
         finite_legal = torch.isfinite(prior) & legal
         has_finite = finite_legal.any(dim=-1, keepdim=True)
-        row_min_prior = torch.where(
-            finite_legal, prior, torch.full_like(prior, float("inf"))
-        ).amin(dim=-1, keepdim=True)
-        fallback_prior = torch.where(
-            has_finite, row_min_prior, torch.zeros_like(row_min_prior)
+        row_min_prior = torch.where(finite_legal, prior, torch.full_like(prior, float("inf"))).amin(
+            dim=-1, keepdim=True
         )
+        fallback_prior = torch.where(has_finite, row_min_prior, torch.zeros_like(row_min_prior))
         prior = torch.where(torch.isfinite(prior), prior, fallback_prior)
         prior_masked = prior.masked_fill(~legal, -1.0e9)
         log_prior = F.log_softmax(prior_masked, dim=-1)
@@ -1979,18 +1916,14 @@ def compute_gise_soft_target(
         if use_paired_eb:
             # R2: original-centered paired EB-shrunk advantage target (fp32).
             if "candidate_tilde_delta_pwin" in batch:
-                tilde = batch["candidate_tilde_delta_pwin"].to(
-                    device=device, dtype=torch.float32
-                )
+                tilde = batch["candidate_tilde_delta_pwin"].to(device=device, dtype=torch.float32)
                 if tuple(tilde.shape) != tuple(q_vals.shape):
                     raise ValueError(
                         "candidate_tilde_delta_pwin shape mismatch: "
                         f"got {tuple(tilde.shape)}, expected {tuple(q_vals.shape)}"
                     )
             else:
-                delta = batch["candidate_paired_delta_pwin"].to(
-                    device=device, dtype=torch.float32
-                )
+                delta = batch["candidate_paired_delta_pwin"].to(device=device, dtype=torch.float32)
                 if tuple(delta.shape) != tuple(q_vals.shape):
                     raise ValueError(
                         "candidate_paired_delta_pwin shape mismatch: "
@@ -2007,9 +1940,7 @@ def compute_gise_soft_target(
                 else:
                     lam = torch.ones_like(delta)
                 tilde = delta * lam
-            tilde = torch.where(
-                torch.isfinite(tilde), tilde, torch.zeros_like(tilde)
-            )
+            tilde = torch.where(torch.isfinite(tilde), tilde, torch.zeros_like(tilde))
             occ_raw = batch.get("orig_candidate_index")
             if occ_raw is not None:
                 occ = occ_raw.to(device=device, dtype=torch.long).reshape(-1)
@@ -2063,9 +1994,7 @@ def compute_gise_soft_target(
                     f"pwin_tie_score_ratio=True {tie_key} shape mismatch: "
                     f"got {tuple(tie_vals.shape)}, expected {tuple(q_vals.shape)}"
                 )
-            tie_vals = torch.where(
-                torch.isfinite(tie_vals), tie_vals, torch.zeros_like(tie_vals)
-            )
+            tie_vals = torch.where(torch.isfinite(tie_vals), tie_vals, torch.zeros_like(tie_vals))
             neg_inf = torch.full_like(q_vals, -1.0e30)
             pos_inf = torch.full_like(q_vals, 1.0e30)
             masked_q_max = torch.where(legal, q_vals, neg_inf)
@@ -2084,23 +2013,13 @@ def compute_gise_soft_target(
                         se_t.abs(),
                         torch.zeros_like(se_t),
                     )
-                    se_max = se_t.gather(
-                        1, q_max_idx.unsqueeze(1)
-                    ).squeeze(1)
-                    se_min = se_t.gather(
-                        1, q_min_idx.unsqueeze(1)
-                    ).squeeze(1)
-                    combined_se = torch.sqrt(
-                        (se_max * se_max + se_min * se_min).clamp(min=0.0)
-                    )
+                    se_max = se_t.gather(1, q_max_idx.unsqueeze(1)).squeeze(1)
+                    se_min = se_t.gather(1, q_min_idx.unsqueeze(1)).squeeze(1)
+                    combined_se = torch.sqrt((se_max * se_max + se_min * se_min).clamp(min=0.0))
                 else:
-                    combined_se = torch.zeros(
-                        (bsz,), dtype=torch.float32, device=device
-                    )
+                    combined_se = torch.zeros((bsz,), dtype=torch.float32, device=device)
             else:
-                combined_se = torch.zeros(
-                    (bsz,), dtype=torch.float32, device=device
-                )
+                combined_se = torch.zeros((bsz,), dtype=torch.float32, device=device)
             tie_threshold = torch.maximum(
                 torch.full_like(combined_se, float(pwin_tie_eps)),
                 float(pwin_tie_se_mult) * combined_se,
@@ -2109,22 +2028,12 @@ def compute_gise_soft_target(
             # R2 action-agnostic tie-break: no COMBAT_CATEGORIES restriction.
             # Legacy fail-fast validation above still requires categories metadata.
             first_legal = legal.long().argmax(dim=1, keepdim=True)
-            orig_cols = torch.zeros(
-                (bsz, 1), dtype=torch.long, device=device
-            )
-            orig_idx = torch.where(
-                legal[:, :1], orig_cols, first_legal
-            ).squeeze(1)
+            orig_cols = torch.zeros((bsz, 1), dtype=torch.long, device=device)
+            orig_idx = torch.where(legal[:, :1], orig_cols, first_legal).squeeze(1)
             orig_tie = tie_vals.gather(1, orig_idx.unsqueeze(1)).squeeze(1)
-            best_tie = torch.where(
-                legal, tie_vals, neg_inf
-            ).max(dim=1).values
+            best_tie = torch.where(legal, tie_vals, neg_inf).max(dim=1).values
             tie_gain = best_tie - orig_tie
-            apply_mask = (
-                pwin_tie
-                & has_legal
-                & (tie_gain >= min_delta)
-            )
+            apply_mask = pwin_tie & has_legal & (tie_gain >= min_delta)
             apply = apply_mask
             # Branchless: when no row applies, torch.where selects q_vals bitwise.
             tie_masked = torch.where(legal, tie_vals, q_vals)
@@ -2140,9 +2049,7 @@ def compute_gise_soft_target(
             adv = torch.where(has_any_apply, adv_apply, adv_plain)
         else:
             adv = ((q_eff - v_mix) / float(gise_tau)).clamp(-5.0, 5.0)
-        imp_logits = torch.where(
-            legal, log_prior + adv, torch.full_like(log_prior, -1.0e9)
-        )
+        imp_logits = torch.where(legal, log_prior + adv, torch.full_like(log_prior, -1.0e9))
         log_imp = F.log_softmax(imp_logits, dim=-1)
         pi_imp = torch.exp(log_imp) * legal.float()
         pi_imp = pi_imp / pi_imp.sum(dim=-1, keepdim=True).clamp(min=1.0e-12)
@@ -2168,9 +2075,7 @@ def _compute_gise_soft_kl_loss_and_acc(
     gise_paired_eb_center: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """fp32 Gumbel-improved soft-policy KL + accepted hard-CE anchor."""
-    total_lp, legal, row_has_valid = _gise_candidate_total_logprobs(
-        model, batch, device=device
-    )
+    total_lp, legal, row_has_valid = _gise_candidate_total_logprobs(model, batch, device=device)
     bsz = int(total_lp.shape[0])
     pi_imp, log_imp, _q_vals, _v_mix = compute_gise_soft_target(
         batch,
@@ -2186,9 +2091,7 @@ def _compute_gise_soft_kl_loss_and_acc(
         gise_paired_eb_center=gise_paired_eb_center,
     )
 
-    logp_theta = F.log_softmax(
-        total_lp.masked_fill(~legal, -1.0e9), dim=-1
-    ).float()
+    logp_theta = F.log_softmax(total_lp.masked_fill(~legal, -1.0e9), dim=-1).float()
     kl_terms = torch.where(
         legal,
         pi_imp * (log_imp - logp_theta),
@@ -2244,7 +2147,7 @@ def _compute_gise_soft_kl_loss_and_acc(
             anchor_mask = anchor_mask & ~mld_noise
         hard_rows = -total_lp.gather(1, best_idx.unsqueeze(1)).squeeze(1)
         hard_rows = torch.where(anchor_mask, hard_rows, torch.zeros_like(hard_rows))
-        anchor_w = (row_w * anchor_mask.float())
+        anchor_w = row_w * anchor_mask.float()
         anchor_loss = (anchor_w * hard_rows).sum() / anchor_w.sum().clamp(min=1.0)
         pred_idx = total_lp.argmax(dim=-1)
         correct = (pred_idx == best_idx) & anchor_mask
@@ -2429,9 +2332,8 @@ def compute_exit_ce_loss_and_acc(
             ).float()
             cnt_a = counts_all.index_select(0, idx_a)
             tgt_a = tgt_slot_all.index_select(0, idx_a)
-            s_valid = (
-                torch.arange(s_logits.shape[1], device=device).unsqueeze(0)
-                < cnt_a.unsqueeze(1)
+            s_valid = torch.arange(s_logits.shape[1], device=device).unsqueeze(0) < cnt_a.unsqueeze(
+                1
             )
             s_logp = F.log_softmax(s_logits.float().masked_fill(~s_valid, -1e9), dim=-1)
             chosen_lp = s_logp.gather(1, tgt_a.unsqueeze(1)).squeeze(1)

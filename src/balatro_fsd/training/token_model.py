@@ -77,9 +77,7 @@ def next_fixed_bucket(k: int, buckets: tuple[int, ...] = FIXED_BUCKETS) -> int:
     return ki
 
 
-def pad_first_dim(
-    t: torch.Tensor, target: int, value: float | int | bool = 0
-) -> torch.Tensor:
+def pad_first_dim(t: torch.Tensor, target: int, value: float | int | bool = 0) -> torch.Tensor:
     """Pad ``t`` along dim 0 to ``target`` with a non-grad constant fill value."""
     n = int(t.shape[0])
     if n >= target:
@@ -140,11 +138,9 @@ V42_DEFAULT_READOUT_GATE_INIT: float = -2.0
 
 
 def normalize_v42_readout_mode(mode: object) -> str:
-    """Validate and canonicalize ``v42_readout_mode`` (aliasing ``direct_pool_replace`` -> ``replace``)."""
+    """Validate and canonicalize ``v42_readout_mode`` (aliasing ``direct_pool_replace`` -> ``replace``)."""  # noqa: E501
     if not isinstance(mode, str):
-        raise ValueError(
-            f"v42_readout_mode must be a string in {V42_READOUT_MODES}, got {mode!r}"
-        )
+        raise ValueError(f"v42_readout_mode must be a string in {V42_READOUT_MODES}, got {mode!r}")
     canonical = V42_READOUT_MODE_ALIASES.get(mode, mode)
     if canonical not in V42_READOUT_MODES:
         raise ValueError(
@@ -303,15 +299,11 @@ class SubsetScorerHead(nn.Module):
         # When init == 0.0 the parameter is omitted completely so legacy checkpoints
         # keep an identical state_dict and bit-exact forward logits.
         if self.is_play and prior_init > 0.0:
-            self.play_score_prior = nn.Parameter(
-                torch.tensor(prior_init, dtype=torch.float32)
-            )
+            self.play_score_prior = nn.Parameter(torch.tensor(prior_init, dtype=torch.float32))
         else:
             self.play_score_prior = None
         # Non-persistent index/scale buffers to avoid per-forward allocations and H2D copies.
-        self.register_buffer(
-            "_bit_pos", torch.arange(16, dtype=torch.int32), persistent=False
-        )
+        self.register_buffer("_bit_pos", torch.arange(16, dtype=torch.int32), persistent=False)
         self.register_buffer(
             "_slot_idx",
             torch.arange(SUBSET_MAX, dtype=torch.int32).unsqueeze(0),
@@ -344,9 +336,7 @@ class SubsetScorerHead(nn.Module):
         counts_i = counts.to(device=device, dtype=torch.int32).reshape(-1, 1)
         valid_mask = slot_idx < counts_i
         neg_fill = -1.0e9
-        col_max = feats_f.masked_fill(~valid_mask.unsqueeze(-1), neg_fill).amax(
-            dim=1, keepdim=True
-        )
+        col_max = feats_f.masked_fill(~valid_mask.unsqueeze(-1), neg_fill).amax(dim=1, keepdim=True)
         col_max = torch.where(
             (counts_i > 0).unsqueeze(-1),
             col_max,
@@ -357,9 +347,9 @@ class SubsetScorerHead(nn.Module):
             assert self._play_scale is not None
             diff = diff * self._play_scale.to(device=device, dtype=torch.float32)
         rel_max = diff.clamp(-5.0, 0.0)
-        is_col_max = (
-            (feats_f >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)
-        ).to(dtype=torch.float32)
+        is_col_max = ((feats_f >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)).to(
+            dtype=torch.float32
+        )
         phys_in = torch.cat([feats_f, rel_max, is_col_max], dim=-1)
         if out_dtype is not None and phys_in.dtype != out_dtype:
             phys_in = phys_in.to(dtype=out_dtype)
@@ -373,9 +363,7 @@ class SubsetScorerHead(nn.Module):
                 torch.zeros_like(row_max),
             )
             score_ratio = torch.exp((16.0 * (f0 - row_max)).clamp(min=-20.0, max=0.0))
-            score_ratio = torch.where(
-                valid_mask, score_ratio, torch.zeros_like(score_ratio)
-            )
+            score_ratio = torch.where(valid_mask, score_ratio, torch.zeros_like(score_ratio))
         return phys_in, score_ratio
 
     def forward(
@@ -438,9 +426,9 @@ class SubsetScorerHead(nn.Module):
                 assert self._play_scale is not None
                 diff = diff * self._play_scale.to(device=device, dtype=torch.float32)
             rel_max = diff.clamp(-5.0, 0.0)
-            is_col_max = (
-                (feats_f >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)
-            ).to(dtype=torch.float32)
+            is_col_max = ((feats_f >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)).to(
+                dtype=torch.float32
+            )
             phys_in = torch.cat([feats_f, rel_max, is_col_max], dim=-1).to(dtype=dtype)
         phys = self.phys_proj(phys_in)
         h = self.norm(pool_sum + ctx + phys)
@@ -451,9 +439,7 @@ class SubsetScorerHead(nn.Module):
             )
         if self.is_play and self.play_score_prior is not None:
             if precomputed_score_ratio is not None:
-                score_ratio = precomputed_score_ratio.to(
-                    device=device, dtype=torch.float32
-                )
+                score_ratio = precomputed_score_ratio.to(device=device, dtype=torch.float32)
             else:
                 if feats_f is None:
                     feats_f = feats.to(device=device, dtype=torch.float32)
@@ -469,12 +455,10 @@ class SubsetScorerHead(nn.Module):
                     torch.zeros_like(row_max),
                 )
                 score_ratio = torch.exp((16.0 * (f0 - row_max)).clamp(min=-20.0, max=0.0))
-                score_ratio = torch.where(
-                    valid_mask, score_ratio, torch.zeros_like(score_ratio)
-                )
-            logits = logits + (
-                self.play_score_prior.float() * score_ratio
-            ).to(device=logits.device, dtype=logits.dtype)
+                score_ratio = torch.where(valid_mask, score_ratio, torch.zeros_like(score_ratio))
+            logits = logits + (self.play_score_prior.float() * score_ratio).to(
+                device=logits.device, dtype=logits.dtype
+            )
         return logits.masked_fill(~valid_mask, -1.0e9)
 
 
@@ -499,9 +483,7 @@ class PhysicsSkipResidualMLP(nn.Module):
         self.ln = nn.LayerNorm(int(hidden_dim))
         self.context_dim = int(context_dim)
         if self.context_dim > 0:
-            self.ctx_film: nn.Linear | None = nn.Linear(
-                self.context_dim, int(hidden_dim) * 2
-            )
+            self.ctx_film: nn.Linear | None = nn.Linear(self.context_dim, int(hidden_dim) * 2)
             nn.init.zeros_(self.ctx_film.weight)
             nn.init.zeros_(self.ctx_film.bias)
         else:
@@ -510,9 +492,7 @@ class PhysicsSkipResidualMLP(nn.Module):
         self.fc2 = nn.Linear(int(hidden_dim), int(out_dim), bias=False)
         nn.init.zeros_(self.fc2.weight)
 
-    def forward(
-        self, x: torch.Tensor, ctx: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, ctx: torch.Tensor | None = None) -> torch.Tensor:
         h = self.ln(self.fc1(x))
         if self.ctx_film is not None and ctx is not None:
             gamma, beta = self.ctx_film(ctx).chunk(2, dim=-1)
@@ -613,15 +593,11 @@ class BalatroEntityTokenTransformer(nn.Module):
             raise ValueError(f"d_model={d_model} must be divisible by nhead={nhead}")
         head_dim = d_model // nhead
         if head_dim < 32:
-            raise ValueError(
-                f"d_model/nhead = {d_model}/{nhead} = {head_dim} must be >= 32"
-            )
+            raise ValueError(f"d_model/nhead = {d_model}/{nhead} = {head_dim} must be >= 32")
 
         if group_max_slots is None and token_groups is None:
             normalized_slots = {str(k): int(v) for k, v in GROUP_MAX_SLOTS.items()}
-            normalized_dims = {
-                str(k): int(v) for k, v in layout.group_dims.items()
-            }
+            normalized_dims = {str(k): int(v) for k, v in layout.group_dims.items()}
             normalized_groups = tuple(TOKEN_GROUPS)
         else:
             if group_max_slots is None or group_dims is None:
@@ -705,9 +681,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         )
         self.group_projs = nn.ModuleList(
             [
-                nn.Sequential(
-                    nn.Linear(self.group_dims[name], d_model), nn.LayerNorm(d_model)
-                )
+                nn.Sequential(nn.Linear(self.group_dims[name], d_model), nn.LayerNorm(d_model))
                 for name in self.token_groups
             ]
         )
@@ -715,10 +689,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.type_embedding = nn.Embedding(1 + len(self.token_groups), d_model)
         if self.use_pos_embedding:
             self.pos_embeddings = nn.ModuleList(
-                [
-                    nn.Embedding(self.group_max_slots[name], d_model)
-                    for name in self.token_groups
-                ]
+                [nn.Embedding(self.group_max_slots[name], d_model) for name in self.token_groups]
             )
             for emb in self.pos_embeddings:
                 nn.init.normal_(emb.weight, mean=0.0, std=0.02)
@@ -767,9 +738,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         )
         # Break nn.TransformerEncoder's deepcopy weight symmetry across layers on fresh init.
         for layer in self.encoder.layers:
-            if hasattr(layer, "self_attn") and hasattr(
-                layer.self_attn, "_reset_parameters"
-            ):
+            if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "_reset_parameters"):
                 layer.self_attn._reset_parameters()
             if hasattr(layer, "linear1") and hasattr(layer.linear1, "reset_parameters"):
                 layer.linear1.reset_parameters()
@@ -793,9 +762,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                     "readout_fuse_mode='concat' requires use_post_readout_queries=True"
                 )
             if not bool(use_split_phase_heads):
-                raise ValueError(
-                    "readout_fuse_mode='concat' requires use_split_phase_heads=True"
-                )
+                raise ValueError("readout_fuse_mode='concat' requires use_split_phase_heads=True")
         if self.use_post_readout_queries:
             if self.num_readout_queries < 1:
                 raise ValueError(
@@ -856,9 +823,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.physics_skip_dim = skip_dim
         self.separate_physics_skip_heads = bool(separate_physics_skip_heads)
         if self.separate_physics_skip_heads and not self.use_physics_skip:
-            raise ValueError(
-                "separate_physics_skip_heads=True requires use_physics_skip=True"
-            )
+            raise ValueError("separate_physics_skip_heads=True requires use_physics_skip=True")
         self.use_nonlinear_physics_skip = bool(use_nonlinear_physics_skip)
         if self.use_nonlinear_physics_skip and (
             not self.use_physics_skip or not self.use_split_phase_heads
@@ -867,16 +832,10 @@ class BalatroEntityTokenTransformer(nn.Module):
                 "use_nonlinear_physics_skip=True requires use_physics_skip=True and "
                 "use_split_phase_heads=True"
             )
-        self.use_context_conditioned_physics_skip = bool(
-            use_context_conditioned_physics_skip
-        )
-        if (
-            self.use_context_conditioned_physics_skip
-            and not self.use_nonlinear_physics_skip
-        ):
+        self.use_context_conditioned_physics_skip = bool(use_context_conditioned_physics_skip)
+        if self.use_context_conditioned_physics_skip and not self.use_nonlinear_physics_skip:
             raise ValueError(
-                "use_context_conditioned_physics_skip=True requires "
-                "use_nonlinear_physics_skip=True"
+                "use_context_conditioned_physics_skip=True requires use_nonlinear_physics_skip=True"
             )
         self.use_aux_survival_head = bool(use_aux_survival_head)
         self.use_p_win_head = bool(use_p_win_head)
@@ -1085,8 +1044,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         if self.use_privileged_critic:
             if self.critic_mode == "hl_gauss":
                 raise ValueError(
-                    "critic_mode='hl_gauss' cannot be combined with "
-                    "use_privileged_critic=True"
+                    "critic_mode='hl_gauss' cannot be combined with use_privileged_critic=True"
                 )
             self.critic_mlp: PrivilegedCriticMLP | None = PrivilegedCriticMLP(
                 d_model, self.priv_dim, self.critic_hidden_dim
@@ -1097,15 +1055,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         else:
             self.critic_mlp = None
         if self.use_dual_privileged_critic:
-            assert (
-                self.value_head_combat is not None
-                and self.value_head_shop is not None
-            )
+            assert self.value_head_combat is not None and self.value_head_shop is not None
             if self.separate_physics_skip_heads:
-                assert (
-                    self.value_skip_combat is not None
-                    and self.value_skip_shop is not None
-                )
+                assert self.value_skip_combat is not None and self.value_skip_shop is not None
                 self.value_head_priv_combat: nn.Linear | None = nn.Linear(
                     self.base_head_in_dim, v_out_dim
                 )
@@ -1134,12 +1086,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                     self.value_priv_extra_combat.weight.zero_()
                     self.value_priv_extra_shop.weight.zero_()
             else:
-                self.value_head_priv_combat = nn.Linear(
-                    self.head_in_dim + self.priv_dim, v_out_dim
-                )
-                self.value_head_priv_shop = nn.Linear(
-                    self.head_in_dim + self.priv_dim, v_out_dim
-                )
+                self.value_head_priv_combat = nn.Linear(self.head_in_dim + self.priv_dim, v_out_dim)
+                self.value_head_priv_shop = nn.Linear(self.head_in_dim + self.priv_dim, v_out_dim)
                 self.value_priv_skip_combat = None
                 self.value_priv_skip_shop = None
                 self.value_priv_extra_combat = None
@@ -1173,23 +1121,17 @@ class BalatroEntityTokenTransformer(nn.Module):
                     context_dim=ctx_dim,
                 )
             )
-            self.pointer_type_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
-                PhysicsSkipResidualMLP(
-                    self.physics_skip_dim,
-                    POINTER_NUM_ACTION_TYPES,
-                    128,
-                    context_dim=ctx_dim,
-                )
+            self.pointer_type_skip_mlp_shop: PhysicsSkipResidualMLP | None = PhysicsSkipResidualMLP(
+                self.physics_skip_dim,
+                POINTER_NUM_ACTION_TYPES,
+                128,
+                context_dim=ctx_dim,
             )
-            self.value_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
-                PhysicsSkipResidualMLP(
-                    self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
-                )
+            self.value_skip_mlp_combat: PhysicsSkipResidualMLP | None = PhysicsSkipResidualMLP(
+                self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
             )
-            self.value_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
-                PhysicsSkipResidualMLP(
-                    self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
-                )
+            self.value_skip_mlp_shop: PhysicsSkipResidualMLP | None = PhysicsSkipResidualMLP(
+                self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
             )
             if self.use_dual_privileged_critic:
                 self.value_priv_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
@@ -1283,10 +1225,7 @@ class BalatroEntityTokenTransformer(nn.Module):
 
         self.use_v41_new_feature_adapter = bool(use_v41_new_feature_adapter)
         self.v41_new_feature_init_std = float(v41_new_feature_init_std)
-        if (
-            not math.isfinite(self.v41_new_feature_init_std)
-            or self.v41_new_feature_init_std < 0.0
-        ):
+        if not math.isfinite(self.v41_new_feature_init_std) or self.v41_new_feature_init_std < 0.0:
             raise ValueError(
                 "v41_new_feature_init_std must be finite and >= 0, got "
                 f"{v41_new_feature_init_std!r}"
@@ -1312,25 +1251,17 @@ class BalatroEntityTokenTransformer(nn.Module):
                     "use_v41_new_feature_adapter=True found no v10/v11 appended "
                     "feature blocks in the model layout"
                 )
-            group_blocks = [
-                b for b in self._v41_new_feature_blocks if b["kind"] == "group"
-            ]
-            global_blocks = [
-                b for b in self._v41_new_feature_blocks if b["kind"] == "global"
-            ]
+            group_blocks = [b for b in self._v41_new_feature_blocks if b["kind"] == "group"]
+            global_blocks = [b for b in self._v41_new_feature_blocks if b["kind"] == "global"]
             if group_blocks:
                 self.new_feat_group_projs: nn.ModuleDict | None = nn.ModuleDict(
                     {
-                        str(b["group"]): nn.Linear(
-                            int(b["width"]), d_model, bias=False
-                        )
+                        str(b["group"]): nn.Linear(int(b["width"]), d_model, bias=False)
                         for b in group_blocks
                     }
                 )
                 for mod in self.new_feat_group_projs.values():
-                    nn.init.normal_(
-                        mod.weight, mean=0.0, std=self.v41_new_feature_init_std
-                    )
+                    nn.init.normal_(mod.weight, mean=0.0, std=self.v41_new_feature_init_std)
             else:
                 self.new_feat_group_projs = None
             if global_blocks:
@@ -1351,9 +1282,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         mode_v42 = normalize_v42_readout_mode(v42_readout_mode)
         gate_init_v42 = float(v42_readout_gate_init)
         if not math.isfinite(gate_init_v42):
-            raise ValueError(
-                f"v42_readout_gate_init must be finite, got {v42_readout_gate_init!r}"
-            )
+            raise ValueError(f"v42_readout_gate_init must be finite, got {v42_readout_gate_init!r}")
         self.v42_readout_mode = mode_v42
         self.v42_readout_gate_init = gate_init_v42
         self.use_v42_decoupled_readout = bool(use_v42_decoupled_readout)
@@ -1382,9 +1311,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 f"(v9_all_deck/v10_zero_drop/v11_zero_drop_p2), got {self.global_token_dim}"
             )
         if self.use_v43_phase_routed_pma and not self.use_v42_layer_fused_pma:
-            raise ValueError(
-                "use_v43_phase_routed_pma=True requires use_v42_layer_fused_pma=True"
-            )
+            raise ValueError("use_v43_phase_routed_pma=True requires use_v42_layer_fused_pma=True")
         if self.use_v43_combat_macro_gate:
             if self.policy_head_mode != "pointer_v1":
                 raise ValueError(
@@ -1400,18 +1327,12 @@ class BalatroEntityTokenTransformer(nn.Module):
                     "with physics_skip_dim > 0"
                 )
         if self.use_v42_layer_fused_pma:
-            if (
-                isinstance(v42_pma_pol_queries, bool)
-                or self.v42_pma_pol_queries < 1
-            ):
+            if isinstance(v42_pma_pol_queries, bool) or self.v42_pma_pol_queries < 1:
                 raise ValueError(
                     "v42_pma_pol_queries must be >= 1 when use_v42_layer_fused_pma=True, "
                     f"got {v42_pma_pol_queries!r}"
                 )
-            if (
-                isinstance(v42_pma_val_queries, bool)
-                or self.v42_pma_val_queries < 1
-            ):
+            if isinstance(v42_pma_val_queries, bool) or self.v42_pma_val_queries < 1:
                 raise ValueError(
                     "v42_pma_val_queries must be >= 1 when use_v42_layer_fused_pma=True, "
                     f"got {v42_pma_val_queries!r}"
@@ -1420,17 +1341,11 @@ class BalatroEntityTokenTransformer(nn.Module):
         # the V41 readout taps when decoupled so the model never silently drops it.
         self.use_v41_cls_readout = (
             bool(use_v41_cls_readout)
-            or (
-                (self.v42_readout_mode != "legacy")
-                and not self.use_v42_layer_fused_pma
-            )
+            or ((self.v42_readout_mode != "legacy") and not self.use_v42_layer_fused_pma)
             or self.use_v42_decoupled_readout
         )
         self.v41_cls_readout_init_std = float(v41_cls_readout_init_std)
-        if (
-            not math.isfinite(self.v41_cls_readout_init_std)
-            or self.v41_cls_readout_init_std < 0.0
-        ):
+        if not math.isfinite(self.v41_cls_readout_init_std) or self.v41_cls_readout_init_std < 0.0:
             raise ValueError(
                 "v41_cls_readout_init_std must be finite and >= 0, got "
                 f"{v41_cls_readout_init_std!r}"
@@ -1438,24 +1353,16 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.pol_readout_proj: nn.Linear | None = None
         self.val_readout_proj: nn.Linear | None = None
         if self.use_v41_cls_readout:
-            self._v41_cls_readout_tap_indices = tuple(
-                range(min(3, max(0, self.num_layers - 1)))
-            )
+            self._v41_cls_readout_tap_indices = tuple(range(min(3, max(0, self.num_layers - 1))))
             self._v41_cls_readout_levels = len(self._v41_cls_readout_tap_indices) + 1
             v41_cls_in_dim = self._v41_cls_readout_levels * 2 * d_model
-            self.v41_cls_readout_ln: nn.LayerNorm | None = nn.LayerNorm(
-                v41_cls_in_dim
-            )
+            self.v41_cls_readout_ln: nn.LayerNorm | None = nn.LayerNorm(v41_cls_in_dim)
 
             def _init_v41_cls_proj(proj: nn.Linear) -> None:
-                if (
-                    self.v42_readout_mode == "replace"
-                    and self.v41_cls_readout_init_std <= 0.0
-                ):
+                if self.v42_readout_mode == "replace" and self.v41_cls_readout_init_std <= 0.0:
                     nn.init.xavier_normal_(proj.weight, gain=0.5)
                 elif (
-                    self.v42_readout_mode == "balance_gate"
-                    and self.v41_cls_readout_init_std <= 0.0
+                    self.v42_readout_mode == "balance_gate" and self.v41_cls_readout_init_std <= 0.0
                 ):
                     nn.init.normal_(proj.weight, mean=0.0, std=0.02)
                 else:
@@ -1496,9 +1403,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.v42_layer_mix_logits = nn.Parameter(
                 torch.zeros(self.num_layers, dtype=torch.float32)
             )
-            self.v42_pol_pma_queries = nn.Parameter(
-                torch.randn(1, k_pol, d_model) * 0.02
-            )
+            self.v42_pol_pma_queries = nn.Parameter(torch.randn(1, k_pol, d_model) * 0.02)
             self.v42_pol_pma_attn = nn.MultiheadAttention(
                 embed_dim=d_model,
                 num_heads=nhead,
@@ -1507,9 +1412,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             )
             self.v42_pol_pma_norm = nn.LayerNorm(d_model)
             self.v42_pol_pma_proj = nn.Linear(k_pol * d_model, d_model)
-            self.v42_val_pma_queries = nn.Parameter(
-                torch.randn(1, k_val, d_model) * 0.02
-            )
+            self.v42_val_pma_queries = nn.Parameter(torch.randn(1, k_val, d_model) * 0.02)
             self.v42_val_pma_attn = nn.MultiheadAttention(
                 embed_dim=d_model,
                 num_heads=nhead,
@@ -1652,10 +1555,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                     f"enable_subset_scorer supports at most 16 hand slots, got {self._hand_slots}"
                 )
             self.play_score_prior_init = float(play_score_prior_init)
-            if (
-                not math.isfinite(self.play_score_prior_init)
-                or self.play_score_prior_init < 0.0
-            ):
+            if not math.isfinite(self.play_score_prior_init) or self.play_score_prior_init < 0.0:
                 raise ValueError(
                     f"play_score_prior_init must be finite and >= 0, got {play_score_prior_init}"
                 )
@@ -1684,9 +1584,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             torch.bitwise_left_shift(torch.ones(16, dtype=torch.long), _card_bit_pos),
             persistent=False,
         )
-        _card_bit_masks = torch.bitwise_left_shift(
-            torch.ones(16, dtype=torch.long), _card_bit_pos
-        )
+        _card_bit_masks = torch.bitwise_left_shift(torch.ones(16, dtype=torch.long), _card_bit_pos)
         self.register_buffer("_card_bit_masks", _card_bit_masks, persistent=False)
         self.register_buffer(
             "_card_neg_one",
@@ -1714,19 +1612,11 @@ class BalatroEntityTokenTransformer(nn.Module):
             torch.tensor([bin(i).count("1") for i in range(65536)], dtype=torch.int32),
             persistent=False,
         )
-        _stop_only_row = torch.zeros(
-            POINTER_CARD_STOP_INDEX + 1, dtype=torch.bool
-        )
+        _stop_only_row = torch.zeros(POINTER_CARD_STOP_INDEX + 1, dtype=torch.bool)
         _stop_only_row[POINTER_CARD_STOP_INDEX] = True
-        self.register_buffer(
-            "_card_stop_only_row", _stop_only_row, persistent=False
-        )
-        self.register_buffer(
-            "_card_one_long", torch.ones((), dtype=torch.long), persistent=False
-        )
-        self.register_buffer(
-            "_card_zero_long", torch.zeros((), dtype=torch.long), persistent=False
-        )
+        self.register_buffer("_card_stop_only_row", _stop_only_row, persistent=False)
+        self.register_buffer("_card_one_long", torch.ones((), dtype=torch.long), persistent=False)
+        self.register_buffer("_card_zero_long", torch.zeros((), dtype=torch.long), persistent=False)
 
     def _attribute_sum(self, cat_ids: torch.Tensor) -> torch.Tensor:
         # cat_ids: [B, entity_slots, NUM_CAT_FIELDS]
@@ -1814,12 +1704,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             kpm,
         )
         q = self.readout_queries.expand(kv.shape[0], -1, -1)
-        q_out, _ = self.readout_attn(
-            q, kv, kv, key_padding_mask=kpm_safe, need_weights=False
-        )
-        q_out = torch.where(
-            all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out
-        )
+        q_out, _ = self.readout_attn(q, kv, kv, key_padding_mask=kpm_safe, need_weights=False)
+        q_out = torch.where(all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out)
         q_flat = self.readout_norm(q_out).reshape(kv.shape[0], -1)
         return self.readout_proj(q_flat)
 
@@ -1832,10 +1718,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         normalize_branches: bool = False,
     ) -> torch.Tensor:
         """Masked Mean+Max residual readout over L0..L2 taps + final L3 tokens."""
-        assert (
-            self.v41_cls_readout_ln is not None
-            and self.v41_cls_readout_proj is not None
-        )
+        assert self.v41_cls_readout_ln is not None and self.v41_cls_readout_proj is not None
         dtype = encoded.dtype
         token_valid = ~full_pad_mask[:, 1:].to(dtype=torch.bool)
         ln_norm_shape = tuple(int(d) for d in self.v41_cls_readout_ln.normalized_shape)
@@ -1858,9 +1741,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 for hidden in [*tap_hidden, encoded]:
                     ent = hidden[:, 1:, :].float()
                     mean_pool = (ent * valid_f).sum(dim=1) / denom
-                    max_pool = ent.masked_fill(~token_valid.unsqueeze(-1), -1.0e9).amax(
-                        dim=1
-                    )
+                    max_pool = ent.masked_fill(~token_valid.unsqueeze(-1), -1.0e9).amax(dim=1)
                     max_pool = torch.where(has_valid, max_pool, torch.zeros_like(max_pool))
                     if normalize_branches:
                         mean_pool = F.layer_norm(mean_pool, (mean_pool.shape[-1],))
@@ -1922,9 +1803,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             for hidden in [*tap_hidden, encoded]:
                 ent = hidden[:, 1:, :].float()
                 mean_pool = (ent * valid_f).sum(dim=1) / denom
-                max_pool = ent.masked_fill(~token_valid.unsqueeze(-1), -1.0e9).amax(
-                    dim=1
-                )
+                max_pool = ent.masked_fill(~token_valid.unsqueeze(-1), -1.0e9).amax(dim=1)
                 max_pool = torch.where(has_valid, max_pool, torch.zeros_like(max_pool))
                 if normalize_branches:
                     mean_pool = F.layer_norm(mean_pool, (mean_pool.shape[-1],))
@@ -1982,9 +1861,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             and self.v42_val_pma_proj is not None
         )
         if len(layer_outputs) != self.num_layers:
-            raise ValueError(
-                f"Expected {self.num_layers} layer outputs, got {len(layer_outputs)}"
-            )
+            raise ValueError(f"Expected {self.num_layers} layer outputs, got {len(layer_outputs)}")
         bsz = int(full_pad_mask.shape[0])
         device = full_pad_mask.device
         kpm = full_pad_mask[:, 1:].to(dtype=torch.bool)
@@ -2001,9 +1878,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 dtype=torch.float32,
                 device=device,
             )
-            h_fused_val: torch.Tensor | None = (
-                torch.zeros_like(h_fused) if isolate_val_l3 else None
-            )
+            h_fused_val: torch.Tensor | None = torch.zeros_like(h_fused) if isolate_val_l3 else None
             last_li = len(layer_outputs) - 1
             for li, h_l in enumerate(layer_outputs):
                 ent_norm = F.layer_norm(h_l[:, 1:, :].float(), (self.d_model,))
@@ -2011,9 +1886,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 h_fused = h_fused + term
                 if h_fused_val is not None:
                     if li == last_li:
-                        val_ent = self._scale_grad(
-                            ent_norm, self.v43_val_l3_grad_scale
-                        )
+                        val_ent = self._scale_grad(ent_norm, self.v43_val_l3_grad_scale)
                         h_fused_val = h_fused_val + weights[li] * val_ent
                     else:
                         h_fused_val = h_fused_val + term
@@ -2045,12 +1918,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                 q_val, val_keys, val_keys, key_padding_mask=kpm_safe, need_weights=False
             )
             zero_mask = all_pad.view(-1, 1, 1)
-            pol_attn_out = torch.where(
-                zero_mask, torch.zeros_like(pol_attn_out), pol_attn_out
-            )
-            val_attn_out = torch.where(
-                zero_mask, torch.zeros_like(val_attn_out), val_attn_out
-            )
+            pol_attn_out = torch.where(zero_mask, torch.zeros_like(pol_attn_out), pol_attn_out)
+            val_attn_out = torch.where(zero_mask, torch.zeros_like(val_attn_out), val_attn_out)
             pol_flat = self.v42_pol_pma_norm(pol_attn_out).reshape(bsz, -1)
             val_flat = self.v42_val_pma_norm(val_attn_out).reshape(bsz, -1)
             pol_out = self.v42_pol_pma_proj(pol_flat)
@@ -2090,15 +1959,13 @@ class BalatroEntityTokenTransformer(nn.Module):
             full_pad_mask,
             l2_encoded,
             val_cls,
-        ) = self._encode_sequence_raw_full(
-            global_feats, group_feats, cat_ids, pad_mask
-        )
+        ) = self._encode_sequence_raw_full(global_feats, group_feats, cat_ids, pad_mask)
         query_readout: torch.Tensor | None = None
         is_decoupled = self.use_v42_decoupled_readout or self.use_v42_layer_fused_pma
         if self.use_post_readout_queries:
-            query_readout = self._compute_post_readout_queries(
-                encoded, full_pad_mask
-            ).to(dtype=pol_cls.dtype)
+            query_readout = self._compute_post_readout_queries(encoded, full_pad_mask).to(
+                dtype=pol_cls.dtype
+            )
             if self.readout_fuse_mode == "concat":
                 pol_head_in = torch.cat([pol_cls, query_readout], dim=-1)
                 if is_decoupled:
@@ -2161,9 +2028,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             encoded,
             full_pad_mask,
             l2_encoded,
-        ) = self._encode_sequence_with_readouts(
-            global_feats, group_feats, cat_ids, pad_mask
-        )
+        ) = self._encode_sequence_with_readouts(global_feats, group_feats, cat_ids, pad_mask)
         return (
             pol_cls,
             pol_head_in,
@@ -2197,9 +2062,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             encoded,
             full_pad_mask,
             _l2_enc,
-        ) = self._encode_sequence_with_readout(
-            global_feats, group_feats, cat_ids, pad_mask
-        )
+        ) = self._encode_sequence_with_readout(global_feats, group_feats, cat_ids, pad_mask)
         return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask
 
     def _encode_sequence_raw_full(
@@ -2235,11 +2098,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 ).to(dtype=dtype)
         global_tok = global_tok + self.type_embedding.weight[0]
 
-        cat_in = (
-            cat_ids
-            if cat_ids.dtype in (torch.int32, torch.int64)
-            else cat_ids.long()
-        )
+        cat_in = cat_ids if cat_ids.dtype in (torch.int32, torch.int64) else cat_ids.long()
         attr = self._attribute_sum(cat_in) if self.cat_embeddings is not None else None
         group_projs_out = []
         for gi, name in enumerate(self.token_groups):
@@ -2262,8 +2121,10 @@ class BalatroEntityTokenTransformer(nn.Module):
         # Bulk-add concatenated [type_emb + pos_emb] and catalog attr in 2 ops.
         tp_parts = []
         for gi, name in enumerate(self.token_groups):
-            t_emb = self.type_embedding.weight[gi + 1].unsqueeze(0).expand(
-                self.group_max_slots[name], -1
+            t_emb = (
+                self.type_embedding.weight[gi + 1]
+                .unsqueeze(0)
+                .expand(self.group_max_slots[name], -1)
             )
             if self.pos_embeddings is not None:
                 t_emb = t_emb + self.pos_embeddings[gi].weight
@@ -2274,9 +2135,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         seq = torch.cat([global_tok.unsqueeze(1), ent_seq], dim=1)
         if seq.shape[1] != self.token_seq_len:
             raise ValueError(f"Expected sequence length {self.token_seq_len}, got {seq.shape[1]}")
-        cls_unmasked = torch.zeros(
-            (pad_mask.shape[0], 1), dtype=torch.bool, device=pad_mask.device
-        )
+        cls_unmasked = torch.zeros((pad_mask.shape[0], 1), dtype=torch.bool, device=pad_mask.device)
         full_pad_mask = torch.cat([cls_unmasked, pad_mask[:, 1:].to(dtype=torch.bool)], dim=1)
         attn_mask = None
         if self._context_positions_list and not self.context_key_visible:
@@ -2305,9 +2164,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 if need_layer_loop:
                     h = seq
                     for li, layer in enumerate(self.encoder.layers):
-                        h = layer(
-                            h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
-                        )
+                        h = layer(h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask)
                         if self.use_v42_layer_fused_pma:
                             layer_outputs.append(h)
                         if li in self._v41_cls_readout_tap_indices:
@@ -2316,9 +2173,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                             l2_encoded = h
                     encoded = self.encoder.norm(h) if self.encoder.norm is not None else h
                 else:
-                    encoded = self.encoder(
-                        seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
-                    )
+                    encoded = self.encoder(seq, mask=attn_mask, src_key_padding_mask=full_pad_mask)
             encoded = encoded.float()
             if l2_encoded is not None:
                 l2_encoded = l2_encoded.float()
@@ -2329,9 +2184,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             if need_layer_loop:
                 h = seq
                 for li, layer in enumerate(self.encoder.layers):
-                    h = layer(
-                        h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
-                    )
+                    h = layer(h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask)
                     if self.use_v42_layer_fused_pma:
                         layer_outputs.append(h)
                     if li in self._v41_cls_readout_tap_indices:
@@ -2340,9 +2193,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                         l2_encoded = h
                 encoded = self.encoder.norm(h) if self.encoder.norm is not None else h
             else:
-                encoded = self.encoder(
-                    seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
-                )
+                encoded = self.encoder(seq, mask=attn_mask, src_key_padding_mask=full_pad_mask)
         ctx_fuse_res: torch.Tensor | None = None
         if self.context_fuse is not None:
             assert self._ctx_idx is not None
@@ -2351,14 +2202,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             # All-zero context tokens (e.g. empty [VOUCHERS]/[TAGS]) are masked out of
             # both keys (attn mask) and the CLS fusion readout.
             ctx_valid = (
-                (~full_pad_mask.index_select(1, ctx_idx))
-                .to(dtype=encoded.dtype)
-                .unsqueeze(-1)
+                (~full_pad_mask.index_select(1, ctx_idx)).to(dtype=encoded.dtype).unsqueeze(-1)
             )
             ctx_out = (ctx_out * ctx_valid).reshape(encoded.shape[0], -1)
-            ctx_fuse_res = self.context_fuse(ctx_out.to(dtype=encoded.dtype)).to(
-                encoded.dtype
-            )
+            ctx_fuse_res = self.context_fuse(ctx_out.to(dtype=encoded.dtype)).to(encoded.dtype)
         norm_branches = self.v42_readout_mode != "legacy"
         if self.use_v42_layer_fused_pma:
             is_combat_pma = (global_feats[:, 1] > 0.5) if self.use_v43_phase_routed_pma else None
@@ -2378,8 +2225,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                     val_cls = val_cls + self._scale_grad(ctx_norm, val_l3_scale)
             elif self.v42_readout_mode == "balance_gate":
                 assert (
-                    self.v42_pol_readout_gate is not None
-                    and self.v42_val_readout_gate is not None
+                    self.v42_pol_readout_gate is not None and self.v42_val_readout_gate is not None
                 )
                 base_cls = encoded[:, 0, :]
                 if ctx_fuse_res is not None:
@@ -2388,12 +2234,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                 val_cls_norm = self._scale_grad(cls_norm, val_l3_scale)
                 pol_pool_norm = F.layer_norm(pol_pma_out, (self.d_model,))
                 val_pool_norm = F.layer_norm(val_pma_out, (self.d_model,))
-                g_pol = torch.sigmoid(self.v42_pol_readout_gate).to(
-                    dtype=encoded.dtype
-                )
-                g_val = torch.sigmoid(self.v42_val_readout_gate).to(
-                    dtype=encoded.dtype
-                )
+                g_pol = torch.sigmoid(self.v42_pol_readout_gate).to(dtype=encoded.dtype)
+                g_val = torch.sigmoid(self.v42_val_readout_gate).to(dtype=encoded.dtype)
                 pol_cls = (1.0 - g_pol) * cls_norm + g_pol * pol_pool_norm
                 val_cls = (1.0 - g_val) * val_cls_norm + g_val * val_pool_norm
             else:
@@ -2420,8 +2262,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                     val_cls = val_cls + ctx_norm
             elif self.v42_readout_mode == "balance_gate":
                 assert (
-                    self.v42_pol_readout_gate is not None
-                    and self.v42_val_readout_gate is not None
+                    self.v42_pol_readout_gate is not None and self.v42_val_readout_gate is not None
                 )
                 base_cls = encoded[:, 0, :]
                 if ctx_fuse_res is not None:
@@ -2429,12 +2270,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                 cls_norm = F.layer_norm(base_cls, (self.d_model,))
                 pol_pool_norm = F.layer_norm(pol_pooled, (self.d_model,))
                 val_pool_norm = F.layer_norm(val_pooled, (self.d_model,))
-                g_pol = torch.sigmoid(self.v42_pol_readout_gate).to(
-                    dtype=encoded.dtype
-                )
-                g_val = torch.sigmoid(self.v42_val_readout_gate).to(
-                    dtype=encoded.dtype
-                )
+                g_pol = torch.sigmoid(self.v42_pol_readout_gate).to(dtype=encoded.dtype)
+                g_val = torch.sigmoid(self.v42_val_readout_gate).to(dtype=encoded.dtype)
                 pol_cls = (1.0 - g_pol) * cls_norm + g_pol * pol_pool_norm
                 val_cls = (1.0 - g_val) * cls_norm + g_val * val_pool_norm
             else:
@@ -2500,12 +2337,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         hand_out = None
         hand_pad_mask = None
         if self.enable_subset_scorer:
-            hand_out = encoded[
-                :, self._hand_start : self._hand_start + self._hand_slots, :
-            ]
-            hand_pad_mask = full_pad_mask[
-                :, self._hand_start : self._hand_start + self._hand_slots
-            ]
+            hand_out = encoded[:, self._hand_start : self._hand_start + self._hand_slots, :]
+            hand_pad_mask = full_pad_mask[:, self._hand_start : self._hand_start + self._hand_slots]
         return (
             cls_out,
             hand_out,
@@ -2539,9 +2372,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             full_pad_mask,
             l2_encoded,
             _val_cls_out,
-        ) = self._encode_sequence_raw_full(
-            global_feats, group_feats, cat_ids, pad_mask
-        )
+        ) = self._encode_sequence_raw_full(global_feats, group_feats, cat_ids, pad_mask)
         return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask, l2_encoded
 
     def _policy_logits(
@@ -2650,18 +2481,13 @@ class BalatroEntityTokenTransformer(nn.Module):
         meta = torch.full_like(slot, -1)
         meta = torch.where((slot >= 27) & (slot <= 30), slot - 27, meta)
         meta = torch.where((slot >= 39) & (slot <= 43), (slot - 39) + 4, meta)
-        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (
-            atype == POINTER_ACT_USE_CONSUMABLE
-        )
+        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (atype == POINTER_ACT_USE_CONSUMABLE)
         row_ok = type_ok & (meta >= 0) & (slot < POINTER_ENTITY_SEQ_LEN)
         meta_s = meta.clamp(0, POINTER_NUM_CARD_ENTITIES - 1)
 
         def _gather(arr: torch.Tensor) -> torch.Tensor:
             return (
-                arr.to(device=device)
-                .gather(1, meta_s.unsqueeze(1))
-                .squeeze(1)
-                .to(dtype=torch.long)
+                arr.to(device=device).gather(1, meta_s.unsqueeze(1)).squeeze(1).to(dtype=torch.long)
             )
 
         active = row_ok & (_gather(card_active) != 0)
@@ -2701,17 +2527,15 @@ class BalatroEntityTokenTransformer(nn.Module):
         """Resolve per-row card-target metadata/query for the chosen entity slot."""
         device = encoded.device
         bsz = encoded.shape[0]
-        active, allowed, forced, min_k, max_k, atype, slot_c = (
-            self._pointer_card_meta_only(
-                device,
-                chosen_action_type,
-                chosen_entity_slot,
-                card_active,
-                card_min,
-                card_max,
-                card_allowed,
-                card_forced,
-            )
+        active, allowed, forced, min_k, max_k, atype, slot_c = self._pointer_card_meta_only(
+            device,
+            chosen_action_type,
+            chosen_entity_slot,
+            card_active,
+            card_min,
+            card_max,
+            card_allowed,
+            card_forced,
         )
         type_e = self.pointer_type_embed(atype)
         entity_out = encoded[torch.arange(bsz, device=device), slot_c]
@@ -2730,12 +2554,11 @@ class BalatroEntityTokenTransformer(nn.Module):
         dtype = q_base.dtype
         step_emb = self.pointer_card_step_embed.weight[step_idx].to(dtype=dtype)
         q = q_base + step_emb + self.pointer_card_prev(prev_sum)
-        scale = self.d_model ** -0.5
+        scale = self.d_model**-0.5
         hand_logits = torch.bmm(hand_key, q.unsqueeze(-1)).squeeze(-1) * scale
-        stop_logit = (
-            (q * self.pointer_card_stop_key.to(dtype=dtype)).sum(dim=-1, keepdim=True)
-            * scale
-        )
+        stop_logit = (q * self.pointer_card_stop_key.to(dtype=dtype)).sum(
+            dim=-1, keepdim=True
+        ) * scale
         return torch.cat([hand_logits, stop_logit], dim=-1)
 
     def _hand_valid_bits(self, pad_mask: torch.Tensor, start: int, slots: int) -> torch.Tensor:
@@ -2777,28 +2600,18 @@ class BalatroEntityTokenTransformer(nn.Module):
         remaining_higher = self._card_popcount[
             remaining.unsqueeze(1) & self._card_above_masks.unsqueeze(0)
         ]
-        enough_after = (
-            chosen_count.unsqueeze(1) + 1 + remaining_higher
-        ) >= min_k.unsqueeze(1)
+        enough_after = (chosen_count.unsqueeze(1) + 1 + remaining_higher) >= min_k.unsqueeze(1)
         remaining_count = self._card_popcount[remaining]
         enough_forced = (
             chosen_count.unsqueeze(1) + remaining_count.unsqueeze(1)
         ) >= min_k.unsqueeze(1)
         nonforced_cand = cand_bool & enough_after
         forced_cand = cand_bool & forced_bool & enough_forced
-        cand_bool = torch.where(
-            forced_pending.unsqueeze(1), forced_cand, nonforced_cand
-        )
-        stop_allowed = (
-            (chosen_count >= min_k)
-            & (chosen_count < max_k)
-            & (~forced_pending)
-        )
+        cand_bool = torch.where(forced_pending.unsqueeze(1), forced_cand, nonforced_cand)
+        stop_allowed = (chosen_count >= min_k) & (chosen_count < max_k) & (~forced_pending)
         choice_mask = torch.cat([cand_bool, stop_allowed.unsqueeze(1)], dim=1)
         # Keep log_softmax finite for inactive rows and pathological metadata.
-        stop_only = self._card_stop_only_row.unsqueeze(0).expand(
-            choice_mask.shape[0], -1
-        )
+        stop_only = self._card_stop_only_row.unsqueeze(0).expand(choice_mask.shape[0], -1)
         no_choice = step_active & ~choice_mask.any(dim=1)
         choice_mask = torch.where(
             (~step_active).unsqueeze(1) | no_choice.unsqueeze(1),
@@ -2841,17 +2654,15 @@ class BalatroEntityTokenTransformer(nn.Module):
             # (avoids 4096-row gather/where).
             a_bsz = int(active_idx.numel())
             bucket = next_fixed_bucket(a_bsz)
-            _active_s, allowed, forced, min_k, max_k, atype, slot_c = (
-                self._pointer_card_meta_only(
-                    device,
-                    chosen_action_type.index_select(0, active_idx),
-                    chosen_entity_slot.index_select(0, active_idx),
-                    card_active.index_select(0, active_idx),
-                    card_min.index_select(0, active_idx),
-                    card_max.index_select(0, active_idx),
-                    card_allowed.index_select(0, active_idx),
-                    card_forced.index_select(0, active_idx),
-                )
+            _active_s, allowed, forced, min_k, max_k, atype, slot_c = self._pointer_card_meta_only(
+                device,
+                chosen_action_type.index_select(0, active_idx),
+                chosen_entity_slot.index_select(0, active_idx),
+                card_active.index_select(0, active_idx),
+                card_min.index_select(0, active_idx),
+                card_max.index_select(0, active_idx),
+                card_allowed.index_select(0, active_idx),
+                card_forced.index_select(0, active_idx),
             )
             allowed_a = pad_first_dim(allowed, bucket, 0)
             forced_a = pad_first_dim(forced, bucket, 0)
@@ -2860,17 +2671,15 @@ class BalatroEntityTokenTransformer(nn.Module):
             atype_a = pad_first_dim(atype, bucket, 0)
             slot_c_a = pad_first_dim(slot_c, bucket, 0)
         else:
-            active, allowed, forced, min_k, max_k, atype, slot_c = (
-                self._pointer_card_meta_only(
-                    device,
-                    chosen_action_type,
-                    chosen_entity_slot,
-                    card_active,
-                    card_min,
-                    card_max,
-                    card_allowed,
-                    card_forced,
-                )
+            active, allowed, forced, min_k, max_k, atype, slot_c = self._pointer_card_meta_only(
+                device,
+                chosen_action_type,
+                chosen_entity_slot,
+                card_active,
+                card_min,
+                card_max,
+                card_allowed,
+                card_forced,
             )
             active_idx = torch.nonzero(active, as_tuple=False).squeeze(1)
             if active_idx.numel() == 0:
@@ -2914,11 +2723,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         forced_slot = torch.where(forced_bits, bit_pos.unsqueeze(0), neg_one).amax(dim=1)
         forced_safe = forced_slot.clamp(0, 15)
         has_forced = (forced_slot >= 0) & (
-            (
-                target_bits
-                & torch.bitwise_left_shift(self._card_one_long, forced_safe)
-            )
-            != 0
+            (target_bits & torch.bitwise_left_shift(self._card_one_long, forced_safe)) != 0
         )
         # Zero-sync scatter into [bucket, POINTER_CARD_MAX_STEPS + 1]; invalid entries
         # land in the trailing dummy column and are sliced away.
@@ -2929,9 +2734,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             device=device,
         )
         slots_ext[:, 0] = torch.where(has_forced, forced_slot, slots_ext[:, 0])
-        first_mat = has_forced.unsqueeze(1) & (
-            bit_pos.unsqueeze(0) == forced_safe.unsqueeze(1)
-        )
+        first_mat = has_forced.unsqueeze(1) & (bit_pos.unsqueeze(0) == forced_safe.unsqueeze(1))
         others = selected_mat & ~first_mat
         rank = others.long().cumsum(dim=1) - 1 + has_forced.long().unsqueeze(1)
         rank_valid = others & (rank >= 0) & (rank < POINTER_CARD_MAX_STEPS)
@@ -2951,14 +2754,14 @@ class BalatroEntityTokenTransformer(nn.Module):
         active_all = torch.ones(bucket, dtype=torch.bool, device=device)
         selected_bits = torch.zeros(bucket, dtype=torch.long, device=device)
         chosen_count = torch.zeros(bucket, dtype=torch.long, device=device)
-        prev_sum = torch.zeros(
-            (bucket, self.d_model), dtype=q_base.dtype, device=device
-        )
+        prev_sum = torch.zeros((bucket, self.d_model), dtype=q_base.dtype, device=device)
         total_logp = torch.zeros(bucket, dtype=torch.float32, device=device)
         total_ent = torch.zeros(bucket, dtype=torch.float32, device=device)
         for t in range(POINTER_CARD_MAX_STEPS):
-            step_active = active_all & (t < max_k_a) & (
-                (t < count_raw) | ((t == count_raw) & (count_raw < max_k_a))
+            step_active = (
+                active_all
+                & (t < max_k_a)
+                & ((t < count_raw) | ((t == count_raw) & (count_raw < max_k_a)))
             )
             choice_mask = self._pointer_card_choice_mask(
                 selected_bits,
@@ -2977,19 +2780,11 @@ class BalatroEntityTokenTransformer(nn.Module):
             tgt = slots[:, t].clamp(0, POINTER_CARD_STOP_INDEX)
             lp_t = log_probs.gather(1, tgt.unsqueeze(1)).squeeze(1)
             ent_t = -(probs * log_probs).sum(dim=-1)
-            total_logp = total_logp + torch.where(
-                step_active, lp_t, torch.zeros_like(lp_t)
-            )
-            total_ent = total_ent + torch.where(
-                step_active, ent_t, torch.zeros_like(ent_t)
-            )
+            total_logp = total_logp + torch.where(step_active, lp_t, torch.zeros_like(lp_t))
+            total_ent = total_ent + torch.where(step_active, ent_t, torch.zeros_like(ent_t))
             take_slot = step_active & (tgt < 16)
-            bit = torch.bitwise_left_shift(
-                self._card_one_long, tgt.clamp(0, 15)
-            )
-            selected_bits = selected_bits | torch.where(
-                take_slot, bit, self._card_zero_long
-            )
+            bit = torch.bitwise_left_shift(self._card_one_long, tgt.clamp(0, 15))
+            selected_bits = selected_bits | torch.where(take_slot, bit, self._card_zero_long)
             chosen_count = chosen_count + take_slot.long()
             gathered = hand_val[row_index, tgt.clamp(0, 15)]
             prev_sum = prev_sum + torch.where(
@@ -3033,9 +2828,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         out_target_bits = torch.zeros(bsz, dtype=torch.long, device=device)
         out_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
         out_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
-        if has_any_card_active is False or (
-            card_active is None and precomputed_card_meta is None
-        ):
+        if has_any_card_active is False or (card_active is None and precomputed_card_meta is None):
             return out_target_bits, out_logp, out_ent
         if precomputed_card_meta is None:
             assert card_min is not None and card_max is not None
@@ -3051,8 +2844,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 if len(precomputed_card_meta) != 6:
                     raise ValueError("precomputed_card_meta must contain 6 tensors")
                 meta_tensors = tuple(
-                    t.to(device=device, dtype=torch.long).reshape(-1)
-                    for t in precomputed_card_meta
+                    t.to(device=device, dtype=torch.long).reshape(-1) for t in precomputed_card_meta
                 )
                 if any(int(t.shape[0]) != a_bsz for t in meta_tensors):
                     raise ValueError("precomputed_card_meta length mismatch")
@@ -3064,9 +2856,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 ca_in = card_active if presliced else card_active.index_select(0, active_idx)
                 cmin_in = card_min if presliced else card_min.index_select(0, active_idx)
                 cmax_in = card_max if presliced else card_max.index_select(0, active_idx)
-                call_in = (
-                    card_allowed if presliced else card_allowed.index_select(0, active_idx)
-                )
+                call_in = card_allowed if presliced else card_allowed.index_select(0, active_idx)
                 cfor_in = card_forced if presliced else card_forced.index_select(0, active_idx)
                 _active_s, allowed, forced, min_k, max_k, atype, slot_c = (
                     self._pointer_card_meta_only(
@@ -3089,17 +2879,15 @@ class BalatroEntityTokenTransformer(nn.Module):
         else:
             assert card_min is not None and card_max is not None
             assert card_allowed is not None and card_forced is not None
-            active, allowed, forced, min_k, max_k, atype, slot_c = (
-                self._pointer_card_meta_only(
-                    device,
-                    chosen_action_type,
-                    chosen_entity_slot,
-                    card_active,
-                    card_min,
-                    card_max,
-                    card_allowed,
-                    card_forced,
-                )
+            active, allowed, forced, min_k, max_k, atype, slot_c = self._pointer_card_meta_only(
+                device,
+                chosen_action_type,
+                chosen_entity_slot,
+                card_active,
+                card_min,
+                card_max,
+                card_allowed,
+                card_forced,
             )
             active_idx = torch.nonzero(active, as_tuple=False).squeeze(1)
             if active_idx.numel() == 0:
@@ -3131,14 +2919,10 @@ class BalatroEntityTokenTransformer(nn.Module):
         done = torch.zeros(bucket, dtype=torch.bool, device=device)
         if bucket != a_bsz:
             done[a_bsz:] = True
-        prev_sum = torch.zeros(
-            (bucket, self.d_model), dtype=q_base.dtype, device=device
-        )
+        prev_sum = torch.zeros((bucket, self.d_model), dtype=q_base.dtype, device=device)
         total_logp = torch.zeros(bucket, dtype=torch.float32, device=device)
         total_ent = (
-            torch.zeros(bucket, dtype=torch.float32, device=device)
-            if need_entropy
-            else None
+            torch.zeros(bucket, dtype=torch.float32, device=device) if need_entropy else None
         )
         step_active_all = torch.ones(bucket, dtype=torch.bool, device=device)
         gumbel_all: torch.Tensor | None = None
@@ -3179,41 +2963,25 @@ class BalatroEntityTokenTransformer(nn.Module):
                 ).squeeze(1)
             else:
                 assert gumbel_all is not None
-                choice = (
-                    log_probs + gumbel_all[t]
-                ).masked_fill(~choice_mask, -1e9).argmax(dim=-1)
+                choice = (log_probs + gumbel_all[t]).masked_fill(~choice_mask, -1e9).argmax(dim=-1)
             lp_t = log_probs.gather(1, choice.unsqueeze(1)).squeeze(1)
-            total_logp = total_logp + torch.where(
-                step_active, lp_t, torch.zeros_like(lp_t)
-            )
+            total_logp = total_logp + torch.where(step_active, lp_t, torch.zeros_like(lp_t))
             if need_entropy:
                 assert probs is not None and total_ent is not None
                 ent_t = -(probs * log_probs).sum(dim=-1)
-                total_ent = total_ent + torch.where(
-                    step_active, ent_t, torch.zeros_like(ent_t)
-                )
+                total_ent = total_ent + torch.where(step_active, ent_t, torch.zeros_like(ent_t))
             is_stop = choice == POINTER_CARD_STOP_INDEX
             take_slot = step_active & ~is_stop
-            bit = torch.bitwise_left_shift(
-                self._card_one_long, choice.clamp(0, 15)
-            )
-            target_bits = target_bits | torch.where(
-                take_slot, bit, self._card_zero_long
-            )
-            selected_bits = selected_bits | torch.where(
-                take_slot, bit, self._card_zero_long
-            )
+            bit = torch.bitwise_left_shift(self._card_one_long, choice.clamp(0, 15))
+            target_bits = target_bits | torch.where(take_slot, bit, self._card_zero_long)
+            selected_bits = selected_bits | torch.where(take_slot, bit, self._card_zero_long)
             chosen_count = chosen_count + take_slot.long()
             gathered = hand_val[row_index, choice.clamp(0, 15)]
             prev_sum = prev_sum + torch.where(
                 take_slot.unsqueeze(1), gathered.to(dtype=prev_sum.dtype), 0.0
             )
             done = done | (step_active & is_stop) | (chosen_count >= max_k_a)
-        if (
-            loop_steps < POINTER_CARD_MAX_STEPS
-            and device.type == "cpu"
-            and action_mode != "argmax"
-        ):
+        if loop_steps < POINTER_CARD_MAX_STEPS and device.type == "cpu" and action_mode != "argmax":
             # CPU sampling consumes one multinomial draw per step even for rows
             # already marked done. Fast-forward the generator with the exact
             # stop-only one-hot distribution so RNG state matches the full loop.
@@ -3273,9 +3041,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             encoded,
             full_pad_mask,
             l2_encoded,
-        ) = self._encode_sequence_with_readouts(
-            global_feats, group_feats, cat_ids, pad_mask
-        )
+        ) = self._encode_sequence_with_readouts(global_feats, group_feats, cat_ids, pad_mask)
         pol_base = pol_head_in
         val_base = val_head_in
         head_in = val_head_in
@@ -3352,12 +3118,16 @@ class BalatroEntityTokenTransformer(nn.Module):
                     f"physics_summary must be [B, {self.physics_skip_dim}], "
                     f"got {tuple(physics_summary.shape)}"
                 )
-            ps = torch.nan_to_num(
-                physics_summary.to(device=head_in.device, dtype=torch.float32),
-                nan=0.0,
-                posinf=10.0,
-                neginf=-10.0,
-            ).clamp(-10.0, 10.0).to(dtype=head_in.dtype)
+            ps = (
+                torch.nan_to_num(
+                    physics_summary.to(device=head_in.device, dtype=torch.float32),
+                    nan=0.0,
+                    posinf=10.0,
+                    neginf=-10.0,
+                )
+                .clamp(-10.0, 10.0)
+                .to(dtype=head_in.dtype)
+            )
             if (
                 self.physics_summary_version == PHYSICS_SUMMARY_VERSION_LEGACY
                 and self.physics_skip_dim > PHYSICS_SUMMARY_H3_START
@@ -3380,26 +3150,22 @@ class BalatroEntityTokenTransformer(nn.Module):
             val_head_in = val_base
             head_in = val_head_in
         # Actor/policy logits depend solely on public tokens; `privileged` is never read here.
-        policy_logits = self._policy_logits(
-            global_feats, pol_head_in, cls_ctx=pol_cls_out
-        )
+        policy_logits = self._policy_logits(global_feats, pol_head_in, cls_ctx=pol_cls_out)
         ent_logits: torch.Tensor | None = None
         ent_selected_logits: torch.Tensor | None = None
         if self.policy_head_mode == "pointer_v1" and compute_pointer_entity:
             entity_mask_in = entity_mask
             bsz = pol_cls_out.shape[0]
             if sparse_pointer_entity and chosen_action_type is not None:
-                at_all = chosen_action_type.to(
-                    device=pol_cls_out.device, dtype=torch.long
-                ).reshape(-1)
+                at_all = chosen_action_type.to(device=pol_cls_out.device, dtype=torch.long).reshape(
+                    -1
+                )
                 if pointer_entity_active_idx is not None:
                     act_rows = pointer_entity_active_idx.to(
                         device=pol_cls_out.device, dtype=torch.long
                     ).reshape(-1)
                 else:
-                    use_ent = torch.zeros(
-                        bsz, dtype=torch.bool, device=pol_cls_out.device
-                    )
+                    use_ent = torch.zeros(bsz, dtype=torch.bool, device=pol_cls_out.device)
                     for t_id in (5, 6, 7, 8, 11, 13, 14, 15):
                         use_ent = use_ent | (at_all == t_id)
                     act_rows = torch.nonzero(use_ent, as_tuple=False).squeeze(1)
@@ -3414,9 +3180,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                     ent_bucket = next_fixed_bucket(k_ent)
                     at_a = at_all.index_select(0, act_rows)
                     at_pad = pad_first_dim(at_a, ent_bucket, 0)
-                    cls_pad = pad_first_dim(
-                        pol_cls_out.index_select(0, act_rows), ent_bucket, 0.0
-                    )
+                    cls_pad = pad_first_dim(pol_cls_out.index_select(0, act_rows), ent_bucket, 0.0)
                     enc_pad = pad_first_dim(
                         encoded.index_select(0, act_rows)[:, :POINTER_ENTITY_SEQ_LEN, :],
                         ent_bucket,
@@ -3425,15 +3189,12 @@ class BalatroEntityTokenTransformer(nn.Module):
                     type_a = self.pointer_type_embed(at_pad).to(dtype=pol_cls_out.dtype)
                     q_a = self.pointer_entity_query(torch.cat([cls_pad, type_a], dim=-1))
                     k_a = self.pointer_entity_key(enc_pad)
-                    sel_pad = torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1) * (
-                        self.d_model ** -0.5
-                    )
+                    sel_pad = torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1) * (self.d_model**-0.5)
                     sel_a = sel_pad[:k_ent]
                     if entity_mask_in is not None:
-                        em_a = (
-                            entity_mask_in.to(device=sel_a.device, dtype=torch.bool)
-                            .index_select(0, act_rows)
-                        )
+                        em_a = entity_mask_in.to(
+                            device=sel_a.device, dtype=torch.bool
+                        ).index_select(0, act_rows)
                         if em_a.ndim == 2:
                             em_sel = em_a[:, :POINTER_ENTITY_SEQ_LEN]
                         else:
@@ -3447,23 +3208,15 @@ class BalatroEntityTokenTransformer(nn.Module):
                         0, act_rows, sel_a.to(dtype=ent_selected_logits.dtype)
                     )
             else:
-                entity_keys = self.pointer_entity_key(
-                    encoded[:, :POINTER_ENTITY_SEQ_LEN, :]
-                )
-                cls_exp = pol_cls_out.unsqueeze(1).expand(
-                    -1, POINTER_NUM_ACTION_TYPES, -1
-                )
+                entity_keys = self.pointer_entity_key(encoded[:, :POINTER_ENTITY_SEQ_LEN, :])
+                cls_exp = pol_cls_out.unsqueeze(1).expand(-1, POINTER_NUM_ACTION_TYPES, -1)
                 type_exp = (
                     self.pointer_type_embed.weight.unsqueeze(0)
                     .expand(bsz, -1, -1)
                     .to(dtype=pol_cls_out.dtype)
                 )
-                q_ent = self.pointer_entity_query(
-                    torch.cat([cls_exp, type_exp], dim=-1)
-                )
-                ent_logits = torch.bmm(q_ent, entity_keys.transpose(1, 2)) * (
-                    self.d_model ** -0.5
-                )
+                q_ent = self.pointer_entity_query(torch.cat([cls_exp, type_exp], dim=-1))
+                ent_logits = torch.bmm(q_ent, entity_keys.transpose(1, 2)) * (self.d_model**-0.5)
                 if entity_mask_in is not None:
                     em = entity_mask_in.to(device=ent_logits.device, dtype=torch.bool)
                     em = em[..., :POINTER_ENTITY_SEQ_LEN]
@@ -3492,16 +3245,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             value_in = head_in.detach() if self.detach_value_trunk else head_in
             aux_in = val_cls_out
             if self.use_split_phase_heads:
-                assert (
-                    self.value_head_combat is not None
-                    and self.value_head_shop is not None
-                )
+                assert self.value_head_combat is not None and self.value_head_shop is not None
                 is_combat = (global_feats[:, 1] > 0.5).unsqueeze(-1)
                 if self.separate_physics_skip_heads:
-                    assert (
-                        self.value_skip_combat is not None
-                        and self.value_skip_shop is not None
-                    )
+                    assert self.value_skip_combat is not None and self.value_skip_shop is not None
                     vc = F.linear(
                         value_in,
                         torch.cat(
@@ -3527,11 +3274,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                         and self.value_skip_mlp_shop is not None
                     )
                     phys_val_in = value_in[:, -self.physics_skip_dim :]
-                    val_ctx = (
-                        val_cls_out
-                        if self.use_context_conditioned_physics_skip
-                        else None
-                    )
+                    val_ctx = val_cls_out if self.use_context_conditioned_physics_skip else None
                     vc = vc + self.value_skip_mlp_combat(phys_val_in, ctx=val_ctx)
                     vs = vs + self.value_skip_mlp_shop(phys_val_in, ctx=val_ctx)
                 raw_v = torch.where(is_combat, vc, vs)
@@ -3540,9 +3283,9 @@ class BalatroEntityTokenTransformer(nn.Module):
                     centers = self._hl_bin_centers.to(
                         device=value_logits_pub_out.device, dtype=torch.float32
                     )
-                    value_pub_out = (
-                        F.softmax(value_logits_pub_out.float(), dim=-1) * centers
-                    ).sum(dim=-1)
+                    value_pub_out = (F.softmax(value_logits_pub_out.float(), dim=-1) * centers).sum(
+                        dim=-1
+                    )
                 else:
                     value_pub_out = raw_v.squeeze(-1)
                 value = value_pub_out
@@ -3611,12 +3354,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                             if self.use_context_conditioned_physics_skip
                             else None
                         )
-                        vpc = vpc + self.value_priv_skip_mlp_combat(
-                            phys_priv_in, ctx=priv_ctx
-                        )
-                        vps = vps + self.value_priv_skip_mlp_shop(
-                            phys_priv_in, ctx=priv_ctx
-                        )
+                        vpc = vpc + self.value_priv_skip_mlp_combat(phys_priv_in, ctx=priv_ctx)
+                        vps = vps + self.value_priv_skip_mlp_shop(phys_priv_in, ctx=priv_ctx)
                     raw_v_priv = torch.where(is_combat, vpc, vps)
                     if self.critic_mode == "hl_gauss":
                         value_logits_priv_out = raw_v_priv
@@ -3808,12 +3547,8 @@ def model_kwargs_from_config(
         "play_score_prior_init": float(cfg.get("play_score_prior_init", 0.0)),
         "critic_mode": str(cfg.get("critic_mode", "scalar")),
         "critic_num_bins": int(cfg.get("critic_num_bins", 51)),
-        "critic_vmin": float(
-            cfg.get("value_v_min", cfg.get("critic_vmin", 0.0))
-        ),
-        "critic_vmax": float(
-            cfg.get("value_v_max", cfg.get("critic_vmax", 1.0))
-        ),
+        "critic_vmin": float(cfg.get("value_v_min", cfg.get("critic_vmin", 0.0))),
+        "critic_vmax": float(cfg.get("value_v_max", cfg.get("critic_vmax", 1.0))),
         "critic_sigma_ratio": float(cfg.get("critic_sigma_ratio", 0.75)),
         "use_post_readout_queries": bool(cfg.get("use_post_readout_queries", False)),
         "num_readout_queries": int(cfg.get("num_readout_queries", 4)),
@@ -3827,33 +3562,19 @@ def model_kwargs_from_config(
                 PHYSICS_SUMMARY_VERSION_LEGACY,
             )
         ),
-        "separate_physics_skip_heads": bool(
-            cfg.get("separate_physics_skip_heads", False)
-        ),
-        "use_nonlinear_physics_skip": bool(
-            cfg.get("use_nonlinear_physics_skip", False)
-        ),
+        "separate_physics_skip_heads": bool(cfg.get("separate_physics_skip_heads", False)),
+        "use_nonlinear_physics_skip": bool(cfg.get("use_nonlinear_physics_skip", False)),
         "use_context_conditioned_physics_skip": bool(
             cfg.get("use_context_conditioned_physics_skip", False)
         ),
-        "use_aux_survival_head": bool(
-            cfg.get("use_aux_survival_head", False)
-        ),
+        "use_aux_survival_head": bool(cfg.get("use_aux_survival_head", False)),
         "use_p_win_head": bool(cfg.get("use_p_win_head", False)),
         "p_win_trunk_grad_scale": float(cfg.get("p_win_trunk_grad_scale", 1.0)),
-        "use_mean_pool_readout_skip": bool(
-            cfg.get("use_mean_pool_readout_skip", False)
-        ),
+        "use_mean_pool_readout_skip": bool(cfg.get("use_mean_pool_readout_skip", False)),
         "use_l2_readout_skip": bool(cfg.get("use_l2_readout_skip", False)),
-        "use_phase_readout_adapter": bool(
-            cfg.get("use_phase_readout_adapter", False)
-        ),
-        "use_dual_privileged_critic": bool(
-            cfg.get("use_dual_privileged_critic", False)
-        ),
-        "use_v41_new_feature_adapter": bool(
-            cfg.get("use_v41_new_feature_adapter", False)
-        ),
+        "use_phase_readout_adapter": bool(cfg.get("use_phase_readout_adapter", False)),
+        "use_dual_privileged_critic": bool(cfg.get("use_dual_privileged_critic", False)),
+        "use_v41_new_feature_adapter": bool(cfg.get("use_v41_new_feature_adapter", False)),
         "v41_new_feature_init_std": float(
             cfg.get("v41_new_feature_init_std", V41_DEFAULT_NEW_FEATURE_INIT_STD)
         ),
@@ -3870,12 +3591,8 @@ def model_kwargs_from_config(
         "v42_readout_gate_init": float(
             cfg.get("v42_readout_gate_init", V42_DEFAULT_READOUT_GATE_INIT)
         ),
-        "use_v42_decoupled_readout": bool(
-            cfg.get("use_v42_decoupled_readout", False)
-        ),
-        "use_v42_layer_fused_pma": bool(
-            cfg.get("use_v42_layer_fused_pma", False)
-        ),
+        "use_v42_decoupled_readout": bool(cfg.get("use_v42_decoupled_readout", False)),
+        "use_v42_layer_fused_pma": bool(cfg.get("use_v42_layer_fused_pma", False)),
         "v42_pma_pol_queries": int(cfg.get("v42_pma_pol_queries", 4)),
         "v42_pma_val_queries": int(cfg.get("v42_pma_val_queries", 4)),
         "v43_val_l3_grad_scale": float(cfg.get("v43_val_l3_grad_scale", 1.0)),
@@ -3904,7 +3621,8 @@ def model_kwargs_from_config(
         else:
             # Legacy configs had no context tokens beyond the five entity groups.
             kwargs["context_groups"] = [
-                str(g) for g in kwargs.get("token_groups", list(kwargs["group_max_slots"].keys()))
+                str(g)
+                for g in kwargs.get("token_groups", list(kwargs["group_max_slots"].keys()))
                 if str(g) in CONTEXT_GROUPS
             ]
     return kwargs

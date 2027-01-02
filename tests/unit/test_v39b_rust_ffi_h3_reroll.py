@@ -8,8 +8,8 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 from typing import Any
+from unittest import mock
 
 try:
     import numpy as np
@@ -26,10 +26,10 @@ from balatro_fsd.strategy.combat_physics import (
 )
 from balatro_fsd.training.token_encoder import (
     PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_FIELDS,
     PHYSICS_SUMMARY_H3_START,
     PHYSICS_SUMMARY_VERSION_H3,
     PHYSICS_SUMMARY_VERSION_LEGACY,
-    PHYSICS_SUMMARY_FIELDS,
 )
 
 try:

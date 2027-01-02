@@ -74,12 +74,12 @@ class TestBacklogContractsXfail(unittest.TestCase):
         self.assertRegex(
             single_rs,
             value_field_pattern,
-            "StepOutcome must expose terminal_token_obs/terminal_value/truncated_value before auto-reset",
+            "StepOutcome must expose terminal_token_obs/terminal_value/truncated_value before auto-reset",  # noqa: E501
         )
         self.assertRegex(
             collector_py,
             collector_pattern,
-            "native_collector.py must consume terminal_token_obs and truncated_value(s) for TimeLimit.truncated",
+            "native_collector.py must consume terminal_token_obs and truncated_value(s) for TimeLimit.truncated",  # noqa: E501
         )
 
     def test_eval_arena_generated_card_counter_identity(self) -> None:
@@ -129,7 +129,10 @@ class TestBacklogContractsXfail(unittest.TestCase):
               SMODS-free standalone loading.
         """
         mod_specs = (
-            ("mods/BalatroFSD_Exporter/BalatroFSD_Exporter.lua", "mods/BalatroFSD_Exporter/lovely.toml"),
+            (
+                "mods/BalatroFSD_Exporter/BalatroFSD_Exporter.lua",
+                "mods/BalatroFSD_Exporter/lovely.toml",
+            ),
             ("mods/BalatroFSD_HUD/BalatroFSD_HUD.lua", "mods/BalatroFSD_HUD/lovely.toml"),
         )
         for lua_rel, toml_rel in mod_specs:
@@ -163,10 +166,7 @@ class TestBacklogContractsXfail(unittest.TestCase):
         Reference: ``docs/architecture/LIVE_BRIDGE_DECOUPLING_AUDIT.md:21-24,209-231``.
         """
         dispatcher_path = (
-            REPO_ROOT
-            / "mods"
-            / "BalatroFSD_ActionDispatcher"
-            / "BalatroFSD_ActionDispatcher.lua"
+            REPO_ROOT / "mods" / "BalatroFSD_ActionDispatcher" / "BalatroFSD_ActionDispatcher.lua"
         )
         self.assertTrue(
             dispatcher_path.is_file(),

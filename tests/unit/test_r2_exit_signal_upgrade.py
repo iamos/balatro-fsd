@@ -25,7 +25,15 @@ HAS_NUMPY = np is not None
 HAS_TORCH = torch is not None
 
 
-def _obs(*, seed_offset: float = 0.0, phase_idx: int = 1, x_feat: float = 0.0, s_feat: float = 0.0, dollars: float = 10.0, action_mask: int | None = None):
+def _obs(
+    *,
+    seed_offset: float = 0.0,
+    phase_idx: int = 1,
+    x_feat: float = 0.0,
+    s_feat: float = 0.0,
+    dollars: float = 10.0,
+    action_mask: int | None = None,
+):
     g = np.zeros((211,), dtype=np.float32)
     g[phase_idx] = 1.0
     g[6] = 0.375  # ante 3
@@ -84,7 +92,21 @@ def _cands(view):
     ]
 
 
-def _fixed_results(candidates, schedule, *, orig, alt, K=None, statuses=None, guard_orig=False, guard_alt=False, ratios_orig=None, ratios_alt=None, clears_orig=None, clears_alt=None):
+def _fixed_results(
+    candidates,
+    schedule,
+    *,
+    orig,
+    alt,
+    K=None,
+    statuses=None,
+    guard_orig=False,
+    guard_alt=False,
+    ratios_orig=None,
+    ratios_alt=None,
+    clears_orig=None,
+    clears_alt=None,
+):
     K = int(K or len(schedule[0]))
     o = np.asarray(orig, dtype=np.float64).reshape(-1)
     a = np.asarray(alt, dtype=np.float64).reshape(-1)
@@ -101,10 +123,14 @@ def _fixed_results(candidates, schedule, *, orig, alt, K=None, statuses=None, gu
                 rollout_seed_ids=tuple(schedule[ci]),
                 final_score_ratios=np.asarray(
                     ratios_orig if ci == 0 else ratios_alt, dtype=np.float64
-                ) if (ratios_orig is not None or ratios_alt is not None) else None,
+                )
+                if (ratios_orig is not None or ratios_alt is not None)
+                else None,
                 single_blind_cleared=np.asarray(
                     clears_orig if ci == 0 else clears_alt, dtype=np.uint8
-                ) if (clears_orig is not None or clears_alt is not None) else None,
+                )
+                if (clears_orig is not None or clears_alt is not None)
+                else None,
                 init_guard_override=flags,
                 guard_override_count=int(np.sum(flags)),
             )
@@ -147,16 +173,12 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
         self.assertEqual(st_bad.n_pairs, 28)
         self.assertAlmostEqual(st_bad.invalid_pair_frac, 4 / 32)
         # Small-K zero-variance requires >=4 non-zero pairs.
-        small = pr.paired_delta_stats(
-            np.full(2, 0.8), np.full(2, 0.2), min_nonzero_pairs=4
-        )
+        small = pr.paired_delta_stats(np.full(2, 0.8), np.full(2, 0.2), min_nonzero_pairs=4)
         self.assertFalse(small.zero_variance_accept)
         # Valid-mask (guard override / status) excludes worlds.
         mask = np.ones((32,), dtype=bool)
         mask[:2] = False
-        st_mask = pr.paired_delta_stats(
-            alt, orig, valid_alt=mask, valid_orig=mask
-        )
+        st_mask = pr.paired_delta_stats(alt, orig, valid_alt=mask, valid_orig=mask)
         self.assertEqual(st_mask.n_pairs, 30)
         self.assertFalse(hasattr(pr, "ZERO_SE_Z_SENTINEL"))
 
@@ -165,26 +187,20 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
         orig = np.full(K, 0.4)
         alt = np.clip(0.55 + np.linspace(-0.02, 0.02, K), 0, 1)
         scores = np.vstack([orig, alt])
-        g = pr.paired_rollout_gate(
-            scores, orig_index=0, public_digest="digest_accept"
-        )
+        g = pr.paired_rollout_gate(scores, orig_index=0, public_digest="digest_accept")
         self.assertTrue(g["accepted_primary"])
         self.assertEqual(g["selected_index"], 1)
         self.assertEqual(g["reason"], "accepted_split_half")
         self.assertEqual(len(g["fold_a_indices"]), 16)
         self.assertEqual(len(g["fold_b_indices"]), 16)
         # Action/category label invariance: gate uses scores/digest only.
-        g_again = pr.paired_rollout_gate(
-            scores, orig_index=0, public_digest="digest_accept"
-        )
+        g_again = pr.paired_rollout_gate(scores, orig_index=0, public_digest="digest_accept")
         self.assertEqual(g["selected_index"], g_again["selected_index"])
         self.assertEqual(g["reason"], g_again["reason"])
         # Small K (< min_pairs_fold/total) rejects split-half but strong paired
         # effect passes full-K Holm when total pairs meets configured threshold.
         small_scores = np.vstack([np.full(8, 0.3), np.full(8, 0.6)])
-        g_small = pr.paired_rollout_gate(
-            small_scores, orig_index=0, public_digest="digest_small"
-        )
+        g_small = pr.paired_rollout_gate(small_scores, orig_index=0, public_digest="digest_small")
         self.assertFalse(g_small["accepted_primary"])
         self.assertEqual(g_small["reason"], "insufficient_pairs")
         g_holm = pr.paired_rollout_gate(
@@ -200,20 +216,14 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
         # Invalid-pair fraction > 5% rejects (NaN/Inf/out-of-range).
         bad = scores.copy()
         bad[1, :4] = np.nan
-        g_bad = pr.paired_rollout_gate(
-            bad, orig_index=0, public_digest="digest_accept"
-        )
+        g_bad = pr.paired_rollout_gate(bad, orig_index=0, public_digest="digest_accept")
         self.assertFalse(g_bad["accepted_primary"])
         # Zero-variance exact sign accepts only positive delta with >=4 nonzero.
         zv = np.vstack([np.full(32, 0.2), np.full(32, 0.5)])
-        g_zv = pr.paired_rollout_gate(
-            zv, orig_index=0, public_digest="digest_zv"
-        )
+        g_zv = pr.paired_rollout_gate(zv, orig_index=0, public_digest="digest_zv")
         self.assertTrue(g_zv["accepted_primary"])
         zneg = np.vstack([np.full(32, 0.5), np.full(32, 0.2)])
-        g_zneg = pr.paired_rollout_gate(
-            zneg, orig_index=0, public_digest="digest_zv"
-        )
+        g_zneg = pr.paired_rollout_gate(zneg, orig_index=0, public_digest="digest_zv")
         self.assertFalse(g_zneg["accepted_primary"])
 
     def test_split_half_monte_carlo_fpr_power_and_bias(self) -> None:
@@ -228,9 +238,7 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
         for t in range(trials):
             mat = np.clip(0.5 + rng.normal(0, 0.12, (M, K)), 0.0, 1.0)
             digest = f"mc_null_{t}"
-            g = pr.paired_rollout_gate(
-                mat, orig_index=0, public_digest=digest
-            )
+            g = pr.paired_rollout_gate(mat, orig_index=0, public_digest=digest)
             if g["accepted_primary"]:
                 fpr_split += 1
             sel = g.get("selected_index")
@@ -250,9 +258,7 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
             base = np.clip(0.5 + rng.normal(0, 0.08, K), 0.05, 0.95)
             alt = np.clip(base + 0.18 + rng.normal(0, 0.01, K), 0, 1)
             tmat = np.vstack([base, alt])
-            gt = pr.paired_rollout_gate(
-                tmat, orig_index=0, public_digest=f"mc_alt_{t}"
-            )
+            gt = pr.paired_rollout_gate(tmat, orig_index=0, public_digest=f"mc_alt_{t}")
             if gt["accepted_primary"]:
                 power_hits += 1
         self.assertLessEqual(fpr_split / trials, 0.09, f"split FPR={fpr_split}/{trials}")
@@ -346,14 +352,10 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
         self.assertEqual(rev.guard_overrides["orig_guard_override"], 1)
         self.assertEqual(rev.guard_overrides["evaluated_worlds"], 64)
         # Aggregate fallback (no per-world mask, nonzero count) conservatively rejects.
-        results_agg = _fixed_results(
-            cands, schedule, orig=np.full(32, 0.2), alt=np.full(32, 0.7)
-        )
+        results_agg = _fixed_results(cands, schedule, orig=np.full(32, 0.2), alt=np.full(32, 0.7))
         results_agg[0].init_guard_override = None
         results_agg[0].guard_override_count = 1
-        rev_agg = sim.finalize_results(
-            view, cands, schedule, results_agg, classification=cls
-        )
+        rev_agg = sim.finalize_results(view, cands, schedule, results_agg, classification=cls)
         self.assertFalse(rev_agg.accepted)
         self.assertEqual(rev_agg.reject_reason, "guard_override_aggregate_fallback")
         # Positive gate: always collects repeat K_rep=16 worlds and intersects.
@@ -413,9 +415,7 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
         rng = np.random.default_rng(9)
         orig = np.clip(0.5 + rng.normal(0, 0.02, K), 0, 1)
         alt_equal = np.clip(orig + rng.normal(0, 0.003, K), 0, 1)
-        ni_results = _fixed_results(
-            cands, pos_schedule, orig=orig, alt=alt_equal, K=K
-        )
+        ni_results = _fixed_results(cands, pos_schedule, orig=orig, alt=alt_equal, K=K)
         ni_rev = sim.finalize_results(
             view,
             cands,
@@ -444,9 +444,7 @@ class TestR2PairedStatsAndGate(unittest.TestCase):
                 ),
             ]
         )
-        cfg_pos = pr.ReviewConfig(
-            candidates_m=2, rollouts_k=32, positive_repeat_k=16
-        )
+        cfg_pos = pr.ReviewConfig(candidates_m=2, rollouts_k=32, positive_repeat_k=16)
         eval_rev = pr.CounterfactualSimulator(backend, cfg_pos).evaluate(
             view, cands, classification=pos_cls
         )
@@ -481,9 +479,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
             {"seed_id": "EXIT_TRAIN_1", "delta": -0.1, "se": 0.03},
             {"seed_id": "EXIT_TRAIN_2", "delta": 0.4, "se": 0.01},
         ]
-        out, summary = pr.compute_seed_oof_eb_shrinkage(
-            rows, folds=5, min_rows_mom=200, tau0=0.05
-        )
+        out, summary = pr.compute_seed_oof_eb_shrinkage(rows, folds=5, min_rows_mom=200, tau0=0.05)
         self.assertEqual(summary["method"], "tau0")
         self.assertEqual(len({r["fold"] for r in out if r["seed_id"] == "EXIT_TRAIN_0"}), 1)
         for r in out:
@@ -492,9 +488,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
             self.assertAlmostEqual(r["tilde_delta"], r["lambda"] * r["delta"], places=9)
             self.assertTrue(0.0 <= r["lambda"] <= 1.0)
         # tau0=0 yields lambda=0 and warning flag.
-        zero_out, zero_sum = pr.compute_seed_oof_eb_shrinkage(
-            rows, min_rows_mom=200, tau0=0.0
-        )
+        zero_out, zero_sum = pr.compute_seed_oof_eb_shrinkage(rows, min_rows_mom=200, tau0=0.0)
         self.assertTrue(zero_sum["tau_zero_warning"])
         self.assertTrue(all(r["lambda"] == 0.0 for r in zero_out))
         # N>=200 uses seed-grouped method-of-moments out-of-fold estimates.
@@ -502,7 +496,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
         big = []
         for s in range(8):
             base = float(rng.normal(0, 0.15))
-            for j in range(30):
+            for _j in range(30):
                 big.append(
                     {
                         "seed_id": f"EXIT_TRAIN_{s}",
@@ -518,11 +512,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
         self.assertTrue(any(r["tau2"] >= 0.0 for r in out_big))
         # Same seed -> same fold (seed-grouped folds).
         for s in range(8):
-            folds = {
-                r["fold"]
-                for r in out_big
-                if r["seed_id"] == f"EXIT_TRAIN_{s}"
-            }
+            folds = {r["fold"] for r in out_big if r["seed_id"] == f"EXIT_TRAIN_{s}"}
             self.assertEqual(len(folds), 1)
 
     def test_row_weights_seed_cap_and_positive_weight_share(self) -> None:
@@ -604,7 +594,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
             positive_weight_share_target=0.15,
             positive_weight_share_cap=0.25,
         )
-        active = 5
+        _active = 5
         for rev in out:
             wc = rev.weight_components
             prod = (
@@ -689,15 +679,50 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
         obs_other.play_feats[:] = np.linspace(0.0, 2.0, 2560, dtype=np.float32).reshape(256, 10)
         action = pr.PointerAction(3, 0, 5, 0)
         events = [
-            {"seed_id": "EXIT_TRAIN_0", "decision_index": 1, "phase": "shop", "ante": 3, "public_obs": obs, "orig_action": action},
+            {
+                "seed_id": "EXIT_TRAIN_0",
+                "decision_index": 1,
+                "phase": "shop",
+                "ante": 3,
+                "public_obs": obs,
+                "orig_action": action,
+            },
             # exact decision dup
-            {"seed_id": "EXIT_TRAIN_0", "decision_index": 1, "phase": "shop", "ante": 3, "public_obs": obs, "orig_action": action},
+            {
+                "seed_id": "EXIT_TRAIN_0",
+                "decision_index": 1,
+                "phase": "shop",
+                "ante": 3,
+                "public_obs": obs,
+                "orig_action": action,
+            },
             # same state digest different action/decision -> dropped by state digest
-            {"seed_id": "EXIT_TRAIN_1", "decision_index": 2, "phase": "shop", "ante": 3, "public_obs": obs, "orig_action": pr.PointerAction(4, 0, 3, 0)},
+            {
+                "seed_id": "EXIT_TRAIN_1",
+                "decision_index": 2,
+                "phase": "shop",
+                "ante": 3,
+                "public_obs": obs,
+                "orig_action": pr.PointerAction(4, 0, 3, 0),
+            },
             # near dup same bucket/action
-            {"seed_id": "EXIT_TRAIN_2", "decision_index": 3, "phase": "shop", "ante": 3, "public_obs": obs_near, "orig_action": action},
+            {
+                "seed_id": "EXIT_TRAIN_2",
+                "decision_index": 3,
+                "phase": "shop",
+                "ante": 3,
+                "public_obs": obs_near,
+                "orig_action": action,
+            },
             # distinct state kept
-            {"seed_id": "EXIT_TRAIN_3", "decision_index": 4, "phase": "shop", "ante": 3, "public_obs": obs_other, "orig_action": action},
+            {
+                "seed_id": "EXIT_TRAIN_3",
+                "decision_index": 4,
+                "phase": "shop",
+                "ante": 3,
+                "public_obs": obs_other,
+                "orig_action": action,
+            },
         ]
         kept, stats = pr.dedup_positive_events(events, near_dup_jaccard=0.85)
         self.assertEqual(len(kept), 2, stats)
@@ -716,7 +741,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
         # Quality gates: cluster support >=3 seeds, visit>=3, confirmed seeds>=2.
         evs = []
         for si in range(3):
-            for k in range(1):
+            for _k in range(1):
                 evs.append(
                     {
                         "seed_id": f"EXIT_TRAIN_{si}",
@@ -726,11 +751,13 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
                         "orig_action": pr.PointerAction(3, 0, 5, 0),
                     }
                 )
+
         class _R:
             def __init__(self, seed_id):
                 self.seed_id = seed_id
                 self.orig_action = pr.PointerAction(3, 0, 5, 0)
                 self.positive_provenance = {"stratum": "x_mult", "ante": 3}
+
         kept_q, qstats = pr.apply_positive_quality_gates(
             evs,
             min_cluster_visit=3,
@@ -753,14 +780,10 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
         rng = np.random.default_rng(5)
         orig = np.clip(0.5 + rng.normal(0, 0.01, 32), 0, 1)
         alt = np.clip(orig + rng.normal(0, 0.002, 32), 0, 1)
-        ni = pr.positive_non_inferiority_decision(
-            np.vstack([orig, alt]), orig_index=0
-        )
+        ni = pr.positive_non_inferiority_decision(np.vstack([orig, alt]), orig_index=0)
         self.assertTrue(ni["passed"])
         alt_better = np.clip(orig + 0.2, 0, 1)
-        ni_bad = pr.positive_non_inferiority_decision(
-            np.vstack([orig, alt_better]), orig_index=0
-        )
+        ni_bad = pr.positive_non_inferiority_decision(np.vstack([orig, alt_better]), orig_index=0)
         self.assertFalse(ni_bad["passed"])
         # Action-agnostic legal coverage candidates include legal SellJoker/Play etc.
         obs_cov = _obs(action_mask=(1 << 3) | (1 << 4) | (1 << 5) | (1 << 13))
@@ -792,8 +815,11 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
     def test_audit_r2_gate_guard_and_positive_integrity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+
             # Minimal R2 audit dataset with one accepted positive row / 3 positive seeds.
-            def _write(path: Path, *, accepted_init_guard=0, pos_rows=1, weights=None, eb_lambda=0.8):
+            def _write(
+                path: Path, *, accepted_init_guard=0, pos_rows=1, weights=None, eb_lambda=0.8
+            ):
                 n = max(
                     4,
                     len(weights) if weights is not None else 0,
@@ -845,7 +871,9 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
                     "pivot_stratum": np.asarray(["econ"] * n, dtype=str),
                     "orig_init_guard_override": np.zeros((n,), dtype=np.uint8),
                     "best_init_guard_override": np.zeros((n,), dtype=np.uint8),
-                    "accepted_init_guard_override": np.full((n,), accepted_init_guard, dtype=np.uint8),
+                    "accepted_init_guard_override": np.full(
+                        (n,), accepted_init_guard, dtype=np.uint8
+                    ),
                     "guard_override_total": np.zeros((n,), dtype=np.int32),
                     "guard_override_evaluated_worlds": np.full((n,), 32, dtype=np.int32),
                     "gate_best_p_holm": np.full((n,), 0.01, dtype=np.float32),
@@ -863,12 +891,17 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
                 }
                 if weights is not None:
                     payload["w_eb"] = np.asarray(weights, dtype=np.float32) / np.maximum(
-                        np.asarray(payload["w_kind"]) * np.asarray(payload["w_gate"])
-                        * np.asarray(payload["w_seed"]) * np.asarray(payload["w_source"])
-                        * np.asarray(payload["w_positive_cap"]), 1e-9
+                        np.asarray(payload["w_kind"])
+                        * np.asarray(payload["w_gate"])
+                        * np.asarray(payload["w_seed"])
+                        * np.asarray(payload["w_source"])
+                        * np.asarray(payload["w_positive_cap"]),
+                        1e-9,
                     )
                 if accepted_init_guard:
-                    payload["best_init_guard_override"] = np.full((n,), accepted_init_guard, dtype=np.uint8)
+                    payload["best_init_guard_override"] = np.full(
+                        (n,), accepted_init_guard, dtype=np.uint8
+                    )
                 np.savez_compressed(path, **payload)
                 report = {
                     "pool_metrics": {
@@ -887,7 +920,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
                 positive_min_distinct_seed_support=2,
                 positive_min_confirmed_seed_support=1,
             )
-            clean = _write(tmp / "r2_clean.npz", pos_rows=1, weights=None)
+            _clean = _write(tmp / "r2_clean.npz", pos_rows=1, weights=None)
             # positive row share with 1 positive / 3 rows would exceed 0.25 -> set 0 positive
             # via accepted non-positive row fixture separately.
             clean_nonpos = _write(tmp / "r2_nonpos.npz", pos_rows=0, weights=None)
@@ -895,9 +928,7 @@ class TestR2EBWeightsAndPositiveMining(unittest.TestCase):
             self.assertNotEqual(rep["status"], "FAIL", rep)
             self.assertTrue(rep["checks"]["r2_gate"]["available"])
             # Accepted row with nonzero init_guard_override fails.
-            bad_guard = _write(
-                tmp / "r2_bad_guard.npz", accepted_init_guard=1, pos_rows=0
-            )
+            bad_guard = _write(tmp / "r2_bad_guard.npz", accepted_init_guard=1, pos_rows=0)
             rep_bad = audit_exit_dataset(bad_guard, thresholds=thr)
             codes = [f["code"] for f in rep_bad["failures"]]
             self.assertIn("accepted_candidate_init_guard_override", codes)
@@ -930,9 +961,7 @@ class TestR2GisePairedEBAndCurriculum(unittest.TestCase):
             "action_type_mask": torch.zeros((1, 17), dtype=torch.bool),
             "candidate_valid_mask": torch.tensor([[True, True]], dtype=torch.bool),
             "candidate_count": torch.tensor([2], dtype=torch.long),
-            "candidate_prior_logp": torch.tensor(
-                [[-0.6931472, -0.6931472]], dtype=torch.float32
-            ),
+            "candidate_prior_logp": torch.tensor([[-0.6931472, -0.6931472]], dtype=torch.float32),
             "candidate_mean_pwin": torch.tensor([[0.9, 0.1]], dtype=torch.float32),
             "candidate_se_pwin": torch.tensor([[0.02, 0.02]], dtype=torch.float32),
         }
@@ -974,9 +1003,7 @@ class TestR2GisePairedEBAndCurriculum(unittest.TestCase):
         self.assertAlmostEqual(float(q_o[0, 0]), 0.9, places=5)
         # Missing arrays with explicit true raises actionable error.
         with self.assertRaises(ValueError):
-            compute_gise_soft_target(
-                legacy, device=dev, gise_paired_eb_center=True
-            )
+            compute_gise_soft_target(legacy, device=dev, gise_paired_eb_center=True)
         # Dataset loads R2 row_weight/candidate arrays and batch carries row_weight.
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -987,30 +1014,66 @@ class TestR2GisePairedEBAndCurriculum(unittest.TestCase):
             orig = pr.PointerAction(13, 0, 0, 0)
             play = pr.PointerAction(3, 0, 5, 0)
             from balatro_fsd.review.postgame_review import CandidateStat, InflectionReview
+
             c0 = CandidateStat(
-                action=orig, mean_pwin=0.2, se_pwin=0.05, n_rollouts=4,
-                n_cleared=0, n_lost=4, n_aborted=0, n_invalid=0,
-                rollout_seed_ids=("FRESH_0",) * 4, policy_logp=-0.6,
-                is_original=True, valid=True, scores=(0.2,) * 4,
+                action=orig,
+                mean_pwin=0.2,
+                se_pwin=0.05,
+                n_rollouts=4,
+                n_cleared=0,
+                n_lost=4,
+                n_aborted=0,
+                n_invalid=0,
+                rollout_seed_ids=("FRESH_0",) * 4,
+                policy_logp=-0.6,
+                is_original=True,
+                valid=True,
+                scores=(0.2,) * 4,
             )
             c1 = CandidateStat(
-                action=play, mean_pwin=0.5, se_pwin=0.05, n_rollouts=4,
-                n_cleared=0, n_lost=4, n_aborted=0, n_invalid=0,
-                rollout_seed_ids=("FRESH_1",) * 4, policy_logp=-0.5,
-                is_original=False, valid=True, scores=(0.5,) * 4,
+                action=play,
+                mean_pwin=0.5,
+                se_pwin=0.05,
+                n_rollouts=4,
+                n_cleared=0,
+                n_lost=4,
+                n_aborted=0,
+                n_invalid=0,
+                rollout_seed_ids=("FRESH_1",) * 4,
+                policy_logp=-0.5,
+                is_original=False,
+                valid=True,
+                scores=(0.5,) * 4,
             )
             rev = InflectionReview(
-                seed_id="EXIT_TRAIN_0", stake=8, decision_index=1,
-                phase="selecting_hand", category="combat_critical",
-                triggers=("critical_combat",), orig_action=orig, best_action=play,
-                candidates=(c0, c1), best_index=1, delta_pwin=0.3,
-                orig_mean_pwin=0.2, orig_se_pwin=0.05, best_mean_pwin=0.5,
-                best_se_pwin=0.05, combined_se=0.05, z_score=6.0,
-                accepted=True, reject_reason="accepted", meta={}, public_obs=obs,
+                seed_id="EXIT_TRAIN_0",
+                stake=8,
+                decision_index=1,
+                phase="selecting_hand",
+                category="combat_critical",
+                triggers=("critical_combat",),
+                orig_action=orig,
+                best_action=play,
+                candidates=(c0, c1),
+                best_index=1,
+                delta_pwin=0.3,
+                orig_mean_pwin=0.2,
+                orig_se_pwin=0.05,
+                best_mean_pwin=0.5,
+                best_se_pwin=0.05,
+                combined_se=0.05,
+                z_score=6.0,
+                accepted=True,
+                reject_reason="accepted",
+                meta={},
+                public_obs=obs,
                 paired_gate={
-                    "gate_mode": "split_half", "reason": "accepted_split_half",
-                    "selected_index": 1, "fallback_used": False,
-                    "orig_index": 0, "multiplicity": {"method": "full_k_holm"},
+                    "gate_mode": "split_half",
+                    "reason": "accepted_split_half",
+                    "selected_index": 1,
+                    "fallback_used": False,
+                    "orig_index": 0,
+                    "multiplicity": {"method": "full_k_holm"},
                     "candidates": [
                         {"candidate_index": 0, "delta_full": 0.0, "se_full": 0.0},
                         {"candidate_index": 1, "delta_full": 0.3, "se_full": 0.05},
@@ -1021,7 +1084,10 @@ class TestR2GisePairedEBAndCurriculum(unittest.TestCase):
             revs, _ws = pr.assign_review_eb_and_row_weights([rev])
             path = tmp / "r2.jsonl"
             pr.write_exit_dataset(
-                revs, path, save_all_candidates=True, include_progress_metrics=True,
+                revs,
+                path,
+                save_all_candidates=True,
+                include_progress_metrics=True,
                 include_r2_fields=True,
             )
             ds = ExitDistillationDataset(path)
@@ -1030,9 +1096,7 @@ class TestR2GisePairedEBAndCurriculum(unittest.TestCase):
             self.assertIsNotNone(ds.candidate_paired_delta_pwin)
             from balatro_fsd.training.token_online import load_token_checkpoint
 
-            model, *_ = load_token_checkpoint(
-                ckpt, device="cpu", dropout=0.0, use_p_win_head=True
-            )
+            model, *_ = load_token_checkpoint(ckpt, device="cpu", dropout=0.0, use_p_win_head=True)
             batch = ds.sample_batch(
                 1, device=torch.device("cpu"), rng=np.random.default_rng(0), model=model
             )
@@ -1074,9 +1138,7 @@ class TestR2GisePairedEBAndCurriculum(unittest.TestCase):
         self.assertAlmostEqual(guarded2["rho"], 0.075, places=9)
         w = np.asarray([1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], dtype=np.float64)
         pos = np.asarray([True, True, False, False, False, False, False, False])
-        w2, info = apply_positive_weight_share(
-            w, pos, rho_target=0.15, cap=0.25
-        )
+        w2, info = apply_positive_weight_share(w, pos, rho_target=0.15, cap=0.25)
         self.assertAlmostEqual(info["share_after"], 0.15, places=6)
         self.assertLessEqual(info["share_before"], 1.0)
         # Negatives are never upscaled.

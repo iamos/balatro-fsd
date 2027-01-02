@@ -1,15 +1,16 @@
-"""Unit tests for v37b: phantom-free MC p_win advantage, 20x p_win calibration + fast EMA warmup, L2 readout skip, and combat panic-sell telemetry."""
+"""Unit tests for v37b: phantom-free MC p_win advantage, 20x p_win calibration + fast EMA warmup, L2 readout skip, and combat panic-sell telemetry."""  # noqa: E501
 
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 try:
     import numpy as np
     import torch
     import torch.nn.functional as F
+
     from balatro_fsd.diagnostics.repr_health import MissedOneshotTracker
     from balatro_fsd.training.checkpoint import (
         load_token_checkpoint,
@@ -123,7 +124,9 @@ class TestV37bMcAdvL2Skip(unittest.TestCase):
         # Verify sign-preserving RMS normalization keeps losing <= 0 and tail == 0.
         adv_t = torch.from_numpy(adv.reshape(-1))
         valid_t = torch.from_numpy(valid.reshape(-1))
-        rms = ((adv_t * adv_t * valid_t).sum() / valid_t.sum().clamp(min=1.0)).sqrt().clamp(min=1e-4)
+        rms = (
+            ((adv_t * adv_t * valid_t).sum() / valid_t.sum().clamp(min=1.0)).sqrt().clamp(min=1e-4)
+        )
         scaled = (adv_t / rms) * valid_t
         self.assertTrue(bool((scaled[:4] <= 0.0).all().item()))
         self.assertEqual(float(scaled[4].item()), 0.0)
@@ -201,7 +204,8 @@ class TestV37bMcAdvL2Skip(unittest.TestCase):
         self.assertGreater(gn_f, 0.0)
         self.assertAlmostEqual(gn_s / gn_f, 0.15, places=4)
 
-        # Fast EMA warmup converges dramatically faster than 0.9985 for newly initialized p_win head.
+        # Fast EMA warmup converges dramatically faster than 0.9985 for newly initialized p_win
+        # head.
         tiny_online = torch.nn.Linear(4, 1)
         with torch.no_grad():
             tiny_online.weight.zero_()
@@ -231,9 +235,7 @@ class TestV37bMcAdvL2Skip(unittest.TestCase):
     def test_l2_readout_skip_zero_ulp_warmstart_and_priv_isolation(self) -> None:
         if not V36B_CKPT.exists():
             self.skipTest(f"missing checkpoint {V36B_CKPT}")
-        m_base, _cfg0, _, _, _, _ = load_token_checkpoint(
-            V36B_CKPT, device="cpu", use_ema=True
-        )
+        m_base, _cfg0, _, _, _, _ = load_token_checkpoint(V36B_CKPT, device="cpu", use_ema=True)
         m_v37b, cfg1, _, _, _, _ = load_token_checkpoint(
             V36B_CKPT,
             device="cpu",
@@ -257,7 +259,8 @@ class TestV37bMcAdvL2Skip(unittest.TestCase):
             self.assertEqual(float((o0[key] - o1[key]).abs().max().item()), 0.0, key)
             self.assertEqual(float((o0p[key] - o1p[key]).abs().max().item()), 0.0, key)
 
-        # Verify 0% privileged leakage into pol_head_in, val_head_in, p_win_calib_logit, and l2_pool_*.
+        # Verify 0% privileged leakage into pol_head_in, val_head_in, p_win_calib_logit, and
+        # l2_pool_*.
         priv_a = priv.clone()
         priv_b = priv.clone() * -5.0 + 3.0
         with torch.no_grad():
@@ -279,9 +282,7 @@ class TestV37bMcAdvL2Skip(unittest.TestCase):
         # Round-trip save & reload preserves use_l2_readout_skip and p_win_trunk_grad_scale.
         with tempfile.TemporaryDirectory() as td:
             out_pt = Path(td) / "v37b_test.pt"
-            save_token_checkpoint(
-                out_pt, m_v37b, cfg1, {}, {}, ema_state_dict=m_v37b.state_dict()
-            )
+            save_token_checkpoint(out_pt, m_v37b, cfg1, {}, {}, ema_state_dict=m_v37b.state_dict())
             m_rt, cfg_rt, _, _, _, _ = load_token_checkpoint(out_pt, device="cpu", use_ema=True)
             self.assertTrue(bool(cfg_rt["use_l2_readout_skip"]))
             self.assertAlmostEqual(float(cfg_rt["p_win_trunk_grad_scale"]), 0.15)
@@ -289,7 +290,8 @@ class TestV37bMcAdvL2Skip(unittest.TestCase):
 
     def test_combat_panic_sell_telemetry_excludes_verdant_leaf(self) -> None:
         tracker = MissedOneshotTracker()
-        # Action 13 = _PTR_SELL_JOKER, Action 3 = _PTR_PLAY, phase 1 = SELECTING_HAND, phase 3 = SHOP
+        # Action 13 = _PTR_SELL_JOKER, Action 3 = _PTR_PLAY, phase 1 = SELECTING_HAND, phase 3 =
+        # SHOP
         seeds = ["s1", "s2", "s3", "s4"]
         phases = np.array([1, 1, 1, 3], dtype=np.int64)
         play_feats = np.zeros((4, 2, 4), dtype=np.float32)  # no oneshot required

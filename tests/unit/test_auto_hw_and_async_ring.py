@@ -183,8 +183,9 @@ class RolloutSharedMemoryTest(unittest.TestCase):
         cls.mod = _load_train_module()
 
     def test_layout_is_deterministic_aligned_and_buffers_share_backing(self):
-        import numpy as np
         from multiprocessing import shared_memory
+
+        import numpy as np
 
         from balatro_fsd.training.shared_ring import RolloutRingStorage
         from balatro_fsd.training.token_online import (
@@ -259,11 +260,11 @@ class RolloutSharedMemoryTest(unittest.TestCase):
         import torch
 
         from balatro_fsd.training.shared_ring import (
+            RolloutRingStorage,
             apply_weights_from_shared,
             build_weight_layout,
             write_state_dict_to_shared,
         )
-        from balatro_fsd.training.shared_ring import RolloutRingStorage
 
         torch.manual_seed(1)
         model = torch.nn.Sequential(
@@ -307,7 +308,6 @@ class AsyncRingCleanupTest(unittest.TestCase):
         cls.mod = _load_train_module()
 
     def _build_case(self, *, bad_slot: bool = False):
-        import torch
 
         from balatro_fsd.training.shared_ring import (
             RolloutRingStorage,

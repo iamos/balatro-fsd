@@ -18,6 +18,7 @@ if HAS_NUMPY:
         estimate_boss_impact_json,
         hybrid_obs_dim,
     )
+
     from balatro_fsd.training.token_encoder import (
         ENTITY_SLOTS,
         NUM_CAT_FIELDS,

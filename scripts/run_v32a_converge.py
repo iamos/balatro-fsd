@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import logging
 import math
 import os
 import re
@@ -33,6 +34,8 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -138,9 +141,7 @@ DIGNITY_EFFORT_METRICS: tuple[str, ...] = (
     "final_hand_effort_current",
     "final_hand_effort_retained",
 )
-DIGNITY_EFFORT_METRICS_WITH_JOKER: tuple[str, ...] = DIGNITY_EFFORT_METRICS + (
-    "joker_count_drop",
-)
+DIGNITY_EFFORT_METRICS_WITH_JOKER: tuple[str, ...] = DIGNITY_EFFORT_METRICS + ("joker_count_drop",)
 _DIGNITY_THRESHOLD_KEYS: tuple[str, ...] = (
     "effort_warn_drop",
     "effort_fail_drop",
@@ -166,12 +167,8 @@ _PPO_LR_RE = re.compile(
     r"^\[ppo\]\s+cycle=\d+/\d+\s+progress=[-\deE.+$]+\s+"
     r"beta=[-\deE.+]+\s+lr=([-\deE.+]+)"
 )
-_NONFINITE_RE = re.compile(
-    r"\b(nan|inf|non-finite|nonfinite)\b", re.IGNORECASE
-)
-_ERROR_RE = re.compile(
-    r"\b(Traceback|RuntimeError|ValueError|AssertionError|ERROR)\b"
-)
+_NONFINITE_RE = re.compile(r"\b(nan|inf|non-finite|nonfinite)\b", re.IGNORECASE)
+_ERROR_RE = re.compile(r"\b(Traceback|RuntimeError|ValueError|AssertionError|ERROR)\b")
 
 
 def parse_cutoff_time(value: str | None, *, now: float | None = None) -> float | None:
@@ -214,7 +211,7 @@ def compute_segment_lr_params(
     """
     floor = float(lr_floor)
     decays = max(0, int(lr_decay_count))
-    seg_lr = max(floor, float(base_lr) * (0.5 ** decays))
+    seg_lr = max(floor, float(base_lr) * (0.5**decays))
     seg_min_frac = min(1.0, max(floor / max(seg_lr, 1e-12), float(lr_min_frac)))
     return float(seg_lr), float(seg_min_frac)
 
@@ -224,7 +221,7 @@ def _finite_guard(value: Any) -> float | None:
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return num if math.isfinite(num) else None
 
@@ -452,9 +449,7 @@ def _extract_guard_values(raw: Any) -> dict[str, Any]:
         return _empty_guard_values()
     summary = raw.get("effort_summary") if isinstance(raw.get("effort_summary"), dict) else {}
     moa = (
-        raw.get("missed_oneshot_audit")
-        if isinstance(raw.get("missed_oneshot_audit"), dict)
-        else {}
+        raw.get("missed_oneshot_audit") if isinstance(raw.get("missed_oneshot_audit"), dict) else {}
     )
     games = _finite_int_guard(raw.get("games"))
     events = _finite_int_guard(raw.get("csell_events"))
@@ -497,8 +492,7 @@ def _extract_guard_values(raw: Any) -> dict[str, Any]:
         if effort_means.get(metric) is None:
             missing.append(metric)
     available = ratio is not None or any(
-        effort_means.get(metric) is not None
-        for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER
+        effort_means.get(metric) is not None for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER
     )
     return {
         "games": games,
@@ -595,8 +589,7 @@ def extract_dignity_metrics(
         if effort_metrics[metric]["mean"] is None:
             missing.append(metric)
     available = ratio is not None or any(
-        effort_metrics[metric]["mean"] is not None
-        for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER
+        effort_metrics[metric]["mean"] is not None for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER
     )
     return {
         "games": games,
@@ -725,9 +718,7 @@ def evaluate_dignity_guard(
         epg_cap = float(cfg["csell_events_per_game_cap"])
         if epg is None:
             msg = "csell_events_per_game unavailable"
-            add_check(
-                "csell_events_per_game_abs", "MISSING", reason=msg, missing=True
-            )
+            add_check("csell_events_per_game_abs", "MISSING", reason=msg, missing=True)
             warnings.append(msg)
         elif epg >= epg_cap:
             msg = f"csell_events_per_game_abs {epg:.4f} >= cap {epg_cap:.4f}"
@@ -843,10 +834,7 @@ def evaluate_dignity_guard(
                 warn_delta = float(cfg["joker_drop_warn_delta"])
                 fail_delta = float(cfg["joker_drop_fail_delta"])
                 if delta >= fail_delta:
-                    msg = (
-                        f"joker_count_drop_delta +{delta:.4f} >= fail delta "
-                        f"{fail_delta:.4f}"
-                    )
+                    msg = f"joker_count_drop_delta +{delta:.4f} >= fail delta {fail_delta:.4f}"
                     add_check(
                         "joker_count_drop_delta",
                         "FAIL",
@@ -859,10 +847,7 @@ def evaluate_dignity_guard(
                     )
                     reasons.append(msg)
                 elif delta >= warn_delta:
-                    msg = (
-                        f"joker_count_drop_delta +{delta:.4f} >= warn delta "
-                        f"{warn_delta:.4f}"
-                    )
+                    msg = f"joker_count_drop_delta +{delta:.4f} >= warn delta {warn_delta:.4f}"
                     add_check(
                         "joker_count_drop_delta",
                         "WARN",
@@ -986,9 +971,7 @@ def initial_v32a_convergence_state(args: argparse.Namespace) -> dict[str, Any]:
         "dignity_guard_mode": dignity_mode,
         "dignity_guard_enabled": dignity_mode != "off",
         "dignity_thresholds": dignity_thresholds_from_args(args),
-        "neural_gate_mode": str(
-            getattr(args, "neural_gate_mode", "warn") or "warn"
-        ),
+        "neural_gate_mode": str(getattr(args, "neural_gate_mode", "warn") or "warn"),
         "best_gold_win_pct": None,
         "best_gold_mean_ante": None,
         "best_segment": None,
@@ -1037,20 +1020,22 @@ def advance_v32a_convergence(
     lr_min_frac = float(conv.get("lr_min_frac", DEFAULT_LR_MIN_FRAC))
     lr_floor = float(conv.get("lr_floor", DEFAULT_LR_FLOOR))
     guard_cfg = resolve_dignity_guard_config(conv, dignity_config)
-    eff_neural_gate_mode = str(
-        neural_gate_mode
-        if neural_gate_mode is not None
-        else conv.get("neural_gate_mode", "warn")
-    ).strip().lower()
+    eff_neural_gate_mode = (
+        str(
+            neural_gate_mode
+            if neural_gate_mode is not None
+            else conv.get("neural_gate_mode", "warn")
+        )
+        .strip()
+        .lower()
+    )
     if eff_neural_gate_mode not in NEURAL_GATE_MODES:
         raise ValueError(
             f"invalid neural_gate_mode {eff_neural_gate_mode!r}; expected one of "
             f"{', '.join(NEURAL_GATE_MODES)}"
         )
     seg_flags_list = [str(f) for f in (steering_flags or [])]
-    neural_fail_flags = [
-        f for f in seg_flags_list if f in NEURAL_GATE_BLOCK_FLAGS
-    ]
+    neural_fail_flags = [f for f in seg_flags_list if f in NEURAL_GATE_BLOCK_FLAGS]
 
     conv["segments_evaluated"] = int(conv.get("segments_evaluated", 0)) + 1
     events = conv.setdefault("events", [])
@@ -1092,9 +1077,7 @@ def advance_v32a_convergence(
                 "metrics": warmup_metrics,
                 "baseline_metrics": None,
                 "missing_metrics": list(warmup_metrics.get("missing_metrics") or []),
-                "thresholds": {
-                    key: guard_cfg[key] for key in _DIGNITY_THRESHOLD_KEYS
-                },
+                "thresholds": {key: guard_cfg[key] for key in _DIGNITY_THRESHOLD_KEYS},
             },
         }
 
@@ -1115,26 +1098,18 @@ def advance_v32a_convergence(
                 win_improved = True
 
     baseline_metrics = conv.get("best_dignity_metrics")
-    guard = evaluate_dignity_guard(
-        dignity_metrics, baseline_metrics, config=guard_cfg
-    )
+    guard = evaluate_dignity_guard(dignity_metrics, baseline_metrics, config=guard_cfg)
     guard_mode = str(guard.get("mode") or guard_cfg["mode"])
-    dignity_warned = bool(
-        guard_mode == "warn" and guard.get("status") == "warn"
-    )
+    dignity_warned = bool(guard_mode == "warn" and guard.get("status") == "warn")
     dignity_blocked = bool(win_improved and guard.get("blocked"))
-    neural_gate_warned = bool(
-        eff_neural_gate_mode == "warn" and neural_fail_flags
-    )
+    neural_gate_warned = bool(eff_neural_gate_mode == "warn" and neural_fail_flags)
     neural_gate_blocked = bool(
         win_improved and eff_neural_gate_mode == "block" and neural_fail_flags
     )
     improved = bool(win_improved and not dignity_blocked and not neural_gate_blocked)
 
     def _dignity_warn_message() -> str:
-        details = list(guard.get("reasons") or []) + list(
-            guard.get("warnings") or []
-        )
+        details = list(guard.get("reasons") or []) + list(guard.get("warnings") or [])
         detail_txt = "; ".join(str(d) for d in details) or "threshold warning"
         return f"seg{seg_num}: DIGNITY_WARN (mode=warn: {detail_txt})"
 
@@ -1156,8 +1131,7 @@ def advance_v32a_convergence(
             )
         if neural_gate_warned:
             warnings.append(
-                f"seg{seg_num}: NEURAL_GATE_WARN (mode=warn: "
-                f"{','.join(neural_fail_flags)})"
+                f"seg{seg_num}: NEURAL_GATE_WARN (mode=warn: {','.join(neural_fail_flags)})"
             )
         events.append(
             {
@@ -1174,9 +1148,7 @@ def advance_v32a_convergence(
     else:
         if dignity_blocked:
             reasons_txt = "; ".join(guard.get("reasons") or []) or "unspecified"
-            warnings.append(
-                f"seg{seg_num}: DIGNITY_BLOCKED ({reasons_txt})"
-            )
+            warnings.append(f"seg{seg_num}: DIGNITY_BLOCKED ({reasons_txt})")
             conv.setdefault("dignity_blocked_candidates", []).append(
                 {
                     "segment": int(seg_num),
@@ -1203,10 +1175,7 @@ def advance_v32a_convergence(
         elif dignity_warned:
             warnings.append(_dignity_warn_message())
         if neural_gate_blocked:
-            warnings.append(
-                f"seg{seg_num}: NEURAL_GATE_BLOCKED "
-                f"({','.join(neural_fail_flags)})"
-            )
+            warnings.append(f"seg{seg_num}: NEURAL_GATE_BLOCKED ({','.join(neural_fail_flags)})")
             conv.setdefault("neural_gate_blocked_candidates", []).append(
                 {
                     "segment": int(seg_num),
@@ -1227,8 +1196,7 @@ def advance_v32a_convergence(
             )
         elif neural_gate_warned:
             warnings.append(
-                f"seg{seg_num}: NEURAL_GATE_WARN (mode=warn: "
-                f"{','.join(neural_fail_flags)})"
+                f"seg{seg_num}: NEURAL_GATE_WARN (mode=warn: {','.join(neural_fail_flags)})"
             )
         streak = int(conv.get("no_improve_streak", 0)) + 1
         conv["no_improve_streak"] = streak
@@ -1327,12 +1295,9 @@ def extract_gold_death_metrics(eval_gold_json: Path | str) -> dict[str, float]:
                 else:
                     a67 += 1
     else:
-        buckets = (
-            ((student.get("failure_telemetry") or {}).get("death_breakdown") or {}).get(
-                "death_ante_buckets"
-            )
-            or {}
-        )
+        buckets = ((student.get("failure_telemetry") or {}).get("death_breakdown") or {}).get(
+            "death_ante_buckets"
+        ) or {}
         a13 = int(buckets.get("ante_1_3", 0) or 0)
         a45 = int(buckets.get("ante_4_5", 0) or 0)
         a67 = int(buckets.get("ante_6_7", 0) or 0)
@@ -1343,9 +1308,7 @@ def extract_gold_death_metrics(eval_gold_json: Path | str) -> dict[str, float]:
         "ante_1_3_death_pct": round(100.0 * a13 / games, 2),
         "ante_4_5_death_pct": round(100.0 * a45 / games, 2),
         "ante_6_7_death_pct": round(100.0 * a67 / games, 2),
-        "ante_7_to_win_pct": round(
-            (100.0 * wins_from_7 / reached_7) if reached_7 > 0 else 0.0, 2
-        ),
+        "ante_7_to_win_pct": round((100.0 * wins_from_7 / reached_7) if reached_7 > 0 else 0.0, 2),
     }
 
 
@@ -1355,9 +1318,7 @@ def _mean_or_none(values: list[float]) -> float | None:
     return round(float(statistics.mean(values)), 6)
 
 
-def parse_train_log_tail(
-    train_log_path: Path | str, *, tail_cycles: int = 20
-) -> dict[str, Any]:
+def parse_train_log_tail(train_log_path: Path | str, *, tail_cycles: int = 20) -> dict[str, Any]:
     """Parse rolling tail-N cycle PPO metrics and error/non-finite counts from train log."""
     p = Path(train_log_path)
     out: dict[str, Any] = {
@@ -1463,7 +1424,8 @@ def parse_steering_jsonl_metrics(
             continue
         try:
             rows.append(json.loads(line))
-        except Exception:
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L1424: %s", _exc)
             continue
     if not rows:
         return out
@@ -1478,11 +1440,7 @@ def parse_steering_jsonl_metrics(
         diffs = [el[i] - el[i - 1] for i in range(1, len(el)) if el[i] >= el[i - 1]]
         if diffs:
             out["s_per_cycle"] = round(float(statistics.mean(diffs)), 3)
-    cs = [
-        float(r["collect_elapsed_s"])
-        for r in cur
-        if r.get("collect_elapsed_s") is not None
-    ]
+    cs = [float(r["collect_elapsed_s"]) for r in cur if r.get("collect_elapsed_s") is not None]
     if cs:
         out["collect_elapsed_s"] = round(float(statistics.mean(cs)), 3)
     tail = cur[-max(1, int(tail_cycles)) :]
@@ -1514,20 +1472,16 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
     try:
         import torch  # lazy so lightweight python3 tests run without torch
     except ImportError as exc:
-        raise RuntimeError(
-            f"torch is required to read checkpoint metadata: {p.name}"
-        ) from exc
+        raise RuntimeError(f"torch is required to read checkpoint metadata: {p.name}") from exc
     try:
         payload = torch.load(p, map_location="cpu", weights_only=True)
     except Exception as exc:
         raise ValueError(
-            f"failed to safely load checkpoint {p.name}: "
-            f"{type(exc).__name__}: {exc}"
+            f"failed to safely load checkpoint {p.name}: {type(exc).__name__}: {exc}"
         ) from exc
     if not isinstance(payload, dict):
         raise ValueError(
-            f"checkpoint {p.name}: top-level payload must be a dict, "
-            f"got {type(payload).__name__}"
+            f"checkpoint {p.name}: top-level payload must be a dict, got {type(payload).__name__}"
         )
     online_raw = payload.get("online_state")
     if online_raw is None:
@@ -1536,8 +1490,7 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
         online = online_raw
     else:
         raise ValueError(
-            f"checkpoint {p.name}: online_state must be a dict, "
-            f"got {type(online_raw).__name__}"
+            f"checkpoint {p.name}: online_state must be a dict, got {type(online_raw).__name__}"
         )
     last_raw = online.get("ppo_last_metrics")
     if last_raw is None:
@@ -1552,8 +1505,7 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
     config_raw = payload.get("config")
     if config_raw is not None and not isinstance(config_raw, dict):
         raise ValueError(
-            f"checkpoint {p.name}: config must be a dict, "
-            f"got {type(config_raw).__name__}"
+            f"checkpoint {p.name}: config must be a dict, got {type(config_raw).__name__}"
         )
     ppo_cycle = online.get("ppo_cycle")
     if ppo_cycle is None:
@@ -1631,8 +1583,7 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
             )
         ),
         "kl_anchor_checkpoint": online.get("kl_anchor_checkpoint"),
-        "obs_version": payload.get("obs_version")
-        or (config_raw or {}).get("obs_version"),
+        "obs_version": payload.get("obs_version") or (config_raw or {}).get("obs_version"),
     }
 
 
@@ -1741,7 +1692,10 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         ):
             if rh.get(key) is not None:
                 out[key] = rh.get(key)
-    if out["combat_sell_joker_count"] is None and student.get("combat_sell_joker_count") is not None:
+    if (
+        out["combat_sell_joker_count"] is None
+        and student.get("combat_sell_joker_count") is not None
+    ):
         out["combat_sell_joker_count"] = student.get("combat_sell_joker_count")
     if out["val_ece"] is None and student.get("val_ece") is not None:
         out["val_ece"] = student.get("val_ece")
@@ -1858,12 +1812,16 @@ def compute_steering_flags(
     if isinstance(nug, dict):
         for raw_flag in nug.get("flags") or []:
             fs = str(raw_flag)
-            if fs in (
-                "NEW_FEATURE_BLOCKS_DEAD",
-                "NEW_FEATURE_BLOCKS_PARTIAL",
-                "COUNTERFACTUAL_TV_ZERO",
-                "CLS_COLLAPSE",
-            ) and fs not in flags:
+            if (
+                fs
+                in (
+                    "NEW_FEATURE_BLOCKS_DEAD",
+                    "NEW_FEATURE_BLOCKS_PARTIAL",
+                    "COUNTERFACTUAL_TV_ZERO",
+                    "CLS_COLLAPSE",
+                )
+                and fs not in flags
+            ):
                 flags.append(fs)
     nf_util = metrics.get("new_feature_block_utilization")
     if isinstance(nf_util, dict):
@@ -1879,11 +1837,10 @@ def compute_steering_flags(
             try:
                 nf_tv_f = float(nf_tv)
                 if (
-                    (not math.isfinite(nf_tv_f) or nf_tv_f <= 0.0)
-                    and "COUNTERFACTUAL_TV_ZERO" not in flags
-                ):
+                    not math.isfinite(nf_tv_f) or nf_tv_f <= 0.0
+                ) and "COUNTERFACTUAL_TV_ZERO" not in flags:
                     flags.append("COUNTERFACTUAL_TV_ZERO")
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 if "COUNTERFACTUAL_TV_ZERO" not in flags:
                     flags.append("COUNTERFACTUAL_TV_ZERO")
         psv = metrics.get("physics_summary_version")
@@ -1891,12 +1848,11 @@ def compute_steering_flags(
             h3_tv = cf_tv.get("h3_slots")
             try:
                 h3_tv_f = float(h3_tv) if h3_tv is not None else float("nan")
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 h3_tv_f = float("nan")
             if (
-                (not math.isfinite(h3_tv_f) or h3_tv_f <= 0.0)
-                and "H3_MASKED_UNEXPECTED" not in flags
-            ):
+                not math.isfinite(h3_tv_f) or h3_tv_f <= 0.0
+            ) and "H3_MASKED_UNEXPECTED" not in flags:
                 flags.append("H3_MASKED_UNEXPECTED")
     trunc_delta = metrics.get("token_truncation_delta_total")
     trunc_total = metrics.get("token_truncation_total")
@@ -1905,7 +1861,7 @@ def compute_steering_flags(
         try:
             if int(trunc_val) > 0 and "TRUNCATION_SPIKE" not in flags:
                 flags.append("TRUNCATION_SPIKE")
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             pass
     pwin_ece = metrics.get("val_ece_pwin_g")
     if pwin_ece is None:
@@ -1913,13 +1869,9 @@ def compute_steering_flags(
     if pwin_ece is not None:
         try:
             pwin_ece_f = float(pwin_ece)
-            if (
-                math.isfinite(pwin_ece_f)
-                and pwin_ece_f > 0.08
-                and "PWIN_ECE_HIGH" not in flags
-            ):
+            if math.isfinite(pwin_ece_f) and pwin_ece_f > 0.08 and "PWIN_ECE_HIGH" not in flags:
                 flags.append("PWIN_ECE_HIGH")
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             pass
     if (
         any(f in flags for f in ("DORMANT_HIGH", "CLS_COLLAPSE", "FREEZE_WARN"))
@@ -1956,7 +1908,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         "",
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
-            "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F cSell clsE90 polE90 valE90 clsR  bsCos "
+            "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F cSell clsE90 polE90 valE90 clsR  bsCos "  # noqa: E501
             "| dorm%  evB   evS   valECE valECEp | fdrEp fdrW% | beta    lr      kl1   "
             "preEV  vf     valM  | s/cyc  col_s | Flags | Dignity"
         ),
@@ -1972,22 +1924,13 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         flags = ",".join(s.get("steering_flags") or []) or "OK"
         dg = s.get("dignity_guard") or {}
         dg_status = str(dg.get("status") or "-")
-        if (
-            dg.get("blocked")
-            or s.get("dignity_blocked")
-            or dg.get("reasons")
-            or dg.get("warnings")
-        ):
+        if dg.get("blocked") or s.get("dignity_blocked") or dg.get("reasons") or dg.get("warnings"):
             dg_status += "!"
         m1s_pct = (
-            100.0 * float(h["macro_miss_share"])
-            if h.get("macro_miss_share") is not None
-            else None
+            100.0 * float(h["macro_miss_share"]) if h.get("macro_miss_share") is not None else None
         )
         dorm_pct = (
-            100.0 * float(h["dormant_pct_mean"])
-            if h.get("dormant_pct_mean") is not None
-            else None
+            100.0 * float(h["dormant_pct_mean"]) if h.get("dormant_pct_mean") is not None else None
         )
         pwin_primary = h.get("val_ece_pwin_g")
         if pwin_primary is None:
@@ -2056,7 +1999,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"retained={_fmt_num(em.get('final_hand_effort_retained'), '5.3f')} "
             f"reasons=[{reasons_txt}] warnings=[{warn_txt}]"
         )
-    blocked_cands = (conv.get("dignity_blocked_candidates") or [])
+    blocked_cands = conv.get("dignity_blocked_candidates") or []
     if blocked_cands:
         items = []
         for item in blocked_cands:
@@ -2074,12 +2017,23 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         le = h.get("layer_e90")
         qro_e90 = h.get("query_readout_e90")
         mu = h.get("module_update_ratios") or {}
-        mu_txt = " ".join(
-            f"{k}={mu[k]:.2e}" for k in ("encoder", "readout", "macro_head", "subset_head", "value_head") if k in mu
-        ) or "-"
+        mu_txt = (
+            " ".join(
+                f"{k}={mu[k]:.2e}"
+                for k in ("encoder", "readout", "macro_head", "subset_head", "value_head")
+                if k in mu
+            )
+            or "-"
+        )
         sk = h.get("skip_l2_ratios") or {}
         sk_txt = (
-            " skip_l2=[" + " ".join(f"{k}={float(sk[k]):.4f}" for k in ("pol_combat", "pol_shop", "val_combat", "val_shop") if k in sk) + "]"
+            " skip_l2=["
+            + " ".join(
+                f"{k}={float(sk[k]):.4f}"
+                for k in ("pol_combat", "pol_shop", "val_combat", "val_shop")
+                if k in sk
+            )
+            + "]"
             if sk
             else ""
         )
@@ -2225,9 +2179,7 @@ def _load_train_parser() -> argparse.ArgumentParser:
         return _TRAIN_PARSER_CACHE
     path = ROOT / "scripts" / "train_token_ppo.py"
     try:
-        spec = importlib.util.spec_from_file_location(
-            "_v32a_train_parser_mod", path
-        )
+        spec = importlib.util.spec_from_file_location("_v32a_train_parser_mod", path)
         if spec is None or spec.loader is None:
             raise RuntimeError("could not create module spec")
         module = importlib.util.module_from_spec(spec)
@@ -2243,9 +2195,7 @@ def _load_train_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _validate_extra_train_flag_tokens(
-    parser: argparse.ArgumentParser, tokens: list[str]
-) -> None:
+def _validate_extra_train_flag_tokens(parser: argparse.ArgumentParser, tokens: list[str]) -> None:
     known_options = {
         str(opt)
         for action in parser._actions  # noqa: SLF001 - argparse inspection
@@ -2257,9 +2207,7 @@ def _validate_extra_train_flag_tokens(
             continue
         name = tok.split("=", 1)[0]
         if name not in known_options:
-            raise ValueError(
-                f"unsupported --extra-train-flag option for train_token_ppo: {name!r}"
-            )
+            raise ValueError(f"unsupported --extra-train-flag option for train_token_ppo: {name!r}")
 
 
 def resolve_converge_preset_args(
@@ -2289,7 +2237,9 @@ def resolve_converge_preset_args(
             if key in preset and dest not in explicit:
                 setattr(args, dest, preset[key])
         if "device" not in explicit:
-            args.device = str(preset.get("device", args.device)) if preset.get("device") else args.device
+            args.device = (
+                str(preset.get("device", args.device)) if preset.get("device") else args.device
+            )
         # Direct-train parity for train defaults that converge historically
         # overrode with legacy values.
         if "kl_anchor_checkpoint" not in explicit:
@@ -2543,13 +2493,9 @@ def build_v32a_segment_spec(
     eval_stem = f"eval_{prefix}_seg{seg_num}"
     online = read_checkpoint_online_state(ckpt_in)
     resolved_preset = getattr(args, "_resolved_preset", {}) or {}
-    policy_head_mode = str(
-        resolved_preset.get("policy_head_mode", DEFAULT_POLICY_HEAD_MODE)
-    )
+    policy_head_mode = str(resolved_preset.get("policy_head_mode", DEFAULT_POLICY_HEAD_MODE))
     reward_mode = str(resolved_preset.get("reward_mode", DEFAULT_REWARD_MODE))
-    enable_subset_scorer = bool(
-        resolved_preset.get("enable_subset_scorer", True)
-    )
+    enable_subset_scorer = bool(resolved_preset.get("enable_subset_scorer", True))
     async_ring_buffer = bool(resolved_preset.get("async_ring_buffer", True))
     return SegmentSpec(
         segment_index=int(seg_num),
@@ -2590,29 +2536,17 @@ def build_v32a_segment_spec(
         reset_online_state=False,
         play_score_prior_init=float(args.play_score_prior_init),
         resume_partial=False,
-        allow_v9_to_v10_warmstart=bool(
-            getattr(args, "allow_v9_to_v10_warmstart", False)
-        ),
-        allow_v9_to_v11_warmstart=bool(
-            getattr(args, "allow_v9_to_v11_warmstart", False)
-        ),
-        allow_v10_to_v11_warmstart=bool(
-            getattr(args, "allow_v10_to_v11_warmstart", False)
-        ),
+        allow_v9_to_v10_warmstart=bool(getattr(args, "allow_v9_to_v10_warmstart", False)),
+        allow_v9_to_v11_warmstart=bool(getattr(args, "allow_v9_to_v11_warmstart", False)),
+        allow_v10_to_v11_warmstart=bool(getattr(args, "allow_v10_to_v11_warmstart", False)),
         use_v41_cls_readout=bool(getattr(args, "use_v41_cls_readout", False)),
         v41_cls_readout_init_std=getattr(args, "v41_cls_readout_init_std", None),
-        use_v41_new_feature_adapter=bool(
-            getattr(args, "use_v41_new_feature_adapter", False)
-        ),
+        use_v41_new_feature_adapter=bool(getattr(args, "use_v41_new_feature_adapter", False)),
         v41_new_feature_init_std=getattr(args, "v41_new_feature_init_std", None),
         v42_readout_mode=getattr(args, "v42_readout_mode", None),
         v42_readout_gate_init=getattr(args, "v42_readout_gate_init", None),
-        use_v42_decoupled_readout=bool(
-            getattr(args, "v42_decoupled_readout", False)
-        ),
-        use_v42_layer_fused_pma=bool(
-            getattr(args, "use_v42_layer_fused_pma", False)
-        ),
+        use_v42_decoupled_readout=bool(getattr(args, "v42_decoupled_readout", False)),
+        use_v42_layer_fused_pma=bool(getattr(args, "use_v42_layer_fused_pma", False)),
         v42_pma_pol_queries=(
             int(getattr(args, "v42_pma_pol_queries", 4))
             if getattr(args, "use_v42_layer_fused_pma", False)
@@ -2624,12 +2558,8 @@ def build_v32a_segment_spec(
             else None
         ),
         v43_val_l3_grad_scale=getattr(args, "v43_val_l3_grad_scale", None),
-        use_v43_phase_routed_pma=bool(
-            getattr(args, "use_v43_phase_routed_pma", False)
-        ),
-        use_v43_combat_macro_gate=bool(
-            getattr(args, "use_v43_combat_macro_gate", False)
-        ),
+        use_v43_phase_routed_pma=bool(getattr(args, "use_v43_phase_routed_pma", False)),
+        use_v43_combat_macro_gate=bool(getattr(args, "use_v43_combat_macro_gate", False)),
         use_deck_stake_film=bool(getattr(args, "use_deck_stake_film", False)),
         reinit_v42_readout=(
             bool(getattr(args, "reinit_v42_readout", False))
@@ -2640,37 +2570,23 @@ def build_v32a_segment_spec(
         v42_gate_lr=getattr(args, "v42_gate_lr", None),
         v42_apply_asymmetric_sp=bool(v42_apply_asymmetric_sp),
         v42_sp_l0_2_lambda=(
-            float(getattr(args, "v42_sp_l0_2_lambda", 1.0))
-            if v42_apply_asymmetric_sp
-            else None
+            float(getattr(args, "v42_sp_l0_2_lambda", 1.0)) if v42_apply_asymmetric_sp else None
         ),
         v42_sp_l3_val_lambda=(
-            float(getattr(args, "v42_sp_l3_val_lambda", 0.75))
-            if v42_apply_asymmetric_sp
-            else None
+            float(getattr(args, "v42_sp_l3_val_lambda", 0.75)) if v42_apply_asymmetric_sp else None
         ),
         v42_sp_pol_lambda=(
-            float(getattr(args, "v42_sp_pol_lambda", 0.95))
-            if v42_apply_asymmetric_sp
-            else None
+            float(getattr(args, "v42_sp_pol_lambda", 0.95)) if v42_apply_asymmetric_sp else None
         ),
-        v42_sp_seed=(
-            int(getattr(args, "v42_sp_seed", 0))
-            if v42_apply_asymmetric_sp
-            else None
-        ),
+        v42_sp_seed=(int(getattr(args, "v42_sp_seed", 0)) if v42_apply_asymmetric_sp else None),
         deck_mixture=getattr(args, "deck_mixture", None),
-        fdr_weighted_selection=bool(
-            getattr(args, "fdr_weighted_selection", False)
-        ),
+        fdr_weighted_selection=bool(getattr(args, "fdr_weighted_selection", False)),
         physics_summary_version=getattr(args, "physics_summary_version", None),
         device=args.device,
         torch_threads=(
             int(args.torch_threads) if getattr(args, "torch_threads", None) is not None else None
         ),
-        n_threads=(
-            int(args.n_threads) if getattr(args, "n_threads", None) is not None else None
-        ),
+        n_threads=(int(args.n_threads) if getattr(args, "n_threads", None) is not None else None),
         eval_device=str(args.eval_device),
         eval_n_slots=int(args.eval_n_slots),
         eval_n_threads=int(args.eval_n_threads),
@@ -2693,9 +2609,7 @@ def build_v32a_segment_spec(
             )
             else []
         ),
-        extra_eval_flags=(
-            ["--use-ema-eval"] if bool(getattr(args, "use_ema_eval", False)) else []
-        ),
+        extra_eval_flags=(["--use-ema-eval"] if bool(getattr(args, "use_ema_eval", False)) else []),
     )
 
 
@@ -2909,12 +2823,8 @@ def run_driver(
             write_steering_report_txt(report_path, progress)
             break
 
-        white_summary = eval_fn(
-            seg_spec, which="white", root=ROOT, log=log, timeout=None
-        )
-        gold_summary = eval_fn(
-            seg_spec, which="gold", root=ROOT, log=log, timeout=None
-        )
+        white_summary = eval_fn(seg_spec, which="white", root=ROOT, log=log, timeout=None)
+        gold_summary = eval_fn(seg_spec, which="gold", root=ROOT, log=log, timeout=None)
         if "win_rate_pct" not in white_summary and seg_spec.eval_white_out.exists():
             white_summary = summary_from_eval_json(seg_spec.eval_white_out)
         if "win_rate_pct" not in gold_summary and seg_spec.eval_gold_out.exists():
@@ -2932,9 +2842,7 @@ def run_driver(
             warmup_segments=int(args.warmup_segments),
             white_guard_pct=float(args.white_guard_pct),
         )
-        dignity_metrics = extract_dignity_metrics(
-            seg_spec.eval_gold_out, gold_summary=gold_summary
-        )
+        dignity_metrics = extract_dignity_metrics(seg_spec.eval_gold_out, gold_summary=gold_summary)
         decision = advance_v32a_convergence(
             conv,
             seg_num=seg_num,
@@ -2979,9 +2887,7 @@ def run_driver(
             **diag,
             "complete": True,
         }
-        eval_cleanup = cleanup_segment_boundary(
-            os.getpid(), tracked_child_pids=[], device="cpu"
-        )
+        eval_cleanup = cleanup_segment_boundary(os.getpid(), tracked_child_pids=[], device="cpu")
         res_info = train_res.get("resource") if isinstance(train_res, dict) else None
         record_segment_resource_progress(
             progress,
@@ -3040,9 +2946,7 @@ def run_driver(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = _ConvergeArgumentParser(
-        description="v32a local auto-convergence driver (Seg 2..10)"
-    )
+    p = _ConvergeArgumentParser(description="v32a local auto-convergence driver (Seg 2..10)")
     p.add_argument("--start-segment", type=int, default=DEFAULT_START_SEGMENT)
     p.add_argument("--end-segment", type=int, default=DEFAULT_END_SEGMENT)
     p.add_argument("--start-checkpoint", default=DEFAULT_START_CHECKPOINT)
@@ -3140,8 +3044,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help=(
-            "Opt-in AdamW weight decay forwarded to train_token_ppo "
-            "(default unset = legacy 0.0)."
+            "Opt-in AdamW weight decay forwarded to train_token_ppo (default unset = legacy 0.0)."
         ),
     )
     p.add_argument(
@@ -3153,17 +3056,37 @@ def build_parser() -> argparse.ArgumentParser:
             "(default unset = 0.0 OFF)."
         ),
     )
-    p.add_argument("--readout-cov-coef", type=float, default=None, help="Opt-in VICReg readout covariance penalty coef (default unset = 0.0 OFF).")
+    p.add_argument(
+        "--readout-cov-coef",
+        type=float,
+        default=None,
+        help="Opt-in VICReg readout covariance penalty coef (default unset = 0.0 OFF).",
+    )
     p.add_argument(
         "--run-foresight-coef",
         "--katago-aux-coef",  # DEPRECATED alias (24h Phase B compat)
-        type=float, default=None, help="Opt-in standalone RunForesightHead loss coef forwarded to train_token_ppo (default unset = 0.0 OFF).")
+        type=float,
+        default=None,
+        help="Opt-in standalone RunForesightHead loss coef forwarded to train_token_ppo (default unset = 0.0 OFF).",  # noqa: E501
+    )
     p.add_argument(
         "--run-foresight-trunk-grad-scale",
         "--katago-aux-trunk-grad-scale",  # DEPRECATED alias (24h Phase B compat)
-        type=float, default=None, help="Gradient scale into trunk from RunForesightHead forwarded to train_token_ppo.")
-    p.add_argument("--pwin-game-weighted", action="store_true", help="Forward --pwin-game-weighted to train_token_ppo.")
-    p.add_argument("--tb-log-dir", type=str, default=None, help="Opt-in TensorBoard/JSONL log dir forwarded to train_token_ppo.")
+        type=float,
+        default=None,
+        help="Gradient scale into trunk from RunForesightHead forwarded to train_token_ppo.",
+    )
+    p.add_argument(
+        "--pwin-game-weighted",
+        action="store_true",
+        help="Forward --pwin-game-weighted to train_token_ppo.",
+    )
+    p.add_argument(
+        "--tb-log-dir",
+        type=str,
+        default=None,
+        help="Opt-in TensorBoard/JSONL log dir forwarded to train_token_ppo.",
+    )
     p.add_argument(
         "--l2-init-anchor-checkpoint",
         type=str,
@@ -3267,8 +3190,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["lag0", "lag1"],
         default=None,
         help=(
-            "Pass-through for train_token_ppo --async-prefetch-mode "
-            "(default: unset/train default)."
+            "Pass-through for train_token_ppo --async-prefetch-mode (default: unset/train default)."
         ),
     )
     p.add_argument(
@@ -3299,8 +3221,10 @@ def _print_dry_run(args: argparse.Namespace, segments_dir: Path) -> None:
     seg_lr, seg_min_frac = compute_segment_lr_params(
         args.base_lr, args.lr_min_frac, args.lr_floor, 0
     )
-    print(f"[dry-run] range=seg{args.start_segment}..seg{args.end_segment} "
-          f"cycles/seg={args.cycles_per_segment} ppo_total_cycles={args.ppo_total_cycles}")
+    print(
+        f"[dry-run] range=seg{args.start_segment}..seg{args.end_segment} "
+        f"cycles/seg={args.cycles_per_segment} ppo_total_cycles={args.ppo_total_cycles}"
+    )
     print(f"[dry-run] start_checkpoint={rel_path(ckpt_in, ROOT)} exists={ckpt_in.exists()}")
     print(f"[dry-run] online_state_preview={json.dumps(online, sort_keys=True)}")
     d_cfg = _dignity_guard_config_from_args(args)

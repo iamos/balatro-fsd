@@ -91,12 +91,8 @@ class TestMathLibAuditFixes(unittest.TestCase):
         t_mask = torch.zeros((2, POINTER_NUM_ACTION_TYPES), dtype=torch.bool)
         t_mask[0, 0] = True
         t_mask[0, 3] = True
-        s_type = torch.zeros(
-            (2, POINTER_NUM_ACTION_TYPES), dtype=torch.float32, requires_grad=True
-        )
-        t_type = torch.full(
-            (2, POINTER_NUM_ACTION_TYPES), float("nan"), dtype=torch.float32
-        )
+        s_type = torch.zeros((2, POINTER_NUM_ACTION_TYPES), dtype=torch.float32, requires_grad=True)
+        t_type = torch.full((2, POINTER_NUM_ACTION_TYPES), float("nan"), dtype=torch.float32)
         t_type.detach()[0, 0] = -0.3
         t_type.detach()[0, 3] = -1.2
         kl_type = masked_type_teacher_kl(s_type, t_type, t_mask)
@@ -112,9 +108,7 @@ class TestMathLibAuditFixes(unittest.TestCase):
         # Row 0: active entity with valid mask
         # Row 1: inactive action type with NaN logits
         # Row 2: entity action type with all-False entity mask and NaN logits
-        logits = torch.zeros(
-            (3, POINTER_ENTITY_SEQ_LEN), dtype=torch.float32, requires_grad=True
-        )
+        logits = torch.zeros((3, POINTER_ENTITY_SEQ_LEN), dtype=torch.float32, requires_grad=True)
         with torch.no_grad():
             logits[0, 1] = 0.5
             logits[0, 2] = -0.5
@@ -159,16 +153,15 @@ class TestMathLibAuditFixes(unittest.TestCase):
         seq_len = 49
         encoded = torch.randn((bsz, seq_len, 32), dtype=torch.float32)
         pad_mask = torch.zeros((bsz, seq_len), dtype=torch.bool)
-        chosen_action_type = torch.tensor(
-            [POINTER_ACT_USE_CONSUMABLE, 0], dtype=torch.long
-        )
+        chosen_action_type = torch.tensor([POINTER_ACT_USE_CONSUMABLE, 0], dtype=torch.long)
         chosen_entity_slot = torch.tensor([27, 0], dtype=torch.long)
         card_active = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long)
         card_min = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long)
         card_max = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long)
         card_allowed = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long)
         card_forced = torch.zeros((bsz, POINTER_NUM_CARD_ENTITIES), dtype=torch.long)
-        # Row 0: active card targeting with max_k=2, selecting only 1 card (remaining steps inactive).
+        # Row 0: active card targeting with max_k=2, selecting only 1 card (remaining steps
+        # inactive).
         card_active[0, 0] = 1
         card_min[0, 0] = 1
         card_max[0, 0] = 2

@@ -1,31 +1,66 @@
 """Online PPO update loop, staleness KL, dryrun, critic warmup, and run_ppo driver."""
 
 import argparse
-import collections
 import json
+import logging
 import math
 import multiprocessing
 import os
-import platform
 import subprocess
-import sys
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+_LOG = logging.getLogger(__name__)
+
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 
-from balatro_fsd.training.encoder import (
+from balatro_fsd.diagnostics.repr_health import (  # noqa: E402
+    PWIN_CALIB_HIGH_ECE_THRESHOLD,
+    binary_calibration_metrics,
+    format_token_truncation_warning,
+    pwin_advantage_gate_passed,
+    token_truncation_delta,
+    token_truncation_snapshot,
+)
+from balatro_fsd.diagnostics.telemetry_sanity import telemetry_sanity_check  # noqa: E402
+from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX  # noqa: E402
+from balatro_fsd.training.checkpoint import (  # noqa: E402
+    CRITIC_PARAM_PREFIXES,
+    clone_model_with_value_support,
+    reproject_hl_gauss_value_head,
+)
+from balatro_fsd.training.encoder import (  # noqa: E402
     NUM_MACRO_ACTIONS,
 )
-from balatro_fsd.training.obs_versions import (
+from balatro_fsd.training.exit_distill import (  # noqa: E402
+    ExitDistillationDataset,
+    compute_exit_beta,
+    compute_exit_ce_loss_and_acc,
+)
+from balatro_fsd.training.hardware import (  # noqa: E402
+    resolve_runtime_microbatch,
+)
+from balatro_fsd.training.native_collector import (  # noqa: E402
+    NativeTokenRolloutState,
+    _empty_stake_bucket_totals,
+    _stake_bucket_totals,
+    _stake_cycle_telemetry,
+    collect_rollout_native,
+    finalize_rollout_gae,
+    load_hard_seeds,
+    make_teacher,
+    parse_stake_mixture,
+    rotate_hard_seeds,
+)
+from balatro_fsd.training.obs_versions import (  # noqa: E402
     CONTEXT_GROUPS,
     DEFAULT_OBS_VERSION,
     GROUP_MAX_SLOTS,
@@ -36,53 +71,7 @@ from balatro_fsd.training.obs_versions import (
     normalize_obs_version,
     obs_layout_for_version,
 )
-from balatro_fsd.training.token_encoder import (
-    CAT_FIELDS,
-    PHYSICS_SUMMARY_DIM,
-    PHYSICS_SUMMARY_VERSION_LEGACY,
-)
-from balatro_fsd.training.token_model import (
-    POINTER_CARD_ENTITY_SLOTS,
-    POINTER_CARD_MAX_STEPS,
-    POINTER_ENTITY_SEQ_LEN,
-    POINTER_NUM_ACTION_TYPES,
-    POINTER_NUM_CARD_ENTITIES,
-    PRIV_DIM,
-    SUBSET_FEAT_DIM,
-    SUBSET_MAX,
-    BalatroEntityTokenTransformer,
-    PHYSICS_SKIP_PARAM_PREFIXES,
-    V41_DEFAULT_CLS_READOUT_INIT_STD,
-    V41_DEFAULT_NEW_FEATURE_INIT_STD,
-    V42_DEFAULT_READOUT_GATE_INIT,
-    V42_DEFAULT_READOUT_MODE,
-    compute_l2_readout_skip_l2_ratios,
-    compute_mlp_l2_ratios,
-    compute_readout_skip_l2_ratios,
-    compute_skip_l2_ratios,
-    model_kwargs_from_config,
-    model_uses_privileged_inputs,
-    normalize_v42_readout_mode,
-)
-from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
-from balatro_fsd.training.exit_distill import (
-    ExitDistillationDataset,
-    compute_exit_beta,
-    compute_exit_ce_loss_and_acc,
-)
-from balatro_fsd.training.run_foresight import (
-    RunForesightHead,
-    RunForesightLossWeights,
-    compute_run_foresight_targets,
-)
-from balatro_fsd.training.pwin_calibrator import compute_game_weighted_ece
-from balatro_fsd.training.resource_monitor import (
-    LightweightTBLogger,
-    ResourceMonitor,
-    cleanup_segment_boundary,
-    format_resource_progress_entry,
-)
-from balatro_fsd.training.policy_math import (
+from balatro_fsd.training.policy_math import (  # noqa: E402
     PwinEpisodeTracker,
     PwinReplayCache,
     _uniform_subsample_indices,
@@ -92,19 +81,25 @@ from balatro_fsd.training.policy_math import (
     finalize_rollout_gae_arrays,
     physical_return_value_support,
     public_private_consistency_loss,
+    safe_masked_teacher_kl,
     slice_token_inputs_for_model,
+    update_adaptive_sub_ent_coef,
     value_support_covers_physical_returns,
 )
-from balatro_fsd.diagnostics.repr_health import (
-    PWIN_CALIB_HIGH_ECE_THRESHOLD,
-    binary_calibration_metrics,
-    format_token_truncation_warning,
-    pwin_advantage_gate_passed,
-    token_truncation_delta,
-    token_truncation_snapshot,
+from balatro_fsd.training.pwin_calibrator import compute_game_weighted_ece  # noqa: E402
+from balatro_fsd.training.resource_monitor import (  # noqa: E402
+    LightweightTBLogger,
+    ResourceMonitor,
+    cleanup_segment_boundary,
+    format_resource_progress_entry,
 )
-from balatro_fsd.diagnostics.telemetry_sanity import telemetry_sanity_check
-from balatro_fsd.training.shared_ring import (
+from balatro_fsd.training.run_foresight import (  # noqa: E402
+    RunForesightHead,
+    RunForesightLossWeights,
+    compute_run_foresight_targets,
+)
+from balatro_fsd.training.segment_runner import atomic_write_json  # noqa: E402
+from balatro_fsd.training.shared_ring import (  # noqa: E402
     AsyncRingSession,
     RolloutRingStorage,
     async_producer_process,
@@ -112,20 +107,36 @@ from balatro_fsd.training.shared_ring import (
     recv_async_message,
     write_state_dict_to_shared,
 )
-from balatro_fsd.training.segment_runner import atomic_write_json
-from balatro_fsd.training.token_online import (
-    GROUP_FLAT_DIM,
-    PHASE_NAMES,
-    SOLVER_START,
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
+)
+from balatro_fsd.training.token_model import (  # noqa: E402
+    PHYSICS_SKIP_PARAM_PREFIXES,
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_CARD_ENTITIES,
+    PRIV_DIM,
+    V41_DEFAULT_CLS_READOUT_INIT_STD,
+    V41_DEFAULT_NEW_FEATURE_INIT_STD,
+    V42_DEFAULT_READOUT_GATE_INIT,
+    V42_DEFAULT_READOUT_MODE,
+    BalatroEntityTokenTransformer,
+    compute_l2_readout_skip_l2_ratios,
+    compute_mlp_l2_ratios,
+    compute_readout_skip_l2_ratios,
+    compute_skip_l2_ratios,
+    model_kwargs_from_config,
+    model_uses_privileged_inputs,
+    normalize_v42_readout_mode,
+)
+from balatro_fsd.training.token_online import (  # noqa: E402
     AsyncCheckpointSaver,
     PhaseMetrics,
     TeacherKlSchedule,
     TokenRolloutBuffer,
-    actor_hash,
     capture_rng_state,
     clipped_value_loss,
-    compute_gae,
-    critic_hash,
     ensure_obs_version_match,
     entropy_phase_weights,
     evaluate_buffer,
@@ -135,61 +146,19 @@ from balatro_fsd.training.token_online import (
     linear_lr_factor,
     load_token_checkpoint,
     load_training_resume_state,
-    macro_teacher_to_pointer_log_probs,
     masked_distribution,
     masked_entropy,
     masked_teacher_kl,
-    masked_type_teacher_kl,
     milestone_checkpoint_path,
     model_weight_hashes,
     native_token_tensors,
-    phase_index_from_global,
     phase_macro_mean,
     pointer_entity_log_prob_and_entropy,
     prune_milestone_checkpoints,
     restore_rng_state,
-    sample_pointer_policy,
-    sample_subset_selection,
     save_token_checkpoint,
     subset_select_log_prob,
     update_adaptive_shop_ent_mult,
-    update_running_std,
-    weights_hash,
-)
-from balatro_fsd.training.checkpoint import (
-    CRITIC_PARAM_PREFIXES,
-    clone_model_with_value_support,
-    reproject_hl_gauss_value_head,
-)
-from balatro_fsd.training.policy_math import (
-    safe_masked_teacher_kl,
-    update_adaptive_sub_ent_coef,
-)
-
-
-
-from balatro_fsd.training.hardware import (
-    _probe_cuda_microbatch,
-    apply_auto_hw_profile,
-    detect_hardware_profile,
-    finalize_hardware_args,
-    resolve_auto_hw_profile,
-    resolve_runtime_microbatch,
-)
-from balatro_fsd.training.native_collector import (
-    _STAKE_BUCKET_KEYS,
-    NativeTokenRolloutState,
-    _empty_stake_bucket_totals,
-    _stake_bucket_totals,
-    _stake_cycle_telemetry,
-    collect_rollout_native,
-    finalize_rollout_gae,
-    load_config_file,
-    load_hard_seeds,
-    make_teacher,
-    native_outcome_seed,
-    parse_stake_mixture,
-    rotate_hard_seeds,
 )
 
 CRITIC_HEAD_PREFIXES: tuple[str, ...] = (
@@ -247,7 +216,9 @@ V42_GATE_PARAM_NAMES: tuple[str, ...] = (
     "v42_val_readout_gate",
 )
 MACRO_GATE_LR_PREFIXES: tuple[str, ...] = (
-    "v43_combat_macro_gate.", "v43_combat_macro_gate_scale", "pointer_type_skip_mlp_combat."
+    "v43_combat_macro_gate.",
+    "v43_combat_macro_gate_scale",
+    "pointer_type_skip_mlp_combat.",
 )
 V42_BACKBONE_PARAM_PREFIXES: tuple[str, ...] = (
     "encoder.",
@@ -301,20 +272,14 @@ def parse_deck_mixture(spec: str | None) -> list[tuple[str, float]] | None:
         if not item:
             continue
         if ":" not in item:
-            raise ValueError(
-                f"invalid deck mixture entry {item!r} (expected deck:weight)"
-            )
+            raise ValueError(f"invalid deck mixture entry {item!r} (expected deck:weight)")
         deck_raw, weight_raw = item.split(":", 1)
         deck_key = deck_raw.strip()
         weight_str = weight_raw.strip()
         if not deck_key:
-            raise ValueError(
-                f"invalid deck mixture entry {item!r}: deck key must be non-empty"
-            )
+            raise ValueError(f"invalid deck mixture entry {item!r}: deck key must be non-empty")
         if not weight_str or weight_str.lower() in ("true", "false"):
-            raise ValueError(
-                f"invalid deck mixture weight {weight_raw!r} for deck {deck_key!r}"
-            )
+            raise ValueError(f"invalid deck mixture weight {weight_raw!r} for deck {deck_key!r}")
         try:
             weight = float(weight_str)
         except ValueError as exc:
@@ -327,9 +292,7 @@ def parse_deck_mixture(spec: str | None) -> list[tuple[str, float]] | None:
             )
         entries.append((deck_key, float(weight)))
     if not entries:
-        raise ValueError(
-            f"invalid deck mixture {spec!r}: no valid deck:weight entries found"
-        )
+        raise ValueError(f"invalid deck mixture {spec!r}: no valid deck:weight entries found")
     return entries
 
 
@@ -358,7 +321,7 @@ def compute_fdr_deck_priorities(
         try:
             episodes = float(ep_raw or 0.0)
             wins = float(wins_raw or 0.0)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if not math.isfinite(episodes) or not math.isfinite(wins) or episodes <= 0.0:
             continue
@@ -389,6 +352,8 @@ def _validate_lr_mult(value: Any, name: str, *, allow_zero: bool) -> float:
     elif mult <= 0.0:
         raise ValueError(f"{name} must be > 0.0, got {mult!r}")
     return mult
+
+
 MODULE_DIAG_GROUPS: tuple[str, ...] = (
     "encoder",
     "readout",
@@ -407,9 +372,7 @@ def _validate_v42_gate_lr(value: Any, *, name: str = "--v42-gate-lr") -> float |
     try:
         gate_lr = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"{name} must be a finite number >= 0, got {value!r}"
-        ) from exc
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}") from exc
     if not math.isfinite(gate_lr) or gate_lr < 0.0:
         raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
     return gate_lr
@@ -427,9 +390,7 @@ def _validate_base_weight_decay(value: Any) -> float:
     try:
         wd = float(0.0 if value is None else value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"--weight-decay must be finite and >= 0, got {value!r}"
-        ) from exc
+        raise ValueError(f"--weight-decay must be finite and >= 0, got {value!r}") from exc
     if not math.isfinite(wd) or wd < 0.0:
         raise ValueError(f"--weight-decay must be finite and >= 0, got {value!r}")
     return wd
@@ -447,9 +408,7 @@ def _validate_l2_init_coef(value: Any) -> float:
     try:
         coef = float(0.0 if value is None else value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"--l2-init-coef must be finite and >= 0, got {value!r}"
-        ) from exc
+        raise ValueError(f"--l2-init-coef must be finite and >= 0, got {value!r}") from exc
     if not math.isfinite(coef) or coef < 0.0:
         raise ValueError(f"--l2-init-coef must be finite and >= 0, got {value!r}")
     return coef
@@ -476,9 +435,7 @@ def validate_readout_cov_coef_arg(args: Any) -> float:
 
 def validate_macro_gate_lr_mult_arg(args: Any) -> float:
     raw = getattr(args, "macro_gate_lr_mult", 1.0)
-    return _validate_lr_mult(
-        1.0 if raw is None else raw, "--macro-gate-lr-mult", allow_zero=False
-    )
+    return _validate_lr_mult(1.0 if raw is None else raw, "--macro-gate-lr-mult", allow_zero=False)
 
 
 def validate_query_readout_cov_coef_arg(args: Any) -> float:
@@ -527,11 +484,7 @@ def load_l2_init_anchor_state_dict(
     if isinstance(ema_sd, Mapping):
         for k, v in ema_sd.items():
             sk = str(k)
-            if (
-                sk in out
-                and isinstance(v, torch.Tensor)
-                and tuple(v.shape) == tuple(out[sk].shape)
-            ):
+            if sk in out and isinstance(v, torch.Tensor) and tuple(v.shape) == tuple(out[sk].shape):
                 out[sk] = v.detach()
     return out
 
@@ -558,13 +511,8 @@ def snapshot_l2_init_params(
         if _is_weight_decay_excluded(name, param, no_wd_ids):
             continue
         anchor_t = anchor_state_dict.get(name) if anchor_state_dict is not None else None
-        if (
-            isinstance(anchor_t, torch.Tensor)
-            and tuple(anchor_t.shape) == tuple(param.shape)
-        ):
-            snap[id(param)] = anchor_t.detach().to(
-                device=param.device, dtype=param.dtype
-            ).clone()
+        if isinstance(anchor_t, torch.Tensor) and tuple(anchor_t.shape) == tuple(param.shape):
+            snap[id(param)] = anchor_t.detach().to(device=param.device, dtype=param.dtype).clone()
         else:
             snap[id(param)] = param.detach().clone()
     return snap
@@ -637,15 +585,10 @@ def _is_weight_decay_excluded(
     if lower.endswith(".bias") or lower == "bias":
         return True
     tokens = [tok for part in lower.split(".") for tok in part.split("_")]
-    return any(
-        tok in ("norm", "ln", "emb", "embed", "embedding", "gate")
-        for tok in tokens
-    )
+    return any(tok in ("norm", "ln", "emb", "embed", "embedding", "gate") for tok in tokens)
 
 
-def _adamw_fused_enabled(
-    device: torch.device, params: list[torch.nn.Parameter]
-) -> bool:
+def _adamw_fused_enabled(device: torch.device, params: list[torch.nn.Parameter]) -> bool:
     """Enable fused AdamW on CUDA or on MPS when all trainable params are fp32/fp16."""
     if device.type == "cuda":
         return True
@@ -681,14 +624,10 @@ def _mps_memory_stats_mb(device: torch.device) -> dict[str, float | None]:
     drv_fn = getattr(torch.mps, "driver_allocated_memory", None)
     return {
         "mps_allocated_mb": (
-            round(float(cur_fn()) / (1024.0 * 1024.0), 1)
-            if callable(cur_fn)
-            else None
+            round(float(cur_fn()) / (1024.0 * 1024.0), 1) if callable(cur_fn) else None
         ),
         "mps_driver_allocated_mb": (
-            round(float(drv_fn()) / (1024.0 * 1024.0), 1)
-            if callable(drv_fn)
-            else None
+            round(float(drv_fn()) / (1024.0 * 1024.0), 1) if callable(drv_fn) else None
         ),
     }
 
@@ -725,7 +664,9 @@ def validate_run_foresight_args(args: argparse.Namespace) -> tuple[float, float]
     raw_scale = getattr(args, "run_foresight_trunk_grad_scale", 0.15)
     if raw_scale is None:
         scale = 0.15
-    elif isinstance(raw_scale, bool) or not math.isfinite(float(raw_scale)) or float(raw_scale) < 0.0:
+    elif (
+        isinstance(raw_scale, bool) or not math.isfinite(float(raw_scale)) or float(raw_scale) < 0.0
+    ):
         raise ValueError(
             f"--run-foresight-trunk-grad-scale must be finite and >= 0, got {raw_scale!r}"
         )
@@ -746,13 +687,9 @@ def compute_episode_length_weights_2d(
     dones = np.asarray(dones_2d, dtype=bool)
     if dones.ndim != 2:
         raise ValueError(f"dones_2d must be 2D [n_envs, steps], got {dones.shape}")
-    truncated = (
-        np.asarray(truncated_2d, dtype=bool) if truncated_2d is not None else None
-    )
+    truncated = np.asarray(truncated_2d, dtype=bool) if truncated_2d is not None else None
     if truncated is not None and truncated.shape != dones.shape:
-        raise ValueError(
-            f"truncated_2d shape {truncated.shape} != dones_2d shape {dones.shape}"
-        )
+        raise ValueError(f"truncated_2d shape {truncated.shape} != dones_2d shape {dones.shape}")
     n_envs, steps = dones.shape
     weights = np.zeros((n_envs, steps), dtype=np.float32)
     for e in range(n_envs):
@@ -829,9 +766,7 @@ def build_fdr_steering_cycle_fields(
         "fdr_wins": int(max(0, int(cycle_wins or 0))),
         "fdr_win_rate": float(cycle_win_rate),
     }
-    fields.update(
-        compute_fresh_episode_stats(episodes_finished, wins, cum_ep, cum_w)
-    )
+    fields.update(compute_fresh_episode_stats(episodes_finished, wins, cum_ep, cum_w))
     return fields, cum_ep, cum_w
 
 
@@ -852,9 +787,7 @@ def apply_fdr_final_summary_fields(
     fdr_w = max(0, int(fdr_wins or 0))
     steering_final["fdr_episodes_completed"] = fdr_ep
     steering_final["fdr_wins"] = fdr_w
-    steering_final.update(
-        compute_fresh_episode_stats(ep_final, wins_final, fdr_ep, fdr_w)
-    )
+    steering_final.update(compute_fresh_episode_stats(ep_final, wins_final, fdr_ep, fdr_w))
     return steering_final
 
 
@@ -891,14 +824,12 @@ def build_ppo_optimizer(
     v42_gate_lr: float | None = None,
     base_weight_decay: float = 0.0,
 ) -> torch.optim.AdamW:
-    """Create AdamW with optional physics-skip, p_win_calib_head, V41 adapter, and V42 differential LR/WD groups."""
+    """Create AdamW with optional physics-skip, p_win_calib_head, V41 adapter, and V42 differential LR/WD groups."""  # noqa: E501
     base_weight_decay = _validate_base_weight_decay(base_weight_decay)
     v42_backbone_lr_mult = _validate_lr_mult(
         v42_backbone_lr_mult, "--v42-backbone-lr-mult", allow_zero=True
     )
-    v42_head_lr_mult = _validate_lr_mult(
-        v42_head_lr_mult, "--v42-head-lr-mult", allow_zero=False
-    )
+    v42_head_lr_mult = _validate_lr_mult(v42_head_lr_mult, "--v42-head-lr-mult", allow_zero=False)
     v42_gate_lr = _validate_v42_gate_lr(v42_gate_lr)
     macro_gate_lr_mult = _validate_lr_mult(
         macro_gate_lr_mult, "--macro-gate-lr-mult", allow_zero=False
@@ -1014,7 +945,13 @@ def build_ppo_optimizer(
     if not groups and not any(
         buckets[k]
         for k in (
-            "skip", "macro_gate", "pwin", "v41_adapter", "v42_backbone", "v42_head", "v42_gate"
+            "skip",
+            "macro_gate",
+            "pwin",
+            "v41_adapter",
+            "v42_backbone",
+            "v42_head",
+            "v42_gate",
         )
     ):
         groups.append(
@@ -1033,9 +970,7 @@ def build_ppo_optimizer(
         )
     if buckets["skip"]:
         eff_skip_wd = (
-            float(skip_weight_decay)
-            if skip_weight_decay is not None
-            else float(base_weight_decay)
+            float(skip_weight_decay) if skip_weight_decay is not None else float(base_weight_decay)
         )
         _append_bucket(buckets["skip"], lr_mult=float(skip_lr_mult), weight_decay=eff_skip_wd)
     if buckets["pwin"]:
@@ -1163,19 +1098,14 @@ def v42_sp_layer_prefixes(num_layers: int) -> tuple[tuple[str, ...], tuple[str, 
     dropped from Shrink-and-Perturb.
     """
     n_layers = max(1, int(num_layers))
-    lower_non_layer = tuple(
-        p for p in V42_SP_L0_2_PREFIXES if not p.startswith("encoder.layers.")
-    )
+    lower_non_layer = tuple(p for p in V42_SP_L0_2_PREFIXES if not p.startswith("encoder.layers."))
     final_non_layer = tuple(
         p for p in V42_SP_L3_VAL_PREFIXES if not p.startswith("encoder.layers.")
     )
-    lower_layers = tuple(
-        f"encoder.layers.{i}." for i in range(max(1, n_layers - 1))
-    )
-    final_layer = (
-        (f"encoder.layers.{n_layers - 1}.",) if n_layers >= 2 else ()
-    )
+    lower_layers = tuple(f"encoder.layers.{i}." for i in range(max(1, n_layers - 1)))
+    final_layer = (f"encoder.layers.{n_layers - 1}.",) if n_layers >= 2 else ()
     return (lower_layers + lower_non_layer, final_layer + final_non_layer)
+
 
 V42_SP_POL_PREFIXES: tuple[str, ...] = (
     "pol_readout_proj.",
@@ -1329,13 +1259,9 @@ def apply_asymmetric_shrink_perturb(
             if id(param) in mha_in_proj_ids or name.endswith("in_proj_weight"):
                 torch.nn.init.xavier_uniform_(w_init_cpu, generator=gen)
             elif id(param) in linear_weight_ids or param.ndim == 2:
-                torch.nn.init.kaiming_uniform_(
-                    w_init_cpu, a=math.sqrt(5), generator=gen
-                )
+                torch.nn.init.kaiming_uniform_(w_init_cpu, a=math.sqrt(5), generator=gen)
             else:
-                torch.nn.init.kaiming_uniform_(
-                    w_init_cpu, a=math.sqrt(5), generator=gen
-                )
+                torch.nn.init.kaiming_uniform_(w_init_cpu, a=math.sqrt(5), generator=gen)
             w_init = w_init_cpu.to(device=param.device, dtype=param.dtype)
             param.data.mul_(lam).add_(w_init, alpha=1.0 - lam)
             after_f = param.detach().float()
@@ -1355,9 +1281,7 @@ def apply_asymmetric_shrink_perturb(
     if triggered and ema_state_dict is not None:
         for k, v in model.state_dict().items():
             target_dev = ema_state_dict[k].device if k in ema_state_dict else v.device
-            ema_state_dict[k] = (
-                v.detach().to(device=target_dev, dtype=v.dtype).clone()
-            )
+            ema_state_dict[k] = v.detach().to(device=target_dev, dtype=v.dtype).clone()
         ema_synced = True
 
     return {
@@ -1459,7 +1383,7 @@ def _module_grad_sq_stats(
         groups.append(grp)
     if terms:
         values = torch.stack(terms).cpu().tolist()
-        for grp, value in zip(groups, values):
+        for grp, value in zip(groups, values, strict=False):
             g_sq[grp] += float(value)
     return g_sq
 
@@ -1508,7 +1432,7 @@ def _module_update_sq_stats(
         meta.append((grp, False))
     if terms:
         values = torch.stack(terms).cpu().tolist()
-        for (grp, is_diff), value in zip(meta, values):
+        for (grp, is_diff), value in zip(meta, values, strict=False):
             if is_diff:
                 diff_sq[grp] += float(value)
             else:
@@ -1516,9 +1440,7 @@ def _module_update_sq_stats(
     return diff_sq, base_sq, has_grp
 
 
-def lr_warmup_factor(
-    local_cycle: int, warmup_cycles: int, min_frac: float = 0.1
-) -> float:
+def lr_warmup_factor(local_cycle: int, warmup_cycles: int, min_frac: float = 0.1) -> float:
     """Linear LR warmup multiplier ramping `min_frac -> 1.0` over `warmup_cycles`."""
     wc = int(warmup_cycles)
     if wc <= 0 or int(local_cycle) >= wc - 1:
@@ -1569,7 +1491,7 @@ def _ema_foreach_supported(device: torch.device) -> bool:
                 probe_b = torch.ones((2,), dtype=torch.float32, device=device)
                 torch._foreach_mul_([probe_a, probe_b], 0.9)
                 torch._foreach_add_([probe_a, probe_b], [probe_a, probe_b], alpha=0.1)
-        except (RuntimeError, NotImplementedError, TypeError):
+        except RuntimeError, NotImplementedError, TypeError:
             ok = False
     _EMA_FOREACH_DEVICE_SUPPORT[key] = ok
     return ok
@@ -1612,7 +1534,7 @@ def _build_ema_update_plan(
             for tensor in (ema_t, src):
                 try:
                     ptr = int(tensor.untyped_storage().data_ptr())
-                except (AttributeError, RuntimeError):
+                except AttributeError, RuntimeError:
                     ptr = 0
                 if ptr != 0:
                     if ptr in storage_ptrs:
@@ -1652,10 +1574,7 @@ def _build_ema_update_plan(
         device = next(iter(groups))[0]
         if not _ema_foreach_supported(device):
             for emas, srcs in groups.values():
-                fallback.extend(
-                    (ema, src, is_warm)
-                    for ema, src in zip(emas, srcs, strict=False)
-                )
+                fallback.extend((ema, src, is_warm) for ema, src in zip(emas, srcs, strict=False))
             groups.clear()
     return {
         "normal_groups": normal_groups,
@@ -1724,11 +1643,7 @@ def _update_ema_state_dict_legacy(
             if src.device != ema_t.device:
                 src = src.to(device=ema_t.device)
             if ema_t.is_floating_point():
-                eff_d = (
-                    d_warm
-                    if (use_warmup and warmup_keys and key in warmup_keys)
-                    else d
-                )
+                eff_d = d_warm if (use_warmup and warmup_keys and key in warmup_keys) else d
                 ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
             else:
                 ema_t.copy_(src)
@@ -1761,9 +1676,7 @@ def update_ema_state_dict(
         else d
     )
     if plan is None:
-        plan = _build_ema_update_plan(
-            ema_state_dict, model, warmup_keys=warmup_keys
-        )
+        plan = _build_ema_update_plan(ema_state_dict, model, warmup_keys=warmup_keys)
     if plan.get("incomplete"):
         _update_ema_state_dict_legacy(
             ema_state_dict,
@@ -1982,9 +1895,7 @@ def _reset_p_win_calib_head_deterministic(head: Any) -> None:
                 low=-bound,
                 high=bound,
             )
-            module.weight.copy_(
-                sample_w.to(device=module.weight.device, dtype=module.weight.dtype)
-            )
+            module.weight.copy_(sample_w.to(device=module.weight.device, dtype=module.weight.dtype))
             if module.bias is not None:
                 sample_b = _deterministic_sample_tensor(
                     module.bias.shape,
@@ -1992,9 +1903,7 @@ def _reset_p_win_calib_head_deterministic(head: Any) -> None:
                     low=-bound,
                     high=bound,
                 )
-                module.bias.copy_(
-                    sample_b.to(device=module.bias.device, dtype=module.bias.dtype)
-                )
+                module.bias.copy_(sample_b.to(device=module.bias.device, dtype=module.bias.dtype))
 
 
 def _reset_aux_survival_head_deterministic(head: Any) -> None:
@@ -2016,9 +1925,7 @@ def _reset_aux_survival_head_deterministic(head: Any) -> None:
                 std=0.01,
                 normal=True,
             )
-            module.weight.copy_(
-                sample_w.to(device=module.weight.device, dtype=module.weight.dtype)
-            )
+            module.weight.copy_(sample_w.to(device=module.weight.device, dtype=module.weight.dtype))
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
 
@@ -2080,12 +1987,8 @@ def set_update_trainable(
 def apply_head_reset_flags(model: Any, args: Any) -> dict[str, Any]:
     """Apply --reset-critic-head / --reset-calibration-heads before optimizer creation."""
     reset_critic_head_requested = bool(getattr(args, "reset_critic_head", False))
-    reset_calibration_heads_requested = bool(
-        getattr(args, "reset_calibration_heads", False)
-    )
-    freeze_policy_encoder_requested = bool(
-        getattr(args, "freeze_policy_encoder", False)
-    )
+    reset_calibration_heads_requested = bool(getattr(args, "reset_calibration_heads", False))
+    freeze_policy_encoder_requested = bool(getattr(args, "freeze_policy_encoder", False))
     critic_heads_reset: list[str] = []
     if reset_critic_head_requested:
         critic_heads_reset = reset_critic_head(model)
@@ -2098,8 +2001,7 @@ def apply_head_reset_flags(model: Any, args: Any) -> dict[str, Any]:
             )
         else:
             print(
-                "[critic-reset] requested but model has no critic heads to reset; "
-                "nothing reset",
+                "[critic-reset] requested but model has no critic heads to reset; nothing reset",
                 flush=True,
             )
     calibration_heads_reset: list[str] = []
@@ -2135,16 +2037,10 @@ def record_trainer_reset_metadata(
     """Persist reset/freeze audit flags into checkpoint config + online_state."""
     payload = {
         "reset_critic_head": bool(reset_meta.get("reset_critic_head", False)),
-        "reset_calibration_heads": bool(
-            reset_meta.get("reset_calibration_heads", False)
-        ),
-        "freeze_policy_encoder": bool(
-            reset_meta.get("freeze_policy_encoder", False)
-        ),
+        "reset_calibration_heads": bool(reset_meta.get("reset_calibration_heads", False)),
+        "freeze_policy_encoder": bool(reset_meta.get("freeze_policy_encoder", False)),
         "critic_heads_reset": list(reset_meta.get("critic_heads_reset", [])),
-        "calibration_heads_reset": list(
-            reset_meta.get("calibration_heads_reset", [])
-        ),
+        "calibration_heads_reset": list(reset_meta.get("calibration_heads_reset", [])),
     }
     if isinstance(cfg, dict):
         cfg.update(payload)
@@ -2153,19 +2049,18 @@ def record_trainer_reset_metadata(
     return payload
 
 
-from balatro_fsd.training.policy_math import (
+from balatro_fsd.training.metrics import ValueBucketMetrics  # noqa: E402
+from balatro_fsd.training.policy_math import (  # noqa: E402
     POINTER_ENTITY_ACTION_TYPES,
-    _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
     masked_row_teacher_kl,
 )
-from balatro_fsd.training.rollout_buffer import (
+from balatro_fsd.training.rollout_buffer import (  # noqa: E402
     slice_staged_batch,
     slice_staged_batch_contiguous,
     slice_staged_subsets,
 )
-from balatro_fsd.training.metrics import ValueBucketMetrics
-from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared
+from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared  # noqa: E402
 
 
 def _precompute_pointer_active_masks(
@@ -2188,9 +2083,7 @@ def _precompute_pointer_active_masks(
         p_mask = (slot >= 39) & (slot <= 43)
         meta[c_mask] = slot[c_mask] - 27
         meta[p_mask] = (slot[p_mask] - 39) + 4
-        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (
-            atype == POINTER_ACT_USE_CONSUMABLE
-        )
+        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (atype == POINTER_ACT_USE_CONSUMABLE)
         row_ok = type_ok & (meta >= 0) & (slot < POINTER_ENTITY_SEQ_LEN)
         meta_s = np.clip(meta, 0, POINTER_NUM_CARD_ENTITIES - 1)
         ca = np.asarray(card_active_np)
@@ -2288,8 +2181,7 @@ DEFAULT_PUBLIC_BASELINE_SOURCE = "collector"
 def _public_value_baseline_enabled(model: Any, args: Any) -> bool:
     """Use public-state V_pub(s) as the GAE baseline for privileged critics."""
     return bool(
-        model_uses_privileged_inputs(model)
-        and bool(getattr(args, "public_value_baseline", True))
+        model_uses_privileged_inputs(model) and bool(getattr(args, "public_value_baseline", True))
     )
 
 
@@ -2299,8 +2191,7 @@ def validate_public_baseline_source_args(args: Any) -> str:
     source = DEFAULT_PUBLIC_BASELINE_SOURCE if raw in (None, "") else str(raw)
     if source not in PUBLIC_BASELINE_SOURCES:
         raise ValueError(
-            "--public-baseline-source must be one of "
-            f"{list(PUBLIC_BASELINE_SOURCES)}, got {raw!r}"
+            f"--public-baseline-source must be one of {list(PUBLIC_BASELINE_SOURCES)}, got {raw!r}"
         )
     return source
 
@@ -2335,22 +2226,14 @@ def apply_async_public_baseline_telemetry(
         source = "learner_forward"
     skipped = bool(info.get("public_baseline_skipped_forward", False))
     reused = source == "collector_reused"
-    async_ring_info["public_bootstrap_behavior_weight_generation"] = int(
-        behavior_weight_generation
-    )
-    async_ring_info["public_baseline_learner_weight_generation"] = int(
-        latest_published_generation
-    )
+    async_ring_info["public_bootstrap_behavior_weight_generation"] = int(behavior_weight_generation)
+    async_ring_info["public_baseline_learner_weight_generation"] = int(latest_published_generation)
     async_ring_info["public_baseline_weight_generation"] = (
-        int(behavior_weight_generation)
-        if reused
-        else int(latest_published_generation)
+        int(behavior_weight_generation) if reused else int(latest_published_generation)
     )
     async_ring_info["public_baseline_source"] = source
     async_ring_info["public_baseline_skipped_forward"] = skipped
-    async_ring_info["public_bootstrap_lag_offset_cycles"] = (
-        0 if reused else int(policy_lag_cycles)
-    )
+    async_ring_info["public_bootstrap_lag_offset_cycles"] = 0 if reused else int(policy_lag_cycles)
 
 
 def validate_wth_cli_args(args: Any) -> None:
@@ -2359,37 +2242,28 @@ def validate_wth_cli_args(args: Any) -> None:
     consistency = 0.0 if consistency_raw is None else float(consistency_raw)
     if not math.isfinite(consistency) or consistency < 0.0:
         raise ValueError(
-            "--public-private-consistency-coef must be finite and >= 0, "
-            f"got {consistency_raw}"
+            f"--public-private-consistency-coef must be finite and >= 0, got {consistency_raw}"
         )
     max_ece_raw = getattr(args, "mc_pwin_adv_max_ece", None)
     if max_ece_raw is not None:
         max_ece = float(max_ece_raw)
         if not math.isfinite(max_ece) or max_ece < 0.0 or max_ece > 1.0:
             raise ValueError(
-                "--mc-pwin-adv-max-ece must be finite and in [0, 1], "
-                f"got {max_ece_raw}"
+                f"--mc-pwin-adv-max-ece must be finite and in [0, 1], got {max_ece_raw}"
             )
     min_valid_raw = getattr(args, "mc_pwin_adv_min_valid", None)
     if min_valid_raw is not None:
         min_valid = int(min_valid_raw)
         if min_valid < 1:
-            raise ValueError(
-                f"--mc-pwin-adv-min-valid must be >= 1, got {min_valid_raw}"
-            )
+            raise ValueError(f"--mc-pwin-adv-min-valid must be >= 1, got {min_valid_raw}")
     max_pending_raw = getattr(args, "pwin_replay_max_pending_per_env", 512)
     max_pending = 512 if max_pending_raw is None else int(max_pending_raw)
     if max_pending < 1:
-        raise ValueError(
-            "--pwin-replay-max-pending-per-env must be >= 1, "
-            f"got {max_pending_raw}"
-        )
+        raise ValueError(f"--pwin-replay-max-pending-per-env must be >= 1, got {max_pending_raw}")
     max_rows_raw = getattr(args, "pwin_replay_max_rows", 4096)
     max_rows = 4096 if max_rows_raw is None else int(max_rows_raw)
     if max_rows < 1:
-        raise ValueError(
-            f"--pwin-replay-max-rows must be >= 1, got {max_rows_raw}"
-        )
+        raise ValueError(f"--pwin-replay-max-rows must be >= 1, got {max_rows_raw}")
     validate_public_baseline_source_args(args)
 
 
@@ -2456,9 +2330,7 @@ def collect_public_value_baseline(
     return out
 
 
-def _collector_value_pub_baseline(
-    buffer: Any, n: int
-) -> np.ndarray | None:
+def _collector_value_pub_baseline(buffer: Any, n: int) -> np.ndarray | None:
     """Return collector-captured ``V_pub(s)`` rows when complete and finite.
 
     Returns ``None`` (learner safe fallback) for legacy buffers lacking the
@@ -2574,9 +2446,7 @@ def finalize_rollout_gae_public(
     n_envs = int(getattr(args, "n_envs", 0) or 0)
     steps_per_env = n // n_envs if n_envs > 0 and n % n_envs == 0 else 0
     if n_envs <= 0 or steps_per_env <= 0:
-        raise ValueError(
-            f"GAE finalize layout mismatch: n={n} n_envs={n_envs}"
-        )
+        raise ValueError(f"GAE finalize layout mismatch: n={n} n_envs={n_envs}")
     bootstrap_public: np.ndarray | None = None
     bootstrap_public_source: str | None = None
     public_baseline_source: str | None = None
@@ -2598,15 +2468,11 @@ def finalize_rollout_gae_public(
             )
             public_baseline_source = "learner_forward"
             public_baseline_skipped_forward = False
-        bootstrap_public = _collect_public_bootstrap_value(
-            model, rollout_state, device=device
-        )
+        bootstrap_public = _collect_public_bootstrap_value(model, rollout_state, device=device)
         if bootstrap_public is not None:
             bootstrap_public_source = "rollout_state"
         elif public_bootstrap_payload is not None:
-            bootstrap_public = np.asarray(
-                public_bootstrap_payload, dtype=np.float32
-            ).reshape(-1)
+            bootstrap_public = np.asarray(public_bootstrap_payload, dtype=np.float32).reshape(-1)
             if bootstrap_public.shape[0] != n_envs:
                 raise ValueError(
                     "public bootstrap length mismatch: "
@@ -2629,14 +2495,10 @@ def finalize_rollout_gae_public(
         baseline_values = np.asarray(buffer.values[:n], dtype=np.float32)
         public_baseline_source = None
         public_baseline_skipped_forward = False
-    bootstrap_used = (
-        bootstrap_public if bootstrap_public is not None else bootstrap
-    )
+    bootstrap_used = bootstrap_public if bootstrap_public is not None else bootstrap
     truncated_raw = getattr(buffer, "truncated", None)
     truncated_arr = (
-        np.asarray(truncated_raw[:n], dtype=bool).reshape(-1)
-        if truncated_raw is not None
-        else None
+        np.asarray(truncated_raw[:n], dtype=bool).reshape(-1) if truncated_raw is not None else None
     )
     truncated_values_raw = getattr(buffer, "truncated_values", None)
     truncated_values_arr = (
@@ -2652,21 +2514,16 @@ def finalize_rollout_gae_public(
     )
     phase_raw = getattr(buffer, "phase_idx", None)
     phase_arr = (
-        np.asarray(phase_raw[:n], dtype=np.int64).reshape(-1)
-        if phase_raw is not None
-        else None
+        np.asarray(phase_raw[:n], dtype=np.int64).reshape(-1) if phase_raw is not None else None
     )
     actions_raw = getattr(buffer, "actions", None)
     actions_arr = (
-        np.asarray(actions_raw[:n], dtype=np.int64).reshape(-1)
-        if actions_raw is not None
-        else None
+        np.asarray(actions_raw[:n], dtype=np.int64).reshape(-1) if actions_raw is not None else None
     )
     gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
     gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
     transition_split = bool(
-        actions_arr is not None
-        and (gae_lambda_combat is not None or gae_lambda_macro is not None)
+        actions_arr is not None and (gae_lambda_combat is not None or gae_lambda_macro is not None)
     )
     if (
         not public_baseline
@@ -2685,9 +2542,7 @@ def finalize_rollout_gae_public(
             gae_lambda_combat=gae_lambda_combat,
             gae_lambda_macro=gae_lambda_macro,
             value_std=float(value_std),
-            value_std_state=(
-                dict(value_std_state) if value_std_state is not None else None
-            ),
+            value_std_state=(dict(value_std_state) if value_std_state is not None else None),
             value_std_min=1.0e-3,
         )
     else:
@@ -2708,9 +2563,7 @@ def finalize_rollout_gae_public(
             gae_lambda_combat=gae_lambda_combat,
             gae_lambda_macro=gae_lambda_macro,
             value_std=float(value_std),
-            value_std_state=(
-                dict(value_std_state) if value_std_state is not None else None
-            ),
+            value_std_state=(dict(value_std_state) if value_std_state is not None else None),
             value_std_min=1.0e-3,
         )
     info.update(stats)
@@ -2749,14 +2602,10 @@ def _extract_pwin_pending_blocks(
         for name in TOKEN_GROUPS:
             groups = getattr(buffer, "groups", None)
             if groups is not None and name in groups:
-                block[f"group.{name}"] = np.asarray(
-                    groups[name][rows], dtype=np.float32
-                )
+                block[f"group.{name}"] = np.asarray(groups[name][rows], dtype=np.float32)
         phys = getattr(buffer, "physics_summary", None)
         if phys is not None:
-            block["physics_summary"] = np.asarray(
-                phys[rows], dtype=np.float32
-            )
+            block["physics_summary"] = np.asarray(phys[rows], dtype=np.float32)
         blocks[int(env)] = block
     return blocks
 
@@ -2897,12 +2746,8 @@ def pwin_replay_emitted_weights(
             if e in seen_envs:
                 continue
             seen_envs.add(e)
-            blocks = (
-                pending[e] if 0 <= e < min(n_envs_cache, len(pending)) else []
-            )
-            n_rows = int(
-                sum(PwinReplayCache._row_count(block) for block in blocks)
-            )
+            blocks = pending[e] if 0 <= e < min(n_envs_cache, len(pending)) else []
+            n_rows = int(sum(PwinReplayCache._row_count(block) for block in blocks))
             if n_rows > 0:
                 env_ids.append(e)
                 raw_counts.append(n_rows)
@@ -2943,23 +2788,15 @@ def _prepare_pwin_replay_batch_cpu(
     n = int(targets.shape[0])
     if n <= 0:
         raise ValueError("pwin replay batch is empty")
-    global_t = torch.from_numpy(
-        np.ascontiguousarray(replay_np["global"], dtype=np.float32)
-    )
+    global_t = torch.from_numpy(np.ascontiguousarray(replay_np["global"], dtype=np.float32))
     groups: list[torch.Tensor] = []
     for name in model.token_groups:
         key = f"group.{name}"
         if key not in replay_np:
             raise ValueError(f"pwin replay batch missing public group {name!r}")
-        groups.append(
-            torch.from_numpy(np.ascontiguousarray(replay_np[key], dtype=np.float32))
-        )
-    cat_t = torch.from_numpy(
-        np.ascontiguousarray(replay_np["cat_ids"], dtype=np.int64)
-    )
-    pad_t = torch.from_numpy(
-        np.ascontiguousarray(replay_np["pad_mask"], dtype=bool)
-    )
+        groups.append(torch.from_numpy(np.ascontiguousarray(replay_np[key], dtype=np.float32)))
+    cat_t = torch.from_numpy(np.ascontiguousarray(replay_np["cat_ids"], dtype=np.int64))
+    pad_t = torch.from_numpy(np.ascontiguousarray(replay_np["pad_mask"], dtype=bool))
     global_t, groups, cat_t, pad_t = slice_token_inputs_for_model(
         model, global_t, groups, cat_t, pad_t
     )
@@ -2973,9 +2810,7 @@ def _prepare_pwin_replay_batch_cpu(
     if row_weights is not None:
         weights = np.asarray(row_weights, dtype=np.float32).reshape(-1)
         if weights.shape[0] != n:
-            raise ValueError(
-                f"pwin replay row_weights length {weights.shape[0]} != targets {n}"
-            )
+            raise ValueError(f"pwin replay row_weights length {weights.shape[0]} != targets {n}")
         if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
             raise ValueError("pwin replay row_weights must be finite and >= 0")
         out["weights"] = torch.from_numpy(np.ascontiguousarray(weights))
@@ -2983,9 +2818,7 @@ def _prepare_pwin_replay_batch_cpu(
         phys = replay_np.get("physics_summary")
         if phys is None:
             raise ValueError("pwin replay batch missing physics_summary for skip model")
-        out["physics_summary"] = torch.from_numpy(
-            np.ascontiguousarray(phys, dtype=np.float32)
-        )
+        out["physics_summary"] = torch.from_numpy(np.ascontiguousarray(phys, dtype=np.float32))
     return out
 
 
@@ -2996,18 +2829,13 @@ def _stage_pwin_replay_batch_to_device(
     """Stage CPU replay tensors once per cycle so microbatches slice on-device."""
     out: dict[str, Any] = {
         "global": replay_batch["global"].to(device=device, dtype=torch.float32),
-        "groups": [
-            g.to(device=device, dtype=torch.float32)
-            for g in replay_batch["groups"]
-        ],
+        "groups": [g.to(device=device, dtype=torch.float32) for g in replay_batch["groups"]],
         "cat_ids": replay_batch["cat_ids"].to(device=device, dtype=torch.long),
         "pad_mask": replay_batch["pad_mask"].to(device=device, dtype=torch.bool),
         "targets": replay_batch["targets"].to(device=device, dtype=torch.float32),
     }
     if replay_batch.get("weights") is not None:
-        out["weights"] = replay_batch["weights"].to(
-            device=device, dtype=torch.float32
-        )
+        out["weights"] = replay_batch["weights"].to(device=device, dtype=torch.float32)
     if replay_batch.get("physics_summary") is not None:
         out["physics_summary"] = replay_batch["physics_summary"].to(
             device=device, dtype=torch.float32
@@ -3039,31 +2867,29 @@ def _slice_pwin_replay_batch(
         + int(offset)
     ) % total
     out: dict[str, torch.Tensor] = {
-        "global": replay_batch["global"].index_select(0, idx).to(
-            device=device, dtype=torch.float32
-        ),
+        "global": replay_batch["global"]
+        .index_select(0, idx)
+        .to(device=device, dtype=torch.float32),
         "groups": [
             g.index_select(0, idx).to(device=device, dtype=torch.float32)
             for g in replay_batch["groups"]
         ],
-        "cat_ids": replay_batch["cat_ids"].index_select(0, idx).to(
-            device=device, dtype=torch.long
-        ),
-        "pad_mask": replay_batch["pad_mask"].index_select(0, idx).to(
-            device=device, dtype=torch.bool
-        ),
-        "targets": targets.index_select(0, idx).to(
-            device=device, dtype=torch.float32
-        ),
+        "cat_ids": replay_batch["cat_ids"].index_select(0, idx).to(device=device, dtype=torch.long),
+        "pad_mask": replay_batch["pad_mask"]
+        .index_select(0, idx)
+        .to(device=device, dtype=torch.bool),
+        "targets": targets.index_select(0, idx).to(device=device, dtype=torch.float32),
     }
     if replay_batch.get("weights") is not None:
-        out["weights"] = replay_batch["weights"].index_select(0, idx).to(
-            device=device, dtype=torch.float32
+        out["weights"] = (
+            replay_batch["weights"].index_select(0, idx).to(device=device, dtype=torch.float32)
         )
     if replay_batch.get("physics_summary") is not None:
-        out["physics_summary"] = replay_batch["physics_summary"].index_select(
-            0, idx
-        ).to(device=device, dtype=torch.float32)
+        out["physics_summary"] = (
+            replay_batch["physics_summary"]
+            .index_select(0, idx)
+            .to(device=device, dtype=torch.float32)
+        )
     return out
 
 
@@ -3128,11 +2954,7 @@ def snapshot_ppg_cycle_slice(
         include_privileged=False,
         include_action_mask=not bool(pointer_mode),
     )
-    mask_t = (
-        batch_cpu["action_type_mask"]
-        if bool(pointer_mode)
-        else batch_cpu["action_mask"]
-    )
+    mask_t = batch_cpu["action_type_mask"] if bool(pointer_mode) else batch_cpu["action_mask"]
     if isinstance(returns, torch.Tensor):
         ret_cpu = returns.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
         ret_slice = ret_cpu.index_select(0, torch.from_numpy(idx_np)).clone()
@@ -3182,8 +3004,7 @@ def run_ppg_aux_phase(
     global_all = torch.cat([s["global"] for s in ppg_buffer], dim=0)
     num_groups = len(ppg_buffer[0]["groups"])
     groups_all = [
-        torch.cat([s["groups"][gi] for s in ppg_buffer], dim=0)
-        for gi in range(num_groups)
+        torch.cat([s["groups"][gi] for s in ppg_buffer], dim=0) for gi in range(num_groups)
     ]
     cat_ids_all = torch.cat([s["cat_ids"] for s in ppg_buffer], dim=0)
     pad_mask_all = torch.cat([s["pad_mask"] for s in ppg_buffer], dim=0)
@@ -3247,7 +3068,7 @@ def run_ppg_aux_phase(
         # Step 2: Unfreeze L3 value gradient path and scale optimizer LRs.
         if has_val_l3_attr:
             model.v43_val_l3_grad_scale = 1.0  # type: ignore[assignment]
-        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs):
+        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs, strict=False):
             pg["lr"] = float(orig_lr) * float(aux_lr_mult)
 
         model.train(True)
@@ -3270,9 +3091,7 @@ def run_ppg_aux_phase(
                     mask_mb = mask_all.index_select(0, sub_cpu).to(device=device)
                     pi_old_mb = pi_old_all.index_select(0, sub_cpu).to(device=device)
                     if use_amp:
-                        with torch.amp.autocast(
-                            device_type=device.type, dtype=torch.bfloat16
-                        ):
+                        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                             out = _slice_forward(sub_cpu)
                     else:
                         out = _slice_forward(sub_cpu)
@@ -3284,13 +3103,13 @@ def run_ppg_aux_phase(
                             else out["value_logits"]
                         ).float()
                         tgt_mb = hl_targets_all.index_select(0, sub_cpu).to(device=device)
-                        val_loss = -(
-                            tgt_mb * F.log_softmax(v_logits, dim=-1)
-                        ).sum(dim=-1).mean()
+                        val_loss = -(tgt_mb * F.log_softmax(v_logits, dim=-1)).sum(dim=-1).mean()
                     else:
                         v_pred = (
-                            out["value_pub"] if "value_pub" in out else out["value"]
-                        ).float().reshape(-1)
+                            (out["value_pub"] if "value_pub" in out else out["value"])
+                            .float()
+                            .reshape(-1)
+                        )
                         ret_mb = returns_all.index_select(0, sub_cpu).to(device=device)
                         val_loss = F.mse_loss(v_pred, ret_mb)
                     kl_loss = masked_teacher_kl(
@@ -3308,9 +3127,7 @@ def run_ppg_aux_phase(
                     mb_val_acc += float(val_loss.detach().item()) * micro_weight
                     mb_kl_acc += float(kl_loss.detach().item()) * micro_weight
                 if trainable_params and float(max_grad_norm) > 0.0:
-                    torch.nn.utils.clip_grad_norm_(
-                        trainable_params, float(max_grad_norm)
-                    )
+                    torch.nn.utils.clip_grad_norm_(trainable_params, float(max_grad_norm))
                 optimizer.step()
                 val_losses.append(mb_val_acc)
                 kl_losses.append(mb_kl_acc)
@@ -3318,7 +3135,7 @@ def run_ppg_aux_phase(
     finally:
         if has_val_l3_attr:
             model.v43_val_l3_grad_scale = orig_val_l3_scale  # type: ignore[assignment]
-        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs):
+        for pg, orig_lr in zip(optimizer.param_groups, orig_lrs, strict=False):
             pg["lr"] = orig_lr
         model.train(was_training)
         ppg_buffer.clear()
@@ -3401,9 +3218,7 @@ def ppo_update(
         (
             staged["teacher_type_log_probs"]
             if staged is not None and "teacher_type_log_probs" in staged
-            else torch.from_numpy(buffer.teacher_type_log_probs[:n].astype(np.float32)).to(
-                device
-            )
+            else torch.from_numpy(buffer.teacher_type_log_probs[:n].astype(np.float32)).to(device)
         )
         if compute_kl and bool(getattr(buffer, "pointer_mode", False))
         else None
@@ -3432,8 +3247,7 @@ def ppo_update(
     if pointer_mode:
         if not use_subset:
             raise RuntimeError(
-                "pointer_v1 PPO update requires subset scorer support "
-                "(--enable-subset-scorer)"
+                "pointer_v1 PPO update requires subset scorer support (--enable-subset-scorer)"
             )
         if not getattr(buffer, "pointer_mode", False):
             raise RuntimeError("pointer_v1 PPO update requires a pointer-enabled rollout buffer")
@@ -3479,9 +3293,7 @@ def ppo_update(
     exit_ce_losses: list[float] = []
     exit_accs: list[float] = []
     exit_eff_betas: list[float] = []
-    exit_active = bool(
-        exit_dataset is not None and float(exit_beta) > 0.0
-    )
+    exit_active = bool(exit_dataset is not None and float(exit_beta) > 0.0)
     if exit_active and exit_rng is None:
         exit_rng = np.random.default_rng(38001)
     _exit_bs_raw = getattr(args, "exit_batch_size", None)
@@ -3506,15 +3318,12 @@ def ppo_update(
     zero_s = torch.zeros((), dtype=torch.float32, device=device)
     trainable_named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     with torch.no_grad():
-        w_before: dict[str, torch.Tensor] = _snapshot_trainable_params(
-            trainable_named
-        )
+        w_before: dict[str, torch.Tensor] = _snapshot_trainable_params(trainable_named)
     last_mod_grad_sq: dict[str, float] = {}
 
     aux_surv_coef = float(getattr(args, "aux_survival_coef", 0.0) or 0.0)
     aux_surv_active = bool(
-        aux_surv_coef > 0.0
-        and getattr(model, "aux_survival_head", None) is not None
+        aux_surv_coef > 0.0 and getattr(model, "aux_survival_head", None) is not None
     )
     aux_surv_targets_t: torch.Tensor | None = None
     aux_surv_valid_t: torch.Tensor | None = None
@@ -3528,9 +3337,7 @@ def ppo_update(
             steps_aux = n // n_envs_aux
             trunc_aux_raw = getattr(buffer, "truncated", None)
             trunc_aux_2d = (
-                np.asarray(trunc_aux_raw[:n], dtype=bool).reshape(
-                    n_envs_aux, steps_aux
-                )
+                np.asarray(trunc_aux_raw[:n], dtype=bool).reshape(n_envs_aux, steps_aux)
                 if trunc_aux_raw is not None
                 else None
             )
@@ -3541,17 +3348,19 @@ def ppo_update(
                     buffer.rewards[:n].reshape(n_envs_aux, steps_aux),
                     truncated_2d=trunc_aux_2d,
                 )
-                aux_surv_targets_t = torch.from_numpy(
-                    t_np.reshape(n, 2)
-                ).to(device=device, dtype=torch.float32)
-                aux_surv_valid_t = torch.from_numpy(
-                    v_np.reshape(n, 2)
-                ).to(device=device, dtype=torch.float32)
+                aux_surv_targets_t = torch.from_numpy(t_np.reshape(n, 2)).to(
+                    device=device, dtype=torch.float32
+                )
+                aux_surv_valid_t = torch.from_numpy(v_np.reshape(n, 2)).to(
+                    device=device, dtype=torch.float32
+                )
             if ae_act:
                 et, ev = compute_aux_econ_targets_2d(
                     buffer.global_feats[:n].reshape(n_envs_aux, steps_aux, -1),
                     buffer.dones[:n].reshape(n_envs_aux, steps_aux),
-                    buffer.rewards[:n].reshape(n_envs_aux, steps_aux), truncated=trunc_aux_2d)
+                    buffer.rewards[:n].reshape(n_envs_aux, steps_aux),
+                    truncated=trunc_aux_2d,
+                )
                 ae_tgt = torch.from_numpy(et.reshape(n, 3)).to(device)
                 ae_msk = torch.from_numpy(ev.reshape(n, 3)).to(device)
         else:
@@ -3559,9 +3368,7 @@ def ppo_update(
             ae_act = False
 
     run_foresight_coef_f = float(run_foresight_coef or 0.0)
-    run_foresight_active = bool(
-        run_foresight_coef_f > 0.0 and run_foresight_head is not None
-    )
+    run_foresight_active = bool(run_foresight_coef_f > 0.0 and run_foresight_head is not None)
     katago_t_flat: dict[str, torch.Tensor] | None = None
     katago_v_flat: dict[str, torch.Tensor] | None = None
     katago_weights: RunForesightLossWeights | None = None
@@ -3602,8 +3409,7 @@ def ppo_update(
     p_win_head_present = getattr(model, "p_win_calib_head", None) is not None
     p_win_active = bool(p_win_coef > 0.0 and p_win_head_present)
     use_mc_pwin_adv = bool(
-        bool(getattr(args, "use_mc_pwin_advantage", False))
-        and p_win_head_present
+        bool(getattr(args, "use_mc_pwin_advantage", False)) and p_win_head_present
     )
     p_win_targets_t: torch.Tensor | None = None
     p_win_valid_t: torch.Tensor | None = None
@@ -3614,12 +3420,12 @@ def ppo_update(
             and int(p_win_targets_override.numel()) == int(n)
             and int(p_win_valid_override.numel()) == int(n)
         ):
-            p_win_targets_t = p_win_targets_override.detach().to(
-                device=device, dtype=torch.float32
-            ).reshape(n)
-            p_win_valid_t = p_win_valid_override.detach().to(
-                device=device, dtype=torch.float32
-            ).reshape(n)
+            p_win_targets_t = (
+                p_win_targets_override.detach().to(device=device, dtype=torch.float32).reshape(n)
+            )
+            p_win_valid_t = (
+                p_win_valid_override.detach().to(device=device, dtype=torch.float32).reshape(n)
+            )
         else:
             n_envs_pw = int(getattr(args, "n_envs", 0) or 0)
             if n_envs_pw > 0 and n % n_envs_pw == 0:
@@ -3635,19 +3441,17 @@ def ppo_update(
                     buffer.rewards[:n].reshape(n_envs_pw, steps_pw),
                     truncated_2d=trunc_pw_2d,
                 )
-                p_win_targets_t = torch.from_numpy(
-                    pw_t_np.reshape(n)
-                ).to(device=device, dtype=torch.float32)
-                p_win_valid_t = torch.from_numpy(
-                    pw_v_np.reshape(n)
-                ).to(device=device, dtype=torch.float32)
+                p_win_targets_t = torch.from_numpy(pw_t_np.reshape(n)).to(
+                    device=device, dtype=torch.float32
+                )
+                p_win_valid_t = torch.from_numpy(pw_v_np.reshape(n)).to(
+                    device=device, dtype=torch.float32
+                )
             else:
                 p_win_active = False
                 use_mc_pwin_adv = False
 
-    pwin_fdr_mask_enabled = bool(
-        getattr(args, "pwin_calib_mask_fdr_replay", False)
-    )
+    pwin_fdr_mask_enabled = bool(getattr(args, "pwin_calib_mask_fdr_replay", False))
     pwin_fdr_weights_t: torch.Tensor | None = None
     pwin_fdr_mask_rows = 0
     pwin_fdr_valid_rows = 0
@@ -3663,17 +3467,13 @@ def ppo_update(
             mask_np = np.zeros(int(n), dtype=bool)
         pwin_fdr_mask_rows = int(mask_np.sum())
         if p_win_valid_t is not None:
-            valid_np = (
-                p_win_valid_t.detach().float().cpu().numpy().reshape(-1) > 0.5
-            )
+            valid_np = p_win_valid_t.detach().float().cpu().numpy().reshape(-1) > 0.5
             pwin_fdr_valid_rows = int((mask_np & valid_np).sum())
         weights_np = pwin_calib_fdr_replay_weights(
             mask_np,
             fdr_mix_ratio=float(getattr(args, "fdr_mix_ratio", 0.0) or 0.0),
         )
-        pwin_fdr_weights_t = torch.from_numpy(weights_np).to(
-            device=device, dtype=torch.float32
-        )
+        pwin_fdr_weights_t = torch.from_numpy(weights_np).to(device=device, dtype=torch.float32)
 
     pwin_game_weighted = bool(getattr(args, "pwin_game_weighted", False))
     pwin_game_weights_t: torch.Tensor | None = None
@@ -3709,22 +3509,17 @@ def ppo_update(
         pw_targets_np = p_win_targets_t.detach().float().cpu().numpy()
         pw_valid_np = p_win_valid_t.detach().float().cpu().numpy() > 0.5
         if pwin_fdr_mask_enabled and pwin_fdr_weights_t is not None:
-            pw_fdr_w_np = (
-                pwin_fdr_weights_t.detach().float().cpu().numpy().reshape(-1)
-            )
+            pw_fdr_w_np = pwin_fdr_weights_t.detach().float().cpu().numpy().reshape(-1)
             pw_valid_tel_np = pw_valid_np & (pw_fdr_w_np > 0.0)
         else:
             pw_valid_tel_np = pw_valid_np
         need_pw_probs = bool(use_mc_pwin_adv or pw_valid_tel_np.any())
         p_win_probs_t: torch.Tensor | None = None
         if need_pw_probs:
-            if (
-                pre_p_win_probs is not None
-                and int(pre_p_win_probs.numel()) == int(n)
-            ):
-                p_win_probs_t = pre_p_win_probs.detach().to(
-                    device=device, dtype=torch.float32
-                ).reshape(n)
+            if pre_p_win_probs is not None and int(pre_p_win_probs.numel()) == int(n):
+                p_win_probs_t = (
+                    pre_p_win_probs.detach().to(device=device, dtype=torch.float32).reshape(n)
+                )
             else:
                 pw_parts: list[torch.Tensor] = []
                 was_train_pw = bool(model.training)
@@ -3760,9 +3555,7 @@ def ppo_update(
                                 privileged=None,
                                 **fw_kw_pw,
                             )
-                            pw_parts.append(
-                                out_pw["p_win_prob"].detach().float().reshape(-1)
-                            )
+                            pw_parts.append(out_pw["p_win_prob"].detach().float().reshape(-1))
                 finally:
                     if was_train_pw:
                         model.train()
@@ -3800,9 +3593,7 @@ def ppo_update(
                 )
                 _thr_raw = getattr(args, "mc_pwin_adv_max_ece", None)
                 _gate_threshold = (
-                    PWIN_CALIB_HIGH_ECE_THRESHOLD
-                    if _thr_raw is None
-                    else float(_thr_raw)
+                    PWIN_CALIB_HIGH_ECE_THRESHOLD if _thr_raw is None else float(_thr_raw)
                 )
                 _min_valid_raw = getattr(args, "mc_pwin_adv_min_valid", None)
                 _min_valid = 1 if _min_valid_raw is None else int(_min_valid_raw)
@@ -3812,22 +3603,16 @@ def ppo_update(
                     n_valid=int(calib_gate["n_valid"]),
                     min_valid=_min_valid,
                 ):
-                    # Phantom-free undiscounted MC advantage: strictly <= 0 on losing runs, 0 on tails.
+                    # Phantom-free undiscounted MC advantage: strictly <= 0 on losing runs, 0 on
+                    # tails.
                     mc_adv_valid_t = p_win_valid_t.float()
                     adv_t = (
-                        p_win_targets_t.float()
-                        - p_win_probs_t.detach().float().clamp(0.0, 1.0)
+                        p_win_targets_t.float() - p_win_probs_t.detach().float().clamp(0.0, 1.0)
                     ) * mc_adv_valid_t
                     mc_pwin_adv_enabled = True
     cur_ema_warmup_step = int(ema_warmup_step)
-    if (
-        ema_update_plan is None
-        and ema_state_dict is not None
-        and float(ema_decay) > 0.0
-    ):
-        ema_update_plan = _build_ema_update_plan(
-            ema_state_dict, model, warmup_keys=ema_warmup_keys
-        )
+    if ema_update_plan is None and ema_state_dict is not None and float(ema_decay) > 0.0:
+        ema_update_plan = _build_ema_update_plan(ema_state_dict, model, warmup_keys=ema_warmup_keys)
     freeze_policy_encoder = bool(getattr(args, "freeze_policy_encoder", False))
     critic_warmup_start_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_remaining = critic_warmup_start_remaining
@@ -3919,8 +3704,10 @@ def ppo_update(
                 valid_mb = mc_adv_valid_t[mb_idx]
                 valid_cnt = valid_mb.sum()
                 rms = (
-                    (adv_mb * adv_mb * valid_mb).sum() / valid_cnt.clamp(min=1.0)
-                ).sqrt().clamp(min=1e-4)
+                    ((adv_mb * adv_mb * valid_mb).sum() / valid_cnt.clamp(min=1.0))
+                    .sqrt()
+                    .clamp(min=1e-4)
+                )
                 adv_mb = (adv_mb / rms) * valid_mb
             elif mb_count > 1:
                 adv_mb = (adv_mb - adv_mb.mean()) / (adv_mb.std() + 1e-8)
@@ -3940,13 +3727,9 @@ def ppo_update(
                 micro_end = min(mb_count, micro_start + microbatch_size)
                 micro_n = micro_end - micro_start
                 micro_weight = float(micro_n) / float(mb_count)
-                fix_trailing_mb = bool(
-                    getattr(args, "fix_trailing_microbatch_weight", False)
-                )
+                fix_trailing_mb = bool(getattr(args, "fix_trailing_microbatch_weight", False))
                 grad_weight = (
-                    float(micro_n) / float(minibatch_size)
-                    if fix_trailing_mb
-                    else micro_weight
+                    float(micro_n) / float(minibatch_size) if fix_trailing_mb else micro_weight
                 )
                 sub_idx = mb_idx[micro_start:micro_end]
                 idx_np = perm_np[start + micro_start : start + micro_end]
@@ -3963,12 +3746,12 @@ def ppo_update(
                         include_pointer=pointer_mode,
                         include_privileged=use_priv,
                     )
-                    actions = torch.from_numpy(buffer.actions[idx_np]).long().to(
-                        device, non_blocking=bool(non_blocking_staging)
+                    actions = (
+                        torch.from_numpy(buffer.actions[idx_np])
+                        .long()
+                        .to(device, non_blocking=bool(non_blocking_staging))
                     )
-                    phase_idx_mb = torch.from_numpy(buffer.phase_idx[idx_np]).long().to(
-                        device
-                    )
+                    phase_idx_mb = torch.from_numpy(buffer.phase_idx[idx_np]).long().to(device)
                 priv = batch["privileged"] if use_priv else None
                 if use_subset:
                     if staged is not None and "_subset_meta" in staged:
@@ -4020,9 +3803,7 @@ def ppo_update(
                 subset_kl_samples: torch.Tensor | None = None
                 use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
                 if use_amp:
-                    with torch.amp.autocast(
-                        device_type=device.type, dtype=torch.bfloat16
-                    ):
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                         out = model(
                             batch["global"],
                             batch["groups"],
@@ -4107,9 +3888,7 @@ def ppo_update(
                     card_lp = out.get("card_target_log_prob")
                     card_ent = out.get("card_target_entropy")
                     if card_lp is None or card_ent is None:
-                        raise RuntimeError(
-                            "pointer_v1 forward did not return card-target terms"
-                        )
+                        raise RuntimeError("pointer_v1 forward did not return card-target terms")
                     logp_macro = type_logp + ent_lp + card_lp.float()
                     pointer_ent_rows = ent_ent.float()
                     card_ent_rows = card_ent.float()
@@ -4132,9 +3911,7 @@ def ppo_update(
                 adv = adv_mb[micro_start:micro_end]
                 surr = torch.min(
                     adv * ratio,
-                    adv * torch.clamp(
-                        ratio, 1.0 - args.clip_range, 1.0 + args.clip_range
-                    ),
+                    adv * torch.clamp(ratio, 1.0 - args.clip_range, 1.0 + args.clip_range),
                 )
                 if valid_mb is not None:
                     v_micro = valid_mb[micro_start:micro_end]
@@ -4151,22 +3928,13 @@ def ppo_update(
                 vf_loss_priv_log = values.new_zeros(())
                 has_dual_vf_log = values.new_zeros(())
                 if hl_targets_all is not None:
-                    if (
-                        "value_logits_priv" in out
-                        and "value_logits_pub" in out
-                    ):
-                        log_probs_priv = F.log_softmax(
-                            out["value_logits_priv"].float(), dim=-1
+                    if "value_logits_priv" in out and "value_logits_pub" in out:
+                        log_probs_priv = F.log_softmax(out["value_logits_priv"].float(), dim=-1)
+                        log_probs_pub = F.log_softmax(out["value_logits_pub"].float(), dim=-1)
+                        vf_loss_priv = (
+                            -(hl_targets_all[sub_idx] * log_probs_priv).sum(dim=-1).mean()
                         )
-                        log_probs_pub = F.log_softmax(
-                            out["value_logits_pub"].float(), dim=-1
-                        )
-                        vf_loss_priv = -(
-                            hl_targets_all[sub_idx] * log_probs_priv
-                        ).sum(dim=-1).mean()
-                        vf_loss_pub = -(
-                            hl_targets_all[sub_idx] * log_probs_pub
-                        ).sum(dim=-1).mean()
+                        vf_loss_pub = -(hl_targets_all[sub_idx] * log_probs_pub).sum(dim=-1).mean()
                         vf_loss_priv_log = vf_loss_priv.detach()
                         vf_loss_pub_log = vf_loss_pub.detach()
                         has_dual_vf_log = values.new_ones(())
@@ -4190,17 +3958,13 @@ def ppo_update(
                                 out["value_priv"], out["value_pub"]
                             )
                             val_calib_loss = val_calib_loss + consistency_loss
-                            value_loss = (
-                                value_loss + consistency_coef * consistency_loss
-                            )
+                            value_loss = value_loss + consistency_coef * consistency_loss
                     else:
                         log_probs_v = F.log_softmax(out["value_logits"].float(), dim=-1)
                         value_loss = -(hl_targets_all[sub_idx] * log_probs_v).sum(dim=-1).mean()
                         if val_calib_coef > 0.0:
                             ret_f = returns_t[sub_idx].float().reshape(-1)
-                            val_calib_loss = F.smooth_l1_loss(
-                                values, ret_f, beta=0.5
-                            )
+                            val_calib_loss = F.smooth_l1_loss(values, ret_f, beta=0.5)
                             value_loss = value_loss + val_calib_coef * val_calib_loss
                         vf_loss_pub_log = value_loss.detach()
                 elif "value_priv" in out and "value_pub" in out:
@@ -4240,17 +4004,13 @@ def ppo_update(
                     entropy_rows = type_entropy + pointer_ent_rows + card_ent_rows
                 else:
                     entropy_rows = type_entropy
-                include_pack_shop_ent = bool(
-                    getattr(args, "include_pack_in_shop_ent", False)
-                )
+                include_pack_shop_ent = bool(getattr(args, "include_pack_in_shop_ent", False))
                 if include_pack_shop_ent:
                     shop_mask_mb = (
                         (batch["global"][:, 3] > 0.5) | (batch["global"][:, 4] > 0.5)
                     ).to(dtype=type_entropy.dtype)
                 else:
-                    shop_mask_mb = (batch["global"][:, 3] > 0.5).to(
-                        dtype=type_entropy.dtype
-                    )
+                    shop_mask_mb = (batch["global"][:, 3] > 0.5).to(dtype=type_entropy.dtype)
                 shop_ent_sum_mb = (type_entropy.detach() * shop_mask_mb).sum()
                 shop_ent_cnt_mb = shop_mask_mb.sum()
                 pack_mask_mb = (batch["global"][:, 4] > 0.5).to(dtype=type_entropy.dtype)
@@ -4268,13 +4028,9 @@ def ppo_update(
                 )
                 entropy_loss = -(ent_weights * entropy_rows).mean()
 
-                kl_needs_grad = (
-                    (not warmup_active) and (float(beta) != 0.0)
-                )
+                kl_needs_grad = (not warmup_active) and (float(beta) != 0.0)
                 if compute_kl:
-                    kl_ctx = (
-                        torch.enable_grad() if kl_needs_grad else torch.no_grad()
-                    )
+                    kl_ctx = torch.enable_grad() if kl_needs_grad else torch.no_grad()
                     with kl_ctx:
                         if pointer_mode:
                             assert teacher_type_log_probs_all is not None
@@ -4417,10 +4173,16 @@ def ppo_update(
                     aux_surv_loss = (bce_raw * v_mask).sum() / v_mask.sum().clamp(min=1.0)
                     loss_raw = loss_raw + aux_surv_coef * aux_surv_loss
                 ae_loss = logits.new_zeros(())
-                if (ae_act and not warmup_active and ae_tgt is not None
-                        and ae_msk is not None and "aux_econ_logits" in out):
+                if (
+                    ae_act
+                    and not warmup_active
+                    and ae_tgt is not None
+                    and ae_msk is not None
+                    and "aux_econ_logits" in out
+                ):
                     ae_bce = F.binary_cross_entropy_with_logits(
-                        out["aux_econ_logits"].float(), ae_tgt[sub_idx], reduction="none")
+                        out["aux_econ_logits"].float(), ae_tgt[sub_idx], reduction="none"
+                    )
                     ae_m = ae_msk[sub_idx]
                     ae_loss = ((ae_bce * ae_m).sum(dim=0) / ae_m.sum(dim=0).clamp(min=1.0)).mean()
                     loss_raw = loss_raw + aux_econ_coef * ae_loss
@@ -4472,24 +4234,18 @@ def ppo_update(
                         mb_ord = int(start) // minibatch_size
                         mb_r_start = (mb_ord * replay_total_n) // n_mb
                         mb_r_end = ((mb_ord + 1) * replay_total_n) // n_mb
-                        n_micro = max(
-                            1, (mb_count + microbatch_size - 1) // microbatch_size
-                        )
+                        n_micro = max(1, (mb_count + microbatch_size - 1) // microbatch_size)
                         micro_ord = int(micro_start) // microbatch_size
-                        micro_r_start = mb_r_start + (
-                            micro_ord * (mb_r_end - mb_r_start)
-                        ) // n_micro
-                        micro_r_end = mb_r_start + (
-                            (micro_ord + 1) * (mb_r_end - mb_r_start)
-                        ) // n_micro
-                        replay_offset = (
-                            int(_epoch) * replay_total_n
-                        ) // max(1, int(args.n_epochs))
+                        micro_r_start = (
+                            mb_r_start + (micro_ord * (mb_r_end - mb_r_start)) // n_micro
+                        )
+                        micro_r_end = (
+                            mb_r_start + ((micro_ord + 1) * (mb_r_end - mb_r_start)) // n_micro
+                        )
+                        replay_offset = (int(_epoch) * replay_total_n) // max(1, int(args.n_epochs))
                         if p_win_replay_batch_device is None:
-                            p_win_replay_batch_device = (
-                                _stage_pwin_replay_batch_to_device(
-                                    p_win_replay_batch, device
-                                )
+                            p_win_replay_batch_device = _stage_pwin_replay_batch_to_device(
+                                p_win_replay_batch, device
                             )
                         rep_micro = _slice_pwin_replay_batch(
                             p_win_replay_batch_device,
@@ -4599,22 +4355,14 @@ def ppo_update(
                         else 0.25
                     ),
                     gise_se_weight=bool(getattr(args, "gise_se_weight", False)),
-                    pwin_tie_score_ratio=bool(
-                        getattr(args, "pwin_tie_score_ratio", False)
-                    ),
+                    pwin_tie_score_ratio=bool(getattr(args, "pwin_tie_score_ratio", False)),
                     pwin_tie_eps=float(getattr(args, "pwin_tie_eps", 1.0e-4)),
-                    pwin_tie_se_mult=float(
-                        getattr(args, "pwin_tie_se_mult", 1.0)
-                    ),
-                    pwin_tie_metric=str(
-                        getattr(args, "pwin_tie_metric", "score_ratio")
-                    ),
+                    pwin_tie_se_mult=float(getattr(args, "pwin_tie_se_mult", 1.0)),
+                    pwin_tie_metric=str(getattr(args, "pwin_tie_metric", "score_ratio")),
                     pwin_tie_clear_rate_min_delta=float(
                         getattr(args, "pwin_tie_clear_rate_min_delta", 0.0625)
                     ),
-                    score_ratio_min_delta=float(
-                        getattr(args, "score_ratio_min_delta", 0.02)
-                    ),
+                    score_ratio_min_delta=float(getattr(args, "score_ratio_min_delta", 0.02)),
                     score_ratio_tie_tau=(
                         None
                         if getattr(args, "score_ratio_tie_tau", None) is None
@@ -4625,9 +4373,7 @@ def ppo_update(
                 eff_exit_beta = float(exit_beta)
                 exit_row_ce = exit_ce_t.detach().float()
                 exit_row_acc = exit_acc_t.detach().float()
-                exit_row_present = torch.ones(
-                    (), dtype=torch.float32, device=device
-                )
+                exit_row_present = torch.ones((), dtype=torch.float32, device=device)
                 exit_row_beta = eff_exit_beta
                 (eff_exit_beta * exit_ce_t).backward()
 
@@ -4643,12 +4389,8 @@ def ppo_update(
                         if not _slices or _mb_numel <= 0:
                             continue
                         _mb_has_grad = False
-                        _mb_abs_sum = torch.zeros(
-                            (), dtype=torch.float32, device=device
-                        )
-                        _mb_grad_sq = torch.zeros(
-                            (), dtype=torch.float32, device=device
-                        )
+                        _mb_abs_sum = torch.zeros((), dtype=torch.float32, device=device)
+                        _mb_grad_sq = torch.zeros((), dtype=torch.float32, device=device)
                         for _key, _param, _s, _e in _slices:
                             if _s is not None and _e is not None:
                                 _w = _param[:, _s:_e].detach().float()
@@ -4667,15 +4409,11 @@ def ppo_update(
                             if _g is not None:
                                 _mb_has_grad = True
                                 _mb_grad_sq = _mb_grad_sq + torch.sum(_g * _g)
-                                _mb_abs_sum = _mb_abs_sum + torch.sum(
-                                    (_w * _g).abs()
-                                )
+                                _mb_abs_sum = _mb_abs_sum + torch.sum((_w * _g).abs())
                         if _mb_has_grad:
                             _binfo["has_grad"] = True
                             _binfo["grad_mb_count"] += 1
-                            _binfo["wg_sum"] = _binfo["wg_sum"] + (
-                                _mb_abs_sum / float(_mb_numel)
-                            )
+                            _binfo["wg_sum"] = _binfo["wg_sum"] + (_mb_abs_sum / float(_mb_numel))
                             _binfo["grad_sq_sum"] = _binfo["grad_sq_sum"] + _mb_grad_sq
             optimizer.step()
             if run_foresight_active and run_foresight_optimizer is not None:
@@ -4689,9 +4427,7 @@ def ppo_update(
                     if l2_init_base_lr is not None
                     else float(optimizer.param_groups[0]["lr"])
                 )
-                apply_decoupled_l2_init_step(
-                    optimizer, l2_init_params, l2_init_coef, _l2_step_lr
-                )
+                apply_decoupled_l2_init_step(optimizer, l2_init_params, l2_init_coef, _l2_step_lr)
             ran_any_minibatch = True
             if warmup_active:
                 critic_warmup_remaining -= 1
@@ -4714,15 +4450,9 @@ def ppo_update(
                 )
                 cur_ema_warmup_step += 1
 
-            kl_temp_all = (
-                kl_temp_parts[0] if len(kl_temp_parts) == 1 else torch.cat(kl_temp_parts)
-            )
+            kl_temp_all = kl_temp_parts[0] if len(kl_temp_parts) == 1 else torch.cat(kl_temp_parts)
             phase_all = phase_parts[0] if len(phase_parts) == 1 else torch.cat(phase_parts)
-            kl_temp_macro_all = (
-                phase_macro_mean(kl_temp_all, phase_all)
-                if compute_kl
-                else zero_s
-            )
+            kl_temp_macro_all = phase_macro_mean(kl_temp_all, phase_all) if compute_kl else zero_s
             logp_all = logp_parts[0] if len(logp_parts) == 1 else torch.cat(logp_parts)
             old_lp_all = old_lp_parts[0] if len(old_lp_parts) == 1 else torch.cat(old_lp_parts)
             with torch.no_grad():
@@ -4768,11 +4498,7 @@ def ppo_update(
             epoch_stats_t = torch.stack(epoch_stat_rows, dim=0)
             epoch_gnorms_t = torch.stack(epoch_grad_norms, dim=0).unsqueeze(1)
             epoch_fin_t = torch.stack(epoch_finite_flags, dim=0).float().unsqueeze(1)
-            packed_np = (
-                torch.cat([epoch_stats_t, epoch_gnorms_t, epoch_fin_t], dim=1)
-                .cpu()
-                .numpy()
-            )
+            packed_np = torch.cat([epoch_stats_t, epoch_gnorms_t, epoch_fin_t], dim=1).cpu().numpy()
             stats_np = packed_np[:, :19]
             exit_ce_np = packed_np[:, 19]
             exit_acc_np = packed_np[:, 20]
@@ -4816,9 +4542,7 @@ def ppo_update(
                     exit_ce_losses.append(float(exit_ce_np[row_i]))
                     exit_accs.append(float(exit_acc_np[row_i]))
                     row_beta = epoch_exit_betas[row_i]
-                    exit_eff_betas.append(
-                        float(row_beta) if row_beta is not None else 0.0
-                    )
+                    exit_eff_betas.append(float(row_beta) if row_beta is not None else 0.0)
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -4844,9 +4568,7 @@ def ppo_update(
                 blocks_out: dict[str, dict[str, Any]] = {}
                 # Consolidate all per-block scalar reductions into a single D2H sync.
                 _scalar_tensors: list[torch.Tensor] = []
-                _block_entries: list[
-                    tuple[str, int | None, int | None, int | None, bool, int]
-                ] = []
+                _block_entries: list[tuple[str, int | None, int | None, int | None, bool, int]] = []
                 for bname, binfo in _v41_util_acc.items():
                     slices = binfo["slices"]
                     if not slices:
@@ -4862,9 +4584,7 @@ def ppo_update(
                         )
                         _w_sq_terms.append(torch.sum(_w * _w))
                     _w_sq_t = (
-                        _w_sq_terms[0]
-                        if len(_w_sq_terms) == 1
-                        else torch.stack(_w_sq_terms).sum()
+                        _w_sq_terms[0] if len(_w_sq_terms) == 1 else torch.stack(_w_sq_terms).sum()
                     )
                     _idx_w = len(_scalar_tensors)
                     _scalar_tensors.append(_w_sq_t.detach())
@@ -4883,9 +4603,7 @@ def ppo_update(
                         )
                     )
                 _scalar_vals = (
-                    torch.stack(_scalar_tensors).cpu().tolist()
-                    if _scalar_tensors
-                    else []
+                    torch.stack(_scalar_tensors).cpu().tolist() if _scalar_tensors else []
                 )
                 for bname, idx_w, idx_wg, idx_gsq, has_grad, grad_mb_cnt in _block_entries:
                     if idx_w is None or idx_wg is None or idx_gsq is None:
@@ -4899,14 +4617,10 @@ def ppo_update(
                         continue
                     weight_sq = float(_scalar_vals[idx_w])
                     wg_mean = (
-                        float(_scalar_vals[idx_wg]) / float(_v41_util_mb_count)
-                        if has_grad
-                        else 0.0
+                        float(_scalar_vals[idx_wg]) / float(_v41_util_mb_count) if has_grad else 0.0
                     )
                     grad_l2 = (
-                        math.sqrt(
-                            max(0.0, float(_scalar_vals[idx_gsq]) / float(grad_mb_cnt))
-                        )
+                        math.sqrt(max(0.0, float(_scalar_vals[idx_gsq]) / float(grad_mb_cnt)))
                         if grad_mb_cnt > 0
                         else 0.0
                     )
@@ -4949,14 +4663,10 @@ def ppo_update(
     }
     module_update_ratios: dict[str, float] = {}
     with torch.no_grad():
-        diff_sq, base_sq, has_grp = _module_update_sq_stats(
-            trainable_named, w_before
-        )
+        diff_sq, base_sq, has_grp = _module_update_sq_stats(trainable_named, w_before)
         for g in MODULE_DIAG_GROUPS:
             if has_grp[g]:
-                ratio = math.sqrt(max(0.0, diff_sq[g])) / (
-                    math.sqrt(max(0.0, base_sq[g])) + 1e-12
-                )
+                ratio = math.sqrt(max(0.0, diff_sq[g])) / (math.sqrt(max(0.0, base_sq[g])) + 1e-12)
                 module_update_ratios[g] = float(f"{ratio:.6e}")
     del w_before
 
@@ -4985,12 +4695,8 @@ def ppo_update(
         "critic_warmup_updates_done": critic_warmup_done_out,
         "policy_loss": _mean(policy_losses),
         "value_loss": _mean(value_losses),
-        "value_loss_priv": (
-            _mean(value_losses_priv) if value_losses_priv else None
-        ),
-        "value_loss_pub": (
-            _mean(value_losses_pub) if value_losses_pub else None
-        ),
+        "value_loss_priv": (_mean(value_losses_priv) if value_losses_priv else None),
+        "value_loss_pub": (_mean(value_losses_pub) if value_losses_pub else None),
         "val_calib_loss": _mean(val_calib_losses),
         "aux_survival_loss": _mean(aux_surv_losses),
         "aux_econ_loss": float(ae_sum.item()) if ae_act else 0.0,
@@ -5035,9 +4741,7 @@ def ppo_update(
         "pwin_game_weighted": bool(pwin_game_weighted),
         "pwin_calib_valid": int(pwin_calib_valid),
         "p_win_replay_rows": (
-            int(p_win_replay_batch["targets"].shape[0])
-            if p_win_replay_batch is not None
-            else 0
+            int(p_win_replay_batch["targets"].shape[0]) if p_win_replay_batch is not None else 0
         ),
         "pwin_calib_fdr_mask_enabled": bool(pwin_fdr_mask_enabled),
         "pwin_calib_fdr_replay_rows": int(pwin_fdr_mask_rows),
@@ -5108,9 +4812,7 @@ def eval_pre_and_staleness(
         )
     metrics = PhaseMetrics()
     use_dual_priv_eval = bool(
-        want_staleness
-        and getattr(model, "use_dual_privileged_critic", False)
-        and use_priv
+        want_staleness and getattr(model, "use_dual_privileged_critic", False) and use_priv
     )
     collect_pwin_eval = getattr(model, "p_win_calib_head", None) is not None
     pwin_parts: list[torch.Tensor] = []
@@ -5174,18 +4876,14 @@ def eval_pre_and_staleness(
                         model_forward_kwargs["compute_pointer_entity"] = False
                 if use_subset:
                     if staged is not None and "_subset_meta" in staged:
-                        sub_act = slice_staged_subsets(
-                            staged, idx, device=device
-                        )
+                        sub_act = slice_staged_subsets(staged, idx, device=device)
                     else:
                         sub_act = buffer.active_subset_batch(idx, device=device)
                 else:
                     sub_act = None
                 use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
                 if use_amp:
-                    with torch.amp.autocast(
-                        device_type=device.type, dtype=torch.bfloat16
-                    ):
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                         out = model(
                             batch["global"],
                             batch["groups"],
@@ -5256,9 +4954,7 @@ def eval_pre_and_staleness(
                         teacher_log_probs = (
                             batch["teacher_type_log_probs"]
                             if staged is not None and "teacher_type_log_probs" in batch
-                            else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(
-                                device
-                            )
+                            else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(device)
                         )
                         kl1 = _safe_masked_teacher_kl(
                             logits_f,
@@ -5361,9 +5057,7 @@ def eval_pre_and_staleness(
                     old = (
                         old_log_probs_t[start:end]
                         if old_log_probs_t is not None
-                        else torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(
-                            device
-                        )
+                        else torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(device)
                     )
                     logp_parts.append(logp_act.detach().float())
                     old_parts.append(old.detach().float())
@@ -5372,9 +5066,9 @@ def eval_pre_and_staleness(
                 target_t = (
                     returns_t[start:end]
                     if returns_t is not None
-                    else torch.from_numpy(
-                        np.asarray(targets_norm[idx], dtype=np.float32)
-                    ).to(device)
+                    else torch.from_numpy(np.asarray(targets_norm[idx], dtype=np.float32)).to(
+                        device
+                    )
                 )
                 stacked_parts.append(
                     torch.stack(
@@ -5391,13 +5085,9 @@ def eval_pre_and_staleness(
                     ).detach()
                 )
                 if use_dual_priv_eval and "value_pub" in out:
-                    stacked_pub_parts.append(
-                        out["value_pub"].reshape(-1).detach().float()
-                    )
+                    stacked_pub_parts.append(out["value_pub"].reshape(-1).detach().float())
                 if collect_pwin_eval and "p_win_prob" in out:
-                    pwin_parts.append(
-                        out["p_win_prob"].reshape(-1).detach().float()
-                    )
+                    pwin_parts.append(out["p_win_prob"].reshape(-1).detach().float())
     finally:
         if was_training:
             model.train()
@@ -5511,11 +5201,7 @@ def compute_policy_staleness_kl(
                 end = min(n, start + bs)
                 idx = np.arange(start, end, dtype=np.int64)
                 batch = buffer.batch_tensors(idx, device=device)
-                priv = (
-                    batch["privileged"]
-                    if model_uses_privileged_inputs(model)
-                    else None
-                )
+                priv = batch["privileged"] if model_uses_privileged_inputs(model) else None
                 subset_model_kwargs: dict[str, Any] = {}
                 if use_subset:
                     subset_model_kwargs = {
@@ -5546,9 +5232,7 @@ def compute_policy_staleness_kl(
                     )
                 use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
                 if use_amp:
-                    with torch.amp.autocast(
-                        device_type=device.type, dtype=torch.bfloat16
-                    ):
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                         out = model(
                             batch["global"],
                             batch["groups"],
@@ -5568,9 +5252,7 @@ def compute_policy_staleness_kl(
                     )
                 logits = out["policy_logits"].float()
                 if pointer_mode:
-                    log_probs, _probs = masked_distribution(
-                        logits, batch["action_type_mask"]
-                    )
+                    log_probs, _probs = masked_distribution(logits, batch["action_type_mask"])
                     type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
                     ent_lp, _ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
                         out["pointer_entity_logits"],
@@ -5580,14 +5262,10 @@ def compute_policy_staleness_kl(
                     )
                     card_lp = out.get("card_target_log_prob")
                     if card_lp is None:
-                        raise RuntimeError(
-                            "pointer_v1 forward did not return card-target terms"
-                        )
+                        raise RuntimeError("pointer_v1 forward did not return card-target terms")
                     logp_macro = type_logp + ent_lp + card_lp.float()
                 else:
-                    log_probs, _probs = masked_distribution(
-                        logits, batch["action_mask"]
-                    )
+                    log_probs, _probs = masked_distribution(logits, batch["action_mask"])
                     logp_macro = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
                 if use_subset:
                     subset_lp = subset_select_log_prob(
@@ -5601,9 +5279,7 @@ def compute_policy_staleness_kl(
                     logp_act = logp_macro + subset_lp
                 else:
                     logp_act = logp_macro
-                old = torch.from_numpy(
-                    buffer.log_probs[idx].astype(np.float32)
-                ).to(device)
+                old = torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(device)
                 logp_parts.append(logp_act.detach().float().cpu())
                 old_parts.append(old.detach().float().cpu())
     finally:
@@ -5683,10 +5359,7 @@ def _save_cycle_checkpoint(
             interval_cycles > 0
             and int(global_cycle) - int(milestone_state.get("last_cycle", 0)) >= interval_cycles
         )
-        or (
-            interval_sec > 0
-            and now - float(milestone_state.get("last_time", now)) >= interval_sec
-        )
+        or (interval_sec > 0 and now - float(milestone_state.get("last_time", now)) >= interval_sec)
     )
     should_save_latest = bool(force) or due or (int(global_cycle) % save_interval == 0)
     if not should_save_latest:
@@ -5778,9 +5451,7 @@ def _collect_value_support_probe_batch(
         hard_seeds=None,
         stop_on_win=bool(getattr(args, "stop_on_win", False)),
         stake_mixture=stake_mixture,
-        enable_subset_scorer=bool(
-            getattr(args, "enable_subset_scorer", False) or pointer_mode
-        ),
+        enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False) or pointer_mode),
         pointer_mode=bool(pointer_mode),
         optimize_order=bool(getattr(args, "optimize_order", False)),
         obs_version=requested_version,
@@ -5817,9 +5488,7 @@ def _collect_value_support_probe_batch(
             stop_on_win=bool(getattr(args, "stop_on_win", False)),
             stake_mixture=stake_mixture,
             pin_buffer=False,
-            enable_subset_scorer=bool(
-                getattr(args, "enable_subset_scorer", False) or pointer_mode
-            ),
+            enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False) or pointer_mode),
             pointer_mode=bool(pointer_mode),
             optimize_order=bool(getattr(args, "optimize_order", False)),
             obs_version=requested_version,
@@ -5846,8 +5515,8 @@ def _collect_value_support_probe_batch(
     finally:
         try:
             probe_state.env.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L5515: %s", _exc)
 
 
 def _reproject_pending_value_support(
@@ -5866,9 +5535,7 @@ def _reproject_pending_value_support(
     if not pending:
         return False, transition_meta
     if not isinstance(probe_batch, dict) or not probe_batch:
-        raise RuntimeError(
-            "HL-Gauss value support transition pending but probe batch is empty"
-        )
+        raise RuntimeError("HL-Gauss value support transition pending but probe batch is empty")
     old_ref_model = clone_model_with_value_support(
         model,
         float(transition_meta.get("old_v_min", 0.0)),
@@ -5919,14 +5586,10 @@ def run_critic(
     if value_v_min_arg is not None:
         value_v_min_arg = float(value_v_min_arg)
         if not math.isfinite(value_v_min_arg) or value_v_min_arg >= 1.0:
-            raise ValueError(
-                f"--value-v-min must be finite and < 1.0, got {value_v_min_arg}"
-            )
+            raise ValueError(f"--value-v-min must be finite and < 1.0, got {value_v_min_arg}")
     critic_warmup_total = int(getattr(args, "critic_warmup_updates", 0) or 0)
     if critic_warmup_total < 0:
-        raise ValueError(
-            f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}"
-        )
+        raise ValueError(f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}")
     if requested_head_mode == "pointer_v1" and not bool(
         getattr(args, "enable_subset_scorer", False)
     ):
@@ -5938,13 +5601,9 @@ def run_critic(
     allow_v10_to_v11 = bool(getattr(args, "allow_v10_to_v11_warmstart", False))
     raw_ps_version = getattr(args, "physics_summary_version", None)
     want_ps_version = (
-        int(raw_ps_version)
-        if raw_ps_version is not None
-        else PHYSICS_SUMMARY_VERSION_LEGACY
+        int(raw_ps_version) if raw_ps_version is not None else PHYSICS_SUMMARY_VERSION_LEGACY
     )
-    allow_ps_upgrade = bool(
-        getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
-    )
+    allow_ps_upgrade = bool(getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False))
     model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
         args.checkpoint,
         device=device,
@@ -5962,9 +5621,7 @@ def run_critic(
         allow_v9_to_v11_warmstart=allow_v9_to_v11,
         allow_v10_to_v11_warmstart=allow_v10_to_v11,
         target_obs_version=requested_version,
-        use_physics_skip=(
-            True if bool(getattr(args, "use_physics_skip", False)) else None
-        ),
+        use_physics_skip=(True if bool(getattr(args, "use_physics_skip", False)) else None),
         physics_skip_dim=(
             int(getattr(args, "physics_skip_dim", PHYSICS_SUMMARY_DIM) or PHYSICS_SUMMARY_DIM)
             if bool(getattr(args, "use_physics_skip", False))
@@ -5997,9 +5654,7 @@ def run_critic(
     cfg["back"] = getattr(args, "back", None)
     cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
-    cfg["physics_summary_version"] = int(
-        getattr(model, "physics_summary_version", want_ps_version)
-    )
+    cfg["physics_summary_version"] = int(getattr(model, "physics_summary_version", want_ps_version))
     cfg["critic_vmin"] = float(getattr(model, "critic_vmin", 0.0))
     cfg["critic_vmax"] = float(getattr(model, "critic_vmax", 1.0))
     cfg["value_v_min"] = cfg["critic_vmin"]
@@ -6042,9 +5697,7 @@ def run_critic(
                 "--kl-anchor-checkpoint uses use_physics_skip=True but learner model does "
                 "not; rollout physics_summary layout would be missing"
             )
-        ensure_obs_version_match(
-            _a_cfg, requested_version, source=str(kl_anchor_checkpoint)
-        )
+        ensure_obs_version_match(_a_cfg, requested_version, source=str(kl_anchor_checkpoint))
         anchor_model.eval()
         for p in anchor_model.parameters():
             p.requires_grad_(False)
@@ -6087,8 +5740,7 @@ def run_critic(
                 )
             except Exception as exc:
                 print(
-                    f"[resume-partial] optimizer_state_dict ignored: "
-                    f"{type(exc).__name__}: {exc}",
+                    f"[resume-partial] optimizer_state_dict ignored: {type(exc).__name__}: {exc}",
                     flush=True,
                 )
         if restore_rng_state(resume_meta.get("rng_state")):
@@ -6167,9 +5819,7 @@ def run_critic(
         hard_seeds=run_hard_seeds,
         stop_on_win=bool(args.stop_on_win),
         stake_mixture=stake_mixture,
-        enable_subset_scorer=bool(
-            getattr(args, "enable_subset_scorer", False) or pointer_mode
-        ),
+        enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False) or pointer_mode),
         pointer_mode=bool(pointer_mode),
         optimize_order=bool(getattr(args, "optimize_order", False)),
         obs_version=requested_version,
@@ -6183,9 +5833,7 @@ def run_critic(
         deck_mixture=deck_mixture,
         fdr_weighted_selection=fdr_weighted_selection,
         use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
-        physics_skip_dim=int(
-            getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
-        ),
+        physics_skip_dim=int(getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM),
     )
 
     for local_cycle in range(effective_cycles):
@@ -6216,9 +5864,7 @@ def run_critic(
             state=rollout_state,
             stop_on_win=bool(args.stop_on_win),
             stake_mixture=stake_mixture,
-            enable_subset_scorer=bool(
-                getattr(args, "enable_subset_scorer", False) or pointer_mode
-            ),
+            enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False) or pointer_mode),
             pointer_mode=bool(pointer_mode),
             optimize_order=bool(getattr(args, "optimize_order", False)),
             defer_gae=True,
@@ -6261,11 +5907,7 @@ def run_critic(
                 mb_idx = perm[start : start + args.minibatch_size]
                 idx_np = mb_idx.detach().cpu().numpy()
                 batch = buffer.batch_tensors(idx_np, device=device)
-                priv = (
-                    batch["privileged"]
-                    if model_uses_privileged_inputs(model)
-                    else None
-                )
+                priv = batch["privileged"] if model_uses_privileged_inputs(model) else None
                 critic_fwd: dict[str, Any] = {"privileged": priv}
                 if bool(getattr(model, "use_physics_skip", False)):
                     critic_fwd["physics_summary"] = batch["physics_summary"]
@@ -6340,7 +5982,7 @@ def run_critic(
             f"/{metrics_post['value_buckets']['cell_weighted_ev']['ev']:.4f}"
             "  ante pre->post: "
             + " ".join(
-                f"{k}={metrics_pre['value_buckets']['by_ante'].get(k, {}).get('value_ev', float('nan')):.3f}"
+                f"{k}={metrics_pre['value_buckets']['by_ante'].get(k, {}).get('value_ev', float('nan')):.3f}"  # noqa: E501
                 f"->{m['value_ev']:.3f}"
                 for k, m in metrics_post["value_buckets"]["by_ante"].items()
             ),
@@ -6369,9 +6011,7 @@ def run_critic(
         if warm_start_meta:
             online_state["warm_start"] = warm_start_meta
         if critic_value_transition_meta:
-            online_state["value_support_transition"] = dict(
-                critic_value_transition_meta
-            )
+            online_state["value_support_transition"] = dict(critic_value_transition_meta)
         _save_cycle_checkpoint(
             args,
             model,
@@ -6398,8 +6038,7 @@ def run_critic(
     scale_after = _checkpoint_stats_scale_bits(saved_stats)
     if scale_after != scale_before:
         raise RuntimeError(
-            "Critic warm-up modified value_mean/value_std bits: "
-            f"{scale_before} -> {scale_after}"
+            f"Critic warm-up modified value_mean/value_std bits: {scale_before} -> {scale_after}"
         )
     summary = {
         "stage": "critic",
@@ -6530,9 +6169,7 @@ def fresh_token_config(
         "physics_summary_version": int(physics_summary_version),
         "separate_physics_skip_heads": bool(separate_physics_skip_heads),
         "use_nonlinear_physics_skip": bool(use_nonlinear_physics_skip),
-        "use_context_conditioned_physics_skip": bool(
-            use_context_conditioned_physics_skip
-        ),
+        "use_context_conditioned_physics_skip": bool(use_context_conditioned_physics_skip),
         "use_aux_survival_head": bool(use_aux_survival_head),
         "use_p_win_head": bool(use_p_win_head),
         "p_win_trunk_grad_scale": float(p_win_trunk_grad_scale),
@@ -6607,7 +6244,9 @@ def init_fresh_token_model(
     use_v43_phase_routed_pma: bool = False,
     use_v43_combat_macro_gate: bool = False,
     use_deck_stake_film: bool = False,
-) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
+) -> tuple[
+    BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]
+]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
         enable_subset_scorer = True
@@ -6675,26 +6314,14 @@ def resolve_input_checkpoint(args: argparse.Namespace) -> Path | None:
 def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.device) -> Any:
     """Build a separate CPU inference snapshot for pipelined rollout collection."""
     kwargs = model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
-    kwargs["enable_subset_scorer"] = bool(
-        getattr(model, "enable_subset_scorer", False)
-    )
-    kwargs["use_privileged_critic"] = bool(
-        getattr(model, "use_privileged_critic", False)
-    )
+    kwargs["enable_subset_scorer"] = bool(getattr(model, "enable_subset_scorer", False))
+    kwargs["use_privileged_critic"] = bool(getattr(model, "use_privileged_critic", False))
     kwargs["priv_dim"] = int(getattr(model, "priv_dim", PRIV_DIM))
     kwargs["critic_hidden_dim"] = int(getattr(model, "critic_hidden_dim", 256))
-    kwargs["play_score_prior_init"] = float(
-        getattr(model, "play_score_prior_init", 0.0)
-    )
-    kwargs["use_post_readout_queries"] = bool(
-        getattr(model, "use_post_readout_queries", False)
-    )
-    kwargs["num_readout_queries"] = int(
-        getattr(model, "num_readout_queries", 4)
-    )
-    kwargs["use_split_phase_heads"] = bool(
-        getattr(model, "use_split_phase_heads", False)
-    )
+    kwargs["play_score_prior_init"] = float(getattr(model, "play_score_prior_init", 0.0))
+    kwargs["use_post_readout_queries"] = bool(getattr(model, "use_post_readout_queries", False))
+    kwargs["num_readout_queries"] = int(getattr(model, "num_readout_queries", 4))
+    kwargs["use_split_phase_heads"] = bool(getattr(model, "use_split_phase_heads", False))
     kwargs["readout_fuse_mode"] = str(getattr(model, "readout_fuse_mode", "add"))
     kwargs["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     kwargs["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
@@ -6705,12 +6332,8 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
             PHYSICS_SUMMARY_VERSION_LEGACY,
         )
     )
-    kwargs["use_dual_privileged_critic"] = bool(
-        getattr(model, "use_dual_privileged_critic", False)
-    )
-    kwargs["use_v41_cls_readout"] = bool(
-        getattr(model, "use_v41_cls_readout", False)
-    )
+    kwargs["use_dual_privileged_critic"] = bool(getattr(model, "use_dual_privileged_critic", False))
+    kwargs["use_v41_cls_readout"] = bool(getattr(model, "use_v41_cls_readout", False))
     kwargs["v41_cls_readout_init_std"] = float(
         getattr(model, "v41_cls_readout_init_std", V41_DEFAULT_CLS_READOUT_INIT_STD)
     )
@@ -6720,30 +6343,14 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     kwargs["v41_new_feature_init_std"] = float(
         getattr(model, "v41_new_feature_init_std", V41_DEFAULT_NEW_FEATURE_INIT_STD)
     )
-    kwargs["use_v42_decoupled_readout"] = bool(
-        getattr(model, "use_v42_decoupled_readout", False)
-    )
-    kwargs["use_v42_layer_fused_pma"] = bool(
-        getattr(model, "use_v42_layer_fused_pma", False)
-    )
-    kwargs["v42_pma_pol_queries"] = int(
-        getattr(model, "v42_pma_pol_queries", 4)
-    )
-    kwargs["v42_pma_val_queries"] = int(
-        getattr(model, "v42_pma_val_queries", 4)
-    )
-    kwargs["v43_val_l3_grad_scale"] = float(
-        getattr(model, "v43_val_l3_grad_scale", 1.0)
-    )
-    kwargs["use_v43_phase_routed_pma"] = bool(
-        getattr(model, "use_v43_phase_routed_pma", False)
-    )
-    kwargs["use_v43_combat_macro_gate"] = bool(
-        getattr(model, "use_v43_combat_macro_gate", False)
-    )
-    kwargs["use_deck_stake_film"] = bool(
-        getattr(model, "use_deck_stake_film", False)
-    )
+    kwargs["use_v42_decoupled_readout"] = bool(getattr(model, "use_v42_decoupled_readout", False))
+    kwargs["use_v42_layer_fused_pma"] = bool(getattr(model, "use_v42_layer_fused_pma", False))
+    kwargs["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
+    kwargs["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
+    kwargs["v43_val_l3_grad_scale"] = float(getattr(model, "v43_val_l3_grad_scale", 1.0))
+    kwargs["use_v43_phase_routed_pma"] = bool(getattr(model, "use_v43_phase_routed_pma", False))
+    kwargs["use_v43_combat_macro_gate"] = bool(getattr(model, "use_v43_combat_macro_gate", False))
+    kwargs["use_deck_stake_film"] = bool(getattr(model, "use_deck_stake_film", False))
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
         infer.detach_value_trunk = bool(model.detach_value_trunk)
@@ -6756,9 +6363,7 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
 
 def sync_infer_snapshot(infer_model: Any, model: Any) -> None:
     """Copy the current training model weights into the CPU inference snapshot."""
-    cpu_state = {
-        k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()
-    }
+    cpu_state = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
     with torch.no_grad():
         infer_model.load_state_dict(cpu_state)
     infer_model.eval()
@@ -6777,8 +6382,7 @@ def validate_async_prefetch_args(args: Any) -> str:
     )
     if mode not in ASYNC_PREFETCH_MODES:
         raise ValueError(
-            "--async-prefetch-mode must be one of "
-            f"{list(ASYNC_PREFETCH_MODES)}, got {mode!r}"
+            f"--async-prefetch-mode must be one of {list(ASYNC_PREFETCH_MODES)}, got {mode!r}"
         )
     max_lag = int(
         getattr(
@@ -6788,14 +6392,10 @@ def validate_async_prefetch_args(args: Any) -> str:
         )
     )
     if max_lag < 0:
-        raise ValueError(
-            f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}"
-        )
+        raise ValueError(f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}")
     if mode == "lag1":
         if not bool(getattr(args, "async_ring_buffer", False)):
-            raise ValueError(
-                "--async-prefetch-mode lag1 requires --async-ring-buffer"
-            )
+            raise ValueError("--async-prefetch-mode lag1 requires --async-ring-buffer")
         if max_lag < 1:
             raise ValueError(
                 "--async-prefetch-mode lag1 requires "
@@ -6864,8 +6464,7 @@ def compute_policy_lag_cycles(
     latest = int(latest_published_generation)
     if behavior <= 0 or latest <= 0:
         raise ValueError(
-            "weight generations must be positive integers: "
-            f"behavior={behavior} latest={latest}"
+            f"weight generations must be positive integers: behavior={behavior} latest={latest}"
         )
     return max(0, latest - behavior)
 
@@ -6885,12 +6484,8 @@ def enforce_async_policy_lag_bound(
     """
     max_lag = int(max_policy_lag_cycles)
     if max_lag < 0:
-        raise ValueError(
-            f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}"
-        )
-    lag = compute_policy_lag_cycles(
-        behavior_weight_generation, latest_published_generation
-    )
+        raise ValueError(f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}")
+    lag = compute_policy_lag_cycles(behavior_weight_generation, latest_published_generation)
     if lag > max_lag:
         raise RuntimeError(
             "async ring policy staleness guard triggered: "
@@ -6962,9 +6557,7 @@ def publish_weights_and_prefetch_async(
     prefetch_generation: int | None = None
     if next_cycle is not None:
         if session is None or prefetch_slot_idx is None or next_cycle_seed is None:
-            raise ValueError(
-                "prefetch requires session, prefetch_slot_idx, and next_cycle_seed"
-            )
+            raise ValueError("prefetch requires session, prefetch_slot_idx, and next_cycle_seed")
         if int(prefetch_slot_idx) not in (0, 1):
             raise ValueError(f"invalid prefetch slot index {prefetch_slot_idx}")
         prefetch_slot = "A" if int(prefetch_slot_idx) == 0 else "B"
@@ -7018,14 +6611,10 @@ def run_ppo(
     if value_v_min_arg is not None:
         value_v_min_arg = float(value_v_min_arg)
         if not math.isfinite(value_v_min_arg) or value_v_min_arg >= 1.0:
-            raise ValueError(
-                f"--value-v-min must be finite and < 1.0, got {value_v_min_arg}"
-            )
+            raise ValueError(f"--value-v-min must be finite and < 1.0, got {value_v_min_arg}")
     critic_warmup_total = int(getattr(args, "critic_warmup_updates", 0) or 0)
     if critic_warmup_total < 0:
-        raise ValueError(
-            f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}"
-        )
+        raise ValueError(f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}")
     validate_wth_cli_args(args)
     async_prefetch_mode = validate_async_prefetch_args(args)
     if requested_head_mode == "pointer_v1" and not bool(
@@ -7039,9 +6628,7 @@ def run_ppo(
             flush=True,
         )
     want_priv = True if bool(getattr(args, "use_privileged_critic", False)) else None
-    want_subset = (
-        True if bool(getattr(args, "enable_subset_scorer", False)) else None
-    )
+    want_subset = True if bool(getattr(args, "enable_subset_scorer", False)) else None
     reward_mode = str(args.reward_mode)
     shop_ent_mult = float(args.shop_ent_mult)
     combat_ent_mult = float(args.combat_ent_mult)
@@ -7051,8 +6638,7 @@ def run_ppo(
         raise ValueError(f"--combat-ent-mult must be finite and >= 0, got {combat_ent_mult}")
     if reward_mode in ("pure_progress_win", "convex_progress_win") and shop_ent_mult > 1.0:
         raise ValueError(
-            f"--reward-mode {reward_mode} requires --shop-ent-mult <= 1.0 "
-            f"(got {shop_ent_mult})"
+            f"--reward-mode {reward_mode} requires --shop-ent-mult <= 1.0 (got {shop_ent_mult})"
         )
     print(
         f"[config] reward_mode={reward_mode} shop_ent_mult={shop_ent_mult:.6g} "
@@ -7080,9 +6666,7 @@ def run_ppo(
         getattr(args, "physics_skip_dim", PHYSICS_SUMMARY_DIM) or PHYSICS_SUMMARY_DIM
     )
     want_nonlinear_skip = bool(getattr(args, "use_nonlinear_physics_skip", False))
-    want_ctx_cond_skip = bool(
-        getattr(args, "use_context_conditioned_physics_skip", False)
-    )
+    want_ctx_cond_skip = bool(getattr(args, "use_context_conditioned_physics_skip", False))
     want_aux_surv = bool(getattr(args, "use_aux_survival_head", False))
     want_p_win_head = bool(getattr(args, "use_p_win_head", False))
     if (
@@ -7096,9 +6680,7 @@ def run_ppo(
             "(to prevent Endless deaths from mislabeling Ante-8 wins as 0); "
             "pass --allow-endless-pwin-label to override explicitly."
         )
-    if bool(getattr(args, "init_from_ema", False)) and bool(
-        getattr(args, "resume_partial", False)
-    ):
+    if bool(getattr(args, "init_from_ema", False)) and bool(getattr(args, "resume_partial", False)):
         raise ValueError("--init-from-ema and --resume-partial cannot be used together.")
     want_p_win_grad_scale = float(
         getattr(args, "p_win_trunk_grad_scale", 1.0)
@@ -7107,14 +6689,10 @@ def run_ppo(
     )
     want_mean_pool_skip = bool(getattr(args, "use_mean_pool_readout_skip", False))
     want_l2_skip = bool(getattr(args, "use_l2_readout_skip", False))
-    want_phase_readout_adapter = bool(
-        getattr(args, "use_phase_readout_adapter", False)
-    )
+    want_phase_readout_adapter = bool(getattr(args, "use_phase_readout_adapter", False))
     want_v41_cls_readout = bool(getattr(args, "use_v41_cls_readout", False))
     want_v41_cls_readout_init_std = getattr(args, "v41_cls_readout_init_std", None)
-    want_v41_new_feat_adapter = bool(
-        getattr(args, "use_v41_new_feature_adapter", False)
-    )
+    want_v41_new_feat_adapter = bool(getattr(args, "use_v41_new_feature_adapter", False))
     want_v41_new_feat_init_std = getattr(args, "v41_new_feature_init_std", None)
     raw_v42_readout_mode = getattr(args, "v42_readout_mode", None)
     want_v42_readout_mode = (
@@ -7123,32 +6701,22 @@ def run_ppo(
         else None
     )
     raw_v42_gate_init = getattr(args, "v42_readout_gate_init", None)
-    want_v42_gate_init = (
-        float(raw_v42_gate_init) if raw_v42_gate_init is not None else None
-    )
+    want_v42_gate_init = float(raw_v42_gate_init) if raw_v42_gate_init is not None else None
     want_v42_decoupled = bool(getattr(args, "v42_decoupled_readout", False))
     want_v42_layer_fused_pma = bool(getattr(args, "use_v42_layer_fused_pma", False))
     want_v42_pma_pol_queries = int(getattr(args, "v42_pma_pol_queries", 4) or 4)
     want_v42_pma_val_queries = int(getattr(args, "v42_pma_val_queries", 4) or 4)
     raw_v43_val_l3_scale = getattr(args, "v43_val_l3_grad_scale", None)
-    want_v43_val_l3_scale = (
-        float(raw_v43_val_l3_scale) if raw_v43_val_l3_scale is not None else 1.0
-    )
-    want_v43_phase_routed_pma = bool(
-        getattr(args, "use_v43_phase_routed_pma", False)
-    )
-    want_v43_combat_macro_gate = bool(
-        getattr(args, "use_v43_combat_macro_gate", False)
-    )
+    want_v43_val_l3_scale = float(raw_v43_val_l3_scale) if raw_v43_val_l3_scale is not None else 1.0
+    want_v43_phase_routed_pma = bool(getattr(args, "use_v43_phase_routed_pma", False))
+    want_v43_combat_macro_gate = bool(getattr(args, "use_v43_combat_macro_gate", False))
     want_deck_stake_film = bool(getattr(args, "use_deck_stake_film", False))
     raw_p_win_lr_mult = getattr(args, "p_win_lr_mult", None)
     p_win_lr_mult = 1.0 if raw_p_win_lr_mult is None else float(raw_p_win_lr_mult)
     raw_skip_lr_mult = getattr(args, "skip_lr_mult", None)
     skip_lr_mult = 1.0 if raw_skip_lr_mult is None else float(raw_skip_lr_mult)
     raw_v41_adapter_lr_mult = getattr(args, "v41_adapter_lr_mult", None)
-    v41_adapter_lr_mult = (
-        1.0 if raw_v41_adapter_lr_mult is None else float(raw_v41_adapter_lr_mult)
-    )
+    v41_adapter_lr_mult = 1.0 if raw_v41_adapter_lr_mult is None else float(raw_v41_adapter_lr_mult)
     v42_gate_lr = validate_v42_gate_lr_arg(args)
     raw_v42_backbone_lr_mult = getattr(args, "v42_backbone_lr_mult", 1.0)
     v42_backbone_lr_mult = _validate_lr_mult(
@@ -7164,20 +6732,19 @@ def run_ppo(
     )
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
     want_separate_skip = bool(
-        want_physics_skip
-        and (abs(skip_lr_mult - 1.0) > 1e-12 or skip_weight_decay_arg is not None)
+        want_physics_skip and (abs(skip_lr_mult - 1.0) > 1e-12 or skip_weight_decay_arg is not None)
     )
     want_dual_priv = bool(getattr(args, "use_dual_privileged_critic", False))
     raw_ps_version = getattr(args, "physics_summary_version", None)
     want_ps_version = (
-        int(raw_ps_version)
-        if raw_ps_version is not None
-        else PHYSICS_SUMMARY_VERSION_LEGACY
+        int(raw_ps_version) if raw_ps_version is not None else PHYSICS_SUMMARY_VERSION_LEGACY
     )
-    allow_ps_upgrade = bool(
-        getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
-    )
-    warm_info: dict[str, int] = {"modified_weights": 0, "protected_weights": 0, "skipped_weights": 0}
+    allow_ps_upgrade = bool(getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False))
+    warm_info: dict[str, int] = {
+        "modified_weights": 0,
+        "protected_weights": 0,
+        "skipped_weights": 0,
+    }
     if want_physics_skip or want_dual_priv:
         want_split_heads = True
     if input_checkpoint is None:
@@ -7272,9 +6839,7 @@ def run_ppo(
             use_privileged_critic=want_priv,
             enable_subset_scorer=want_subset,
             policy_head_mode=requested_head_mode,
-            play_score_prior_init=(
-                play_score_prior_init if play_score_prior_init > 0.0 else None
-            ),
+            play_score_prior_init=(play_score_prior_init if play_score_prior_init > 0.0 else None),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
             allow_v9_to_v10_warmstart=allow_v9_to_v10,
             allow_v9_to_v11_warmstart=allow_v9_to_v11,
@@ -7283,22 +6848,14 @@ def run_ppo(
             use_post_readout_queries=True if want_post_readout else None,
             num_readout_queries=want_num_queries if want_post_readout else None,
             use_split_phase_heads=True if want_split_heads else None,
-            readout_fuse_mode=(
-                str(want_readout_fuse) if want_readout_fuse is not None else None
-            ),
+            readout_fuse_mode=(str(want_readout_fuse) if want_readout_fuse is not None else None),
             use_physics_skip=True if want_physics_skip else None,
-            physics_skip_dim=(
-                want_physics_skip_dim if want_physics_skip else None
-            ),
-            physics_summary_version=(
-                int(raw_ps_version) if raw_ps_version is not None else None
-            ),
+            physics_skip_dim=(want_physics_skip_dim if want_physics_skip else None),
+            physics_summary_version=(int(raw_ps_version) if raw_ps_version is not None else None),
             allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
             separate_physics_skip_heads=True if want_separate_skip else None,
             use_nonlinear_physics_skip=True if want_nonlinear_skip else None,
-            use_context_conditioned_physics_skip=(
-                True if want_ctx_cond_skip else None
-            ),
+            use_context_conditioned_physics_skip=(True if want_ctx_cond_skip else None),
             use_aux_survival_head=True if want_aux_surv else None,
             use_p_win_head=True if want_p_win_head else None,
             p_win_trunk_grad_scale=(
@@ -7308,18 +6865,14 @@ def run_ppo(
             ),
             use_mean_pool_readout_skip=True if want_mean_pool_skip else None,
             use_l2_readout_skip=True if want_l2_skip else None,
-            use_phase_readout_adapter=(
-                True if want_phase_readout_adapter else None
-            ),
+            use_phase_readout_adapter=(True if want_phase_readout_adapter else None),
             use_v41_cls_readout=(True if want_v41_cls_readout else None),
             v41_cls_readout_init_std=(
                 float(want_v41_cls_readout_init_std)
                 if want_v41_cls_readout_init_std is not None
                 else None
             ),
-            use_v41_new_feature_adapter=(
-                True if want_v41_new_feat_adapter else None
-            ),
+            use_v41_new_feature_adapter=(True if want_v41_new_feat_adapter else None),
             v41_new_feature_init_std=(
                 float(want_v41_new_feat_init_std)
                 if want_v41_new_feat_init_std is not None
@@ -7329,23 +6882,13 @@ def run_ppo(
             v42_readout_gate_init=want_v42_gate_init,
             use_v42_decoupled_readout=(True if want_v42_decoupled else None),
             use_v42_layer_fused_pma=(True if want_v42_layer_fused_pma else None),
-            v42_pma_pol_queries=(
-                want_v42_pma_pol_queries if want_v42_layer_fused_pma else None
-            ),
-            v42_pma_val_queries=(
-                want_v42_pma_val_queries if want_v42_layer_fused_pma else None
-            ),
+            v42_pma_pol_queries=(want_v42_pma_pol_queries if want_v42_layer_fused_pma else None),
+            v42_pma_val_queries=(want_v42_pma_val_queries if want_v42_layer_fused_pma else None),
             v43_val_l3_grad_scale=(
-                want_v43_val_l3_scale
-                if raw_v43_val_l3_scale is not None
-                else None
+                want_v43_val_l3_scale if raw_v43_val_l3_scale is not None else None
             ),
-            use_v43_phase_routed_pma=(
-                True if want_v43_phase_routed_pma else None
-            ),
-            use_v43_combat_macro_gate=(
-                True if want_v43_combat_macro_gate else None
-            ),
+            use_v43_phase_routed_pma=(True if want_v43_phase_routed_pma else None),
+            use_v43_combat_macro_gate=(True if want_v43_combat_macro_gate else None),
             use_deck_stake_film=(True if want_deck_stake_film else None),
             reinit_v42_readout=bool(getattr(args, "reinit_v42_readout", False)),
             use_dual_privileged_critic=True if want_dual_priv else None,
@@ -7381,81 +6924,43 @@ def run_ppo(
             )
     cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
-    cfg["physics_summary_version"] = int(
-        getattr(model, "physics_summary_version", want_ps_version)
-    )
-    cfg["separate_physics_skip_heads"] = bool(
-        getattr(model, "separate_physics_skip_heads", False)
-    )
-    cfg["use_nonlinear_physics_skip"] = bool(
-        getattr(model, "use_nonlinear_physics_skip", False)
-    )
+    cfg["physics_summary_version"] = int(getattr(model, "physics_summary_version", want_ps_version))
+    cfg["separate_physics_skip_heads"] = bool(getattr(model, "separate_physics_skip_heads", False))
+    cfg["use_nonlinear_physics_skip"] = bool(getattr(model, "use_nonlinear_physics_skip", False))
     cfg["use_context_conditioned_physics_skip"] = bool(
         getattr(model, "use_context_conditioned_physics_skip", False)
     )
-    cfg["use_aux_survival_head"] = bool(
-        getattr(model, "use_aux_survival_head", False)
-    )
+    cfg["use_aux_survival_head"] = bool(getattr(model, "use_aux_survival_head", False))
     cfg["use_p_win_head"] = bool(getattr(model, "use_p_win_head", False))
-    cfg["p_win_trunk_grad_scale"] = float(
-        getattr(model, "p_win_trunk_grad_scale", 1.0)
-    )
-    cfg["use_mean_pool_readout_skip"] = bool(
-        getattr(model, "use_mean_pool_readout_skip", False)
-    )
-    cfg["use_l2_readout_skip"] = bool(
-        getattr(model, "use_l2_readout_skip", False)
-    )
-    cfg["use_phase_readout_adapter"] = bool(
-        getattr(model, "use_phase_readout_adapter", False)
-    )
-    cfg["use_v41_cls_readout"] = bool(
-        getattr(model, "use_v41_cls_readout", False)
-    )
+    cfg["p_win_trunk_grad_scale"] = float(getattr(model, "p_win_trunk_grad_scale", 1.0))
+    cfg["use_mean_pool_readout_skip"] = bool(getattr(model, "use_mean_pool_readout_skip", False))
+    cfg["use_l2_readout_skip"] = bool(getattr(model, "use_l2_readout_skip", False))
+    cfg["use_phase_readout_adapter"] = bool(getattr(model, "use_phase_readout_adapter", False))
+    cfg["use_v41_cls_readout"] = bool(getattr(model, "use_v41_cls_readout", False))
     if want_v41_cls_readout_init_std is not None or bool(
         getattr(model, "use_v41_cls_readout", False)
     ):
-        cfg["v41_cls_readout_init_std"] = float(
-            getattr(model, "v41_cls_readout_init_std", 0.0)
-        )
-    cfg["use_v41_new_feature_adapter"] = bool(
-        getattr(model, "use_v41_new_feature_adapter", False)
-    )
+        cfg["v41_cls_readout_init_std"] = float(getattr(model, "v41_cls_readout_init_std", 0.0))
+    cfg["use_v41_new_feature_adapter"] = bool(getattr(model, "use_v41_new_feature_adapter", False))
     if want_v41_new_feat_init_std is not None or bool(
         getattr(model, "use_v41_new_feature_adapter", False)
     ):
-        cfg["v41_new_feature_init_std"] = float(
-            getattr(model, "v41_new_feature_init_std", 0.0)
-        )
+        cfg["v41_new_feature_init_std"] = float(getattr(model, "v41_new_feature_init_std", 0.0))
     cfg["v42_readout_mode"] = normalize_v42_readout_mode(
         getattr(model, "v42_readout_mode", V42_DEFAULT_READOUT_MODE)
     )
     cfg["v42_readout_gate_init"] = float(
         getattr(model, "v42_readout_gate_init", V42_DEFAULT_READOUT_GATE_INIT)
     )
-    cfg["use_v42_decoupled_readout"] = bool(
-        getattr(model, "use_v42_decoupled_readout", False)
-    )
-    cfg["use_v42_layer_fused_pma"] = bool(
-        getattr(model, "use_v42_layer_fused_pma", False)
-    )
+    cfg["use_v42_decoupled_readout"] = bool(getattr(model, "use_v42_decoupled_readout", False))
+    cfg["use_v42_layer_fused_pma"] = bool(getattr(model, "use_v42_layer_fused_pma", False))
     cfg["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
     cfg["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
-    cfg["v43_val_l3_grad_scale"] = float(
-        getattr(model, "v43_val_l3_grad_scale", 1.0)
-    )
-    cfg["use_v43_phase_routed_pma"] = bool(
-        getattr(model, "use_v43_phase_routed_pma", False)
-    )
-    cfg["use_v43_combat_macro_gate"] = bool(
-        getattr(model, "use_v43_combat_macro_gate", False)
-    )
-    cfg["use_deck_stake_film"] = bool(
-        getattr(model, "use_deck_stake_film", False)
-    )
-    cfg["use_dual_privileged_critic"] = bool(
-        getattr(model, "use_dual_privileged_critic", False)
-    )
+    cfg["v43_val_l3_grad_scale"] = float(getattr(model, "v43_val_l3_grad_scale", 1.0))
+    cfg["use_v43_phase_routed_pma"] = bool(getattr(model, "use_v43_phase_routed_pma", False))
+    cfg["use_v43_combat_macro_gate"] = bool(getattr(model, "use_v43_combat_macro_gate", False))
+    cfg["use_deck_stake_film"] = bool(getattr(model, "use_deck_stake_film", False))
+    cfg["use_dual_privileged_critic"] = bool(getattr(model, "use_dual_privileged_critic", False))
     if bool(getattr(model, "use_dual_privileged_critic", False)):
         cfg["priv_dim"] = int(getattr(model, "priv_dim", PRIV_DIM))
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
@@ -7476,8 +6981,8 @@ def run_ppo(
     if value_transition_meta:
         print(
             f"[value-support] transition_pending={value_transition_pending} "
-            f"old=[{value_transition_meta.get('old_v_min')},{value_transition_meta.get('old_v_max')}] "
-            f"new=[{value_transition_meta.get('new_v_min')},{value_transition_meta.get('new_v_max')}] "
+            f"old=[{value_transition_meta.get('old_v_min')},{value_transition_meta.get('old_v_max')}] "  # noqa: E501
+            f"new=[{value_transition_meta.get('new_v_min')},{value_transition_meta.get('new_v_max')}] "  # noqa: E501
             f"source={value_transition_meta.get('checkpoint_support_source')}",
             flush=True,
         )
@@ -7521,16 +7026,12 @@ def run_ppo(
             # discounted-return std instead of freezing an arbitrary unit scale.
             value_std_dynamic = True
             value_std_state = {}
-        elif isinstance(online_state, dict) and bool(
-            online_state.get("value_std_dynamic", False)
-        ):
+        elif isinstance(online_state, dict) and bool(online_state.get("value_std_dynamic", False)):
             saved_state = online_state.get("value_std_state")
             if isinstance(saved_state, dict):
                 value_std_dynamic = True
                 value_std_state = {
-                    str(k): float(v)
-                    for k, v in saved_state.items()
-                    if isinstance(v, (int, float))
+                    str(k): float(v) for k, v in saved_state.items() if isinstance(v, (int, float))
                 }
                 saved_std = value_std_state.get("std")
                 if (
@@ -7551,9 +7052,7 @@ def run_ppo(
             f"sigma_ratio={model.critic_sigma_ratio} value_mean=0 value_std=1",
             flush=True,
         )
-        _term_coef = float(
-            getattr(args, "loss_terminal_score_coef", 0.0) or 0.0
-        )
+        _term_coef = float(getattr(args, "loss_terminal_score_coef", 0.0) or 0.0)
         _phys_lo, _phys_hi = physical_return_value_support(_term_coef)
         _support_ok = value_support_covers_physical_returns(
             model.critic_vmin, model.critic_vmax, _term_coef
@@ -7589,9 +7088,7 @@ def run_ppo(
     reset_meta = record_trainer_reset_metadata(cfg, online_state, reset_meta)
     freeze_policy_encoder_requested = bool(reset_meta["freeze_policy_encoder"])
     critic_warmup_done = int(
-        online_state.get("critic_warmup_updates_done", 0)
-        if isinstance(online_state, dict)
-        else 0
+        online_state.get("critic_warmup_updates_done", 0) if isinstance(online_state, dict) else 0
     )
     critic_warmup_remaining = max(0, int(critic_warmup_total) - int(critic_warmup_done))
     if critic_warmup_total > 0:
@@ -7623,9 +7120,7 @@ def run_ppo(
             detach_input=(run_foresight_trunk_grad_scale == 0.0),
             trunk_grad_scale=run_foresight_trunk_grad_scale,
         ).to(device)
-        run_foresight_optimizer = torch.optim.AdamW(
-            run_foresight_head.parameters(), lr=3.0e-4
-        )
+        run_foresight_optimizer = torch.optim.AdamW(run_foresight_head.parameters(), lr=3.0e-4)
         print(
             f"[run-foresight] coef={run_foresight_coef:g} "
             f"trunk_grad_scale={run_foresight_trunk_grad_scale:g} "
@@ -7648,7 +7143,7 @@ def run_ppo(
     )
     if len(optimizer.param_groups) > 1:
         grp_desc = " ".join(
-            f"g{gi}(lr={g['lr']:.3e},mult={float(g.get('lr_mult', 1.0)):g},wd={float(g['weight_decay']):g},n={len(g['params'])})"
+            f"g{gi}(lr={g['lr']:.3e},mult={float(g.get('lr_mult', 1.0)):g},wd={float(g['weight_decay']):g},n={len(g['params'])})"  # noqa: E501
             for gi, g in enumerate(optimizer.param_groups)
         )
         print(
@@ -7668,9 +7163,7 @@ def run_ppo(
             1, math.ceil(int(args.rollout_steps) / max(1, int(args.minibatch_size)))
         )
         _steps_per_seg = int(args.cycles) * int(args.n_epochs) * _mb_per_epoch
-        _eff_shrink = compute_l2_init_effective_shrink(
-            float(args.lr), l2_init_coef, _steps_per_seg
-        )
+        _eff_shrink = compute_l2_init_effective_shrink(float(args.lr), l2_init_coef, _steps_per_seg)
         print(
             f"[l2-init] coef={l2_init_coef:g} anchor={anchor_label} "
             f"params={len(l2_init_params)} "
@@ -7679,7 +7172,11 @@ def run_ppo(
             flush=True,
         )
     resume_cycle_base = 0
-    if bool(getattr(args, "resume_partial", False)) and input_checkpoint is not None and input_checkpoint.exists():
+    if (
+        bool(getattr(args, "resume_partial", False))
+        and input_checkpoint is not None
+        and input_checkpoint.exists()
+    ):
         resume_meta = load_training_resume_state(input_checkpoint)
         if resume_meta.get("optimizer_state_dict") is not None:
             try:
@@ -7742,9 +7239,7 @@ def run_ppo(
                 "--kl-anchor-checkpoint uses use_physics_skip=True but learner model does "
                 "not; rollout physics_summary layout would be missing"
             )
-        ensure_obs_version_match(
-            _anchor_cfg, requested_version, source=str(kl_anchor_checkpoint)
-        )
+        ensure_obs_version_match(_anchor_cfg, requested_version, source=str(kl_anchor_checkpoint))
         anchor_model.eval()
         for p in anchor_model.parameters():
             p.requires_grad_(False)
@@ -7761,9 +7256,7 @@ def run_ppo(
                 and getattr(model, "policy_head_mode", "") == "pointer_v1"
             )
             else (
-                "macro+play_subset+disc_subset"
-                if full_head_kl
-                else "36-macro policy_logits only"
+                "macro+play_subset+disc_subset" if full_head_kl else "36-macro policy_logits only"
             )
         )
         print(
@@ -7880,9 +7373,7 @@ def run_ppo(
     if ema_decay > 0.0:
         loaded_ema: dict[str, torch.Tensor] | None = None
         if input_checkpoint is not None and input_checkpoint.exists():
-            raw_ckpt_ema = torch.load(
-                input_checkpoint, map_location="cpu", weights_only=True
-            )
+            raw_ckpt_ema = torch.load(input_checkpoint, map_location="cpu", weights_only=True)
             model_sd = model.state_dict()
             ref_sd = (
                 raw_ckpt_ema.get("ema_state_dict")
@@ -7923,8 +7414,7 @@ def run_ppo(
             ema_state_dict = loaded_ema
         else:
             ema_state_dict = {
-                k: v.detach().to(device=device).clone()
-                for k, v in model.state_dict().items()
+                k: v.detach().to(device=device).clone() for k, v in model.state_dict().items()
             }
         prev_warm_keys = online_state.get("ema_warmup_keys")
         if not ema_warmup_keys and isinstance(prev_warm_keys, list) and ema_warmup_step < 5000:
@@ -7992,14 +7482,12 @@ def run_ppo(
         prev_exit_acc = 0.0
         prev_sub_ent = None
         print(
-            "[exit-distill] reset_exit_schedule=True (exit_cycle_idx=0, prev_exit_acc=0.0, prev_sub_ent=None)",
+            "[exit-distill] reset_exit_schedule=True (exit_cycle_idx=0, prev_exit_acc=0.0, prev_sub_ent=None)",  # noqa: E501
             flush=True,
         )
     else:
         exit_cycle_idx = int(
-            0
-            if online_state.get("exit_cycle_idx") is None
-            else online_state["exit_cycle_idx"]
+            0 if online_state.get("exit_cycle_idx") is None else online_state["exit_cycle_idx"]
         )
         prev_exit_acc = (
             float(online_state["prev_exit_acc"])
@@ -8019,21 +7507,15 @@ def run_ppo(
     )
     exit_rng = np.random.default_rng(_exit_rng_seed)
     if exit_dataset_path and exit_coef_0 > 0.0:
-        exit_seed_max_raw = getattr(
-            args, "exit_seed_max_index", EXIT_TRAIN_MAX_INDEX
-        )
+        exit_seed_max_raw = getattr(args, "exit_seed_max_index", EXIT_TRAIN_MAX_INDEX)
         exit_seed_max_index = (
-            EXIT_TRAIN_MAX_INDEX
-            if exit_seed_max_raw is None
-            else int(exit_seed_max_raw)
+            EXIT_TRAIN_MAX_INDEX if exit_seed_max_raw is None else int(exit_seed_max_raw)
         )
         exit_dataset = ExitDistillationDataset(
             exit_dataset_path,
             weights=getattr(args, "exit_dataset_weights", None),
             recent_k=getattr(args, "exit_dataset_recent_k", None),
-            balanced_sampling=bool(
-                getattr(args, "exit_balanced_sampling", False)
-            ),
+            balanced_sampling=bool(getattr(args, "exit_balanced_sampling", False)),
             exit_seed_max_index=exit_seed_max_index,
         )
         source_label = (
@@ -8076,9 +7558,7 @@ def run_ppo(
     )
     steering_log_path.parent.mkdir(parents=True, exist_ok=True)
     prev_stake_totals = _empty_stake_bucket_totals()
-    prev_truncation_snapshot = token_truncation_snapshot(
-        {"counts": {}, "total": 0}
-    )
+    prev_truncation_snapshot = token_truncation_snapshot({"counts": {}, "total": 0})
     truncation_delta_total_sum = 0
     truncation_delta_counts_sum: dict[str, int] = {}
     truncation_cycles_with_events = 0
@@ -8096,23 +7576,20 @@ def run_ppo(
             stake_mixture=stake_mixture,
             probe_seed=int(getattr(args, "seed", 0) or 0) + 930_000 + int(ppo_cycle),
         )
-        value_transition_pending, value_transition_meta = (
-            _reproject_pending_value_support(
-                model=model,
-                online_state=online_state,
-                transition_meta=value_transition_meta,
-                pending=value_transition_pending,
-                probe_batch=probe_batch,
-                device=device,
-                steps=200,
-                lr=5.0e-3,
-                log_label="safe_reprojection",
-            )
+        value_transition_pending, value_transition_meta = _reproject_pending_value_support(
+            model=model,
+            online_state=online_state,
+            transition_meta=value_transition_meta,
+            pending=value_transition_pending,
+            probe_batch=probe_batch,
+            device=device,
+            steps=200,
+            lr=5.0e-3,
+            log_label="safe_reprojection",
         )
         if ema_state_dict is not None:
             ema_state_dict = {
-                k: v.detach().to(device=device).clone()
-                for k, v in model.state_dict().items()
+                k: v.detach().to(device=device).clone() for k, v in model.state_dict().items()
             }
             ema_update_plan = _build_ema_update_plan(
                 ema_state_dict, model, warmup_keys=ema_warmup_keys
@@ -8128,8 +7605,7 @@ def run_ppo(
     )
     if async_max_policy_lag_cycles < 0:
         raise ValueError(
-            "--async-max-policy-lag-cycles must be >= 0, "
-            f"got {async_max_policy_lag_cycles}"
+            f"--async-max-policy-lag-cycles must be >= 0, got {async_max_policy_lag_cycles}"
         )
     async_fallback_reason: str | None = None
     if async_requested:
@@ -8144,9 +7620,7 @@ def run_ppo(
         elif teacher_policy is not None:
             pipeline_fallback_reason = "teacher_policy_enabled"
     pipeline_active = bool(
-        pipeline_requested
-        and not async_active
-        and pipeline_fallback_reason is None
+        pipeline_requested and not async_active and pipeline_fallback_reason is None
     )
 
     rollout_state: NativeTokenRolloutState | None = None
@@ -8176,9 +7650,7 @@ def run_ppo(
             fdr_ring_cap=int(getattr(args, "fdr_ring_cap", 512)),
             fdr_max_replays=int(getattr(args, "fdr_max_replays", 4)),
             use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
-            physics_skip_dim=int(
-                getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
-            ),
+            physics_skip_dim=int(getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM),
         )
     infer_device = torch.device("cpu")
     infer_model: Any | None = None
@@ -8186,9 +7658,7 @@ def run_ppo(
     if pipeline_active:
         infer_model = build_infer_snapshot_model(model, cfg, infer_device)
         sync_infer_snapshot(infer_model, model)
-        pipeline_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="ppo-rollout"
-        )
+        pipeline_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-rollout")
     steps_per_env_async = max(1, int(args.rollout_steps) // max(1, int(args.n_envs)))
     total_steps_async = int(steps_per_env_async) * max(1, int(args.n_envs))
     async_producer_device_arg = getattr(args, "async_producer_device", None)
@@ -8197,45 +7667,32 @@ def run_ppo(
     else:
         async_producer_device = str(async_producer_device_arg)
     runtime_cfg["reset_critic_head"] = bool(reset_meta["reset_critic_head"])
-    runtime_cfg["reset_calibration_heads"] = bool(
-        reset_meta["reset_calibration_heads"]
-    )
+    runtime_cfg["reset_calibration_heads"] = bool(reset_meta["reset_calibration_heads"])
     runtime_cfg["freeze_policy_encoder"] = bool(reset_meta["freeze_policy_encoder"])
     runtime_cfg["critic_heads_reset"] = list(reset_meta["critic_heads_reset"])
-    runtime_cfg["calibration_heads_reset"] = list(
-        reset_meta["calibration_heads_reset"]
-    )
+    runtime_cfg["calibration_heads_reset"] = list(reset_meta["calibration_heads_reset"])
     runtime_cfg["amp_bf16_requested"] = bool(getattr(args, "amp_bf16", False))
     runtime_cfg["amp_bf16_active"] = bool(runtime_cfg.get("bf16_autocast", False))
     runtime_cfg["pipelined_rollout_requested"] = pipeline_requested
     runtime_cfg["pipelined_rollout_active"] = pipeline_active
     runtime_cfg["pipeline_fallback_reason"] = pipeline_fallback_reason
-    runtime_cfg["pipeline_infer_device"] = (
-        infer_device.type if pipeline_active else None
-    )
+    runtime_cfg["pipeline_infer_device"] = infer_device.type if pipeline_active else None
     runtime_cfg["async_ring_buffer_requested"] = async_requested
     runtime_cfg["async_ring_buffer_active"] = async_active
     runtime_cfg["async_fallback_reason"] = async_fallback_reason
-    runtime_cfg["async_producer_device"] = (
-        async_producer_device if async_active else None
-    )
-    runtime_cfg["async_torch_threads"] = (
-        int(args.torch_threads) if async_active else None
-    )
+    runtime_cfg["async_producer_device"] = async_producer_device if async_active else None
+    runtime_cfg["async_torch_threads"] = int(args.torch_threads) if async_active else None
     runtime_cfg["async_env_n_threads"] = int(args.n_threads) if async_active else None
     runtime_cfg["async_policy_lag_cycles"] = 0
     runtime_cfg["async_max_policy_lag_cycles"] = (
         int(async_max_policy_lag_cycles) if async_active else None
     )
     runtime_cfg["async_prefetch_mode_requested"] = async_prefetch_mode
-    runtime_cfg["async_prefetch_mode"] = (
-        async_prefetch_mode if async_active else None
-    )
+    runtime_cfg["async_prefetch_mode"] = async_prefetch_mode if async_active else None
     public_value_baseline_active = bool(_public_value_baseline_enabled(model, args))
     public_baseline_source_requested = validate_public_baseline_source_args(args)
     collector_capture_value_pub = bool(
-        public_value_baseline_active
-        and public_baseline_source_requested == "collector"
+        public_value_baseline_active and public_baseline_source_requested == "collector"
     )
     runtime_cfg["public_value_baseline"] = bool(public_value_baseline_active)
     runtime_cfg["public_baseline_source_requested"] = public_baseline_source_requested
@@ -8261,15 +7718,9 @@ def run_ppo(
 
     resource_monitor = ResourceMonitor(device=device)
     tb_logger = LightweightTBLogger(getattr(args, "tb_log_dir", None))
-    resource_guard_mode = str(
-        getattr(args, "resource_guard_mode", "off") or "off"
-    ).lower()
-    resource_guard_max_ram_pct = float(
-        getattr(args, "resource_guard_max_ram_pct", 85.0)
-    )
-    resource_guard_max_swap_delta_gb = float(
-        getattr(args, "resource_guard_max_swap_delta_gb", 2.0)
-    )
+    resource_guard_mode = str(getattr(args, "resource_guard_mode", "off") or "off").lower()
+    resource_guard_max_ram_pct = float(getattr(args, "resource_guard_max_ram_pct", 85.0))
+    resource_guard_max_swap_delta_gb = float(getattr(args, "resource_guard_max_swap_delta_gb", 2.0))
     resource_guard_stopped = False
 
     def collect_cycle_rollout(
@@ -8297,9 +7748,7 @@ def run_ppo(
             reward_cfg=reward_cfg,
             action_mode="sample",
             generator=generator,
-            value_std=(
-                float(value_std) if value_std_value is None else float(value_std_value)
-            ),
+            value_std=(float(value_std) if value_std_value is None else float(value_std_value)),
             obs_version=requested_version,
             gamma=float(args.gamma),
             gae_lambda=float(args.gae_lambda),
@@ -8319,9 +7768,7 @@ def run_ppo(
         )
         # Snapshot cumulative steering on the collector side before any next
         # pipelined collection mutates the env.
-        steering_snapshot = json.loads(
-            rollout_state.env.steering_metrics_json()
-        )
+        steering_snapshot = json.loads(rollout_state.env.steering_metrics_json())
         info_c["steering"] = steering_snapshot
         return {
             "buffer": buffer_c,
@@ -8341,9 +7788,7 @@ def run_ppo(
     def submit_pipelined_rollout(cycle_idx: int, slot_name: str) -> Any:
         if pipeline_executor is None or infer_model is None:
             raise RuntimeError("pipeline executor/infer snapshot is not initialized")
-        generator = torch.Generator().manual_seed(
-            int(args.seed) + 10_000 + int(cycle_idx)
-        )
+        generator = torch.Generator().manual_seed(int(args.seed) + 10_000 + int(cycle_idx))
         return pipeline_executor.submit(
             collect_cycle_rollout,
             cycle_idx=int(cycle_idx),
@@ -8370,9 +7815,7 @@ def run_ppo(
         state_p = info_p.get("value_std_state")
         if isinstance(state_p, dict):
             value_std_state = {
-                str(k): float(v)
-                for k, v in state_p.items()
-                if isinstance(v, (int, float))
+                str(k): float(v) for k, v in state_p.items() if isinstance(v, (int, float))
             }
 
     def finalize_rollout_payload(payload: dict[str, Any]) -> None:
@@ -8405,12 +7848,8 @@ def run_ppo(
     pwin_replay_cache: PwinReplayCache | None = (
         PwinReplayCache(
             int(args.n_envs),
-            max_pending_per_env=int(
-                getattr(args, "pwin_replay_max_pending_per_env", 512) or 512
-            ),
-            max_replay_rows=int(
-                getattr(args, "pwin_replay_max_rows", 4096) or 4096
-            ),
+            max_pending_per_env=int(getattr(args, "pwin_replay_max_pending_per_env", 512) or 512),
+            max_replay_rows=int(getattr(args, "pwin_replay_max_rows", 4096) or 4096),
         )
         if pwin_replay_active
         else None
@@ -8444,16 +7883,12 @@ def run_ppo(
         async_weight_layout = build_weight_layout(dict(model.state_dict()))
         async_storage = RolloutRingStorage(
             slot_capacity=int(total_steps_async),
-            enable_subset_scorer=bool(
-                getattr(args, "enable_subset_scorer", False)
-            ),
+            enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
             pointer_mode=bool(pointer_mode),
             obs_version=requested_version,
             weight_layout=async_weight_layout,
             use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
-            physics_skip_dim=int(
-                getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
-            ),
+            physics_skip_dim=int(getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM),
             pid=os.getpid(),
         )
         try:
@@ -8462,9 +7897,7 @@ def run_ppo(
                 main_buf = TokenRolloutBuffer(
                     int(total_steps_async),
                     pin_memory=False,
-                    enable_subset_scorer=bool(
-                        getattr(args, "enable_subset_scorer", False)
-                    ),
+                    enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
                     pointer_mode=bool(pointer_mode),
                     obs_version=requested_version,
                     shared_memory=async_storage.slots[slot_idx],
@@ -8484,41 +7917,19 @@ def run_ppo(
             async_shared_report = async_storage.report()
             runtime_cfg["async_shared_memory"] = async_shared_report
             model_flags = {
-                "enable_subset_scorer": bool(
-                    getattr(model, "enable_subset_scorer", False)
-                ),
-                "use_privileged_critic": bool(
-                    getattr(model, "use_privileged_critic", False)
-                ),
+                "enable_subset_scorer": bool(getattr(model, "enable_subset_scorer", False)),
+                "use_privileged_critic": bool(getattr(model, "use_privileged_critic", False)),
                 "priv_dim": int(getattr(model, "priv_dim", PRIV_DIM)),
                 "critic_hidden_dim": int(getattr(model, "critic_hidden_dim", 256)),
-                "play_score_prior_init": float(
-                    getattr(model, "play_score_prior_init", 0.0)
-                ),
-                "policy_head_mode": str(
-                    getattr(model, "policy_head_mode", requested_head_mode)
-                ),
-                "detach_value_trunk": bool(
-                    getattr(model, "detach_value_trunk", False)
-                ),
-                "use_post_readout_queries": bool(
-                    getattr(model, "use_post_readout_queries", False)
-                ),
-                "num_readout_queries": int(
-                    getattr(model, "num_readout_queries", 4)
-                ),
-                "use_split_phase_heads": bool(
-                    getattr(model, "use_split_phase_heads", False)
-                ),
-                "readout_fuse_mode": str(
-                    getattr(model, "readout_fuse_mode", "add")
-                ),
-                "use_physics_skip": bool(
-                    getattr(model, "use_physics_skip", False)
-                ),
-                "physics_skip_dim": int(
-                    getattr(model, "physics_skip_dim", 0) or 0
-                ),
+                "play_score_prior_init": float(getattr(model, "play_score_prior_init", 0.0)),
+                "policy_head_mode": str(getattr(model, "policy_head_mode", requested_head_mode)),
+                "detach_value_trunk": bool(getattr(model, "detach_value_trunk", False)),
+                "use_post_readout_queries": bool(getattr(model, "use_post_readout_queries", False)),
+                "num_readout_queries": int(getattr(model, "num_readout_queries", 4)),
+                "use_split_phase_heads": bool(getattr(model, "use_split_phase_heads", False)),
+                "readout_fuse_mode": str(getattr(model, "readout_fuse_mode", "add")),
+                "use_physics_skip": bool(getattr(model, "use_physics_skip", False)),
+                "physics_skip_dim": int(getattr(model, "physics_skip_dim", 0) or 0),
                 "separate_physics_skip_heads": bool(
                     getattr(model, "separate_physics_skip_heads", False)
                 ),
@@ -8528,21 +7939,13 @@ def run_ppo(
                 "use_context_conditioned_physics_skip": bool(
                     getattr(model, "use_context_conditioned_physics_skip", False)
                 ),
-                "use_aux_survival_head": bool(
-                    getattr(model, "use_aux_survival_head", False)
-                ),
-                "use_p_win_head": bool(
-                    getattr(model, "use_p_win_head", False)
-                ),
-                "p_win_trunk_grad_scale": float(
-                    getattr(model, "p_win_trunk_grad_scale", 1.0)
-                ),
+                "use_aux_survival_head": bool(getattr(model, "use_aux_survival_head", False)),
+                "use_p_win_head": bool(getattr(model, "use_p_win_head", False)),
+                "p_win_trunk_grad_scale": float(getattr(model, "p_win_trunk_grad_scale", 1.0)),
                 "use_mean_pool_readout_skip": bool(
                     getattr(model, "use_mean_pool_readout_skip", False)
                 ),
-                "use_l2_readout_skip": bool(
-                    getattr(model, "use_l2_readout_skip", False)
-                ),
+                "use_l2_readout_skip": bool(getattr(model, "use_l2_readout_skip", False)),
                 "use_phase_readout_adapter": bool(
                     getattr(model, "use_phase_readout_adapter", False)
                 ),
@@ -8574,14 +7977,10 @@ def run_ppo(
                 "slot_capacity": int(total_steps_async),
                 "slot_layout_kwargs": {
                     "pin_memory": False,
-                    "enable_subset_scorer": bool(
-                        getattr(args, "enable_subset_scorer", False)
-                    ),
+                    "enable_subset_scorer": bool(getattr(args, "enable_subset_scorer", False)),
                     "pointer_mode": bool(pointer_mode),
                     "obs_version": requested_version,
-                    "use_physics_skip": bool(
-                        getattr(model, "use_physics_skip", False)
-                    ),
+                    "use_physics_skip": bool(getattr(model, "use_physics_skip", False)),
                     "physics_skip_dim": int(
                         getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
                     ),
@@ -8596,14 +7995,10 @@ def run_ppo(
                 "hard_seeds": run_hard_seeds,
                 "stop_on_win": bool(args.stop_on_win),
                 "stake_mixture": stake_mixture,
-                "enable_subset_scorer": bool(
-                    getattr(args, "enable_subset_scorer", False)
-                ),
+                "enable_subset_scorer": bool(getattr(args, "enable_subset_scorer", False)),
                 "pointer_mode": bool(pointer_mode),
                 "optimize_order": bool(getattr(args, "optimize_order", False)),
-                "use_physics_skip": bool(
-                    getattr(model, "use_physics_skip", False)
-                ),
+                "use_physics_skip": bool(getattr(model, "use_physics_skip", False)),
                 "physics_skip_dim": int(
                     getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
                 ),
@@ -8630,9 +8025,7 @@ def run_ppo(
             )
             try:
                 async_session.start()
-                ready = recv_async_message(
-                    async_session, expected_type="ready", timeout_s=300.0
-                )
+                ready = recv_async_message(async_session, expected_type="ready", timeout_s=300.0)
                 async_producer_pid = int(ready[1])
                 print(
                     f"[async-ring] producer ready pid={async_producer_pid} "
@@ -8678,8 +8071,8 @@ def run_ppo(
             if async_session is not None:
                 try:
                     async_session.close(graceful_timeout=0.2)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L8071: %s", _exc)
                 async_cleanup = async_session.cleanup_report()
             elif async_storage is not None:
                 async_storage.cleanup()
@@ -8766,9 +8159,7 @@ def run_ppo(
                 critic_only=False,
                 freeze_policy_encoder=freeze_policy_encoder_requested,
             )
-            lr_factor = linear_lr_factor(
-                progress, float(getattr(args, "lr_min_frac", 1.0))
-            )
+            lr_factor = linear_lr_factor(progress, float(getattr(args, "lr_min_frac", 1.0)))
             warmup_mult = lr_warmup_factor(
                 local_cycle, int(getattr(args, "lr_warmup_cycles", 0) or 0)
             )
@@ -8813,13 +8204,8 @@ def run_ppo(
                 buffer = async_main_buffers[slot_name]
                 buffer.size = int(total_steps_async)
                 if "_bootstrap_values" not in async_info:
-                    raise RuntimeError(
-                        "async producer payload missing deferred bootstrap values"
-                    )
-                if (
-                    public_value_baseline_active
-                    and "_bootstrap_values_public" not in async_info
-                ):
+                    raise RuntimeError("async producer payload missing deferred bootstrap values")
+                if public_value_baseline_active and "_bootstrap_values_public" not in async_info:
                     raise RuntimeError(
                         "async producer payload missing public bootstrap values while "
                         "public value baseline is enabled (refusing V_priv/V_pub mixing)"
@@ -8838,19 +8224,12 @@ def run_ppo(
                 # monotonic timestamps + producer-reported collect_elapsed_s; lag0
                 # prefetch is sent only after publish, so overlap is exactly 0.
                 overlap_saved_s = 0.0
-                if (
-                    async_prefetch_mode == "lag1"
-                    and pending_lag1_prefetch is not None
-                ):
+                if async_prefetch_mode == "lag1" and pending_lag1_prefetch is not None:
                     overlap_saved_s = compute_async_lag1_overlap_saved_s(
                         prefetch_send_t=float(pending_lag1_prefetch["send_t"]),
-                        update_start_t=float(
-                            pending_lag1_prefetch["update_start_t"]
-                        ),
+                        update_start_t=float(pending_lag1_prefetch["update_start_t"]),
                         update_end_t=float(pending_lag1_prefetch["update_end_t"]),
-                        collect_elapsed_s=float(
-                            async_info.get("collect_elapsed_s", 0.0) or 0.0
-                        ),
+                        collect_elapsed_s=float(async_info.get("collect_elapsed_s", 0.0) or 0.0),
                         receive_t=float(recv_done_t),
                     )
                 # Public V_pub tail bootstrap is computed by the producer under
@@ -8867,9 +8246,7 @@ def run_ppo(
                     "latest_published_generation": int(async_latest_generation),
                     "post_update_weight_generation": None,
                     "policy_lag_cycles": int(policy_lag_cycles),
-                    "max_allowed_policy_lag_cycles": int(
-                        async_max_policy_lag_cycles
-                    ),
+                    "max_allowed_policy_lag_cycles": int(async_max_policy_lag_cycles),
                     "prefetch_slot": None,
                     "prefetch_weight_generation": None,
                     "overlap_saved_s": round(float(overlap_saved_s), 6),
@@ -8891,10 +8268,7 @@ def run_ppo(
                     "pipeline_slot": f"async_{slot_name}",
                 }
                 lag1_prefetch_info = None
-                if (
-                    async_prefetch_mode == "lag1"
-                    and local_cycle + 1 < int(effective_cycles)
-                ):
+                if async_prefetch_mode == "lag1" and local_cycle + 1 < int(effective_cycles):
                     # lag1 overlap ordering: launch cycle t+1 collection with the
                     # CURRENTLY published generation N BEFORE the learner PPO update
                     # (which later publishes N+1). The producer collects t+1 with
@@ -8953,8 +8327,7 @@ def run_ppo(
                 got_cycle = int(current_rollout.get("cycle_idx", -1))
                 if got_cycle != int(cycle_global):
                     raise RuntimeError(
-                        f"pipeline cycle mismatch: expected {cycle_global + 1}, "
-                        f"got {got_cycle + 1}"
+                        f"pipeline cycle mismatch: expected {cycle_global + 1}, got {got_cycle + 1}"
                     )
                 # Keep exactly two buffer sets live: the current slot being
                 # updated and the alternate slot being collected by the worker.
@@ -8967,16 +8340,12 @@ def run_ppo(
                     sync_infer_snapshot(infer_model, model)
                     pending_slot = next_slot_name
                     next_slot_name = "B" if next_slot_name == "A" else "A"
-                    pending_future = submit_pipelined_rollout(
-                        cycle_global + 1, pending_slot
-                    )
+                    pending_future = submit_pipelined_rollout(cycle_global + 1, pending_slot)
                     current_rollout["info"]["pipeline_next_slot"] = pending_slot
                 pipeline_slot = collected_slot
                 pipeline_policy_lag = 0 if local_cycle == 0 else 1
             else:
-                generator = torch.Generator().manual_seed(
-                    int(args.seed) + 10_000 + cycle_global
-                )
+                generator = torch.Generator().manual_seed(int(args.seed) + 10_000 + cycle_global)
                 current_rollout = collect_cycle_rollout(
                     cycle_idx=cycle_global,
                     rollout_model=model,
@@ -8999,12 +8368,8 @@ def run_ppo(
             rollout_info = current_rollout["info"]
             rollout_info["pipeline_slot"] = pipeline_slot
             rollout_info["pipeline_policy_lag"] = pipeline_policy_lag
-            trunc_current = token_truncation_snapshot(
-                rollout_info.get("token_truncation")
-            )
-            trunc_delta = token_truncation_delta(
-                trunc_current, prev_truncation_snapshot
-            )
+            trunc_current = token_truncation_snapshot(rollout_info.get("token_truncation"))
+            trunc_delta = token_truncation_delta(trunc_current, prev_truncation_snapshot)
             prev_truncation_snapshot = trunc_current
             trunc_warning = format_token_truncation_warning(
                 trunc_delta,
@@ -9019,10 +8384,9 @@ def run_ppo(
                 truncation_delta_total_sum += int(trunc_delta["total"])
                 for _tk, _tv in trunc_delta["counts"].items():
                     if int(_tv) > 0:
-                        truncation_delta_counts_sum[str(_tk)] = (
-                            truncation_delta_counts_sum.get(str(_tk), 0)
-                            + int(_tv)
-                        )
+                        truncation_delta_counts_sum[str(_tk)] = truncation_delta_counts_sum.get(
+                            str(_tk), 0
+                        ) + int(_tv)
             cycle_token_truncation_telemetry = {
                 "delta": trunc_delta,
                 "cumulative": trunc_current,
@@ -9059,8 +8423,7 @@ def run_ppo(
                 buffer.teacher_has_subset_kl = False
                 buffer.teacher_has_pointer_entity_kl = False
             has_teacher_cycle = bool(
-                teacher_policy is not None
-                or (anchor_model is not None and float(beta) > 0.0)
+                teacher_policy is not None or (anchor_model is not None and float(beta) > 0.0)
             )
             staged_cycle = buffer.stage_compact_tensors(
                 device=device,
@@ -9110,9 +8473,7 @@ def run_ppo(
                 rollout_info["staleness_max_abs_logp_diff"] = staleness_stats[
                     "staleness_max_abs_logp_diff"
                 ]
-                rollout_info["staleness_clip_fraction"] = staleness_stats[
-                    "staleness_clip_fraction"
-                ]
+                rollout_info["staleness_clip_fraction"] = staleness_stats["staleness_clip_fraction"]
                 rollout_info["staleness_rows"] = staleness_stats["staleness_rows"]
                 print(
                     f"[async-ring] cycle={cycle_global + 1} "
@@ -9140,33 +8501,23 @@ def run_ppo(
             p_win_targets_override: torch.Tensor | None = None
             p_win_valid_override: torch.Tensor | None = None
             p_win_replay_batch: dict[str, Any] | None = None
-            pwin_fdr_mask_requested = bool(
-                getattr(args, "pwin_calib_mask_fdr_replay", False)
-            )
+            pwin_fdr_mask_requested = bool(getattr(args, "pwin_calib_mask_fdr_replay", False))
             p_win_fdr_replay_mask_cycle: np.ndarray | None = None
             if pwin_fdr_mask_requested:
                 _n_mask = int(buffer.size)
-                p_win_fdr_replay_mask_cycle = (
-                    derive_pwin_fdr_replay_mask_from_outcomes(
-                        rollout_info.get("outcomes"),
-                        np.asarray(buffer.dones[: _n_mask], dtype=bool),
-                        int(getattr(args, "n_envs", 0) or 0),
-                    )
+                p_win_fdr_replay_mask_cycle = derive_pwin_fdr_replay_mask_from_outcomes(
+                    rollout_info.get("outcomes"),
+                    np.asarray(buffer.dones[:_n_mask], dtype=bool),
+                    int(getattr(args, "n_envs", 0) or 0),
                 )
-            if (
-                pwin_replay_active
-                and pwin_tracker is not None
-                and pwin_replay_cache is not None
-            ):
+            if pwin_replay_active and pwin_tracker is not None and pwin_replay_cache is not None:
                 n_pw = int(buffer.size)
                 n_envs_pw = max(1, int(args.n_envs))
                 if n_pw > 0 and n_pw % n_envs_pw == 0:
                     steps_pw = n_pw // n_envs_pw
                     trunc_pw_raw = getattr(buffer, "truncated", None)
                     trunc_pw_2d = (
-                        np.asarray(
-                            trunc_pw_raw[:n_pw], dtype=bool
-                        ).reshape(n_envs_pw, steps_pw)
+                        np.asarray(trunc_pw_raw[:n_pw], dtype=bool).reshape(n_envs_pw, steps_pw)
                         if trunc_pw_raw is not None
                         else None
                     )
@@ -9175,9 +8526,7 @@ def run_ppo(
                         buffer.rewards[:n_pw].reshape(n_envs_pw, steps_pw),
                         trunc_pw_2d,
                     )
-                    new_blocks = _extract_pwin_pending_blocks(
-                        buffer, chunk.unresolved_mask
-                    )
+                    new_blocks = _extract_pwin_pending_blocks(buffer, chunk.unresolved_mask)
                     replay_row_weights: np.ndarray | None = None
                     if pwin_fdr_mask_requested:
                         first_done_fdr = derive_pwin_fdr_first_done_by_env(
@@ -9189,9 +8538,7 @@ def run_ppo(
                             pwin_replay_cache,
                             chunk.settled_envs,
                             first_done_fdr,
-                            fdr_mix_ratio=float(
-                                getattr(args, "fdr_mix_ratio", 0.0) or 0.0
-                            ),
+                            fdr_mix_ratio=float(getattr(args, "fdr_mix_ratio", 0.0) or 0.0),
                         )
                     replay_np = pwin_replay_cache.consume_chunk(
                         settled_envs=chunk.settled_envs,
@@ -9205,17 +8552,15 @@ def run_ppo(
                             model,
                             row_weights=replay_row_weights,
                         )
-                    p_win_targets_override = torch.from_numpy(
-                        chunk.targets.reshape(n_pw)
-                    ).to(device=device, dtype=torch.float32)
-                    p_win_valid_override = torch.from_numpy(
-                        chunk.valid.reshape(n_pw)
-                    ).to(device=device, dtype=torch.float32)
+                    p_win_targets_override = torch.from_numpy(chunk.targets.reshape(n_pw)).to(
+                        device=device, dtype=torch.float32
+                    )
+                    p_win_valid_override = torch.from_numpy(chunk.valid.reshape(n_pw)).to(
+                        device=device, dtype=torch.float32
+                    )
                     rollout_info["pwin_full_episode"] = {
                         "settled_envs": int(chunk.settled_envs.shape[0]),
-                        "settled_rows_prior": int(
-                            sum(int(k.size) for k in chunk.settled_keys)
-                        ),
+                        "settled_rows_prior": int(sum(int(k.size) for k in chunk.settled_keys)),
                         "discarded_envs": int(chunk.discarded_envs.shape[0]),
                         "unresolved_rows_new": int(chunk.unresolved_mask.sum()),
                         "replay_rows": (
@@ -9257,9 +8602,7 @@ def run_ppo(
                 ),
                 amp_bf16=bool(runtime_cfg.get("bf16_autocast", False)),
                 staged=staged_cycle,
-                shop_ent_mult_override=(
-                    effective_shop_ent_mult if shop_ent_target > 0.0 else None
-                ),
+                shop_ent_mult_override=(effective_shop_ent_mult if shop_ent_target > 0.0 else None),
                 subset_ent_coef_override=(
                     effective_subset_ent_coef if sub_ent_band_active else None
                 ),
@@ -9337,9 +8680,7 @@ def run_ppo(
                     )
             if critic_warmup_total > 0:
                 critic_warmup_remaining = int(
-                    ppo_stats.get(
-                        "critic_warmup_updates_remaining", critic_warmup_remaining
-                    )
+                    ppo_stats.get("critic_warmup_updates_remaining", critic_warmup_remaining)
                 )
                 critic_warmup_done_now = int(
                     max(
@@ -9426,18 +8767,12 @@ def run_ppo(
             if bool(getattr(args, "enable_subset_scorer", False)):
                 finite_keys.extend(["subset_entropy", "grad_norm"])
             if pointer_mode:
-                finite_keys.extend(
-                    ["type_entropy", "pointer_entropy", "card_target_entropy"]
-                )
+                finite_keys.extend(["type_entropy", "pointer_entropy", "card_target_entropy"])
             if not all(math.isfinite(float(ppo_stats[k])) for k in finite_keys):
                 raise RuntimeError(f"Non-finite PPO stats: {ppo_stats}")
             cpu_sd_cycle: dict[str, Any] | None = None
             if async_active:
-                if (
-                    async_storage is None
-                    or async_weight_layout is None
-                    or async_session is None
-                ):
+                if async_storage is None or async_weight_layout is None or async_session is None:
                     raise RuntimeError("async ring weight block is not initialized")
                 if async_prefetch_mode == "lag1":
                     # lag1 safety handshake: producer confirmed it already loaded
@@ -9447,9 +8782,7 @@ def run_ppo(
                     if lag1_prefetch_info is not None:
                         consume_async_weights_applied_ack(
                             async_session,
-                            expected_generation=int(
-                                lag1_prefetch_info["generation"]
-                            ),
+                            expected_generation=int(lag1_prefetch_info["generation"]),
                         )
                     # Prefetch was already launched before the PPO update with
                     # generation N; publishing N+1 here only writes shared weights
@@ -9462,13 +8795,9 @@ def run_ppo(
                     # publish new generation N+1 -> prefetch cycle t+1 on the
                     # opposite slot using that freshly published generation.
                     next_cycle_global = (
-                        int(cycle_global) + 1
-                        if local_cycle + 1 < int(effective_cycles)
-                        else None
+                        int(cycle_global) + 1 if local_cycle + 1 < int(effective_cycles) else None
                     )
-                    opposite_slot = (
-                        1 - int(slot_idx) if next_cycle_global is not None else None
-                    )
+                    opposite_slot = 1 - int(slot_idx) if next_cycle_global is not None else None
                     next_cycle_seed = (
                         int(args.seed) + 10_000 + int(next_cycle_global)
                         if next_cycle_global is not None
@@ -9494,14 +8823,10 @@ def run_ppo(
                 update_publish_end_t = time.monotonic()
                 async_ring_info = rollout_info.get("async_ring")
                 if isinstance(async_ring_info, dict):
-                    async_ring_info["post_update_weight_generation"] = int(
-                        async_latest_generation
-                    )
+                    async_ring_info["post_update_weight_generation"] = int(async_latest_generation)
                     if async_prefetch_mode == "lag0":
                         async_ring_info["prefetch_slot"] = prefetch_slot
-                        async_ring_info["prefetch_weight_generation"] = (
-                            prefetch_generation
-                        )
+                        async_ring_info["prefetch_weight_generation"] = prefetch_generation
                 if async_prefetch_mode == "lag1" and lag1_prefetch_info is not None:
                     pending_lag1_prefetch = {
                         **lag1_prefetch_info,
@@ -9511,17 +8836,13 @@ def run_ppo(
             else:
                 update_publish_end_t = time.monotonic()
                 hashes_after_cycle = model_weight_hashes(model)
-            ppo_update_s = round(
-                max(0.0, float(update_publish_end_t - update_phase_t0)), 4
-            )
+            ppo_update_s = round(max(0.0, float(update_publish_end_t - update_phase_t0)), 4)
             ppo_stats["ppo_update_s"] = ppo_update_s
             actor_after = hashes_after_cycle["actor"]
             critic_after = hashes_after_cycle["critic"]
             macro_trunk_after_cycle = hashes_after_cycle["macro_trunk"]
             subset_after_cycle = hashes_after_cycle["subset"]
-            macro_trunk_hash_changed_cycle = (
-                macro_trunk_before_cycle != macro_trunk_after_cycle
-            )
+            macro_trunk_hash_changed_cycle = macro_trunk_before_cycle != macro_trunk_after_cycle
             subset_hash_changed_cycle = subset_before_cycle != subset_after_cycle
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -9605,20 +8926,14 @@ def run_ppo(
                 record["type_entropy"] = float(
                     ppo_stats.get("type_entropy", ppo_stats.get("macro_entropy", 0.0))
                 )
-                record["pointer_entropy"] = float(
-                    ppo_stats.get("pointer_entropy", 0.0)
-                )
-                record["card_target_entropy"] = float(
-                    ppo_stats.get("card_target_entropy", 0.0)
-                )
+                record["pointer_entropy"] = float(ppo_stats.get("pointer_entropy", 0.0))
+                record["card_target_entropy"] = float(ppo_stats.get("card_target_entropy", 0.0))
             if async_active:
                 record["async_ring"] = dict(rollout_info.get("async_ring") or {})
                 if async_ring_wait_ratio is not None:
                     record["async_ring_wait_ratio"] = async_ring_wait_ratio
                 record["staleness_kl"] = (
-                    float(staleness_stats["staleness_kl"])
-                    if staleness_stats is not None
-                    else 0.0
+                    float(staleness_stats["staleness_kl"]) if staleness_stats is not None else 0.0
                 )
                 record["staleness_max_abs_logp_diff"] = (
                     float(staleness_stats["staleness_max_abs_logp_diff"])
@@ -9687,6 +9002,7 @@ def run_ppo(
                 flush=True,
             )
             if os.environ.get("BFSD_LOG_MEM_STATS") == "1":
+
                 def _rss_mb(pid: int) -> float:
                     try:
                         out_s = subprocess.check_output(
@@ -9759,9 +9075,7 @@ def run_ppo(
                     "resmon/device_mem_gb": res_entry.get("device_mem_gb"),
                 }
                 if run_foresight_coef > 0.0:
-                    tb_scalars["train/run_foresight_loss"] = ppo_stats.get(
-                        "run_foresight_loss"
-                    )
+                    tb_scalars["train/run_foresight_loss"] = ppo_stats.get("run_foresight_loss")
                 tb_logger.log_scalars(tb_scalars, step=cycle_global + 1)
             steering_line = {
                 "cycle": cycle_global + 1,
@@ -9778,17 +9092,11 @@ def run_ppo(
             }
             if async_active:
                 if staleness_stats is not None:
-                    steering_line["staleness_kl"] = float(
-                        staleness_stats["staleness_kl"]
-                    )
-                steering_line["async_ring"] = dict(
-                    rollout_info.get("async_ring") or {}
-                )
+                    steering_line["staleness_kl"] = float(staleness_stats["staleness_kl"])
+                steering_line["async_ring"] = dict(rollout_info.get("async_ring") or {})
                 if async_ring_wait_ratio is not None:
                     steering_line["async_ring_wait_ratio"] = async_ring_wait_ratio
-            steering_line["public_baseline_source"] = rollout_info.get(
-                "public_baseline_source"
-            )
+            steering_line["public_baseline_source"] = rollout_info.get("public_baseline_source")
             steering_line["public_baseline_skipped_forward"] = bool(
                 rollout_info.get("public_baseline_skipped_forward", False)
             )
@@ -9796,8 +9104,7 @@ def run_ppo(
             fdr_wins_now = int(rollout_info.get("fdr_wins", 0) or 0)
             fdr_wr_now = float(rollout_info.get("fdr_win_rate", 0.0) or 0.0)
             fdr_active_log = (
-                float(getattr(args, "fdr_mix_ratio", 0.0) or 0.0) > 0.0
-                or fdr_ep_now > 0
+                float(getattr(args, "fdr_mix_ratio", 0.0) or 0.0) > 0.0 or fdr_ep_now > 0
             )
             if fdr_active_log:
                 if isinstance(rollout_info.get("fdr"), dict):
@@ -9808,16 +9115,14 @@ def run_ppo(
                 else:
                     losses_now = int(steering_now.get("losses", 0) or 0)
                     wins_now = max(0, ep_finished_now - losses_now)
-                fdr_fields, cum_fdr_episodes, cum_fdr_wins = (
-                    build_fdr_steering_cycle_fields(
-                        cumulative_episodes_completed=cum_fdr_episodes,
-                        cumulative_wins=cum_fdr_wins,
-                        cycle_episodes_completed=fdr_ep_now,
-                        cycle_wins=fdr_wins_now,
-                        episodes_finished=ep_finished_now,
-                        wins=wins_now,
-                        cycle_win_rate=fdr_wr_now,
-                    )
+                fdr_fields, cum_fdr_episodes, cum_fdr_wins = build_fdr_steering_cycle_fields(
+                    cumulative_episodes_completed=cum_fdr_episodes,
+                    cumulative_wins=cum_fdr_wins,
+                    cycle_episodes_completed=fdr_ep_now,
+                    cycle_wins=fdr_wins_now,
+                    episodes_finished=ep_finished_now,
+                    wins=wins_now,
+                    cycle_win_rate=fdr_wr_now,
                 )
                 steering_line.update(fdr_fields)
                 last_fdr_active = True
@@ -9830,9 +9135,7 @@ def run_ppo(
                     prio_updates = compute_fdr_deck_priorities(by_deck_stake_now)
                     if prio_updates:
                         fdr_target = (
-                            rollout_state.env
-                            if rollout_state is not None
-                            else async_session
+                            rollout_state.env if rollout_state is not None else async_session
                         )
                         set_prio_fn = (
                             getattr(fdr_target, "set_fdr_priority", None)
@@ -9904,6 +9207,7 @@ def run_ppo(
             mlp_l2_now = compute_mlp_l2_ratios(model)
             ro_skip_l2_now = compute_readout_skip_l2_ratios(model)
             l2_skip_l2_now = compute_l2_readout_skip_l2_ratios(model)
+
             def _opt_round(v: Any) -> float | None:
                 if v is None:
                     return None
@@ -9917,54 +9221,58 @@ def run_ppo(
             dual_ev_txt = ""
             if pre_ev_blind_priv is not None or pre_ev_blind_pub is not None:
                 dual_ev_txt = (
-                    f" evB_priv={pre_ev_blind_priv:.3f}" if pre_ev_blind_priv is not None else " evB_priv=-"
-                ) + (
-                    f" evS_priv={pre_ev_shop_priv:.3f}" if pre_ev_shop_priv is not None else " evS_priv=-"
-                ) + (
-                    f" evB_pub={pre_ev_blind_pub:.3f}" if pre_ev_blind_pub is not None else " evB_pub=-"
-                ) + (
-                    f" evS_pub={pre_ev_shop_pub:.3f}" if pre_ev_shop_pub is not None else " evS_pub=-"
+                    (
+                        f" evB_priv={pre_ev_blind_priv:.3f}"
+                        if pre_ev_blind_priv is not None
+                        else " evB_priv=-"
+                    )
+                    + (
+                        f" evS_priv={pre_ev_shop_priv:.3f}"
+                        if pre_ev_shop_priv is not None
+                        else " evS_priv=-"
+                    )
+                    + (
+                        f" evB_pub={pre_ev_blind_pub:.3f}"
+                        if pre_ev_blind_pub is not None
+                        else " evB_pub=-"
+                    )
+                    + (
+                        f" evS_pub={pre_ev_shop_pub:.3f}"
+                        if pre_ev_shop_pub is not None
+                        else " evS_pub=-"
+                    )
                 )
             skip_txt = (
-                " skip_l2=["
-                + " ".join(f"{k}={v:.4f}" for k, v in skip_l2_now.items())
-                + "]"
-                if skip_l2_now
-                else ""
-            ) + (
-                " mlp_l2=["
-                + " ".join(f"{k}={v:.4f}" for k, v in mlp_l2_now.items())
-                + "]"
-                if mlp_l2_now
-                else ""
-            ) + (
-                " ro_skip_l2=["
-                + " ".join(f"{k}={v:.4f}" for k, v in ro_skip_l2_now.items())
-                + "]"
-                if ro_skip_l2_now
-                else ""
-            ) + (
-                " l2_skip_l2=["
-                + " ".join(f"{k}={v:.4f}" for k, v in l2_skip_l2_now.items())
-                + "]"
-                if l2_skip_l2_now
-                else ""
+                (
+                    " skip_l2=[" + " ".join(f"{k}={v:.4f}" for k, v in skip_l2_now.items()) + "]"
+                    if skip_l2_now
+                    else ""
+                )
+                + (
+                    " mlp_l2=[" + " ".join(f"{k}={v:.4f}" for k, v in mlp_l2_now.items()) + "]"
+                    if mlp_l2_now
+                    else ""
+                )
+                + (
+                    " ro_skip_l2=["
+                    + " ".join(f"{k}={v:.4f}" for k, v in ro_skip_l2_now.items())
+                    + "]"
+                    if ro_skip_l2_now
+                    else ""
+                )
+                + (
+                    " l2_skip_l2=["
+                    + " ".join(f"{k}={v:.4f}" for k, v in l2_skip_l2_now.items())
+                    + "]"
+                    if l2_skip_l2_now
+                    else ""
+                )
             )
             print(
                 "  mod_upd: "
-                + " ".join(
-                    f"{k}={mod_upd_now[k]:.2e}" for k in mod_upd_now
-                )
-                + (
-                    f" evB={pre_ev_blind_val:.3f}"
-                    if pre_ev_blind_val is not None
-                    else " evB=-"
-                )
-                + (
-                    f" evS={pre_ev_shop_val:.3f}"
-                    if pre_ev_shop_val is not None
-                    else " evS=-"
-                )
+                + " ".join(f"{k}={mod_upd_now[k]:.2e}" for k in mod_upd_now)
+                + (f" evB={pre_ev_blind_val:.3f}" if pre_ev_blind_val is not None else " evB=-")
+                + (f" evS={pre_ev_shop_val:.3f}" if pre_ev_shop_val is not None else " evS=-")
                 + dual_ev_txt
                 + skip_txt,
                 flush=True,
@@ -10000,9 +9308,7 @@ def run_ppo(
                 "pack_entropy": ppo_stats.get("pack_entropy"),
                 "module_grad_norms": mod_gn_now,
                 "module_update_ratios": mod_upd_now,
-                "new_feature_block_utilization": ppo_stats.get(
-                    "new_feature_block_utilization"
-                ),
+                "new_feature_block_utilization": ppo_stats.get("new_feature_block_utilization"),
             }
             prev_critic_warmup_done = (
                 int(online_state.get("critic_warmup_updates_done", 0) or 0)
@@ -10032,9 +9338,7 @@ def run_ppo(
             if warm_start_meta:
                 online_state["warm_start"] = warm_start_meta
             if value_transition_meta:
-                online_state["value_support_transition"] = dict(
-                    value_transition_meta
-                )
+                online_state["value_support_transition"] = dict(value_transition_meta)
             if kl_kickstart_steps > 0:
                 online_state["kl_kickstart_steps_done"] = int(kl_kickstart_steps_done)
             if critic_warmup_total > 0:
@@ -10050,17 +9354,13 @@ def run_ppo(
                     max(prev_critic_warmup_done, critic_warmup_done)
                 )
             elif prev_critic_warmup_done > 0:
-                online_state["critic_warmup_updates_done"] = int(
-                    prev_critic_warmup_done
-                )
+                online_state["critic_warmup_updates_done"] = int(prev_critic_warmup_done)
             if v42_sp_last_meta is not None:
                 online_state["v42_asymmetric_sp_last"] = dict(v42_sp_last_meta)
             if shop_ent_target > 0.0:
                 online_state["effective_shop_ent_mult"] = float(effective_shop_ent_mult)
             if sub_ent_band_active:
-                online_state["effective_subset_ent_coef"] = float(
-                    effective_subset_ent_coef
-                )
+                online_state["effective_subset_ent_coef"] = float(effective_subset_ent_coef)
             if ema_decay > 0.0:
                 online_state["ema_decay"] = float(ema_decay)
                 online_state["ema_warmup_step"] = int(ema_warmup_step)
@@ -10104,8 +9404,8 @@ def run_ppo(
             if pending_future is not None:
                 try:
                     pending_future.result()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L9404: %s", _exc)
             pipeline_executor.shutdown(wait=True, cancel_futures=True)
         if async_session is not None:
             try:
@@ -10114,9 +9414,7 @@ def run_ppo(
                 else:
                     async_session.close(graceful_timeout=0.2)
             except Exception as exc:
-                async_cleanup = {
-                    "cleanup_error": f"{type(exc).__name__}: {exc}"
-                }
+                async_cleanup = {"cleanup_error": f"{type(exc).__name__}: {exc}"}
             finally:
                 session_cleanup = async_session.cleanup_report()
                 if async_cleanup:
@@ -10136,11 +9434,7 @@ def run_ppo(
                     f"shm_cleaned={async_cleanup.get('shm_cleaned')}",
                     flush=True,
                 )
-        tracked_pids = (
-            [int(async_producer_pid)]
-            if async_producer_pid is not None
-            else []
-        )
+        tracked_pids = [int(async_producer_pid)] if async_producer_pid is not None else []
         boundary_cleanup = cleanup_segment_boundary(
             os.getpid(),
             tracked_child_pids=tracked_pids,
@@ -10155,9 +9449,7 @@ def run_ppo(
         )
     if records:
         last_rollout_info = records[-1].get("rollout") or {}
-        runtime_cfg["public_baseline_source"] = last_rollout_info.get(
-            "public_baseline_source"
-        )
+        runtime_cfg["public_baseline_source"] = last_rollout_info.get("public_baseline_source")
         runtime_cfg["public_baseline_skipped_forward"] = bool(
             last_rollout_info.get("public_baseline_skipped_forward", False)
         )
@@ -10210,11 +9502,7 @@ def run_ppo(
         "combat_ent_mult": combat_ent_mult,
         "macro_entropy_mean": (
             round(
-                float(
-                    np.mean(
-                        [float(r.get("macro_entropy", 0.0)) for r in records]
-                    )
-                ),
+                float(np.mean([float(r.get("macro_entropy", 0.0)) for r in records])),
                 6,
             )
             if records
@@ -10222,11 +9510,7 @@ def run_ppo(
         ),
         "subset_entropy_mean": (
             round(
-                float(
-                    np.mean(
-                        [float(r.get("subset_entropy", 0.0)) for r in records]
-                    )
-                ),
+                float(np.mean([float(r.get("subset_entropy", 0.0)) for r in records])),
                 6,
             )
             if records
@@ -10264,9 +9548,7 @@ def run_ppo(
             "cumulative": prev_truncation_snapshot,
             "cumulative_total": int(prev_truncation_snapshot["total"]),
             "delta_total": int(truncation_delta_total_sum),
-            "delta_counts": {
-                k: int(v) for k, v in sorted(truncation_delta_counts_sum.items())
-            },
+            "delta_counts": {k: int(v) for k, v in sorted(truncation_delta_counts_sum.items())},
             "cycles_with_events": int(truncation_cycles_with_events),
             "warning_count": int(truncation_warning_count),
         },
@@ -10316,51 +9598,34 @@ def run_ppo(
                 int(async_max_policy_lag_cycles) if async_active else None
             ),
             "overlap_saved_s_mean": (
-                round(float(np.mean(overlap_values)), 6)
-                if overlap_values
-                else None
+                round(float(np.mean(overlap_values)), 6) if overlap_values else None
             ),
             "overlap_saved_s_sum": (
-                round(float(np.sum(overlap_values)), 6)
-                if overlap_values
-                else 0.0
+                round(float(np.sum(overlap_values)), 6) if overlap_values else 0.0
             ),
             "overlap_saved_s_max": (
-                round(float(np.max(overlap_values)), 6)
-                if overlap_values
-                else None
+                round(float(np.max(overlap_values)), 6) if overlap_values else None
             ),
-            "overlap_saved_s_by_cycle": [
-                round(float(v), 6) for v in overlap_values
-            ],
+            "overlap_saved_s_by_cycle": [round(float(v), 6) for v in overlap_values],
             "public_value_bootstrap": (
                 bool(public_value_baseline_active) if async_active else None
             ),
             "public_baseline_source_requested": public_baseline_source_requested,
             "public_baseline_source_by_cycle": [
-                (r.get("rollout") or {}).get("public_baseline_source")
-                for r in records
+                (r.get("rollout") or {}).get("public_baseline_source") for r in records
             ],
             "public_baseline_skipped_forward_by_cycle": [
-                bool(
-                    (r.get("rollout") or {}).get(
-                        "public_baseline_skipped_forward", False
-                    )
-                )
+                bool((r.get("rollout") or {}).get("public_baseline_skipped_forward", False))
                 for r in records
             ],
             "public_bootstrap_lag_offset_cycles_by_cycle": [
-                (r.get("async_ring") or {}).get(
-                    "public_bootstrap_lag_offset_cycles"
-                )
+                (r.get("async_ring") or {}).get("public_bootstrap_lag_offset_cycles")
                 for r in records
             ],
             "slot_capacity": int(total_steps_async) if async_active else None,
             "steps_per_env": int(steps_per_env_async) if async_active else None,
             "shared_memory": (
-                dict(runtime_cfg.get("async_shared_memory") or {})
-                if async_active
-                else None
+                dict(runtime_cfg.get("async_shared_memory") or {}) if async_active else None
             ),
             "weight_layout": (
                 {
@@ -10375,18 +9640,12 @@ def run_ppo(
             ),
             "cleanup": dict(async_cleanup) if async_cleanup is not None else None,
             "staleness_kl_mean": (
-                round(float(np.mean(staleness_values)), 8)
-                if staleness_values
-                else None
+                round(float(np.mean(staleness_values)), 8) if staleness_values else None
             ),
             "staleness_kl_max": (
-                round(float(np.max(staleness_values)), 8)
-                if staleness_values
-                else None
+                round(float(np.max(staleness_values)), 8) if staleness_values else None
             ),
-            "staleness_kl_by_cycle": [
-                round(float(v), 8) for v in staleness_values
-            ],
+            "staleness_kl_by_cycle": [round(float(v), 8) for v in staleness_values],
         }
     steering_final_out = summary.get("steering_final")
     if isinstance(steering_final_out, dict) and last_fdr_active:
@@ -10405,5 +9664,3 @@ def run_ppo(
         )
     summary_path = args.summary_out or args.out.with_suffix(".summary.json")
     atomic_write_json(summary_path, summary)
-
-

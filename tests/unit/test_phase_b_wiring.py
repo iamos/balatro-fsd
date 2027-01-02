@@ -1,4 +1,4 @@
-"""Unit tests for Phase B minimal wiring: aux_econ bugfix, RunForesightHead sidecar, and 1/ep_len p_win weighting."""
+"""Unit tests for Phase B minimal wiring: aux_econ bugfix, RunForesightHead sidecar, and 1/ep_len p_win weighting."""  # noqa: E501
 
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ if "balatro_fsd._native" not in sys.modules:
         _stub_native.NativeHybridVecEnv = object  # type: ignore[attr-defined]
         sys.modules["balatro_fsd._native"] = _stub_native
 
-from balatro_fsd.training.run_foresight import RunForesightHead, RunForesightLossWeights
 from balatro_fsd.training.ppo_trainer import (
     compute_episode_length_weights_2d,
     validate_run_foresight_args,
 )
+from balatro_fsd.training.run_foresight import RunForesightHead, RunForesightLossWeights
 
 
 class TestPhaseBWiring(unittest.TestCase):
@@ -36,12 +36,16 @@ class TestPhaseBWiring(unittest.TestCase):
         for bad_coef in (-0.1, float("nan"), float("inf"), True):
             with self.assertRaises(ValueError):
                 validate_run_foresight_args(
-                    argparse.Namespace(run_foresight_coef=bad_coef, run_foresight_trunk_grad_scale=0.15)
+                    argparse.Namespace(
+                        run_foresight_coef=bad_coef, run_foresight_trunk_grad_scale=0.15
+                    )
                 )
         for bad_scale in (-0.01, float("nan"), float("inf"), False):
             with self.assertRaises(ValueError):
                 validate_run_foresight_args(
-                    argparse.Namespace(run_foresight_coef=0.1, run_foresight_trunk_grad_scale=bad_scale)
+                    argparse.Namespace(
+                        run_foresight_coef=0.1, run_foresight_trunk_grad_scale=bad_scale
+                    )
                 )
 
     def test_episode_length_weights_2d_exact_inverse(self) -> None:
@@ -75,14 +79,21 @@ class TestPhaseBWiring(unittest.TestCase):
 
     def test_run_foresight_trunk_grad_scale_and_duplicate_zeroing(self) -> None:
         torch.manual_seed(0)
-        head_scaled = RunForesightHead(d_model=16, hidden_dim=8, detach_input=False, trunk_grad_scale=0.15)
-        head_full = RunForesightHead(d_model=16, hidden_dim=8, detach_input=False, trunk_grad_scale=1.0)
+        head_scaled = RunForesightHead(
+            d_model=16, hidden_dim=8, detach_input=False, trunk_grad_scale=0.15
+        )
+        head_full = RunForesightHead(
+            d_model=16, hidden_dim=8, detach_input=False, trunk_grad_scale=1.0
+        )
         head_full.load_state_dict(head_scaled.state_dict())
 
         x1 = torch.randn(4, 16, requires_grad=True)
         x2 = x1.detach().clone().requires_grad_(True)
         weights = RunForesightLossWeights(surv_ante_1=0.0, boss_clear=0.0)
-        targets = {k: torch.zeros(4) for k in ("surv_ante_1", "surv_ante_2", "boss_clear", "econ_interest_25")}
+        targets = {
+            k: torch.zeros(4)
+            for k in ("surv_ante_1", "surv_ante_2", "boss_clear", "econ_interest_25")
+        }
         valids = {k: torch.ones(4) for k in targets}
 
         l1, m1 = head_scaled.compute_loss(x1, targets, valids, weights=weights)
@@ -97,7 +108,8 @@ class TestPhaseBWiring(unittest.TestCase):
         self.assertTrue(torch.allclose(x1.grad, x2.grad * 0.15, atol=1e-6, rtol=1e-5))
 
     def test_aux_econ_runs_without_aux_survival(self) -> None:
-        # Static regression check: ae_act target computation is no longer nested inside aux_surv_active.
+        # Static regression check: ae_act target computation is no longer nested inside
+        # aux_surv_active.
         from pathlib import Path
 
         src = Path("src/balatro_fsd/training/ppo_trainer.py").read_text(encoding="utf-8")

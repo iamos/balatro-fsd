@@ -143,9 +143,7 @@ class TestV38gConfigAndCli(unittest.TestCase):
     def test_validation_and_cli_wiring(self) -> None:
         with self.assertRaises(ValueError):
             ReviewConfig(balanced_extraction=True).validate()  # legacy default
-        ReviewConfig(
-            balanced_extraction=True, rollout_engine="pool"
-        ).validate()
+        ReviewConfig(balanced_extraction=True, rollout_engine="pool").validate()
         with self.assertRaises(ValueError):
             ReviewConfig(noncombat_candidates_m=1).validate()
         # Deprecated no-op CPS knobs are accepted without quota validation;
@@ -302,11 +300,7 @@ class TestV38gBalancedExtraction(unittest.TestCase):
         self.assertEqual(cats.count("combat_panic_sell"), 1)
         self.assertNotIn(
             "combat_panic_sell",
-            [
-                e["category"]
-                for e in selected
-                if bool(e["lethal_play_available"])
-            ],
+            [e["category"] for e in selected if bool(e["lethal_play_available"])],
         )
         self.assertIn("boss_blunder", cats)
         self.assertIn("combat_critical", cats)
@@ -319,7 +313,7 @@ class TestV38gBalancedExtraction(unittest.TestCase):
         events: list[dict[str, object]] = []
         # Early Ante-1 events dominate decision order per non-combat category.
         decision = 0
-        for layer in range(5):
+        for _layer in range(5):
             for cat in ("blind_select", "pack_opening", "shop_decision"):
                 events.append(_event(1, decision, cat, ante=1))
                 decision += 1
@@ -342,7 +336,8 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             ante_stratified_noncombat=False,
         )
         _old_nc = [
-            e for e in selected_old
+            e
+            for e in selected_old
             if e["category"] in ("blind_select", "pack_opening", "shop_decision")
         ]
         self.assertEqual(sum(1 for e in _old_nc if int(e["ante"]) >= 3), 0)
@@ -353,19 +348,20 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             ante_stratified_noncombat=True,
         )
         new_nc = [
-            e for e in selected_new
+            e
+            for e in selected_new
             if e["category"] in ("blind_select", "pack_opening", "shop_decision")
         ]
         self.assertEqual(len(new_nc), 4)
         self.assertGreaterEqual(sum(1 for e in new_nc if int(e["ante"]) >= 3), 3)
-        self.assertGreaterEqual(
-            len({int(e["ante"]) for e in new_nc if int(e["ante"]) >= 3}), 3
-        )
+        self.assertGreaterEqual(len({int(e["ante"]) for e in new_nc if int(e["ante"]) >= 3}), 3)
         cats = {str(e["category"]) for e in new_nc}
         self.assertEqual(cats, {"shop_decision", "pack_opening", "blind_select"})
         combat_selected = [
-            e for e in selected_new
-            if e["category"] in ("combat_panic_sell", "combat_critical", "boss_blunder", "missed_lethal_discard")
+            e
+            for e in selected_new
+            if e["category"]
+            in ("combat_panic_sell", "combat_critical", "boss_blunder", "missed_lethal_discard")
         ]
         self.assertEqual(len(combat_selected), 4)
         self.assertEqual(sum(stats["selected_noncombat_ante_buckets"].values()), 4)
@@ -386,7 +382,8 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             ante_stratified_noncombat=False,
         )
         old_nc = [
-            e for e in selected_old
+            e
+            for e in selected_old
             if e["category"] in ("shop_decision", "pack_opening", "blind_select")
         ]
         self.assertEqual(sum(1 for e in old_nc if int(e["ante"]) >= 3), 0)
@@ -396,7 +393,8 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             ante_stratified_noncombat=True,
         )
         new_nc = [
-            e for e in selected_new
+            e
+            for e in selected_new
             if e["category"] in ("shop_decision", "pack_opening", "blind_select")
         ]
         self.assertGreaterEqual(sum(1 for e in new_nc if int(e["ante"]) >= 3), 2)
@@ -450,8 +448,7 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             all(
                 not bool(e["lethal_play_available"])
                 for e in selected
-                if e["category"] == "combat_panic_sell"
-                and int(e["decision_index"]) == 80
+                if e["category"] == "combat_panic_sell" and int(e["decision_index"]) == 80
             )
         )
 
@@ -537,9 +534,7 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         # Confirmed tie-break emits the fair action-agnostic correction.
         self.assertTrue(review.accepted)
         self.assertEqual(review.reject_reason, "tie_break_accepted")
-        self.assertAlmostEqual(
-            float(review.candidates[1].final_score_ratio), 0.70, places=6
-        )
+        self.assertAlmostEqual(float(review.candidates[1].final_score_ratio), 0.70, places=6)
 
         # Explicit opt-out keeps original p_win ordering (no tie-break).
         cfg_off = ReviewConfig(
@@ -557,9 +552,7 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
             category="shop_decision",
             delta_step_pwin=None,
         )
-        schedule = build_rollout_seed_schedule(
-            public_obs_digest(view.public_obs), 2, self.K
-        )
+        schedule = build_rollout_seed_schedule(public_obs_digest(view.public_obs), 2, self.K)
         results = [
             CandidateRolloutResult(
                 action=cands[0].action,
@@ -642,9 +635,7 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
             pwin_tie_metric="clear_rate",
             pwin_tie_clear_rate_min_delta=0.0625,
         )
-        review_clear = CounterfactualSimulator(FakeBackend(), cfg_clear).evaluate(
-            view, cands
-        )
+        review_clear = CounterfactualSimulator(FakeBackend(), cfg_clear).evaluate(view, cands)
         self.assertTrue(review_clear.tie_break_applied)
         self.assertEqual(review_clear.best_action.action_type, 3)
 
@@ -655,9 +646,7 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
             orig_ratio=0.40,
             best_ratio=0.95,
         )
-        review_hack = CounterfactualSimulator(hack_backend, cfg_se).evaluate(
-            view_hack, cands
-        )
+        review_hack = CounterfactualSimulator(hack_backend, cfg_se).evaluate(view_hack, cands)
         self.assertFalse(review_hack.tie_break_applied)
         self.assertFalse(review_hack.accepted)
         self.assertEqual(review_hack.best_action.action_type, 13)
@@ -716,32 +705,22 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
             "action_type_mask": at_mask,
             "candidate_valid_mask": torch.tensor([[True, True]], dtype=torch.bool),
             "candidate_count": torch.tensor([2], dtype=torch.long),
-            "candidate_prior_logp": torch.tensor(
-                [[-0.6931472, -0.6931472]], dtype=torch.float32
-            ),
+            "candidate_prior_logp": torch.tensor([[-0.6931472, -0.6931472]], dtype=torch.float32),
             "candidate_mean_pwin": torch.tensor([pwin], dtype=torch.float32),
-            "candidate_final_score_ratio": torch.tensor(
-                [ratios], dtype=torch.float32
-            ),
+            "candidate_final_score_ratio": torch.tensor([ratios], dtype=torch.float32),
             "categories": [category],
         }
         if se is not None:
             batch["candidate_se_pwin"] = torch.tensor([se], dtype=torch.float32)
         if clear_rates is not None:
-            batch["candidate_clear_rate"] = torch.tensor(
-                [clear_rates], dtype=torch.float32
-            )
+            batch["candidate_clear_rate"] = torch.tensor([clear_rates], dtype=torch.float32)
         return batch
 
     def test_gise_soft_target_combat_tie_only(self) -> None:
         from balatro_fsd.training.exit_distill import compute_gise_soft_target
 
-        batch = self._gise_batch(
-            category="combat_panic_sell", ratios=[0.50, 0.70], pwin=[0.0, 0.0]
-        )
-        pi_off, _log_off, q_off, _v = compute_gise_soft_target(
-            batch, device=torch.device("cpu")
-        )
+        batch = self._gise_batch(category="combat_panic_sell", ratios=[0.50, 0.70], pwin=[0.0, 0.0])
+        pi_off, _log_off, q_off, _v = compute_gise_soft_target(batch, device=torch.device("cpu"))
         self.assertAlmostEqual(float(q_off[0, 0]), 0.0, places=6)
         self.assertAlmostEqual(float(pi_off[0, 0]), 0.5, places=5)
         pi_on, _log_on, q_on, _v_on = compute_gise_soft_target(
@@ -926,9 +905,7 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
     def test_gise_score_ratio_tie_tau_default_exact_and_sharpening(self) -> None:
         from balatro_fsd.training.exit_distill import compute_gise_soft_target
 
-        batch = self._gise_batch(
-            category="combat_panic_sell", ratios=[0.50, 0.70], pwin=[0.0, 0.0]
-        )
+        batch = self._gise_batch(category="combat_panic_sell", ratios=[0.50, 0.70], pwin=[0.0, 0.0])
         base = compute_gise_soft_target(
             batch,
             device=torch.device("cpu"),
@@ -1000,9 +977,7 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
             obs = _public_obs_combat()
             orig = PointerAction(13, 0, 0, 0)
             play = PointerAction(3, 0, 5, 0)
-            seeds = tuple(
-                f"FRESH_RNG_{i}" for i in range(5)
-            )
+            seeds = tuple(f"FRESH_RNG_{i}" for i in range(5))
             cand_orig = CandidateStat(
                 action=orig,
                 mean_pwin=0.0,
@@ -1198,12 +1173,8 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
             self.assertIn("candidate_final_score_ratio", arrays)
             self.assertIn("candidate_clear_rate", arrays)
             self.assertIn("aux_accepted", arrays)
-            np.testing.assert_allclose(
-                arrays["candidate_final_score_ratio"][0], [0.5, 0.7]
-            )
-            np.testing.assert_allclose(
-                arrays["candidate_clear_rate"][0], [0.0, 0.25]
-            )
+            np.testing.assert_allclose(arrays["candidate_final_score_ratio"][0], [0.5, 0.7])
+            np.testing.assert_allclose(arrays["candidate_clear_rate"][0], [0.0, 0.25])
             rec = loaded["records"][0]
             self.assertAlmostEqual(rec["candidates"][0]["final_score_ratio"], 0.5)
             self.assertAlmostEqual(rec["candidates"][1]["clear_rate"], 0.25)
@@ -1218,9 +1189,7 @@ class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
         from tests.unit.test_closed_loop_pool import _make_checkpoint
 
         def _canon(obj) -> str:
-            return json.dumps(
-                obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-            )
+            return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1270,12 +1239,8 @@ class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
                     + str(arr.shape)
                 )
             report_sha = hashlib.sha256(_canon(report).encode()).hexdigest()
-            records_sha = hashlib.sha256(
-                _canon(ds["records"]).encode()
-            ).hexdigest()
-            arrays_sha = hashlib.sha256(
-                _canon(arr_hashes).encode()
-            ).hexdigest()
+            records_sha = hashlib.sha256(_canon(ds["records"]).encode()).hexdigest()
+            arrays_sha = hashlib.sha256(_canon(arr_hashes).encode()).hexdigest()
             # v39b H3: physics_summary slots 50..63 are populated by native;
             # golden hashes below are regenerated on merged R2+H3 code with
             # explicit legacy opt-out so report/decision behavior stays fixed.

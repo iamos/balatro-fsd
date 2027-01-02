@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import copy
 import hashlib
+import logging
 import math
 import os
 import random
@@ -12,10 +13,10 @@ import threading
 import uuid
 import warnings
 import weakref
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import numpy as np
 import torch
@@ -46,14 +47,6 @@ from balatro_fsd.training.token_encoder import (
     PHYSICS_SUMMARY_VERSION_LEGACY,
 )
 from balatro_fsd.training.token_model import (
-    POINTER_CARD_ENTITY_SLOTS,
-    POINTER_CARD_MAX_STEPS,
-    POINTER_CARD_STOP_INDEX,
-    POINTER_ENTITY_SEQ_LEN,
-    POINTER_NUM_ACTION_TYPES,
-    POINTER_NUM_CARD_ENTITIES,
-    PRIV_DIM,
-    SUBSET_FEAT_DIM,
     V41_DEFAULT_CLS_READOUT_INIT_STD,
     V41_DEFAULT_NEW_FEATURE_INIT_SCALE,
     V41_DEFAULT_NEW_FEATURE_INIT_STD,
@@ -64,6 +57,8 @@ from balatro_fsd.training.token_model import (
     model_kwargs_from_config,
     normalize_v42_readout_mode,
 )
+
+_LOG = logging.getLogger(__name__)
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36
@@ -98,6 +93,7 @@ def normalize_checkpoint_schema_version(
         )
     return version
 
+
 # Canonical phase one-hot order (matches encoder.py / Rust encoder):
 # 0=blind_select, 1=selecting_hand, 2=round_eval, 3=shop, 4=pack_opening, 5=game_over.
 PHASE_NAMES: tuple[str, ...] = (
@@ -131,12 +127,12 @@ CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
 )
 
 
-from balatro_fsd.training.policy_math import (
+from balatro_fsd.training.policy_math import (  # noqa: E402
     POLICY_HEAD_MODES,
-    TeacherKlSchedule,
     hl_gauss_bin_edges_and_centers,
     hl_gauss_target_probs,
 )
+
 
 def weights_hash(
     model: torch.nn.Module,
@@ -300,12 +296,11 @@ def adapt_v8_state_dict_to_v9(
             out[key] = tensor.clone()
     return out
 
+
 def _validate_new_column_init_scale(scale: float) -> float:
     val = float(scale)
     if not math.isfinite(val) or val < 0.0:
-        raise ValueError(
-            f"new_column_init_scale must be finite and >= 0, got {scale!r}"
-        )
+        raise ValueError(f"new_column_init_scale must be finite and >= 0, got {scale!r}")
     return val
 
 
@@ -343,12 +338,8 @@ def adapt_v9_state_dict_to_v10(
     state_dict key is preserved and all other tensors are copied bit-identically.
     """
     scale = _validate_new_column_init_scale(new_column_init_scale)
-    old_dims = {
-        str(k): int(v) for k, v in (v9_group_dims or GROUP_DIMS_V8).items()
-    }
-    new_dims = {
-        str(k): int(v) for k, v in (v10_group_dims or GROUP_DIMS_V10).items()
-    }
+    old_dims = {str(k): int(v) for k, v in (v9_group_dims or GROUP_DIMS_V8).items()}
+    new_dims = {str(k): int(v) for k, v in (v10_group_dims or GROUP_DIMS_V10).items()}
     groups = tuple(str(g) for g in (token_groups or TOKEN_GROUPS))
     for group in groups:
         if group not in old_dims or group not in new_dims:
@@ -385,8 +376,7 @@ def adapt_v9_state_dict_to_v10(
                                     dtype=expanded.dtype,
                                     device=expanded.device,
                                     scale=scale,
-                                    seed=int(new_column_init_seed)
-                                    + 1009 * (group_idx + 1),
+                                    seed=int(new_column_init_seed) + 1009 * (group_idx + 1),
                                 )
                             out[key] = expanded
                             padded += 1
@@ -439,17 +429,15 @@ def adapt_v10_state_dict_to_v11(
             expanded = tensor.new_zeros((int(tensor.shape[0]), int(v11_global_dim)))
             expanded[:, : int(v10_global_dim)] = tensor
             if scale > 0.0:
-                expanded[:, int(v10_global_dim) : int(v11_global_dim)] = (
-                    _new_column_noise(
-                        (
-                            int(tensor.shape[0]),
-                            int(v11_global_dim) - int(v10_global_dim),
-                        ),
-                        dtype=expanded.dtype,
-                        device=expanded.device,
-                        scale=scale,
-                        seed=int(new_column_init_seed),
-                    )
+                expanded[:, int(v10_global_dim) : int(v11_global_dim)] = _new_column_noise(
+                    (
+                        int(tensor.shape[0]),
+                        int(v11_global_dim) - int(v10_global_dim),
+                    ),
+                    dtype=expanded.dtype,
+                    device=expanded.device,
+                    scale=scale,
+                    seed=int(new_column_init_seed),
                 )
             out[key] = expanded
         else:
@@ -479,6 +467,7 @@ def ensure_policy_head_mode_match(
             f"policy-head mode is {requested!r}"
         )
     return requested
+
 
 def checkpoint_physics_summary_version(
     ckpt: Mapping[str, Any],
@@ -693,10 +682,7 @@ def adapt_state_dict_for_v33a_warmstart(
         )
 
     if use_split_phase_heads:
-        if (
-            "pointer_type_head.weight" in out
-            and "pointer_type_head_combat.weight" not in out
-        ):
+        if "pointer_type_head.weight" in out and "pointer_type_head_combat.weight" not in out:
             w = out.pop("pointer_type_head.weight")
             b = out.pop("pointer_type_head.bias")
             out["pointer_type_head_combat.weight"] = _expand_or_clone(w)
@@ -706,8 +692,7 @@ def adapt_state_dict_for_v33a_warmstart(
         elif fuse_concat or use_physics_skip:
             for k in ("pointer_type_head_combat.weight", "pointer_type_head_shop.weight"):
                 if k in out and not (
-                    separate_physics_skip_heads
-                    and k.replace("_head_", "_skip_") in out
+                    separate_physics_skip_heads and k.replace("_head_", "_skip_") in out
                 ):
                     out[k] = _expand_or_clone(out[k])
         if "value_head.weight" in out and "value_head_combat.weight" not in out:
@@ -720,8 +705,7 @@ def adapt_state_dict_for_v33a_warmstart(
         elif fuse_concat or use_physics_skip:
             for k in ("value_head_combat.weight", "value_head_shop.weight"):
                 if k in out and not (
-                    separate_physics_skip_heads
-                    and k.replace("_head_", "_skip_") in out
+                    separate_physics_skip_heads and k.replace("_head_", "_skip_") in out
                 ):
                     out[k] = _expand_or_clone(out[k])
 
@@ -798,8 +782,7 @@ def checkpoint_value_support(ckpt: Mapping[str, Any]) -> dict[str, Any]:
     raw_cfg = ckpt.get("config")
     if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
         raise CheckpointFormatError(
-            "checkpoint config must be a mapping, got "
-            f"{type(raw_cfg).__name__}"
+            f"checkpoint config must be a mapping, got {type(raw_cfg).__name__}"
         )
     cfg = raw_cfg if isinstance(raw_cfg, Mapping) else {}
     if "value_v_min" in ckpt or "value_v_max" in ckpt:
@@ -936,7 +919,11 @@ def _public_value_logits_from_cached(
             vs = model.value_head_shop(value_in)
         if bool(getattr(model, "use_nonlinear_physics_skip", False)):
             phys_in = value_in[:, -int(model.physics_skip_dim) :]
-            ctx = cls_out if bool(getattr(model, "use_context_conditioned_physics_skip", False)) else None
+            ctx = (
+                cls_out
+                if bool(getattr(model, "use_context_conditioned_physics_skip", False))
+                else None
+            )
             vc = vc + model.value_skip_mlp_combat(phys_in, ctx=ctx)
             vs = vs + model.value_skip_mlp_shop(phys_in, ctx=ctx)
         return torch.where(is_combat.unsqueeze(-1), vc, vs)
@@ -964,10 +951,7 @@ def _move_batch_to_device(
             for name in model.token_groups
         ]
     elif isinstance(groups_raw, (list, tuple)):
-        group_ts = [
-            torch.as_tensor(x, dtype=torch.float32, device=device)
-            for x in groups_raw
-        ]
+        group_ts = [torch.as_tensor(x, dtype=torch.float32, device=device) for x in groups_raw]
     else:
         flat = torch.as_tensor(groups_raw, dtype=torch.float32, device=device)
         group_ts = []
@@ -1116,9 +1100,10 @@ def reproject_hl_gauss_value_head(
     against targets built from ``old_model``'s predicted V(s) on ``batch`` states.
     Trunk / actor / p_win / privileged critic parameters are untouched.
     """
-    if getattr(old_model, "critic_mode", None) != "hl_gauss" or getattr(
-        new_model, "critic_mode", None
-    ) != "hl_gauss":
+    if (
+        getattr(old_model, "critic_mode", None) != "hl_gauss"
+        or getattr(new_model, "critic_mode", None) != "hl_gauss"
+    ):
         raise ValueError("reproject_hl_gauss_value_head requires hl_gauss models")
     if int(old_model.critic_num_bins) != int(new_model.critic_num_bins):
         raise ValueError("old/new HL-Gauss bin counts must match")
@@ -1183,9 +1168,7 @@ def reproject_hl_gauss_value_head(
             if steps_run == 1 or steps_run % 25 == 0:
                 with torch.no_grad():
                     centers = new_model._hl_bin_centers.to(device=dev, dtype=torch.float32)
-                    v_now = (F.softmax(logits.detach().float(), dim=-1) * centers).sum(
-                        dim=-1
-                    )
+                    v_now = (F.softmax(logits.detach().float(), dim=-1) * centers).sum(dim=-1)
                     mae_now = float((v_now - v_old).abs().mean().item())
                 if mae_now <= float(tol):
                     break
@@ -1198,9 +1181,7 @@ def reproject_hl_gauss_value_head(
         if new_was_training:
             new_model.train()
     eval_src = eval_batch if eval_batch is not None else batch
-    metrics = evaluate_hl_gauss_value_support_shift(
-        old_model, new_model, eval_src, device=dev
-    )
+    metrics = evaluate_hl_gauss_value_support_shift(old_model, new_model, eval_src, device=dev)
     metrics.update(
         {
             "steps_run": int(steps_run),
@@ -1287,10 +1268,11 @@ def _is_finite_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
-def _checkpoint_field_error(source: str, key: str, expected: str, value: Any) -> CheckpointFormatError:
+def _checkpoint_field_error(
+    source: str, key: str, expected: str, value: Any
+) -> CheckpointFormatError:
     return CheckpointFormatError(
-        f"checkpoint {source}: {key} must be {expected}, got {value!r} "
-        f"({type(value).__name__})"
+        f"checkpoint {source}: {key} must be {expected}, got {value!r} ({type(value).__name__})"
     )
 
 
@@ -1310,9 +1292,7 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
             continue
         value = cfg[key]
         if not _is_strict_int(value) or int(value) <= 0:
-            raise _checkpoint_field_error(
-                source, f"config.{key}", "a positive integer", value
-            )
+            raise _checkpoint_field_error(source, f"config.{key}", "a positive integer", value)
 
     if "physics_skip_dim" in cfg:
         value = cfg["physics_skip_dim"]
@@ -1365,14 +1345,16 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
                 raise _checkpoint_field_error(source, f"config.{key}", ">= 0", cfg[key])
             elif key == "critic_sigma_ratio" and value <= 0.0:
                 raise _checkpoint_field_error(source, f"config.{key}", "> 0", cfg[key])
-            elif key in (
-                "v41_new_feature_init_std",
-                "v41_new_feature_init_scale",
-                "v41_cls_readout_init_std",
-            ) and value < 0.0:
-                raise _checkpoint_field_error(
-                    source, f"config.{key}", ">= 0", cfg[key]
+            elif (
+                key
+                in (
+                    "v41_new_feature_init_std",
+                    "v41_new_feature_init_scale",
+                    "v41_cls_readout_init_std",
                 )
+                and value < 0.0
+            ):
+                raise _checkpoint_field_error(source, f"config.{key}", ">= 0", cfg[key])
 
     for min_key, max_key in (
         ("critic_vmin", "critic_vmax"),
@@ -1448,8 +1430,7 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
             )
         if d_model // nhead < 32:
             raise CheckpointFormatError(
-                f"checkpoint {source}: config.d_model/config.nhead="
-                f"{d_model}/{nhead} must be >= 32"
+                f"checkpoint {source}: config.d_model/config.nhead={d_model}/{nhead} must be >= 32"
             )
 
     if (
@@ -1469,7 +1450,9 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
         for key in ("group_dims", "group_max_slots"):
             mapping = cfg[key]
             if not isinstance(mapping, Mapping) or not mapping:
-                raise _checkpoint_field_error(source, f"config.{key}", "a non-empty mapping", mapping)
+                raise _checkpoint_field_error(
+                    source, f"config.{key}", "a non-empty mapping", mapping
+                )
             for sub_key, sub_value in mapping.items():
                 if not isinstance(sub_key, str) or not sub_key:
                     raise CheckpointFormatError(
@@ -1521,8 +1504,7 @@ def _validate_state_dict_mapping(
         if check_finite and (value.is_floating_point() or value.is_complex()):
             if not bool(torch.isfinite(value).all().item()):
                 raise CheckpointFormatError(
-                    f"checkpoint {source}: non-finite values (NaN/Inf) in "
-                    f"{key}[{tensor_key!r}]"
+                    f"checkpoint {source}: non-finite values (NaN/Inf) in {key}[{tensor_key!r}]"
                 )
         out[tensor_key] = value
     return out
@@ -1544,9 +1526,7 @@ def _validate_checkpoint_stats_and_online(
     elif isinstance(raw_distill, Mapping):
         distill = raw_distill
     else:
-        raise _checkpoint_field_error(
-            source, "stats.distill", "a mapping", raw_distill
-        )
+        raise _checkpoint_field_error(source, "stats.distill", "a mapping", raw_distill)
     value_mean = _require_finite_number(
         distill.get("value_mean", 0.0), source=source, key="stats.distill.value_mean"
     )
@@ -1563,9 +1543,7 @@ def _validate_checkpoint_stats_and_online(
     elif isinstance(raw_online, Mapping):
         online_state = dict(raw_online)
     else:
-        raise _checkpoint_field_error(
-            source, "online_state", "a mapping", raw_online
-        )
+        raise _checkpoint_field_error(source, "online_state", "a mapping", raw_online)
     return stats, value_mean, value_std, online_state
 
 
@@ -1623,7 +1601,9 @@ def load_token_checkpoint(
     value_v_max: float | None = None,
     allow_value_support_transition: bool = False,
     use_ema: bool = False,
-) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
+) -> tuple[
+    BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]
+]:
     """Load a token checkpoint for online training or frozen evaluation.
 
     ``use_privileged_critic`` optionally overrides the checkpoint config (e.g. enabling
@@ -1644,14 +1624,12 @@ def load_token_checkpoint(
         raise
     except Exception as exc:
         raise CheckpointFormatError(
-            f"checkpoint {path}: failed to safely load payload: "
-            f"{type(exc).__name__}: {exc}"
+            f"checkpoint {path}: failed to safely load payload: {type(exc).__name__}: {exc}"
         ) from exc
     source = str(path)
     if not isinstance(ckpt, Mapping):
         raise CheckpointFormatError(
-            f"checkpoint {source}: top-level payload must be a mapping, "
-            f"got {type(ckpt).__name__}"
+            f"checkpoint {source}: top-level payload must be a mapping, got {type(ckpt).__name__}"
         )
     if "config" not in ckpt:
         raise CheckpointFormatError(f"checkpoint {source}: missing required 'config' mapping")
@@ -1661,26 +1639,22 @@ def load_token_checkpoint(
     _validate_checkpoint_config(raw_cfg, source=source)
     for key in ("value_v_min", "value_v_max"):
         if key in ckpt:
-            _require_finite_number(
-                ckpt[key], source=source, key=f"top-level {key}"
-            )
-    source_ps_version = checkpoint_physics_summary_version(
-        ckpt, source=source
-    )
+            _require_finite_number(ckpt[key], source=source, key=f"top-level {key}")
+    source_ps_version = checkpoint_physics_summary_version(ckpt, source=source)
     if physics_summary_version is None:
         target_ps_version = source_ps_version
     else:
         if (
             isinstance(physics_summary_version, bool)
             or not isinstance(physics_summary_version, int)
-            or int(physics_summary_version) not in (
+            or int(physics_summary_version)
+            not in (
                 PHYSICS_SUMMARY_VERSION_LEGACY,
                 PHYSICS_SUMMARY_VERSION_H3,
             )
         ):
             raise ValueError(
-                "physics_summary_version must be 1 or 2, got "
-                f"{physics_summary_version!r}"
+                f"physics_summary_version must be 1 or 2, got {physics_summary_version!r}"
             )
         target_ps_version = int(physics_summary_version)
     if (
@@ -1695,9 +1669,7 @@ def load_token_checkpoint(
         source_ps_version == PHYSICS_SUMMARY_VERSION_LEGACY
         and target_ps_version == PHYSICS_SUMMARY_VERSION_H3
     )
-    if upgrade_ps_v1_to_v2 and not bool(
-        allow_physics_summary_v1_to_v2_warmstart
-    ):
+    if upgrade_ps_v1_to_v2 and not bool(allow_physics_summary_v1_to_v2_warmstart):
         raise ValueError(
             "physics_summary_version v1->v2 warm-start requires explicit "
             "allow_physics_summary_v1_to_v2_warmstart=True (zeroes skip columns 50..63 "
@@ -1709,45 +1681,36 @@ def load_token_checkpoint(
         "checkpoint_schema_version",
         cfg.get("checkpoint_schema_version", CHECKPOINT_SCHEMA_VERSION_V1),
     )
-    cfg["checkpoint_schema_version"] = normalize_checkpoint_schema_version(
-        raw_schema_version
-    )
+    cfg["checkpoint_schema_version"] = normalize_checkpoint_schema_version(raw_schema_version)
     stats, value_mean, value_std, online_state = _validate_checkpoint_stats_and_online(
         ckpt, source=source
     )
     if use_ema:
         if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
-            raise CheckpointFormatError(
-                f"checkpoint {source}: does not contain ema_state_dict"
-            )
+            raise CheckpointFormatError(f"checkpoint {source}: does not contain ema_state_dict")
         state_dict = _validate_state_dict_mapping(
             ckpt["ema_state_dict"], source=source, key="ema_state_dict"
         )
     else:
         if "state_dict" not in ckpt or ckpt["state_dict"] is None:
-            raise CheckpointFormatError(
-                f"checkpoint {source}: missing required 'state_dict'"
-            )
+            raise CheckpointFormatError(f"checkpoint {source}: missing required 'state_dict'")
         state_dict = _validate_state_dict_mapping(
             ckpt["state_dict"], source=source, key="state_dict"
         )
     if "ema_state_dict" in ckpt and ckpt["ema_state_dict"] is not None and not use_ema:
-        _validate_state_dict_mapping(
-            ckpt["ema_state_dict"], source=source, key="ema_state_dict"
-        )
+        _validate_state_dict_mapping(ckpt["ema_state_dict"], source=source, key="ema_state_dict")
     support_info = checkpoint_value_support(ckpt)
     ckpt_v_min = float(support_info["v_min"])
     ckpt_v_max = float(support_info["v_max"])
     target_v_min = ckpt_v_min if value_v_min is None else float(value_v_min)
     target_v_max = ckpt_v_max if value_v_max is None else float(value_v_max)
     support_changed = (
-        abs(target_v_min - ckpt_v_min) > 1.0e-12
-        or abs(target_v_max - ckpt_v_max) > 1.0e-12
+        abs(target_v_min - ckpt_v_min) > 1.0e-12 or abs(target_v_max - ckpt_v_max) > 1.0e-12
     )
-    if not (math.isfinite(target_v_min) and math.isfinite(target_v_max) and target_v_max > target_v_min):
-        raise ValueError(
-            f"Invalid requested HL-Gauss support [{target_v_min}, {target_v_max}]"
-        )
+    if not (
+        math.isfinite(target_v_min) and math.isfinite(target_v_max) and target_v_max > target_v_min
+    ):
+        raise ValueError(f"Invalid requested HL-Gauss support [{target_v_min}, {target_v_max}]")
     if support_changed and not bool(allow_value_support_transition):
         raise ValueError(
             "HL-Gauss value support mismatch (silent bin mismatch blocked): "
@@ -1758,9 +1721,7 @@ def load_token_checkpoint(
     source_version = checkpoint_obs_version(cfg)
     legacy_group_dims = raw_cfg.get("group_dims")
     if isinstance(legacy_group_dims, Mapping):
-        legacy_group_dims = {
-            str(k): int(v) for k, v in legacy_group_dims.items()
-        }
+        legacy_group_dims = {str(k): int(v) for k, v in legacy_group_dims.items()}
     elif source_version in (OBS_VERSION_V10, OBS_VERSION_V11):
         legacy_group_dims = dict(GROUP_DIMS_V10)
     else:
@@ -1796,11 +1757,7 @@ def load_token_checkpoint(
                         allow_v9_to_v11_warmstart=bool(allow_v9_to_v11_warmstart),
                         allow_v10_to_v11_warmstart=bool(allow_v10_to_v11_warmstart),
                     )
-                if (
-                    upgrade_v8_to_v9
-                    or upgrade_v9_to_v10
-                    or upgrade_v10_to_v11
-                ):
+                if upgrade_v8_to_v9 or upgrade_v9_to_v10 or upgrade_v10_to_v11:
                     cfg["obs_version"] = OBS_VERSION_V11
                     cfg["global_token_dim"] = GLOBAL_TOKEN_DIM_V11
                     cfg["group_dims"] = dict(GROUP_DIMS_V11)
@@ -1903,12 +1860,8 @@ def load_token_checkpoint(
         kwargs["use_nonlinear_physics_skip"] = bool(use_nonlinear_physics_skip)
         cfg["use_nonlinear_physics_skip"] = bool(use_nonlinear_physics_skip)
     if use_context_conditioned_physics_skip is not None:
-        kwargs["use_context_conditioned_physics_skip"] = bool(
-            use_context_conditioned_physics_skip
-        )
-        cfg["use_context_conditioned_physics_skip"] = bool(
-            use_context_conditioned_physics_skip
-        )
+        kwargs["use_context_conditioned_physics_skip"] = bool(use_context_conditioned_physics_skip)
+        cfg["use_context_conditioned_physics_skip"] = bool(use_context_conditioned_physics_skip)
     if use_aux_survival_head is not None:
         kwargs["use_aux_survival_head"] = bool(use_aux_survival_head)
         cfg["use_aux_survival_head"] = bool(use_aux_survival_head)
@@ -1981,17 +1934,13 @@ def load_token_checkpoint(
     if v42_pma_pol_queries is not None:
         val_i = int(v42_pma_pol_queries)
         if isinstance(v42_pma_pol_queries, bool) or val_i < 1:
-            raise ValueError(
-                f"v42_pma_pol_queries must be >= 1, got {v42_pma_pol_queries!r}"
-            )
+            raise ValueError(f"v42_pma_pol_queries must be >= 1, got {v42_pma_pol_queries!r}")
         kwargs["v42_pma_pol_queries"] = val_i
         cfg["v42_pma_pol_queries"] = val_i
     if v42_pma_val_queries is not None:
         val_i = int(v42_pma_val_queries)
         if isinstance(v42_pma_val_queries, bool) or val_i < 1:
-            raise ValueError(
-                f"v42_pma_val_queries must be >= 1, got {v42_pma_val_queries!r}"
-            )
+            raise ValueError(f"v42_pma_val_queries must be >= 1, got {v42_pma_val_queries!r}")
         kwargs["v42_pma_val_queries"] = val_i
         cfg["v42_pma_val_queries"] = val_i
     if v43_val_l3_grad_scale is not None:
@@ -2054,12 +2003,8 @@ def load_token_checkpoint(
             d_model=int(model.d_model),
             use_physics_skip=bool(kwargs.get("use_physics_skip", False)),
             physics_skip_dim=int(kwargs.get("physics_skip_dim", PHYSICS_SUMMARY_DIM)),
-            separate_physics_skip_heads=bool(
-                kwargs.get("separate_physics_skip_heads", False)
-            ),
-            use_dual_privileged_critic=bool(
-                kwargs.get("use_dual_privileged_critic", False)
-            ),
+            separate_physics_skip_heads=bool(kwargs.get("separate_physics_skip_heads", False)),
+            use_dual_privileged_critic=bool(kwargs.get("use_dual_privileged_critic", False)),
             priv_dim=int(kwargs.get("priv_dim", 32)),
         )
     if upgrade_ps_v1_to_v2:
@@ -2067,15 +2012,9 @@ def load_token_checkpoint(
             state_dict,
             base_head_in_dim=int(model.base_head_in_dim),
             physics_skip_dim=int(model.physics_skip_dim),
-            separate_physics_skip_heads=bool(
-                model.separate_physics_skip_heads
-            ),
-            use_dual_privileged_critic=bool(
-                model.use_dual_privileged_critic
-            ),
-            use_nonlinear_physics_skip=bool(
-                model.use_nonlinear_physics_skip
-            ),
+            separate_physics_skip_heads=bool(model.separate_physics_skip_heads),
+            use_dual_privileged_critic=bool(model.use_dual_privileged_critic),
+            use_nonlinear_physics_skip=bool(model.use_nonlinear_physics_skip),
             use_p_win_head=bool(getattr(model, "use_p_win_head", False)),
         )
     legacy_cls_readout_proj_state: dict[str, torch.Tensor] | None = None
@@ -2095,9 +2034,7 @@ def load_token_checkpoint(
                     legacy_proj[suffix] = state_dict.pop(key)
             if legacy_proj:
                 legacy_cls_readout_proj_state = legacy_proj
-        elif layer_fused_pma and not bool(
-            getattr(model, "use_v41_cls_readout", False)
-        ):
+        elif layer_fused_pma and not bool(getattr(model, "use_v41_cls_readout", False)):
             for key in list(state_dict.keys()):
                 if key.startswith(
                     (
@@ -2113,10 +2050,10 @@ def load_token_checkpoint(
             legacy_v42_readout_gate_state = legacy_gate
     try:
         model.load_state_dict(state_dict)
-    except RuntimeError:
+    except RuntimeError as load_exc:
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         if unexpected:
-            raise RuntimeError(f"Unexpected checkpoint keys: {unexpected[:8]}")
+            raise RuntimeError(f"Unexpected checkpoint keys: {unexpected[:8]}") from load_exc
         prior_missing = [
             k
             for k in missing
@@ -2128,9 +2065,7 @@ def load_token_checkpoint(
             k
             for k in missing
             if getattr(model, "use_post_readout_queries", False)
-            and k.startswith(
-                ("readout_queries", "readout_attn.", "readout_norm.", "readout_proj.")
-            )
+            and k.startswith(("readout_queries", "readout_attn.", "readout_norm.", "readout_proj."))
         ]
         skip_mlp_missing = [
             k
@@ -2150,22 +2085,18 @@ def load_token_checkpoint(
         aux_surv_missing = [
             k
             for k in missing
-            if getattr(model, "use_aux_survival_head", False)
-            and k.startswith("aux_survival_head.")
+            if getattr(model, "use_aux_survival_head", False) and k.startswith("aux_survival_head.")
         ]
         pwin_missing = [
             k
             for k in missing
-            if getattr(model, "use_p_win_head", False)
-            and k.startswith("p_win_calib_head.")
+            if getattr(model, "use_p_win_head", False) and k.startswith("p_win_calib_head.")
         ]
         ro_skip_missing = [
             k
             for k in missing
             if getattr(model, "use_mean_pool_readout_skip", False)
-            and k.startswith(
-                ("mean_pool_ln.", "mean_pool_pol_skip.", "mean_pool_val_skip.")
-            )
+            and k.startswith(("mean_pool_ln.", "mean_pool_pol_skip.", "mean_pool_val_skip."))
         ]
         l2_ro_skip_missing = [
             k
@@ -2176,8 +2107,7 @@ def load_token_checkpoint(
         phase_ro_adapter_missing = [
             k
             for k in missing
-            if getattr(model, "use_phase_readout_adapter", False)
-            and k.startswith("phase_readout_")
+            if getattr(model, "use_phase_readout_adapter", False) and k.startswith("phase_readout_")
         ]
         v41_feature_adapter_missing = [
             k
@@ -2210,8 +2140,7 @@ def load_token_checkpoint(
                         "v42_pol_readout_gate",
                         "v42_val_readout_gate",
                     )
-                    and getattr(model, "v42_readout_mode", "legacy")
-                    == "balance_gate"
+                    and getattr(model, "v42_readout_mode", "legacy") == "balance_gate"
                 )
             )
         ]
@@ -2239,8 +2168,7 @@ def load_token_checkpoint(
                         "v42_pol_readout_gate",
                         "v42_val_readout_gate",
                     )
-                    and getattr(model, "v42_readout_mode", "legacy")
-                    == "balance_gate"
+                    and getattr(model, "v42_readout_mode", "legacy") == "balance_gate"
                 )
             )
         ]
@@ -2253,9 +2181,7 @@ def load_token_checkpoint(
             )
             or (
                 bool(getattr(model, "use_v43_combat_macro_gate", False))
-                and k.startswith(
-                    ("v43_combat_macro_gate.", "v43_combat_macro_gate_scale")
-                )
+                and k.startswith(("v43_combat_macro_gate.", "v43_combat_macro_gate_scale"))
             )
             or (
                 bool(getattr(model, "use_deck_stake_film", False))
@@ -2265,8 +2191,7 @@ def load_token_checkpoint(
         subset_missing = [
             k
             for k in missing
-            if k.startswith(("play_scorer.", "disc_scorer."))
-            and k not in prior_missing
+            if k.startswith(("play_scorer.", "disc_scorer.")) and k not in prior_missing
         ]
         other_missing = [
             k
@@ -2289,15 +2214,17 @@ def load_token_checkpoint(
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
-            raise RuntimeError(f"Unexpected missing checkpoint keys: {other_missing[:8]}")
+            raise RuntimeError(
+                f"Unexpected missing checkpoint keys: {other_missing[:8]}"
+            ) from load_exc
         if subset_missing and not model.enable_subset_scorer:
             raise RuntimeError(
                 f"Checkpoint is missing subset scorer weights: {subset_missing[:8]}"
-            )
+            ) from load_exc
         if critic_missing and model.critic_mlp is None:
             raise RuntimeError(
                 "Checkpoint is missing critic_mlp weights but privileged critic is disabled"
-            )
+            ) from load_exc
         if (
             readout_missing
             and model.readout_proj is not None
@@ -2358,9 +2285,7 @@ def load_token_checkpoint(
         cfg["v42_pma_pol_queries"] = int(getattr(model, "v42_pma_pol_queries", 4))
         cfg["v42_pma_val_queries"] = int(getattr(model, "v42_pma_val_queries", 4))
     if float(getattr(model, "v43_val_l3_grad_scale", 1.0)) != 1.0:
-        cfg["v43_val_l3_grad_scale"] = float(
-            getattr(model, "v43_val_l3_grad_scale", 1.0)
-        )
+        cfg["v43_val_l3_grad_scale"] = float(getattr(model, "v43_val_l3_grad_scale", 1.0))
     if bool(getattr(model, "use_v43_phase_routed_pma", False)):
         cfg["use_v43_phase_routed_pma"] = True
     if bool(getattr(model, "use_v43_combat_macro_gate", False)):
@@ -2396,9 +2321,7 @@ def load_token_checkpoint(
         if proj.bias is not None:
             proj.bias.zero_()
 
-    if reinit_v42_readout and (
-        v42_mode in ("replace", "balance_gate") or layer_fused_pma
-    ):
+    if reinit_v42_readout and (v42_mode in ("replace", "balance_gate") or layer_fused_pma):
         with torch.no_grad():
             if layer_fused_pma:
                 mix = getattr(model, "v42_layer_mix_logits", None)
@@ -2487,35 +2410,27 @@ def load_token_checkpoint(
                         legacy_v42_readout_gate_state.shape
                     ):
                         gate.copy_(
-                            legacy_v42_readout_gate_state.to(
-                                device=gate.device, dtype=gate.dtype
-                            )
+                            legacy_v42_readout_gate_state.to(device=gate.device, dtype=gate.dtype)
                         )
         if v42_mode == "replace":
             with torch.no_grad():
                 if layer_fused_pma:
                     for attr in ("v42_pol_pma_proj", "v42_val_pma_proj"):
                         proj = getattr(model, attr, None)
-                        if proj is not None and bool(
-                            (proj.weight.detach() == 0).all().item()
-                        ):
+                        if proj is not None and bool((proj.weight.detach() == 0).all().item()):
                             torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
                             if proj.bias is not None:
                                 proj.bias.zero_()
                 if decoupled_readout:
                     for attr in ("pol_readout_proj", "val_readout_proj"):
                         proj = getattr(model, attr, None)
-                        if proj is not None and bool(
-                            (proj.weight.detach() == 0).all().item()
-                        ):
+                        if proj is not None and bool((proj.weight.detach() == 0).all().item()):
                             torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
                             if proj.bias is not None:
                                 proj.bias.zero_()
                 else:
                     proj = getattr(model, "v41_cls_readout_proj", None)
-                    if proj is not None and bool(
-                        (proj.weight.detach() == 0).all().item()
-                    ):
+                    if proj is not None and bool((proj.weight.detach() == 0).all().item()):
                         torch.nn.init.xavier_normal_(proj.weight, gain=0.5)
                         if proj.bias is not None:
                             proj.bias.zero_()
@@ -2577,17 +2492,12 @@ def load_token_checkpoint(
             },
             "optimizer_reset": True,
         }
-    if (
-        (upgrade_v9_to_v10 or upgrade_v10_to_v11)
-        and resolved_new_feature_init_scale > 0.0
-    ):
+    if (upgrade_v9_to_v10 or upgrade_v10_to_v11) and resolved_new_feature_init_scale > 0.0:
         online_state = dict(online_state)
         ws = online_state.get("warm_start")
         if isinstance(ws, Mapping):
             merged = dict(ws)
-            merged["new_feature_init_scale"] = float(
-                resolved_new_feature_init_scale
-            )
+            merged["new_feature_init_scale"] = float(resolved_new_feature_init_scale)
             merged["new_feature_init_seed"] = int(v41_new_feature_init_seed)
             online_state["warm_start"] = merged
     if upgrade_ps_v1_to_v2:
@@ -2630,8 +2540,8 @@ def _fsync_directory(path: Path) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L2540: %s", _exc)
 
 
 def _atomic_tmp_path(path: Path) -> Path:
@@ -2687,10 +2597,7 @@ def restore_rng_state(
     if state is None:
         return False
     if not isinstance(state, Mapping):
-        msg = (
-            "Invalid RNG state: expected a mapping, got "
-            f"{type(state).__name__}"
-        )
+        msg = f"Invalid RNG state: expected a mapping, got {type(state).__name__}"
         if strict:
             raise CheckpointFormatError(msg)
         warnings.warn(msg + "; skipping RNG restore", RuntimeWarning, stacklevel=2)
@@ -2706,9 +2613,7 @@ def restore_rng_state(
     if "numpy" in state:
         ns_raw = state["numpy"]
         if not isinstance(ns_raw, Mapping):
-            errors.append(
-                f"numpy: expected mapping, got {type(ns_raw).__name__}"
-            )
+            errors.append(f"numpy: expected mapping, got {type(ns_raw).__name__}")
         else:
             try:
                 np.random.set_state(
@@ -2748,13 +2653,11 @@ def load_training_resume_state(path: Path | str) -> dict[str, Any]:
         raise
     except Exception as exc:
         raise CheckpointFormatError(
-            f"checkpoint {path}: failed to safely load payload: "
-            f"{type(exc).__name__}: {exc}"
+            f"checkpoint {path}: failed to safely load payload: {type(exc).__name__}: {exc}"
         ) from exc
     if not isinstance(payload, Mapping):
         raise CheckpointFormatError(
-            f"checkpoint {path}: top-level payload must be a mapping, "
-            f"got {type(payload).__name__}"
+            f"checkpoint {path}: top-level payload must be a mapping, got {type(payload).__name__}"
         )
     out: dict[str, Any] = {}
     for key in (
@@ -2783,8 +2686,8 @@ def _atomic_save_payload(path: Path, payload: dict[str, Any]) -> None:
         if tmp.exists():
             try:
                 tmp.unlink()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _LOG.debug("suppressed non-fatal error at L2686: %s", _exc)
 
 
 def _snapshot_to_cpu(obj: Any) -> Any:
@@ -2824,8 +2727,7 @@ def _snapshot_to_cpu(obj: Any) -> Any:
         meta = by_dtype_meta[dt]
         # Pure CPU memcpy clones so each saved tensor owns independent storage.
         transferred[dt] = [
-            flat_cpu[s : s + length].reshape(shape).clone()
-            for shape, s, length in meta
+            flat_cpu[s : s + length].reshape(shape).clone() for shape, s, length in meta
         ]
 
     def _rebuild(x: Any) -> Any:
@@ -2880,9 +2782,7 @@ _V41_MODEL_CONFIG_FIELDS: tuple[tuple[str, str, object], ...] = (
 )
 
 
-def _merge_v41_model_config(
-    cfg_save: dict[str, Any], model: Any
-) -> dict[str, Any]:
+def _merge_v41_model_config(cfg_save: dict[str, Any], model: Any) -> dict[str, Any]:
     """Persist non-default v41 opt-in model flags into saved checkpoint config."""
     for key, attr, default in _V41_MODEL_CONFIG_FIELDS:
         val = getattr(model, attr, None)
@@ -2917,8 +2817,8 @@ class AsyncCheckpointSaver:
             if inst is not None:
                 try:
                     inst.close()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L2817: %s", _exc)
 
         self._atexit_cb = _atexit_close
         atexit.register(self._atexit_cb)
@@ -3052,8 +2952,8 @@ class AsyncCheckpointSaver:
             if ex is not None:
                 try:
                     atexit.unregister(self._atexit_cb)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _LOG.debug("suppressed non-fatal error at L2952: %s", _exc)
                 ex.shutdown(wait=True)
 
 
@@ -3089,9 +2989,7 @@ def save_token_checkpoint(
         PHYSICS_SUMMARY_VERSION_LEGACY,
         PHYSICS_SUMMARY_VERSION_H3,
     ):
-        raise ValueError(
-            f"physics_summary_version must be 1 or 2, got {physics_summary_version!r}"
-        )
+        raise ValueError(f"physics_summary_version must be 1 or 2, got {physics_summary_version!r}")
     schema_version = normalize_checkpoint_schema_version(
         getattr(
             model,
@@ -3159,12 +3057,11 @@ def prune_milestone_checkpoints(out_path: Path | str, keep: int) -> list[Path]:
                 continue
             found.append((int(num_text), candidate))
     found.sort(key=lambda item: item[0])
-    remove = found[:-int(keep)] if len(found) > int(keep) else []
+    remove = found[: -int(keep)] if len(found) > int(keep) else []
     for _, candidate in remove:
         try:
             candidate.unlink()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L3061: %s", _exc)
     removed_names = {p for _, p in remove}
     return [p for _, p in found if p not in removed_names]
-

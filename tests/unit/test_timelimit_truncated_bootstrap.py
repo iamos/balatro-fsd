@@ -140,7 +140,9 @@ class TestTimeLimitTruncatedBootstrap(unittest.TestCase):
         truncated = np.zeros_like(dones)
         boot = np.array([0.9, 0.8], dtype=np.float32)
 
-        buf_base = _make_fake_buffer(rewards=rewards, values=values, dones=dones, truncated=truncated)
+        buf_base = _make_fake_buffer(
+            rewards=rewards, values=values, dones=dones, truncated=truncated
+        )
         buf_with_tv = _make_fake_buffer(
             rewards=rewards,
             values=values,
@@ -271,17 +273,13 @@ class TestTimeLimitTruncatedBootstrap(unittest.TestCase):
         self.assertEqual(priv.dtype, np.float32)
 
         np.testing.assert_array_equal(g, np.stack([r0["global"], r1["global"]], axis=0))
-        np.testing.assert_array_equal(
-            grp, np.stack([r0["group_feats"], r1["group_feats"]], axis=0)
-        )
+        np.testing.assert_array_equal(grp, np.stack([r0["group_feats"], r1["group_feats"]], axis=0))
         np.testing.assert_array_equal(cat, np.stack([r0["cat_ids"], r1["cat_ids"]], axis=0))
         np.testing.assert_array_equal(pad, np.stack([r0["pad_mask"], r1["pad_mask"]], axis=0))
         np.testing.assert_array_equal(
             phys, np.stack([r0["physics_summary"], r1["physics_summary"]], axis=0)
         )
-        np.testing.assert_array_equal(
-            priv, np.stack([r0["privileged"], r1["privileged"]], axis=0)
-        )
+        np.testing.assert_array_equal(priv, np.stack([r0["privileged"], r1["privileged"]], axis=0))
 
         # Missing privileged on any row drops batch privileged cleanly to None.
         p_nopriv, _ = _make_rust_terminal_token_payload(

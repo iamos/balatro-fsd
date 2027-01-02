@@ -35,6 +35,7 @@ public runtime state is logged).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -46,6 +47,8 @@ from pathlib import Path
 from typing import Any
 
 from balatro_fsd.util.json_safe import json_safe_basic as _json_safe
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_LIVE_LOG_DIR = Path("artifacts") / "live_logs"
 LIVE_LOG_PREFIX = "live_run_"
@@ -171,8 +174,8 @@ def _default_warn(message: str) -> None:
         if stream is not None:
             stream.write(f"[live_logs] warning: {message}\n")
             stream.flush()
-    except Exception:
-        pass
+    except Exception as _exc:
+        _LOG.debug("suppressed non-fatal error at L174: %s", _exc)
 
 
 class LiveLogRotator:
@@ -444,8 +447,8 @@ class LiveLogRotator:
         callback = self._warn_cb or _default_warn
         try:
             callback(message)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L447: %s", _exc)
 
     def _list_managed_files(self, active: Path | None) -> list[tuple[Path, int]]:
         entries: list[tuple[Path, int]] = []
@@ -781,5 +784,5 @@ class LiveLogRotator:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _LOG.debug("suppressed non-fatal error at L784: %s", _exc)

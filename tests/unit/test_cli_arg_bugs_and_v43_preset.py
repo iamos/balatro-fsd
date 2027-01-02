@@ -105,9 +105,7 @@ class TestCliArgBugsAndV43Preset(unittest.TestCase):
             segments_dir=Path("artifacts/tmp_seg"),
         )
         cmd = segment_runner.build_train_cmd(spec, root=REPO_ROOT, python="python")
-        post_eval_indices = [
-            i for i, tok in enumerate(cmd) if tok == "--post-eval-interval"
-        ]
+        post_eval_indices = [i for i, tok in enumerate(cmd) if tok == "--post-eval-interval"]
         self.assertEqual(len(post_eval_indices), 1)
         self.assertEqual(cmd[post_eval_indices[0] + 1], "250")
 
@@ -197,7 +195,12 @@ class TestCliArgBugsAndV43Preset(unittest.TestCase):
                 ppo_total_cycles=1000,
                 reinit_v42_readout=True,
                 v42_apply_asymmetric_sp=True,
-                extra_train_flags=["--init-from-ema", "--reset-exit-schedule", "--combat-ent-mult", "0.0"],
+                extra_train_flags=[
+                    "--init-from-ema",
+                    "--reset-exit-schedule",
+                    "--combat-ent-mult",
+                    "0.0",
+                ],
             )
             captured_cmd: list[str] = []
 
