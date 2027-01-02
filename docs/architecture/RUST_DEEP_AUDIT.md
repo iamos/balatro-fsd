@@ -74,3 +74,17 @@ Run **only** when no training/eval process holds `src/balatro_fsd/_native.abi3.s
   ```
 - [ ] `PYTHONPATH=src "$TORCH_PY" scripts/verify_solver_signoff.py` (`STATIC_GATE=PASS`, `max_abs_diff=0.0`)
 - [ ] Re-measure 256×128 CPU throughput pre/post to quantify actual `collect_s` delta.
+
+## 5. Next Single Rust Build Cycle Deletion Candidates (Read-Only Inventory)
+
+No Rust files were modified during this audit. The following legacy `v7`/`v8_physics`/`v9_all_deck` encoder and compatibility paths should be evaluated for deletion in the next single Rust build cycle (after confirming no remaining fixture or external caller depends on them):
+
+| File & Lines | Legacy Symbol / Path | Rationale |
+|---|---|---|
+| `crates/balatro-core/src/token_encoder.rs:53-92` | `v7` (`186/666`) & `v8_physics` (`190/825`) layout constants (`GLOBAL_TOKEN_DIM_V8`, `GROUP_DIMS_V8`, `GROUP_FLAT_OFFSETS_V8`, `GROUP_FLAT_DIM_V8`, `DECK_SUMMARY_FEAT_DIM_V8`) | Superseded by production `v11_zero_drop_p2` (`252/1497`). |
+| `crates/balatro-core/src/token_encoder.rs:94-123` | `v9_all_deck` (`211/825`) layout constants (`GLOBAL_TOKEN_DIM_V9`, `GLOBAL_TOKEN_DIM_V10`, `V9_DECK_KEYS`, `V9_DECK_RULE_DIM`) | Retain only the deck-key/rule tables still shared by `v11_zero_drop_p2`; drop redundant versioned aliases. |
+| `crates/balatro-core/src/token_encoder.rs:200-245` | `TokenVersion::{V7, V8Physics, V9AllDeck}` parse/match arms | Removes dead branching once Python and fixtures standardize exclusively on `v11_zero_drop_p2` (keep `v10_zero_drop` only while needed for `WT-Z` parity). |
+| `crates/balatro-infer/src/eval_arena/` | Legacy `v7`/`v8`/`v9` version-dispatch checks | Simplifies arena setup and matches Python `v1~v30` purge. |
+| `crates/balatro-core/src/token_encoder.rs` | `v7`/`v8`/`v9` docstrings & prefix comments | Sync comments with `v11_zero_drop_p2` as the canonical layout. |
+
+*Note: Do NOT remove `crates/balatro-infer/src/heuristic.rs` behind `--features legacy-heuristic` until `fixtures_parity.rs` migrates off it.*

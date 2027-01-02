@@ -75,7 +75,7 @@ DEFAULT_OBS_VERSION = OBS_VERSION_V9
 DEFAULT_DECK = "b_red"
 DEFAULT_POLICY_HEAD_MODE = "pointer_v1"
 DEFAULT_REWARD_MODE = "pure_win"
-DEFAULT_REWARD_CONFIG = "configs/v15_transformer.json"
+DEFAULT_REWARD_CONFIG = "configs/reward_default.json"
 DEFAULT_STAKE_MIX = "8:0.75,7:0.15,6:0.05,1:0.05"
 DEFAULT_SEED_PREFIX = "TOKEN_TRAIN_V32A_"
 
@@ -3069,9 +3069,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-beta0", type=float, default=DEFAULT_KL_BETA0)
     p.add_argument("--kl-kickstart-steps", type=int, default=DEFAULT_KL_KICKSTART_STEPS)
     p.add_argument("--play-score-prior-init", type=float, default=DEFAULT_PLAY_SCORE_PRIOR_INIT)
-    p.add_argument("--allow-v9-to-v10-warmstart", action="store_true")
-    p.add_argument("--allow-v9-to-v11-warmstart", action="store_true")
-    p.add_argument("--allow-v10-to-v11-warmstart", action="store_true")
     p.add_argument("--use-v41-cls-readout", action="store_true", default=False)
     p.add_argument("--v41-cls-readout-init-std", type=float, default=None)
     p.add_argument("--use-v41-new-feature-adapter", action="store_true", default=False)

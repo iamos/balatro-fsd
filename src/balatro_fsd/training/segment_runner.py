@@ -1,6 +1,6 @@
 """Shared segment runner, convergence state machine, and process supervision utilities.
 
-Used by Stage B ``run_v31c_converge.py`` (and available to future thin drivers) to
+Used by Stage B ``run_v32a_converge.py`` (and available to future thin drivers) to
 avoid the 12x duplicated runner/eval/atomic-write code in historical ``run_v*.py`` files.
 CPU-only by design; this module never imports torch or touches GPU/MPS APIs.
 """
@@ -506,7 +506,7 @@ class SegmentSpec:
     async_ring_buffer: bool = True
     auto_hw: bool = True
     seed_prefix: str = "TOKEN_TRAIN_V31C_"
-    reward_config: str = "configs/v15_transformer.json"
+    reward_config: str = "configs/reward_default.json"
     n_envs: int = 512
     n_threads: int | None = None
     rollout_steps: int = 32768
@@ -663,14 +663,6 @@ def build_train_cmd(
         cmd.append("--reset-online-state")
     if spec.resume_partial:
         cmd.append("--resume-partial")
-    if spec.allow_v8_to_v9_warmstart:
-        cmd.append("--allow-v8-to-v9-warmstart")
-    if spec.allow_v9_to_v10_warmstart:
-        cmd.append("--allow-v9-to-v10-warmstart")
-    if spec.allow_v9_to_v11_warmstart:
-        cmd.append("--allow-v9-to-v11-warmstart")
-    if spec.allow_v10_to_v11_warmstart:
-        cmd.append("--allow-v10-to-v11-warmstart")
     if spec.v42_readout_mode is not None:
         cmd.extend(["--v42-readout-mode", str(spec.v42_readout_mode)])
     if spec.v42_readout_gate_init is not None:

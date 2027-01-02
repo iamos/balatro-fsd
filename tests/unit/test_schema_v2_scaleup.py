@@ -19,6 +19,8 @@ if "balatro_fsd._native" not in sys.modules:
         _stub_native.NativeHybridVecEnv = object  # type: ignore[attr-defined]
         _stub_native.physics_summary_version = lambda: 2  # type: ignore[attr-defined]
         sys.modules["balatro_fsd._native"] = _stub_native
+elif not hasattr(sys.modules["balatro_fsd._native"], "physics_summary_version"):
+    sys.modules["balatro_fsd._native"].physics_summary_version = lambda: 2  # type: ignore[attr-defined]
 
 from balatro_fsd.cli_presets import get_preset
 from balatro_fsd.training.checkpoint import (

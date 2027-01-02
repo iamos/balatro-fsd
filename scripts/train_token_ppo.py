@@ -135,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: <out>.steering.jsonl during PPO)."
         ),
     )
-    parser.add_argument("--reward-config", type=Path, default=Path("configs/v15_transformer.json"))
+    parser.add_argument("--reward-config", type=Path, default=Path("configs/reward_default.json"))
     parser.add_argument(
         "--reward-mode",
         choices=[
@@ -1236,38 +1236,6 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Restore optimizer_state_dict/rng_state/cycle metadata from a partial "
             "checkpoint when present (legacy checkpoints without these keys load normally)."
-        ),
-    )
-    parser.add_argument(
-        "--allow-v8-to-v9-warmstart",
-        action="store_true",
-        help=(
-            "Explicitly allow loading a v8_physics checkpoint into a v9_all_deck model, "
-            "zero-padding only global_proj.0.weight columns 190..211."
-        ),
-    )
-    parser.add_argument(
-        "--allow-v9-to-v10-warmstart",
-        action="store_true",
-        help=(
-            "Explicitly allow loading a v9_all_deck checkpoint into a v10_zero_drop model, "
-            "zero-padding appended joker/shop/pack/boss group projection columns."
-        ),
-    )
-    parser.add_argument(
-        "--allow-v9-to-v11-warmstart",
-        action="store_true",
-        help=(
-            "Explicitly allow loading a v9_all_deck checkpoint into a v11_zero_drop_p2 "
-            "model (zero-pads v9->v10 group columns and v10->v11 global columns)."
-        ),
-    )
-    parser.add_argument(
-        "--allow-v10-to-v11-warmstart",
-        action="store_true",
-        help=(
-            "Explicitly allow loading a v10_zero_drop checkpoint into a v11_zero_drop_p2 "
-            "model, zero-padding only global_proj.0.weight columns 211..252."
         ),
     )
     parser.add_argument(

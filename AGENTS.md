@@ -4,7 +4,7 @@
 Never install packages into system/global Python or modify vendored upstream files under `vendor/jackdaw-balatro/` (preserve upstream bytes at the pinned commit; see `vendor/jackdaw-balatro/UPSTREAM.md`).
 
 - **Lightweight Python (`python`)**: For explicitly selected non-Torch tests only (e.g. schema/Lua parity). Full `tests/unit` discovery imports `torch`/`numpy` in 43+ test modules, so use `TORCH_PY` for the full suite; do not advertise full discovery as torch/numpy-free.
-- **Torch Python (`TORCH_PY`)**: Environment variable `TORCH_PY` must point to the Python interpreter with PyTorch + `balatro_fsd._native`. Always run `scripts/train_token_ppo.py`, `scripts/run_v31c_converge.py`, `scripts/run_v32a_converge.py`, `scripts/run_v38_pipeline.py`, `scripts/eval_token_transformer.py`, and PyTorch unit tests with `"$TORCH_PY"`. Docs/reports/commits must use env vars or relative paths, never personal absolute paths.
+- **Torch Python (`TORCH_PY`)**: Environment variable `TORCH_PY` must point to the Python interpreter with PyTorch + `balatro_fsd._native`. Always run `scripts/train_token_ppo.py`, `scripts/run_v32a_converge.py`, `scripts/run_v38_pipeline.py`, `scripts/eval_token_transformer.py`, and PyTorch unit tests with `"$TORCH_PY"`. Docs/reports/commits must use env vars or relative paths, never personal absolute paths.
 - **`.gitignore` Hygiene**: Keep `.venv/`, `.cache/`, `data/`, `artifacts/`, `reports/`, `.opencode/`, `.agents/`, `/target/` untracked.
 - **Single-Branch Push Policy**: Public repository uses single-branch `origin/main` fast-forward pushes only (no PRs). Never force-push and never push while active training working-tree patches are uncommitted.
 
@@ -76,13 +76,14 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
 - **Convergence Drivers**:
   - Active segment/experiment drivers: `scripts/run_v32a_converge.py` built on `src/balatro_fsd/training/segment_runner.py` (LR ladder, White-100 guard, crash-safe partial resume stripping one-shot startup flags, explicit CLI override on `progress.json` resume, steering reports), plus orchestrators `scripts/run_v41.py` and `scripts/run_v42.py` (`--compare-only` for report-only mode). Use `--preset v43-{auto,mps,cuda,cpu}` (`src/balatro_fsd/cli_presets.py`) as the Pure-RL v43 standard preset instead of repeating `--extra-train-flag` bundles.
   - End-to-end v38 pipeline: `scripts/run_v38_pipeline.py` (GRVC -> `review_lost_games.py` -> `train_token_ppo.py`). Supports `--seeds-start`, `--num-seeds`, `--exit-seed-max-index` with dynamic GRVC/review artifact names (default 0..1999 compatible), resolves interpreter via `TORCH_PY`/`sys.executable`, propagates `--preset` consistently to all stages, and enforces `audit_exit_dataset` `must_pass: true` as a `status == "PASS"` gate (`--fail-on-warn`).
-  - Legacy driver: `scripts/run_v31c_converge.py` remains for compatibility/tests.
+  - Training-only auxiliary foresight head: `src/balatro_fsd/training/run_foresight.py` (`RunForesightHead`, `compute_run_foresight_targets`, `--run-foresight-coef`; `--katago-aux-*` kept temporarily as deprecated aliases for running 24h Phase B compatibility).
+  - Checkpoint Schema v2 (`6L d=384~512`): `CHECKPOINT_SCHEMA_VERSION_V1/V2` in `checkpoint.py`, dynamic `N-2` tap in `token_model.py`, dynamic S&P layer tiers in `ppo_trainer.py`, and `v44-6l-d384` preset in `cli_presets.py`.
 - **GRVC / Exit Review**: `scripts/calibrate_pwin_grvc.py collect|train` (EXIT_TRAIN seed validation), `scripts/review_lost_games.py`, `scripts/audit_exit_dataset.py`.
 - **Evaluation & 14-Worker Flat CPU Standard**:
   - `scripts/eval_token_transformer.py` (native batched `NativeEvalArena`, `--obs-version {v7,v8_physics,v9_all_deck,v10_zero_drop,v11_zero_drop_p2}`; pointer_v1 can opt into `--save-postmortem` diagnostic sidecar).
   - For 15-Deck multi-checkpoint and `GOLD_HOLDOUT_` CPU evaluations on M5 Ultra (30 cores), use the **14-worker flat `(checkpoint, deck)` pool** with `OMP_NUM_THREADS=2`, `MKL_NUM_THREADS=2`, `OPENBLAS_NUM_THREADS=2`, `VECLIB_MAXIMUM_THREADS=2`, `NUMEXPR_NUM_THREADS=2`, `RAYON_NUM_THREADS=2`, `--n-threads 2 --torch-threads 2` (slashes 15-deck eval ~2× and Holdout ~7× vs 6-worker checkpoint pool).
 - **Postmortem Diagnostics (offline, diagnostic-only)**: `scripts/eval_token_transformer.py --policy-head-mode pointer_v1 --save-postmortem <path>.jsonl.gz`, then `scripts/inspect_postmortem.py` (`--verify-replay`, `--diff`) or `scripts/probe_postmortem_solvability.py`. Sidecar is never read by model/search/training; sealed holdout seed prefixes are rejected.
-- **Configs**: Preserve `configs/v15*`, `configs/v16*`, `configs/v17*`, `configs/v18*`, and all milestone checkpoints (`artifacts/entity_token_v*.pt`).
+- **Configs**: Preserve `configs/reward_default.json` and all milestone checkpoints (`artifacts/entity_token_v*.pt`). Legacy `v15~v18` unused reward configs and `scripts/run_v31c_converge.py` were removed in the v4.0 cleanup.
 - **Privacy Rule**: Zero personal absolute paths, usernames, hostnames, or IPs in code, docs, or reports.
 
 ## 6. Standard Verification Commands

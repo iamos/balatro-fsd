@@ -378,11 +378,7 @@ def build_pipeline_plan(
         if allow_v10_to_v11_warmstart is not None
         else False
     )
-    warm_flags = [
-        *(["--allow-v9-to-v10-warmstart"] if warm_v9_to_v10 else []),
-        *(["--allow-v9-to-v11-warmstart"] if warm_v9_to_v11 else []),
-        *(["--allow-v10-to-v11-warmstart"] if warm_v10_to_v11 else []),
-    ]
+    warm_flags: list[str] = []
 
     v39c_preset = is_v39c_preset(preset_name)
     v39c_requested = bool(
@@ -1130,30 +1126,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--deck",
         default="b_red",
         help="Deck/back key propagated to converge/training stages (default b_red).",
-    )
-    parser.add_argument(
-        "--allow-v9-to-v10-warmstart",
-        action="store_true",
-        help=(
-            "Allow v9_all_deck checkpoint warm-start into v10_zero_drop training "
-            "(zero-pads appended group projection columns)."
-        ),
-    )
-    parser.add_argument(
-        "--allow-v9-to-v11-warmstart",
-        action="store_true",
-        help=(
-            "Allow v9_all_deck checkpoint warm-start into v11_zero_drop_p2 training "
-            "(zero-pads appended group and global projection columns)."
-        ),
-    )
-    parser.add_argument(
-        "--allow-v10-to-v11-warmstart",
-        action="store_true",
-        help=(
-            "Allow v10_zero_drop checkpoint warm-start into v11_zero_drop_p2 training "
-            "(zero-pads only global_proj.0.weight columns 211..252)."
-        ),
     )
     parser.add_argument(
         "--seeds-start",
