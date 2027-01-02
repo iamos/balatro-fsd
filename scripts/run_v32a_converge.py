@@ -2096,7 +2096,8 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             else "L0..L3_e90"
         )
         lines.append(
-            f"  seg{int(s.get('segment', 0)):>2d}: {le_label}={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]{sk_txt}{ev_d_txt}"
+            f"  seg{int(s.get('segment', 0)):>2d}: {le_label}={le} "
+            f"qro_e90={qro_e90} mod_upd=[{mu_txt}]{sk_txt}{ev_d_txt}"
         )
     lines.append("")
     lines.append("=== Neural Utilization Gate & V41 Diagnostics ===")
@@ -2504,12 +2505,12 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     readout_cov_coef = validate_readout_cov_coef_arg(args)
     if readout_cov_coef is not None and readout_cov_coef > 0.0:
         flags.extend(["--readout-cov-coef", repr(float(readout_cov_coef))])
-    katago_aux_coef = getattr(args, "katago_aux_coef", None)
-    if katago_aux_coef is not None and float(katago_aux_coef) > 0.0:
-        flags.extend(["--katago-aux-coef", repr(float(katago_aux_coef))])
-    katago_aux_grad = getattr(args, "katago_aux_trunk_grad_scale", None)
-    if katago_aux_grad is not None:
-        flags.extend(["--katago-aux-trunk-grad-scale", repr(float(katago_aux_grad))])
+    run_foresight_coef = getattr(args, "run_foresight_coef", None)
+    if run_foresight_coef is not None and float(run_foresight_coef) > 0.0:
+        flags.extend(["--run-foresight-coef", repr(float(run_foresight_coef))])
+    run_foresight_grad = getattr(args, "run_foresight_trunk_grad_scale", None)
+    if run_foresight_grad is not None:
+        flags.extend(["--run-foresight-trunk-grad-scale", repr(float(run_foresight_grad))])
     if bool(getattr(args, "pwin_game_weighted", False)):
         flags.append("--pwin-game-weighted")
     tb_log_dir = getattr(args, "tb_log_dir", None)
@@ -3156,8 +3157,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--readout-cov-coef", type=float, default=None, help="Opt-in VICReg readout covariance penalty coef (default unset = 0.0 OFF).")
-    p.add_argument("--katago-aux-coef", type=float, default=None, help="Opt-in standalone KataGoAuxHead loss coef forwarded to train_token_ppo (default unset = 0.0 OFF).")
-    p.add_argument("--katago-aux-trunk-grad-scale", type=float, default=None, help="Gradient scale into trunk from KataGoAuxHead forwarded to train_token_ppo.")
+    p.add_argument(
+        "--run-foresight-coef",
+        "--katago-aux-coef",  # DEPRECATED alias (24h Phase B compat)
+        type=float, default=None, help="Opt-in standalone RunForesightHead loss coef forwarded to train_token_ppo (default unset = 0.0 OFF).")
+    p.add_argument(
+        "--run-foresight-trunk-grad-scale",
+        "--katago-aux-trunk-grad-scale",  # DEPRECATED alias (24h Phase B compat)
+        type=float, default=None, help="Gradient scale into trunk from RunForesightHead forwarded to train_token_ppo.")
     p.add_argument("--pwin-game-weighted", action="store_true", help="Forward --pwin-game-weighted to train_token_ppo.")
     p.add_argument("--tb-log-dir", type=str, default=None, help="Opt-in TensorBoard/JSONL log dir forwarded to train_token_ppo.")
     p.add_argument(

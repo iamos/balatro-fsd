@@ -70,10 +70,10 @@ from balatro_fsd.training.exit_distill import (
     compute_exit_beta,
     compute_exit_ce_loss_and_acc,
 )
-from balatro_fsd.training.katago_aux import (
-    KataGoAuxHead,
-    KataGoAuxLossWeights,
-    compute_katago_aux_targets,
+from balatro_fsd.training.run_foresight import (
+    RunForesightHead,
+    RunForesightLossWeights,
+    compute_run_foresight_targets,
 )
 from balatro_fsd.training.pwin_calibrator import compute_game_weighted_ece
 from balatro_fsd.training.resource_monitor import (
@@ -713,21 +713,21 @@ def _resolve_critic_warmup_updates_done(
     return max(0, done)
 
 
-def validate_katago_aux_args(args: argparse.Namespace) -> tuple[float, float]:
-    """Fail fast on invalid ``--katago-aux-coef`` or ``--katago-aux-trunk-grad-scale``."""
-    raw_coef = getattr(args, "katago_aux_coef", 0.0)
+def validate_run_foresight_args(args: argparse.Namespace) -> tuple[float, float]:
+    """Fail fast on invalid ``--run-foresight-coef`` or ``--run-foresight-trunk-grad-scale``."""
+    raw_coef = getattr(args, "run_foresight_coef", 0.0)
     if raw_coef is None:
         coef = 0.0
     elif isinstance(raw_coef, bool) or not math.isfinite(float(raw_coef)) or float(raw_coef) < 0.0:
-        raise ValueError(f"--katago-aux-coef must be finite and >= 0, got {raw_coef!r}")
+        raise ValueError(f"--run-foresight-coef must be finite and >= 0, got {raw_coef!r}")
     else:
         coef = float(raw_coef)
-    raw_scale = getattr(args, "katago_aux_trunk_grad_scale", 0.15)
+    raw_scale = getattr(args, "run_foresight_trunk_grad_scale", 0.15)
     if raw_scale is None:
         scale = 0.15
     elif isinstance(raw_scale, bool) or not math.isfinite(float(raw_scale)) or float(raw_scale) < 0.0:
         raise ValueError(
-            f"--katago-aux-trunk-grad-scale must be finite and >= 0, got {raw_scale!r}"
+            f"--run-foresight-trunk-grad-scale must be finite and >= 0, got {raw_scale!r}"
         )
     else:
         scale = float(raw_scale)
@@ -3369,9 +3369,9 @@ def ppo_update(
     l2_init_base_lr: float | None = None,
     readout_cov_coef: float = 0.0,
     query_readout_cov_coef: float = 0.0,
-    katago_aux_head: KataGoAuxHead | None = None,
-    katago_aux_optimizer: torch.optim.Optimizer | None = None,
-    katago_aux_coef: float = 0.0,
+    run_foresight_head: RunForesightHead | None = None,
+    run_foresight_optimizer: torch.optim.Optimizer | None = None,
+    run_foresight_coef: float = 0.0,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -3558,16 +3558,16 @@ def ppo_update(
             aux_surv_active = False
             ae_act = False
 
-    katago_aux_coef_f = float(katago_aux_coef or 0.0)
-    katago_aux_active = bool(
-        katago_aux_coef_f > 0.0 and katago_aux_head is not None
+    run_foresight_coef_f = float(run_foresight_coef or 0.0)
+    run_foresight_active = bool(
+        run_foresight_coef_f > 0.0 and run_foresight_head is not None
     )
     katago_t_flat: dict[str, torch.Tensor] | None = None
     katago_v_flat: dict[str, torch.Tensor] | None = None
-    katago_weights: KataGoAuxLossWeights | None = None
-    katago_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
-    katago_loss_steps = 0
-    if katago_aux_active:
+    katago_weights: RunForesightLossWeights | None = None
+    run_foresight_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+    run_foresight_loss_steps = 0
+    if run_foresight_active:
         n_envs_k = int(getattr(args, "n_envs", 0) or 0)
         if n_envs_k > 0 and n % n_envs_k == 0:
             steps_k = n // n_envs_k
@@ -3578,7 +3578,7 @@ def ppo_update(
                 if trunc_k_raw is not None
                 else None
             )
-            k_targets = compute_katago_aux_targets(
+            k_targets = compute_run_foresight_targets(
                 antes=np.rint(gf_k[:, :, 6] * 8.0).astype(np.int32).T,
                 rounds=np.rint(gf_k[:, :, 7] * 24.0).astype(np.int32).T,
                 dones=buffer.dones[:n].reshape(n_envs_k, steps_k).T,
@@ -3591,12 +3591,12 @@ def ppo_update(
                 required_chips=np.expm1(np.clip(gf_k[:, :, 13], 0.0, 3.0) * 16.0).T,
             )
             katago_t_flat, katago_v_flat = k_targets.to_torch_flat(device=device)
-            katago_weights = KataGoAuxLossWeights(
+            katago_weights = RunForesightLossWeights(
                 surv_ante_1=0.0 if aux_surv_active else 1.0,
                 boss_clear=0.0 if aux_surv_active else 1.0,
             )
         else:
-            katago_aux_active = False
+            run_foresight_active = False
 
     p_win_coef = float(getattr(args, "p_win_coef", 0.0) or 0.0)
     p_win_head_present = getattr(model, "p_win_calib_head", None) is not None
@@ -3926,8 +3926,8 @@ def ppo_update(
                 adv_mb = (adv_mb - adv_mb.mean()) / (adv_mb.std() + 1e-8)
 
             optimizer.zero_grad(set_to_none=True)
-            if katago_aux_active and katago_aux_optimizer is not None:
-                katago_aux_optimizer.zero_grad(set_to_none=True)
+            if run_foresight_active and run_foresight_optimizer is not None:
+                run_foresight_optimizer.zero_grad(set_to_none=True)
             stat_sums: dict[str, torch.Tensor] = {}
             kl_temp_parts: list[torch.Tensor] = []
             phase_parts: list[torch.Tensor] = []
@@ -4426,21 +4426,21 @@ def ppo_update(
                     loss_raw = loss_raw + aux_econ_coef * ae_loss
                     ae_sum = ae_sum + ae_loss.detach()
                 if (
-                    katago_aux_active
+                    run_foresight_active
                     and not warmup_active
-                    and katago_aux_head is not None
+                    and run_foresight_head is not None
                     and katago_t_flat is not None
                     and katago_v_flat is not None
                 ):
-                    k_loss, _ = katago_aux_head.compute_loss(
+                    k_loss, _ = run_foresight_head.compute_loss(
                         out["features"],
                         {k: v[sub_idx] for k, v in katago_t_flat.items()},
                         {k: v[sub_idx] for k, v in katago_v_flat.items()},
                         weights=katago_weights,
                     )
-                    loss_raw = loss_raw + katago_aux_coef_f * k_loss
-                    katago_loss_sum = katago_loss_sum + k_loss.detach()
-                    katago_loss_steps += 1
+                    loss_raw = loss_raw + run_foresight_coef_f * k_loss
+                    run_foresight_loss_sum = run_foresight_loss_sum + k_loss.detach()
+                    run_foresight_loss_steps += 1
                 p_win_loss = logits.new_zeros(())
                 if (
                     p_win_active
@@ -4678,11 +4678,11 @@ def ppo_update(
                             )
                             _binfo["grad_sq_sum"] = _binfo["grad_sq_sum"] + _mb_grad_sq
             optimizer.step()
-            if katago_aux_active and katago_aux_optimizer is not None:
+            if run_foresight_active and run_foresight_optimizer is not None:
                 torch.nn.utils.clip_grad_norm_(
-                    katago_aux_head.parameters(), float(args.max_grad_norm)
+                    run_foresight_head.parameters(), float(args.max_grad_norm)
                 )
-                katago_aux_optimizer.step()
+                run_foresight_optimizer.step()
             if l2_init_coef > 0.0 and l2_init_params:
                 _l2_step_lr = (
                     float(l2_init_base_lr)
@@ -4994,9 +4994,9 @@ def ppo_update(
         "val_calib_loss": _mean(val_calib_losses),
         "aux_survival_loss": _mean(aux_surv_losses),
         "aux_econ_loss": float(ae_sum.item()) if ae_act else 0.0,
-        "katago_aux_loss": (
-            float(katago_loss_sum.item()) / float(katago_loss_steps)
-            if katago_aux_active and katago_loss_steps > 0
+        "run_foresight_loss": (
+            float(run_foresight_loss_sum.item()) / float(run_foresight_loss_steps)
+            if run_foresight_active and run_foresight_loss_steps > 0
             else 0.0
         ),
         "p_win_loss": _mean(p_win_losses),
@@ -7614,21 +7614,21 @@ def run_ppo(
     if aux_econ_coef > 0.0:
         attach_training_aux_econ_head(model, device)
         print(f"[aux-econ] coef={aux_econ_coef:g} head=d->64->3 training-only stripped", flush=True)
-    katago_aux_coef, katago_aux_trunk_grad_scale = validate_katago_aux_args(args)
-    katago_aux_head: KataGoAuxHead | None = None
-    katago_aux_optimizer: torch.optim.Optimizer | None = None
-    if katago_aux_coef > 0.0:
-        katago_aux_head = KataGoAuxHead(
+    run_foresight_coef, run_foresight_trunk_grad_scale = validate_run_foresight_args(args)
+    run_foresight_head: RunForesightHead | None = None
+    run_foresight_optimizer: torch.optim.Optimizer | None = None
+    if run_foresight_coef > 0.0:
+        run_foresight_head = RunForesightHead(
             d_model=int(getattr(model, "d_model", 256)),
-            detach_input=(katago_aux_trunk_grad_scale == 0.0),
-            trunk_grad_scale=katago_aux_trunk_grad_scale,
+            detach_input=(run_foresight_trunk_grad_scale == 0.0),
+            trunk_grad_scale=run_foresight_trunk_grad_scale,
         ).to(device)
-        katago_aux_optimizer = torch.optim.AdamW(
-            katago_aux_head.parameters(), lr=3.0e-4
+        run_foresight_optimizer = torch.optim.AdamW(
+            run_foresight_head.parameters(), lr=3.0e-4
         )
         print(
-            f"[katago-aux] coef={katago_aux_coef:g} "
-            f"trunk_grad_scale={katago_aux_trunk_grad_scale:g} "
+            f"[run-foresight] coef={run_foresight_coef:g} "
+            f"trunk_grad_scale={run_foresight_trunk_grad_scale:g} "
             "standalone_sidecar=True model_keys_added=0",
             flush=True,
         )
@@ -9284,9 +9284,9 @@ def run_ppo(
                 l2_init_base_lr=lr_now,
                 readout_cov_coef=readout_cov_coef,
                 query_readout_cov_coef=query_readout_cov_coef,
-                katago_aux_head=katago_aux_head,
-                katago_aux_optimizer=katago_aux_optimizer,
-                katago_aux_coef=katago_aux_coef,
+                run_foresight_head=run_foresight_head,
+                run_foresight_optimizer=run_foresight_optimizer,
+                run_foresight_coef=run_foresight_coef,
             )
             ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
             if ppg_enabled:
@@ -9758,9 +9758,9 @@ def run_ppo(
                     "resmon/swap_delta_gb": res_entry.get("swap_delta_gb"),
                     "resmon/device_mem_gb": res_entry.get("device_mem_gb"),
                 }
-                if katago_aux_coef > 0.0:
-                    tb_scalars["train/katago_aux_loss"] = ppo_stats.get(
-                        "katago_aux_loss"
+                if run_foresight_coef > 0.0:
+                    tb_scalars["train/run_foresight_loss"] = ppo_stats.get(
+                        "run_foresight_loss"
                     )
                 tb_logger.log_scalars(tb_scalars, step=cycle_global + 1)
             steering_line = {

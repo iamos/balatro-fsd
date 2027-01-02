@@ -1,4 +1,4 @@
-"""CPU-only unit tests for ``balatro_fsd.training.katago_aux``."""
+"""CPU-only unit tests for ``balatro_fsd.training.run_foresight``."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from balatro_fsd.training.katago_aux import (
+from balatro_fsd.training.run_foresight import (
     ALL_TARGET_NAMES,
-    KATAGO_AUX_SCHEMA_VERSION,
-    KataGoAuxHead,
-    KataGoAuxLossWeights,
-    compute_katago_aux_targets,
+    RUN_FORESIGHT_SCHEMA_VERSION,
+    RunForesightHead,
+    RunForesightLossWeights,
+    compute_run_foresight_targets,
 )
 
 
@@ -32,7 +32,7 @@ class _DummyBackbone285(nn.Module):
         return {"features": self.proj(x)}
 
 
-class TestKataGoAuxTargets(unittest.TestCase):
+class TestRunForesightTargets(unittest.TestCase):
     def test_win_and_death_multi_episode_no_leakage(self) -> None:
         """Episode 1 loss must never leak Episode 2's win/econ/boss outcomes."""
         # T=8, N=1: Ep1 = [0..3] loses at ante 2; Ep2 = [4..7] wins at ante 8.
@@ -46,7 +46,7 @@ class TestKataGoAuxTargets(unittest.TestCase):
         in_combat = np.array([[True], [True], [True], [True], [True], [True], [True], [True]])
         req_chips = np.full((8, 1), 300.0, dtype=np.float32)
 
-        out = compute_katago_aux_targets(
+        out = compute_run_foresight_targets(
             antes=antes,
             rounds=rounds,
             dones=dones,
@@ -112,7 +112,7 @@ class TestKataGoAuxTargets(unittest.TestCase):
         hands_left = np.array([[4], [4], [4], [3], [1], [1]], dtype=np.int32)
         in_combat = np.array([[True], [True], [True], [True], [True], [True]])
 
-        out = compute_katago_aux_targets(
+        out = compute_run_foresight_targets(
             antes=antes,
             rounds=rounds,
             dones=dones,
@@ -144,7 +144,7 @@ class TestKataGoAuxTargets(unittest.TestCase):
         hands_left = np.array([[1], [4]], dtype=np.int32)
         in_combat = np.array([[True], [False]])
 
-        out = compute_katago_aux_targets(
+        out = compute_run_foresight_targets(
             antes=antes,
             rounds=rounds,
             dones=dones,
@@ -169,7 +169,7 @@ class TestKataGoAuxTargets(unittest.TestCase):
         hands_left = np.array([[4, 4], [4, 4], [1, 1]], dtype=np.int32)
         in_combat = np.ones((3, 2), dtype=bool)
 
-        out = compute_katago_aux_targets(
+        out = compute_run_foresight_targets(
             antes=antes,
             rounds=rounds,
             dones=dones,
@@ -206,7 +206,7 @@ class TestKataGoAuxTargets(unittest.TestCase):
         rewards = np.zeros((2, 1), dtype=np.float32)
         money = np.array([[0.0], [100.0]], dtype=np.float32)
 
-        out = compute_katago_aux_targets(
+        out = compute_run_foresight_targets(
             antes=antes,
             rounds=rounds,
             dones=dones,
@@ -223,30 +223,30 @@ class TestKataGoAuxTargets(unittest.TestCase):
         z2 = np.zeros((2, 2), dtype=np.int32)
         z2_bad = np.zeros((2, 3), dtype=np.int32)
         with self.assertRaises(ValueError):
-            compute_katago_aux_targets(
+            compute_run_foresight_targets(
                 antes=z1, rounds=z2, dones=z2, rewards=z2  # type: ignore[arg-type]
             )
         with self.assertRaises(ValueError):
-            compute_katago_aux_targets(
+            compute_run_foresight_targets(
                 antes=z2, rounds=z2_bad, dones=z2, rewards=z2
             )
         with self.assertRaises(ValueError):
-            compute_katago_aux_targets(
+            compute_run_foresight_targets(
                 antes=z2, rounds=z2, dones=z2, rewards=z2, econ_horizon_rounds=0
             )
         with self.assertRaises(ValueError):
-            compute_katago_aux_targets(
+            compute_run_foresight_targets(
                 antes=z2, rounds=z2, dones=z2, rewards=z2, econ_delta_scale=0.0
             )
 
 
-class TestKataGoAuxHead(unittest.TestCase):
+class TestRunForesightHead(unittest.TestCase):
     def test_zero_keys_added_and_sidecar_roundtrip(self) -> None:
         backbone = _DummyBackbone285(d_model=256)
         self.assertEqual(len(backbone.state_dict()), 285)
         keys_before = set(backbone.state_dict().keys())
 
-        aux_head = KataGoAuxHead(d_model=256, hidden_dim=64, detach_input=True)
+        aux_head = RunForesightHead(d_model=256, hidden_dim=64, detach_input=True)
         x = torch.randn(4, 16)
         feats = backbone(x)["features"]
         preds = aux_head(feats)
@@ -256,9 +256,9 @@ class TestKataGoAuxHead(unittest.TestCase):
         self.assertEqual(len(backbone.state_dict()), 285)
 
         payload = aux_head.sidecar_state_dict()
-        self.assertEqual(payload["schema_version"], KATAGO_AUX_SCHEMA_VERSION)
+        self.assertEqual(payload["schema_version"], RUN_FORESIGHT_SCHEMA_VERSION)
 
-        reloaded = KataGoAuxHead(d_model=256, hidden_dim=64, detach_input=True)
+        reloaded = RunForesightHead(d_model=256, hidden_dim=64, detach_input=True)
         reloaded.load_sidecar_state_dict(payload)
         for k, v in aux_head.state_dict().items():
             self.assertTrue(torch.equal(v, reloaded.state_dict()[k]))
@@ -276,14 +276,14 @@ class TestKataGoAuxHead(unittest.TestCase):
 
         # 1) Default detach_input=True blocks backbone gradients.
         f_det = torch.randn(8, 32, requires_grad=True)
-        head_det = KataGoAuxHead(d_model=32, hidden_dim=16, detach_input=True)
+        head_det = RunForesightHead(d_model=32, hidden_dim=16, detach_input=True)
         loss_det, _ = head_det.compute_loss(f_det, targets, masks)
         loss_det.backward()
         self.assertIsNone(f_det.grad)
 
         # 2) detach_input=False with trunk_grad_scale=0.0 also blocks gradients.
         f_zero = torch.randn(8, 32, requires_grad=True)
-        head_zero = KataGoAuxHead(
+        head_zero = RunForesightHead(
             d_model=32, hidden_dim=16, detach_input=False, trunk_grad_scale=0.0
         )
         head_zero.load_state_dict(head_det.state_dict())
@@ -294,7 +294,7 @@ class TestKataGoAuxHead(unittest.TestCase):
         # 3) trunk_grad_scale=0.25 scales backbone gradient by exactly 0.25x.
         base_f = torch.randn(8, 32)
         f_full = base_f.clone().requires_grad_(True)
-        head_full = KataGoAuxHead(
+        head_full = RunForesightHead(
             d_model=32, hidden_dim=16, detach_input=False, trunk_grad_scale=1.0
         )
         head_full.load_state_dict(head_det.state_dict())
@@ -302,7 +302,7 @@ class TestKataGoAuxHead(unittest.TestCase):
         loss_full.backward()
 
         f_scaled = base_f.clone().requires_grad_(True)
-        head_scaled = KataGoAuxHead(
+        head_scaled = RunForesightHead(
             d_model=32, hidden_dim=16, detach_input=False, trunk_grad_scale=0.25
         )
         head_scaled.load_state_dict(head_det.state_dict())
@@ -314,7 +314,7 @@ class TestKataGoAuxHead(unittest.TestCase):
         self.assertTrue(torch.allclose(f_scaled.grad, f_full.grad * 0.25, atol=1e-6))
 
     def test_fp32_stability_bf16_fp16_nan_and_empty_masks(self) -> None:
-        head = KataGoAuxHead(d_model=32, hidden_dim=16)
+        head = RunForesightHead(d_model=32, hidden_dim=16)
 
         for dtype in (torch.bfloat16, torch.float16):
             feats = torch.randn(6, 32, dtype=dtype)
@@ -352,9 +352,9 @@ class TestKataGoAuxHead(unittest.TestCase):
     def test_concise_trainer_integration_pattern(self) -> None:
         """End-to-end check mirroring the <=30 line docstring snippet."""
         backbone = _DummyBackbone285(d_model=64)
-        aux_head = KataGoAuxHead(d_model=64, hidden_dim=32, detach_input=True)
+        aux_head = RunForesightHead(d_model=64, hidden_dim=32, detach_input=True)
         aux_opt = torch.optim.AdamW(aux_head.parameters(), lr=3e-4)
-        aux_weights = KataGoAuxLossWeights()
+        aux_weights = RunForesightLossWeights()
 
         n_envs, steps = 2, 4
         antes_nt = np.array([[1, 1, 2, 2], [1, 1, 1, 2]], dtype=np.int32)
@@ -365,7 +365,7 @@ class TestKataGoAuxHead(unittest.TestCase):
         boss_nt = np.array([[False, False, False, True], [False, False, True, False]])
         hands_nt = np.array([[4, 4, 4, 1], [4, 4, 2, 4]], dtype=np.int32)
 
-        aux_targets = compute_katago_aux_targets(
+        aux_targets = compute_run_foresight_targets(
             antes=antes_nt.T,
             rounds=rounds_nt.T,
             dones=dones_nt.T,

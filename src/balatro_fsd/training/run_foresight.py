@@ -9,7 +9,7 @@ Design Guarantees
 1. **Pure RL Guardrail**: Base PPO reward remains pure win/loss (+1/0). Zero
    inference-time heuristics, zero action overrides, and zero arbitrary
    reward-shaping penalties.
-2. **0-Key Inference Separation**: ``KataGoAuxHead`` is a standalone
+2. **0-Key Inference Separation**: ``RunForesightHead`` is a standalone
    ``nn.Module`` persisted in a separate sidecar ``state_dict``. During live
    inference it is never instantiated or called (0 overhead, 0 checkpoint keys).
 3. **AGENTS.md §3.2 Red-Team Compliance**:
@@ -28,19 +28,19 @@ Design Guarantees
 Concise Trainer Integration Snippet (<= 30 lines in ``ppo_trainer.py``)
 -----------------------------------------------------------------------
 ```python
-from balatro_fsd.training.katago_aux import (
-    KataGoAuxHead,
-    KataGoAuxLossWeights,
-    compute_katago_aux_targets,
+from balatro_fsd.training.run_foresight import (
+    RunForesightHead,
+    RunForesightLossWeights,
+    compute_run_foresight_targets,
 )
 
 # Setup (once before training loop; separate from model optimizer/state_dict)
-aux_head = KataGoAuxHead(d_model=model.d_model, detach_input=True).to(device)
+aux_head = RunForesightHead(d_model=model.d_model, detach_input=True).to(device)
 aux_opt = torch.optim.AdamW(aux_head.parameters(), lr=3e-4)
-aux_weights = KataGoAuxLossWeights()
+aux_weights = RunForesightLossWeights()
 
 # Per rollout update (convert [N, T] buffers -> [T, N] time-major layout)
-aux_targets = compute_katago_aux_targets(
+aux_targets = compute_run_foresight_targets(
     antes=antes_nt.T,
     rounds=rounds_nt.T,
     dones=buffer.dones[:n].reshape(n_envs, steps).T,
@@ -76,7 +76,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-KATAGO_AUX_SCHEMA_VERSION = "katago_aux_v1"
+RUN_FORESIGHT_SCHEMA_VERSION = "run_foresight_v1"
 
 SURVIVAL_TARGET_NAMES: tuple[str, ...] = (
     "surv_ante_1",
@@ -121,8 +121,8 @@ def _scale_gradient(x: torch.Tensor, scale: float) -> torch.Tensor:
 
 
 @dataclass(frozen=True)
-class KataGoAuxLossWeights:
-    """Per-target loss weights for ``KataGoAuxHead.compute_loss``."""
+class RunForesightLossWeights:
+    """Per-target loss weights for ``RunForesightHead.compute_loss``."""
 
     surv_ante_1: float = 0.25
     surv_ante_2: float = 0.20
@@ -138,7 +138,7 @@ class KataGoAuxLossWeights:
 
 
 @dataclass
-class KataGoAuxTargets:
+class RunForesightTargets:
     """Time-major ``[T, N]`` auxiliary targets and validity masks.
 
     Each entry in ``targets`` and ``valid`` is a ``float32`` NumPy array of
@@ -190,7 +190,7 @@ class KataGoAuxTargets:
         return t_out, v_out
 
 
-def compute_katago_aux_targets(
+def compute_run_foresight_targets(
     *,
     antes: np.ndarray | torch.Tensor,
     rounds: np.ndarray | torch.Tensor,
@@ -205,7 +205,7 @@ def compute_katago_aux_targets(
     econ_horizon_rounds: int = 2,
     econ_interest_threshold: float = 25.0,
     econ_delta_scale: float = 25.0,
-) -> KataGoAuxTargets:
+) -> RunForesightTargets:
     """Compute public-state-only ``[T, N]`` multi-horizon auxiliary targets.
 
     All inputs are time-major ``[T, N]`` (``T`` rollout steps, ``N`` envs).
@@ -500,16 +500,16 @@ def compute_katago_aux_targets(
             t_start = t_end + 1
 
     meta: dict[str, Any] = {
-        "schema_version": KATAGO_AUX_SCHEMA_VERSION,
+        "schema_version": RUN_FORESIGHT_SCHEMA_VERSION,
         "shape": expected_shape,
         "econ_horizon_rounds": horizon,
         "econ_interest_threshold": threshold,
         "econ_delta_scale": delta_scale,
     }
-    return KataGoAuxTargets(targets=targets, valid=valid, meta=meta)
+    return RunForesightTargets(targets=targets, valid=valid, meta=meta)
 
 
-class KataGoAuxHead(nn.Module):
+class RunForesightHead(nn.Module):
     """Detached training-only auxiliary prediction head (0 inference keys).
 
     Lives completely outside the base ``EntityTokenTransformer`` ``state_dict``
@@ -604,9 +604,9 @@ class KataGoAuxHead(nn.Module):
     def compute_loss(
         self,
         features: torch.Tensor,
-        targets: dict[str, torch.Tensor] | KataGoAuxTargets,
+        targets: dict[str, torch.Tensor] | RunForesightTargets,
         valid_masks: dict[str, torch.Tensor] | None = None,
-        weights: KataGoAuxLossWeights | dict[str, float] | None = None,
+        weights: RunForesightLossWeights | dict[str, float] | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute masked ``float32`` multi-horizon auxiliary loss and metrics.
 
@@ -614,15 +614,15 @@ class KataGoAuxHead(nn.Module):
         return a finite ``0.0`` ``float32`` scalar connected to the head graph
         so ``loss.backward()`` is always safe.
         """
-        if isinstance(targets, KataGoAuxTargets):
+        if isinstance(targets, RunForesightTargets):
             t_dict, v_dict = targets.to_torch_flat(device=features.device)
         else:
             t_dict = targets
             v_dict = valid_masks or {}
 
         if weights is None:
-            w_dict = KataGoAuxLossWeights().as_dict()
-        elif isinstance(weights, KataGoAuxLossWeights):
+            w_dict = RunForesightLossWeights().as_dict()
+        elif isinstance(weights, RunForesightLossWeights):
             w_dict = weights.as_dict()
         else:
             w_dict = {
@@ -703,7 +703,7 @@ class KataGoAuxHead(nn.Module):
     def export_config(self) -> dict[str, Any]:
         """Return JSON-serializable head config for sidecar checkpoints."""
         return {
-            "schema_version": KATAGO_AUX_SCHEMA_VERSION,
+            "schema_version": RUN_FORESIGHT_SCHEMA_VERSION,
             "d_model": self.d_model,
             "hidden_dim": self.hidden_dim,
             "detach_input": self.detach_input,
@@ -716,7 +716,7 @@ class KataGoAuxHead(nn.Module):
     def sidecar_state_dict(self) -> dict[str, Any]:
         """Package head weights separately from the 285-key model checkpoint."""
         return {
-            "schema_version": KATAGO_AUX_SCHEMA_VERSION,
+            "schema_version": RUN_FORESIGHT_SCHEMA_VERSION,
             "config": self.export_config(),
             "state_dict": self.state_dict(),
         }
@@ -724,9 +724,9 @@ class KataGoAuxHead(nn.Module):
     def load_sidecar_state_dict(self, payload: dict[str, Any]) -> None:
         """Load weights from a ``sidecar_state_dict`` payload."""
         version = payload.get("schema_version")
-        if version != KATAGO_AUX_SCHEMA_VERSION:
+        if version != RUN_FORESIGHT_SCHEMA_VERSION:
             raise ValueError(
-                f"Expected schema_version {KATAGO_AUX_SCHEMA_VERSION!r}, got {version!r}"
+                f"Expected schema_version {RUN_FORESIGHT_SCHEMA_VERSION!r}, got {version!r}"
             )
         self.load_state_dict(payload["state_dict"], strict=True)
 
@@ -738,11 +738,11 @@ __all__ = [
     "COMBAT_TARGET_NAMES",
     "ECON_BINARY_TARGET_NAMES",
     "ECON_REGRESS_TARGET_NAMES",
-    "KATAGO_AUX_SCHEMA_VERSION",
-    "KataGoAuxHead",
-    "KataGoAuxLossWeights",
-    "KataGoAuxTargets",
+    "RUN_FORESIGHT_SCHEMA_VERSION",
+    "RunForesightHead",
+    "RunForesightLossWeights",
+    "RunForesightTargets",
     "REGRESS_TARGET_NAMES",
     "SURVIVAL_TARGET_NAMES",
-    "compute_katago_aux_targets",
+    "compute_run_foresight_targets",
 ]

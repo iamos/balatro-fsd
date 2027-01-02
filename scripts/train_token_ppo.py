@@ -58,7 +58,7 @@ from balatro_fsd.training.ppo_trainer import (
     _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
     validate_async_prefetch_args,
-    validate_katago_aux_args,
+    validate_run_foresight_args,
     validate_l2_init_coef_arg,
     validate_macro_gate_lr_mult_arg,
     validate_public_baseline_source_args,
@@ -254,16 +254,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--aux-econ-coef", type=float, default=0.0,
                         help="Training-only aux econ head coef (0=OFF).")
     parser.add_argument(
-        "--katago-aux-coef",
+        "--run-foresight-coef",
+        "--katago-aux-coef",  # DEPRECATED alias (24h Phase B compat)
         type=float,
         default=0.0,
-        help="Standalone training-only KataGoAuxHead loss coef (default 0.0 = exact 0-ULP no-op; 0 model keys).",
+        help="Standalone training-only RunForesightHead loss coef (default 0.0 = exact 0-ULP no-op; 0 model keys).",
     )
     parser.add_argument(
-        "--katago-aux-trunk-grad-scale",
+        "--run-foresight-trunk-grad-scale",
+        "--katago-aux-trunk-grad-scale",  # DEPRECATED alias (24h Phase B compat)
         type=float,
         default=0.15,
-        help="Gradient scale into trunk from KataGoAuxHead (0.0 detaches input; default 0.15).",
+        help="Gradient scale into trunk from RunForesightHead (0.0 detaches input; default 0.15).",
     )
     parser.add_argument(
         "--pwin-game-weighted",
@@ -1616,7 +1618,7 @@ def main(argv: list[str] | None = None) -> int:
         validate_readout_cov_coef_arg(args)
         validate_macro_gate_lr_mult_arg(args)
         validate_query_readout_cov_coef_arg(args)
-        validate_katago_aux_args(args)
+        validate_run_foresight_args(args)
         validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
         rg_ram = float(getattr(args, "resource_guard_max_ram_pct", 85.0))
         rg_swap = float(getattr(args, "resource_guard_max_swap_delta_gb", 2.0))

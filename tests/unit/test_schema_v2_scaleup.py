@@ -219,7 +219,9 @@ class TestSchemaV2Scaleup(unittest.TestCase):
         )
         # Verify all 6 encoder layers are classified and perturbed per tier.
         before = {
-            f"encoder.layers.{i}.linear1.weight": model.encoder.layers[i].linear1.weight.detach().clone()
+            f"encoder.layers.{i}.linear1.weight": (
+                model.encoder.layers[i].linear1.weight.detach().clone()
+            )
             for i in range(6)
         }
         info = apply_asymmetric_shrink_perturb(

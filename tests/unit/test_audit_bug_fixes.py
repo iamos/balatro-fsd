@@ -13,9 +13,9 @@ import torch
 
 from balatro_fsd.search.belief_macro_spec import belief_macro_kl_loss
 from balatro_fsd.training.exit_distill import compute_exit_ce_loss_and_acc
-from balatro_fsd.training.katago_aux import (
+from balatro_fsd.training.run_foresight import (
     ALL_TARGET_NAMES,
-    KataGoAuxHead,
+    RunForesightHead,
 )
 from balatro_fsd.training.resource_monitor import LightweightTBLogger
 
@@ -115,10 +115,10 @@ class TestAuditBugFixes(unittest.TestCase):
         hints = get_type_hints(LightweightTBLogger.__init__)
         self.assertIn("log_dir", hints)
 
-    def test_katago_aux_ignores_nonfinite_weights(self) -> None:
-        """NaN/Inf weights in KataGoAuxHead.compute_loss must not poison total_loss."""
+    def test_run_foresight_ignores_nonfinite_weights(self) -> None:
+        """NaN/Inf weights in RunForesightHead.compute_loss must not poison total_loss."""
         torch.manual_seed(0)
-        head = KataGoAuxHead(d_model=8, hidden_dim=8, detach_input=True)
+        head = RunForesightHead(d_model=8, hidden_dim=8, detach_input=True)
         features = torch.randn((4, 8), dtype=torch.float32)
         targets = {
             name: torch.zeros((4,), dtype=torch.float32) for name in ALL_TARGET_NAMES
