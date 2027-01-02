@@ -73,6 +73,7 @@ FSD_MODS = (
     ("BalatroFSD_Exporter", "BalatroFSD_Exporter.json"),
     ("BalatroFSD_HUD", "BalatroFSD_HUD.json"),
 )
+S3_OPTIONAL_MOD = ("BalatroFSD_ActionDispatcher", "BalatroFSD_ActionDispatcher.json")
 
 
 def _load_bootstrap_module():
@@ -1469,9 +1470,32 @@ def check_mods(
     checks.extend(_check_lovely_diagnostics(config, balatro_dir))
     for folder, manifest_name in FSD_MODS:
         checks.append(_check_fsd_mod(mods_dir, config.repo_root, folder, manifest_name))
+    checks.append(_check_s3_action_dispatcher(mods_dir, config.repo_root))
     if config.profile == "standalone" or config.balatro_main_lua is not None:
         checks.extend(_check_lovely_anchors(config))
     return checks
+
+
+def _check_s3_action_dispatcher(mods_dir: Path, repo_root: Path) -> CheckResult:
+    """Optional S3 check for BalatroFSD_ActionDispatcher (preserves S2 exporter contract)."""
+    folder, manifest_name = S3_OPTIONAL_MOD
+    installed_dir = mods_dir / folder
+    if not installed_dir.exists():
+        return CheckResult(
+            "fsd_mod_balatrofsd_actiondispatcher",
+            "skip",
+            f"optional S3 mod {folder} not installed",
+            details={"folder": folder, "manifest": manifest_name},
+        )
+    res = _check_fsd_mod(mods_dir, repo_root, folder, manifest_name)
+    if res.status == "fail":
+        return CheckResult(
+            res.name,
+            "warn",
+            f"optional S3 mod check warning: {res.message}",
+            details=res.details,
+        )
+    return res
 
 
 def _tcp_connect_probe(host: str, port: int, timeout_s: float) -> tuple[bool, str | None]:

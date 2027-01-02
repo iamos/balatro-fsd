@@ -53,6 +53,7 @@ $script:LovelyZipPath = $LovelyZipPath
 $script:ReplaceLovely = [bool]$ReplaceLovely
 $script:InstalledMods = New-Object System.Collections.Generic.List[string]
 $script:InstalledLovelySha256 = ""
+$script:InstalledLovelyBackup = ""
 $script:InstalledBalatroDir = ""
 # Pinned Windows 11 live-stack versions (keep in sync with docs and tests).
 $script:PinnedLovelyTag = "v0.10.0"
@@ -437,6 +438,7 @@ function Install-LovelyInjector {
         if ($existingTarget) {
             $backupLovely = $lovelyTarget + ".bak." + (Get-Date).ToString("yyyyMMddHHmmss")
             Copy-Item -LiteralPath $lovelyTarget -Destination $backupLovely -Force
+            $script:InstalledLovelyBackup = $backupLovely
             Write-Step "Backed up existing $loaderName to: $backupLovely"
         }
         Move-Item -LiteralPath $tmpLovely -Destination $lovelyTarget -Force
@@ -866,6 +868,10 @@ function Install-BalatroFsdMods {
     $modsDir = Join-Path $env:APPDATA "Balatro\Mods"
     Install-FsdModDirectory -RepoRoot $RepoRoot -ModsDir $modsDir -ModFolder "BalatroFSD_Exporter" -ManifestName "BalatroFSD_Exporter.json"
     Install-FsdModDirectory -RepoRoot $RepoRoot -ModsDir $modsDir -ModFolder "BalatroFSD_HUD" -ManifestName "BalatroFSD_HUD.json"
+    $dispatcherSource = Join-Path $RepoRoot "mods\BalatroFSD_ActionDispatcher"
+    if (Test-Path -LiteralPath $dispatcherSource) {
+        Install-FsdModDirectory -RepoRoot $RepoRoot -ModsDir $modsDir -ModFolder "BalatroFSD_ActionDispatcher" -ManifestName "BalatroFSD_ActionDispatcher.json"
+    }
 }
 
 function Assert-SafeLoaderDllName {
@@ -895,6 +901,7 @@ function Write-InstallManifest {
         lovely_tag           = $script:PinnedLovelyTag
         lovely_loader_dll    = $script:LovelyLoaderDll
         lovely_loader_sha256 = $script:InstalledLovelySha256
+        lovely_loader_backup = $script:InstalledLovelyBackup
         balatro_dir          = $script:InstalledBalatroDir
         installed_mods       = @($script:InstalledMods)
         installed_at         = (Get-Date).ToUniversalTime().ToString("o")
