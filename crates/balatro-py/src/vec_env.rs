@@ -288,7 +288,7 @@ impl NativeHybridVecEnv {
         if let Some(ref s) = physics_summary {
             physics_summary_buffer_check(n, s)?;
         }
-        let mut spans = vec![
+        let mut spans = [
             span(&action_types)?,
             span(&entity_slots)?,
             span(&card_masks)?,
@@ -302,15 +302,18 @@ impl NativeHybridVecEnv {
             span(&cat_ids)?,
             span(&pad_mask)?,
             span(&privileged)?,
+            0..0,
         ];
         if let Some(ref s) = physics_summary {
-            spans.push(span(s)?);
+            spans[13] = span(s)?;
+            disjoint(&spans[..14])?;
+        } else {
+            disjoint(&spans[..13])?;
         }
-        disjoint(&spans)?;
-        let at_vec: Vec<u8> = readable(&action_types, n, "action_types")?.to_vec();
-        let es_vec: Vec<u8> = readable(&entity_slots, n, "entity_slots")?.to_vec();
-        let cm_vec: Vec<u32> = readable(&card_masks, n, "card_masks")?.to_vec();
-        let tm_vec: Vec<u32> = readable(&target_masks, n, "target_masks")?.to_vec();
+        let at_slice = readable(&action_types, n, "action_types")?;
+        let es_slice = readable(&entity_slots, n, "entity_slots")?;
+        let cm_slice = readable(&card_masks, n, "card_masks")?;
+        let tm_slice = readable(&target_masks, n, "target_masks")?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
         let rewards_slice = writable(&mut rewards, n, "rewards")?;
@@ -327,10 +330,10 @@ impl NativeHybridVecEnv {
         let inner = &mut self.inner;
         py.detach(|| {
             inner.step_batch_pointer_into_reuse_with_summary(
-                &at_vec,
-                &es_vec,
-                &cm_vec,
-                &tm_vec,
+                at_slice,
+                es_slice,
+                cm_slice,
+                tm_slice,
                 obs_slice,
                 mask_slice,
                 TokenBatchOut {
@@ -407,7 +410,7 @@ impl NativeHybridVecEnv {
         if let Some(ref s) = physics_summary {
             physics_summary_buffer_check(n, s)?;
         }
-        let mut spans = vec![
+        let mut spans = [
             span(&action_types)?,
             span(&entity_slots)?,
             span(&card_masks)?,
@@ -432,11 +435,14 @@ impl NativeHybridVecEnv {
             span(&card_max)?,
             span(&card_allowed)?,
             span(&card_forced)?,
+            0..0,
         ];
         if let Some(ref s) = physics_summary {
-            spans.push(span(s)?);
+            spans[24] = span(s)?;
+            disjoint(&spans[..25])?;
+        } else {
+            disjoint(&spans[..24])?;
         }
-        disjoint(&spans)?;
         let at_slice = readable(&action_types, n, "action_types")?;
         let es_slice = readable(&entity_slots, n, "entity_slots")?;
         let cm_slice = readable(&card_masks, n, "card_masks")?;

@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use jackdaw_core::action::Action;
 use jackdaw_core::area::{AreaId, Cards};
 use jackdaw_core::card::{Base, Card, CostContext, Facing, Rank, Seal, Suit};
@@ -767,12 +765,6 @@ pub(crate) fn play_subset_cmp(a: &PlaySubsetEntry, b: &PlaySubsetEntry) -> std::
         .then_with(|| a.mask.cmp(&b.mask))
 }
 
-pub(crate) fn build_play_subsets(game: &Game, scored: &[ScoredSub], out: &mut PlaySubsets) {
-    let mut entries = Vec::with_capacity(scored.len());
-    let mut required = Vec::new();
-    build_play_subsets_into(game, scored, out, &mut entries, &mut required, false);
-}
-
 pub(crate) fn build_play_subsets_into(
     game: &Game,
     scored: &[ScoredSub],
@@ -957,16 +949,6 @@ pub(crate) fn build_play_subsets_into(
     }
 }
 
-pub(crate) fn swap_sequence_for_move(from: usize, to: usize) -> Vec<usize> {
-    if from < to {
-        (from..to).collect()
-    } else if from > to {
-        (to..from).rev().collect()
-    } else {
-        Vec::new()
-    }
-}
-
 type JokerOrderSubsetEval = (f64, SmallSub, &'static str, f64, f64);
 type JokerOrderCandidate = (f64, SmallSub, &'static str, f64, f64, Vec<usize>);
 
@@ -1104,40 +1086,44 @@ fn search_gate_joker_order(
         return best;
     }
 
-    let mut current: Vec<usize> = (0..n).collect();
+    let mut current = [0usize; 8];
+    for (i, slot) in current[..n].iter_mut().enumerate() {
+        *slot = i;
+    }
     let mut current_score = base_score;
     let blocks = unpinned_blocks(pinned);
+    let mut seen: Vec<u64> = Vec::with_capacity(128);
     for _pass in 0..3 {
-        let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
-        let mut pass_best: Option<(Vec<usize>, JokerOrderSubsetEval)> = None;
+        seen.clear();
+        let mut pass_best: Option<([usize; 8], JokerOrderSubsetEval)> = None;
         for &(s, e) in &blocks {
             if e - s < 2 {
                 continue;
             }
             for i in s..e {
                 for j in (i + 1)..e {
-                    let mut candidates = Vec::with_capacity(3);
-                    let mut swapped = current.clone();
-                    swapped.swap(i, j);
-                    candidates.push(swapped);
-                    let mut shifted_ij = current.clone();
-                    for idx in swap_sequence_for_move(i, j) {
-                        shifted_ij.swap(idx, idx + 1);
-                    }
-                    candidates.push(shifted_ij);
-                    let mut shifted_ji = current.clone();
-                    for idx in swap_sequence_for_move(j, i) {
-                        shifted_ji.swap(idx, idx + 1);
-                    }
-                    candidates.push(shifted_ji);
-                    for cand in candidates {
-                        if !seen.insert(cand.clone()) {
+                    for move_kind in 0..3u8 {
+                        let mut cand = current;
+                        match move_kind {
+                            0 => cand[..n].swap(i, j),
+                            1 => apply_swap_sequence_for_move(&mut cand[..n], i, j),
+                            _ => apply_swap_sequence_for_move(&mut cand[..n], j, i),
+                        }
+                        let key = pack_joker_order_key(&cand[..n]);
+                        if seen.contains(&key) {
                             continue;
                         }
+                        seen.push(key);
                         if let Some(eval) = evaluate_joker_order_subsets(
-                            game, &cand, subsets, pinned, reordered, scratch, play_buf,
+                            game,
+                            &cand[..n],
+                            subsets,
+                            pinned,
+                            reordered,
+                            scratch,
+                            play_buf,
                         ) {
-                            update_joker_order_candidate(&cand, eval, base_score, &mut best);
+                            update_joker_order_candidate(&cand[..n], eval, base_score, &mut best);
                             if eval.0 > current_score + 1e-6 {
                                 let replace = match pass_best.as_ref() {
                                     None => true,
@@ -1161,6 +1147,28 @@ fn search_gate_joker_order(
         }
     }
     best
+}
+
+#[inline]
+fn pack_joker_order_key(order: &[usize]) -> u64 {
+    let mut key = 0u64;
+    for (pos, &orig) in order.iter().enumerate() {
+        key |= ((orig as u64) & 0xf) << (pos * 4);
+    }
+    key
+}
+
+#[inline]
+fn apply_swap_sequence_for_move(order: &mut [usize], from: usize, to: usize) {
+    if from < to {
+        for idx in from..to {
+            order.swap(idx, idx + 1);
+        }
+    } else if from > to {
+        for idx in (to..from).rev() {
+            order.swap(idx, idx + 1);
+        }
+    }
 }
 
 /// using `jackdaw-core`'s bit-exact scoring simulation.
@@ -1547,7 +1555,14 @@ fn solve_combat_internal(
         && !fast_probe
         && let Some(subsets) = subsets_out
     {
-        build_play_subsets(game, &buf.scored, subsets);
+        build_play_subsets_into(
+            game,
+            &buf.scored,
+            subsets,
+            &mut buf.subset_entries,
+            &mut buf.subset_required,
+            false,
+        );
     }
 
     // Joker-order optimization: skip when no held joker/edition can depend on slot ordering.
@@ -1632,10 +1647,18 @@ pub(crate) fn eval_saved_play(
     base: &Game,
     indices: &[usize],
     work: &mut Option<Game>,
+    play_buf: &mut Vec<usize>,
 ) -> Option<(f64, f64, f64)> {
     let w = work.get_or_insert_with(|| base.clone());
     w.clone_from(base);
-    w.step_in_place(&Action::PlayHand(indices.to_vec())).ok()?;
+    play_buf.clear();
+    play_buf.extend_from_slice(indices);
+    let action = Action::PlayHand(std::mem::take(play_buf));
+    let step_res = w.step_in_place(&action);
+    if let Action::PlayHand(returned) = action {
+        *play_buf = returned;
+    }
+    step_res.ok()?;
     let last = w.gs.sim.last_score?;
     if last.debuffed {
         Some((0.0, 0.0, 0.0))

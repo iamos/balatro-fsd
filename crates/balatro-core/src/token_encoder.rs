@@ -849,20 +849,21 @@ fn encode_pack_card(
     (feats, cats)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_row(
     tokens: &mut EntityTokens,
     group: usize,
     real_counts: &mut [usize; TOKEN_GROUPS],
     feats: &[f64],
     cats: &[i64; NUM_CAT_FIELDS],
+    dims: &[usize; TOKEN_GROUPS],
+    offsets: &[usize; TOKEN_GROUPS + 1],
 ) {
     let slot = real_counts[group];
     if slot >= GROUP_MAX_SLOTS[group] {
         tokens.truncation[group] += 1;
         return;
     }
-    let dims = tokens.version.group_dims();
-    let offsets = tokens.version.group_flat_offsets();
     let dim = dims[group];
     let feat_start = offsets[group] + slot * dim;
     for (dst, &src) in tokens.group_feats[feat_start..feat_start + dim]
@@ -1325,6 +1326,8 @@ fn encode_entity_tokens_impl(
 ) {
     tokens.version = version;
     tokens.pad_mask[0] = 0; // GLOBAL token is never masked
+    let dims = version.group_dims();
+    let offsets = version.group_flat_offsets();
 
     let g = encode_global_feats(snapshot);
     for (dst, &src) in tokens.global[..GLOBAL_DIM].iter_mut().zip(g.iter()) {
@@ -1397,7 +1400,7 @@ fn encode_entity_tokens_impl(
 
     for card in &snapshot.hand {
         let (feats, cats) = encode_hand_card(card);
-        push_row(tokens, HAND, &mut real_counts, &feats, &cats);
+        push_row(tokens, HAND, &mut real_counts, &feats, &cats, dims, offsets);
     }
     for (j_idx, joker) in snapshot.jokers.iter().enumerate() {
         let drop_delta = match physics {
@@ -1409,11 +1412,27 @@ fn encode_entity_tokens_impl(
             _ => [0.0; 3],
         };
         let (feats, cats) = encode_joker(joker, drop_delta);
-        push_row(tokens, JOKERS, &mut real_counts, &feats, &cats);
+        push_row(
+            tokens,
+            JOKERS,
+            &mut real_counts,
+            &feats,
+            &cats,
+            dims,
+            offsets,
+        );
     }
     for cons in &snapshot.consumables {
         let (feats, cats) = encode_consumable(cons);
-        push_row(tokens, CONSUMABLES, &mut real_counts, &feats, &cats);
+        push_row(
+            tokens,
+            CONSUMABLES,
+            &mut real_counts,
+            &feats,
+            &cats,
+            dims,
+            offsets,
+        );
     }
     let mut shop_slot = 0usize;
     let mut shop_row = |item: &ShopItemView,
@@ -1434,7 +1453,7 @@ fn encode_entity_tokens_impl(
             0.0
         };
         let (feats, cats) = encode_shop_item(item, subtype_override, deltas, interest_loss);
-        push_row(tokens, SHOP, real_counts, &feats, &cats);
+        push_row(tokens, SHOP, real_counts, &feats, &cats, dims, offsets);
         shop_slot += 1;
     };
     for item in &snapshot.shop_items {
@@ -1456,11 +1475,19 @@ fn encode_entity_tokens_impl(
             _ => [0.0; 3],
         };
         let (feats, cats) = encode_pack_card(card, deltas);
-        push_row(tokens, PACK, &mut real_counts, &feats, &cats);
+        push_row(tokens, PACK, &mut real_counts, &feats, &cats, dims, offsets);
     }
     let zero_cats = [0i64; NUM_CAT_FIELDS];
     let boss_feats = encode_boss_context(snapshot, combat, version);
-    push_row(tokens, BOSS, &mut real_counts, &boss_feats, &zero_cats);
+    push_row(
+        tokens,
+        BOSS,
+        &mut real_counts,
+        &boss_feats,
+        &zero_cats,
+        dims,
+        offsets,
+    );
     let hand_feats = encode_hand_levels_context(snapshot);
     push_row(
         tokens,
@@ -1468,6 +1495,8 @@ fn encode_entity_tokens_impl(
         &mut real_counts,
         &hand_feats,
         &zero_cats,
+        dims,
+        offsets,
     );
     let deck_feats = encode_deck_summary_context(snapshot, combat, boss_impact, version);
     push_row(
@@ -1476,6 +1505,8 @@ fn encode_entity_tokens_impl(
         &mut real_counts,
         &deck_feats,
         &zero_cats,
+        dims,
+        offsets,
     );
     let (voucher_feats, has_vouchers) = encode_vouchers_context(snapshot);
     if has_vouchers {
@@ -1485,11 +1516,21 @@ fn encode_entity_tokens_impl(
             &mut real_counts,
             &voucher_feats,
             &zero_cats,
+            dims,
+            offsets,
         );
     }
     let (tag_feats, has_tags) = encode_tags_context(snapshot);
     if has_tags {
-        push_row(tokens, TAGS, &mut real_counts, &tag_feats, &zero_cats);
+        push_row(
+            tokens,
+            TAGS,
+            &mut real_counts,
+            &tag_feats,
+            &zero_cats,
+            dims,
+            offsets,
+        );
     }
 
     // Padding mask: 0 for real entity slots, 1 for empty/padded slots (index 0 GLOBAL is 0).

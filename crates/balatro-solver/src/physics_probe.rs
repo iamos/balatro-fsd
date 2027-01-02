@@ -813,6 +813,7 @@ pub(crate) fn materialize_probe_hands(
     probe_seed: u64,
 ) -> Vec<ProbeHand> {
     let mut work: Option<Game> = None;
+    let mut play_buf: Vec<usize> = Vec::new();
     let mut template = ProbeGameTemplate::new(game, probe_seed);
     let mut hands: Vec<ProbeHand> = Vec::with_capacity(plans.len());
     for plan in plans {
@@ -844,7 +845,7 @@ pub(crate) fn materialize_probe_hands(
         if !ok {
             continue;
         }
-        let scored = eval_saved_play(&base_probe, &plan.play_indices, &mut work);
+        let scored = eval_saved_play(&base_probe, &plan.play_indices, &mut work, &mut play_buf);
         let (base_score, base_chips, base_mult) = match scored {
             Some(v) => v,
             None => (plan.fallback_score, plan.fallback_chips, plan.fallback_mult),
