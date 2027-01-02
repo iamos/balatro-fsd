@@ -603,6 +603,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_v43_phase_routed_pma: bool = False,
         use_v43_combat_macro_gate: bool = False,
         use_deck_stake_film: bool = False,
+        checkpoint_schema_version: int = 1,
     ) -> None:
         super().__init__()
         layout = obs_layout_for_version(obs_version)
@@ -656,6 +657,15 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.nhead = int(nhead)
         self.num_layers = int(num_layers)
         self.dim_feedforward = int(dim_feedforward)
+        if (
+            isinstance(checkpoint_schema_version, bool)
+            or not isinstance(checkpoint_schema_version, int)
+            or int(checkpoint_schema_version) not in (1, 2)
+        ):
+            raise ValueError(
+                f"checkpoint_schema_version must be 1 or 2, got {checkpoint_schema_version!r}"
+            )
+        self.checkpoint_schema_version = int(checkpoint_schema_version)
         self.dropout = float(dropout)
         self.num_actions = int(num_actions)
         self.use_bf16_autocast = bool(use_bf16_autocast)
@@ -2279,7 +2289,11 @@ class BalatroEntityTokenTransformer(nn.Module):
         l2_encoded: torch.Tensor | None = None
         v41_taps: list[torch.Tensor] = []
         layer_outputs: list[torch.Tensor] = []
-        tap_l2_idx = min(2, len(self.encoder.layers) - 1)
+        n_enc_layers = len(self.encoder.layers)
+        if self.checkpoint_schema_version >= 2:
+            tap_l2_idx = max(0, n_enc_layers - 2)
+        else:
+            tap_l2_idx = min(2, n_enc_layers - 1)
         need_layer_loop = (
             self.use_l2_readout_skip
             or self.use_phase_readout_adapter
@@ -3868,6 +3882,7 @@ def model_kwargs_from_config(
         "use_v43_phase_routed_pma": bool(cfg.get("use_v43_phase_routed_pma", False)),
         "use_v43_combat_macro_gate": bool(cfg.get("use_v43_combat_macro_gate", False)),
         "use_deck_stake_film": bool(cfg.get("use_deck_stake_film", False)),
+        "checkpoint_schema_version": int(cfg.get("checkpoint_schema_version", 1)),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))

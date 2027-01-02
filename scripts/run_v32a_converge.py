@@ -2090,8 +2090,13 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             bq = _fmt_num(h.get("pre_ev_blind_pub"), "5.3f").strip()
             sq = _fmt_num(h.get("pre_ev_shop_pub"), "5.3f").strip()
             ev_d_txt = f" ev_priv=[B={bp} S={sp_}] ev_pub=[B={bq} S={sq}]"
+        le_label = (
+            f"L0..L{len(le) - 1}_e90"
+            if isinstance(le, (list, tuple)) and len(le) > 0
+            else "L0..L3_e90"
+        )
         lines.append(
-            f"  seg{int(s.get('segment', 0)):>2d}: L0..L3_e90={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]{sk_txt}{ev_d_txt}"
+            f"  seg{int(s.get('segment', 0)):>2d}: {le_label}={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]{sk_txt}{ev_d_txt}"
         )
     lines.append("")
     lines.append("=== Neural Utilization Gate & V41 Diagnostics ===")
@@ -2202,6 +2207,11 @@ _PRESET_TO_CONVERGE_DEST: tuple[tuple[str, str], ...] = (
     ("use_v43_phase_routed_pma", "use_v43_phase_routed_pma"),
     ("use_v43_combat_macro_gate", "use_v43_combat_macro_gate"),
     ("use_deck_stake_film", "use_deck_stake_film"),
+    ("num_layers", "num_layers"),
+    ("d_model", "d_model"),
+    ("nhead", "nhead"),
+    ("dim_feedforward", "dim_feedforward"),
+    ("checkpoint_schema_version", "checkpoint_schema_version"),
 )
 
 _TRAIN_PARSER_CACHE: argparse.ArgumentParser | None = None

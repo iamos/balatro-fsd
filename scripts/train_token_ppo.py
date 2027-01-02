@@ -456,6 +456,40 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--num-layers",
+        type=int,
+        default=4,
+        help="Transformer encoder layer count for fresh init (default: 4).",
+    )
+    parser.add_argument(
+        "--d-model",
+        type=int,
+        default=256,
+        help="Transformer hidden dimension for fresh init (default: 256).",
+    )
+    parser.add_argument(
+        "--nhead",
+        type=int,
+        default=4,
+        help="Transformer attention head count for fresh init (default: 4).",
+    )
+    parser.add_argument(
+        "--dim-feedforward",
+        type=int,
+        default=1024,
+        help="Transformer FFN dimension for fresh init (default: 1024).",
+    )
+    parser.add_argument(
+        "--checkpoint-schema-version",
+        type=int,
+        default=1,
+        choices=(1, 2),
+        help=(
+            "Checkpoint architecture schema version for fresh init "
+            "(1=legacy 4L min(2,N-1) tap; 2=dynamic N-2 tap for 6L+ scale-up)."
+        ),
+    )
+    parser.add_argument(
         "--v42-backbone-lr-mult",
         type=float,
         default=1.0,

@@ -1154,6 +1154,30 @@ V42_SP_L3_VAL_PREFIXES: tuple[str, ...] = (
     "phase_readout_val_",
 )
 
+
+def v42_sp_layer_prefixes(num_layers: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return dynamic S&P ``(lower_and_input_prefixes, final_layer_and_val_prefixes)``.
+
+    For 4L models this matches ``V42_SP_L0_2_PREFIXES`` (L0..L2) and
+    ``V42_SP_L3_VAL_PREFIXES`` (L3). For 6L+ models it keeps L0..L{N-2} in the
+    lower/backbone tier and maps L{N-1} to the final/value tier so no layers are
+    dropped from Shrink-and-Perturb.
+    """
+    n_layers = max(1, int(num_layers))
+    lower_non_layer = tuple(
+        p for p in V42_SP_L0_2_PREFIXES if not p.startswith("encoder.layers.")
+    )
+    final_non_layer = tuple(
+        p for p in V42_SP_L3_VAL_PREFIXES if not p.startswith("encoder.layers.")
+    )
+    lower_layers = tuple(
+        f"encoder.layers.{i}." for i in range(max(1, n_layers - 1))
+    )
+    final_layer = (
+        (f"encoder.layers.{n_layers - 1}.",) if n_layers >= 2 else ()
+    )
+    return (lower_layers + lower_non_layer, final_layer + final_non_layer)
+
 V42_SP_POL_PREFIXES: tuple[str, ...] = (
     "pol_readout_proj.",
     "v41_cls_readout_proj.",
@@ -1246,6 +1270,11 @@ def apply_asymmetric_shrink_perturb(
     preserved_count = 0
     perturbed_params: list[torch.Tensor] = []
 
+    enc_mod = getattr(model, "encoder", None)
+    enc_layers = getattr(enc_mod, "layers", None) if enc_mod is not None else None
+    n_layers = len(enc_layers) if enc_layers is not None else int(getattr(model, "num_layers", 4))
+    sp_lower_prefixes, sp_final_val_prefixes = v42_sp_layer_prefixes(n_layers)
+
     with torch.no_grad():
         for idx, (name, param) in enumerate(model.named_parameters()):
             if not param.is_floating_point():
@@ -1270,9 +1299,9 @@ def apply_asymmetric_shrink_perturb(
                 excluded_count += 1
                 continue
 
-            if name.startswith(V42_SP_L0_2_PREFIXES):
+            if name.startswith(sp_lower_prefixes):
                 tier = "l0_2"
-            elif name.startswith(V42_SP_L3_VAL_PREFIXES):
+            elif name.startswith(sp_final_val_prefixes):
                 tier = "l3_val"
             elif name.startswith(V42_SP_POL_PREFIXES):
                 tier = "pol"
@@ -6451,6 +6480,7 @@ def fresh_token_config(
     use_v43_phase_routed_pma: bool = False,
     use_v43_combat_macro_gate: bool = False,
     use_deck_stake_film: bool = False,
+    checkpoint_schema_version: int = 1,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     layout = obs_layout_for_version(obs_version)
@@ -6525,6 +6555,7 @@ def fresh_token_config(
         "use_v43_phase_routed_pma": bool(use_v43_phase_routed_pma),
         "use_v43_combat_macro_gate": bool(use_v43_combat_macro_gate),
         "use_deck_stake_film": bool(use_deck_stake_film),
+        "checkpoint_schema_version": int(checkpoint_schema_version),
     }
 
 
@@ -6534,6 +6565,10 @@ def init_fresh_token_model(
     enable_subset_scorer: bool = False,
     use_privileged_critic: bool = False,
     num_layers: int = 4,
+    d_model: int = 256,
+    nhead: int = 4,
+    dim_feedforward: int = 1024,
+    checkpoint_schema_version: int = 1,
     obs_version: str = DEFAULT_OBS_VERSION,
     policy_head_mode: str = "phase_multi",
     play_score_prior_init: float = 0.0,
@@ -6579,6 +6614,10 @@ def init_fresh_token_model(
         enable_subset_scorer = True
     cfg = fresh_token_config(
         num_layers=num_layers,
+        d_model=d_model,
+        nhead=nhead,
+        dim_feedforward=dim_feedforward,
+        checkpoint_schema_version=checkpoint_schema_version,
         enable_subset_scorer=enable_subset_scorer,
         use_privileged_critic=use_privileged_critic,
         obs_version=obs_version,
@@ -7143,11 +7182,20 @@ def run_ppo(
     if want_physics_skip or want_dual_priv:
         want_split_heads = True
     if input_checkpoint is None:
+        fresh_num_layers = int(getattr(args, "num_layers", 4) or 4)
+        fresh_d_model = int(getattr(args, "d_model", 256) or 256)
+        fresh_nhead = int(getattr(args, "nhead", 4) or 4)
+        fresh_dim_ff = int(getattr(args, "dim_feedforward", 1024) or 1024)
+        fresh_schema_version = int(getattr(args, "checkpoint_schema_version", 1) or 1)
         model, cfg, stats, value_mean, value_std, online_state = init_fresh_token_model(
             device=device,
             enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
             use_privileged_critic=bool(getattr(args, "use_privileged_critic", False)),
-            num_layers=4,
+            num_layers=fresh_num_layers,
+            d_model=fresh_d_model,
+            nhead=fresh_nhead,
+            dim_feedforward=fresh_dim_ff,
+            checkpoint_schema_version=fresh_schema_version,
             obs_version=requested_version,
             policy_head_mode=requested_head_mode,
             play_score_prior_init=play_score_prior_init,

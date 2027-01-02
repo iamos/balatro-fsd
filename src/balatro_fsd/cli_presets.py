@@ -50,6 +50,13 @@ V43_PRESET_NAMES: tuple[str, ...] = (
     "v43-cuda",
     "v43-cpu",
 )
+V44_6L_D384_PRESET_NAMES: tuple[str, ...] = (
+    "v44-6l-d384",
+    "v44-6l-d384-auto",
+    "v44-6l-d384-mps",
+    "v44-6l-d384-cuda",
+    "v44-6l-d384-cpu",
+)
 # Explicit registry of reserved/used EXIT_TRAIN windows. v39c must never
 # overlap any of these prior-generation/evaluation/reserved windows.
 V39C_RESERVED_SEED_WINDOWS: tuple[dict[str, Any], ...] = (
@@ -93,6 +100,7 @@ TRAIN_PRESET_NAMES: tuple[str, ...] = (
     "v38c-cpu",
     *V39C_PRESET_NAMES,
     *V43_PRESET_NAMES,
+    *V44_6L_D384_PRESET_NAMES,
 )
 CALIBRATE_PRESET_NAMES: tuple[str, ...] = (
     "v38c-auto",
@@ -902,9 +910,16 @@ def get_preset(
         )
     if name == "legacy":
         return {}
+    is_v44_6l = name in V44_6L_D384_PRESET_NAMES
     is_v43 = name in V43_PRESET_NAMES
     is_v39c = name in V39C_PRESET_NAMES
-    if is_v43:
+    if is_v44_6l:
+        device_token = (
+            "auto"
+            if name == "v44-6l-d384"
+            else name.split("v44-6l-d384-", 1)[1]
+        )
+    elif is_v43:
         device_token = name.split("v43-", 1)[1]
     elif is_v39c:
         device_token = name.split("v39c-", 1)[1]
@@ -915,6 +930,18 @@ def get_preset(
         if device_token == "auto"
         else device_token
     )
+    if script == TRAIN_SCRIPT and is_v44_6l:
+        preset = _train_v43_pure_rl_preset(_normalize_device(device))
+        preset.update(
+            {
+                "num_layers": 6,
+                "d_model": 384,
+                "nhead": 6,
+                "dim_feedforward": 1536,
+                "checkpoint_schema_version": 2,
+            }
+        )
+        return preset
     if script == TRAIN_SCRIPT and is_v43:
         return _train_v43_pure_rl_preset(_normalize_device(device))
     if script == REVIEW_SCRIPT:

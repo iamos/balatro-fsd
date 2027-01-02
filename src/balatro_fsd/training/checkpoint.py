@@ -68,6 +68,36 @@ from balatro_fsd.training.token_model import (
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36
 
+# Checkpoint schema versions (v1: 4L d=256 legacy tap min(2, N-1); v2: dynamic N-2 tap for 6L+).
+CHECKPOINT_SCHEMA_VERSION_V1: int = 1
+CHECKPOINT_SCHEMA_VERSION_V2: int = 2
+SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS: tuple[int, ...] = (
+    CHECKPOINT_SCHEMA_VERSION_V1,
+    CHECKPOINT_SCHEMA_VERSION_V2,
+)
+
+
+def normalize_checkpoint_schema_version(
+    value: Any,
+    *,
+    default: int = CHECKPOINT_SCHEMA_VERSION_V1,
+) -> int:
+    """Validate and return a supported checkpoint schema version (1 or 2)."""
+    if value is None:
+        return int(default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"checkpoint_schema_version must be an int in "
+            f"{SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS}, got {value!r}"
+        )
+    version = int(value)
+    if version not in SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported checkpoint_schema_version={version}; "
+            f"expected one of {SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS}"
+        )
+    return version
+
 # Canonical phase one-hot order (matches encoder.py / Rust encoder):
 # 0=blind_select, 1=selecting_hand, 2=round_eval, 3=shop, 4=pack_opening, 5=game_over.
 PHASE_NAMES: tuple[str, ...] = (
@@ -1314,6 +1344,16 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
                 value,
             )
 
+    if "checkpoint_schema_version" in cfg:
+        value = cfg["checkpoint_schema_version"]
+        if not _is_strict_int(value) or int(value) not in SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS:
+            raise _checkpoint_field_error(
+                source,
+                "config.checkpoint_schema_version",
+                "1 or 2",
+                value,
+            )
+
     for key in _STRICT_FLOAT_CONFIG_KEYS:
         if key in cfg:
             value = _require_finite_number(cfg[key], source=source, key=f"config.{key}")
@@ -1665,6 +1705,13 @@ def load_token_checkpoint(
         )
     cfg = dict(raw_cfg)
     cfg["physics_summary_version"] = target_ps_version
+    raw_schema_version = ckpt.get(
+        "checkpoint_schema_version",
+        cfg.get("checkpoint_schema_version", CHECKPOINT_SCHEMA_VERSION_V1),
+    )
+    cfg["checkpoint_schema_version"] = normalize_checkpoint_schema_version(
+        raw_schema_version
+    )
     stats, value_mean, value_std, online_state = _validate_checkpoint_stats_and_online(
         ckpt, source=source
     )
@@ -3045,14 +3092,23 @@ def save_token_checkpoint(
         raise ValueError(
             f"physics_summary_version must be 1 or 2, got {physics_summary_version!r}"
         )
+    schema_version = normalize_checkpoint_schema_version(
+        getattr(
+            model,
+            "checkpoint_schema_version",
+            cfg.get("checkpoint_schema_version", CHECKPOINT_SCHEMA_VERSION_V1),
+        )
+    )
     cfg_to_save = _merge_v41_model_config(dict(cfg), model)
     cfg_to_save["value_v_min"] = value_v_min
     cfg_to_save["value_v_max"] = value_v_max
     cfg_to_save["critic_vmin"] = value_v_min
     cfg_to_save["critic_vmax"] = value_v_max
     cfg_to_save["physics_summary_version"] = physics_summary_version
+    cfg_to_save["checkpoint_schema_version"] = schema_version
     payload: dict[str, Any] = {
         "config": cfg_to_save,
+        "checkpoint_schema_version": schema_version,
         "value_v_min": value_v_min,
         "value_v_max": value_v_max,
         "physics_summary_version": physics_summary_version,
